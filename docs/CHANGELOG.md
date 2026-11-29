@@ -4,6 +4,13 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.3.7 (2026-11-29) — patch bump
+
+- Merge pull request #17 from JLCode-tech/staging
+- Merge pull request #16 from JLCode-tech/fix/eks-discovery-and-bnk241-readiness
+- test(selector): scope legacy SR-IOV missing-warning tests to non-EKS clusters
+- fix(k8s): resolve AWS SSO/EKS discovery, kubeconfig exec auth, and BNK 2.4.1 readiness
+
 ## v4.3.6 (2026-11-27) — patch bump
 
 - Merge pull request #15 from JLCode-tech/staging
