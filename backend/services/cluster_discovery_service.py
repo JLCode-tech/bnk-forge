@@ -35,7 +35,11 @@ from services.ibm_cloud_service import (
     generate_roks_kubeconfig,
     list_roks_clusters_from_template,
 )
-from services.kubeconfig_normalizer import NormalizationSource, normalize_kubeconfig
+from services.kubeconfig_normalizer import (
+    NormalizationSource,
+    normalize_api_server_url,
+    normalize_kubeconfig,
+)
 from services.platform_context_service import PlatformContextService
 
 logger = logging.getLogger(__name__)
@@ -231,21 +235,59 @@ class ClusterDiscoveryService(BaseService):
         errors: list[dict[str, Any]] = []
 
         try:
-            clusters = list_eks_clusters_from_template(template)
+            clusters = list_eks_clusters_from_template(template, db=self.db)
         except Exception as e:
             return [], [], [{"provider": "aws", "name": None, "error": str(e)}]
 
+        project_clusters = (
+            self.db.query(KubernetesCluster)
+            .filter(KubernetesCluster.project_id == project_id)
+            .all()
+        )
+        by_name = {c.name: c for c in project_clusters if getattr(c, "name", None)}
+        by_endpoint = {
+            normalize_api_server_url(c.api_server): c
+            for c in project_clusters
+            if normalize_api_server_url(getattr(c, "api_server", None))
+        }
+        by_arn = {
+            (c.meta_data or {}).get("cluster_arn"): c
+            for c in project_clusters
+            if isinstance(getattr(c, "meta_data", None), dict) and (c.meta_data or {}).get("cluster_arn")
+        }
+
         for cluster in clusters:
             name = cluster["name"]
+            norm_ep = normalize_api_server_url(cluster.get("endpoint"))
+            arn = cluster.get("arn")
             try:
-                existing = self.db.query(KubernetesCluster).filter(
-                    KubernetesCluster.name == name,
-                    KubernetesCluster.project_id == project_id,
-                ).first()
+                existing = (
+                    by_name.get(name)
+                    or (by_endpoint.get(norm_ep) if norm_ep else None)
+                    or (by_arn.get(arn) if arn else None)
+                )
                 if existing:
+                    # Backfill missing cloud identity fields on manually uploaded EKS clusters
+                    if not getattr(existing, "account_id", None) and cluster.get("account_id"):
+                        existing.account_id = cluster["account_id"]
+                    if not getattr(existing, "region", None) and cluster.get("region"):
+                        existing.region = cluster["region"]
+                    existing_meta = dict(existing.meta_data or {}) if isinstance(getattr(existing, "meta_data", None), dict) else {}
+                    if arn and not existing_meta.get("cluster_arn"):
+                        existing_meta["cluster_arn"] = arn
+                    if not existing_meta.get("eks_cluster_name"):
+                        existing_meta["eks_cluster_name"] = name
+                    if existing_meta:
+                        existing.meta_data = existing_meta
+                    if getattr(existing, "cloud_provider", None) in (None, "", "on-prem"):
+                        existing.cloud_provider = "aws"
+                        PlatformContextService.apply_cluster_context(existing)
+                    self.db.flush()
+
                     skipped.append({
                         "provider": "aws",
                         "name": name,
+                        "existing_name": existing.name,
                         "reason": "already_registered",
                     })
                     continue

@@ -22,6 +22,13 @@ from services.azure_oauth_service import request_azure_oauth_token
 logger = logging.getLogger(__name__)
 
 
+def _as_utc(dt: datetime | None) -> datetime | None:
+    """Normalize naive datetimes to UTC for safe comparison."""
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
 def azure_refresh_failure_key(template_id: int) -> str:
     return f"azure_sso_refresh_failed:{template_id}"
 
@@ -61,6 +68,7 @@ class CredentialRefreshService:
             templates = db.query(CloudCredentialTemplate).filter(
                 (CloudCredentialTemplate.aws_session_token_encrypted.isnot(None)) |
                 (CloudCredentialTemplate.aws_sso_enabled) |
+                (CloudCredentialTemplate.aws_auth_method == "sso") |
                 (CloudCredentialTemplate.azure_sso_refresh_token_encrypted.isnot(None))
             ).all()
 
@@ -108,8 +116,10 @@ class CredentialRefreshService:
             if (template.provider == "azure" or template.azure_auth_method == "sso") and template.azure_sso_refresh_token_encrypted:
                 return self._refresh_azure_template(template, db)
 
-            # Check if AWS SSO template with refresh capability
-            if template.aws_sso_enabled and template.aws_sso_refresh_token_encrypted:
+            # Check if AWS SSO template with refresh capability (either OIDC refresh token or active OIDC access token)
+            if (template.aws_sso_enabled or template.aws_auth_method == "sso") and (
+                template.aws_sso_refresh_token_encrypted or template.aws_sso_access_token_encrypted
+            ):
                 return self._refresh_sso_template(template, db)
 
             # Check if has regular session token (temporary credentials)
@@ -142,110 +152,155 @@ class CredentialRefreshService:
 
     def _refresh_sso_template(self, template: CloudCredentialTemplate, db: Session) -> bool:
         """
-        Refresh SSO credentials for a template
+        Refresh SSO credentials for a template.
 
-        Args:
-            template: Template with SSO enabled
-            db: Database session
+        Tracks both clocks independently:
+        1. ``aws_sso_token_expiry`` (OIDC access token lifetime, often 8h)
+        2. ``aws_credentials_expiry`` (STS role credentials lifetime, often 1h)
 
-        Returns:
-            bool: True if refresh successful
+        If STS role credentials are expiring/expired while the OIDC access token
+        is still valid, calls ``sso:GetRoleCredentials`` immediately without waiting
+        for the 8h OIDC clock. If the OIDC token itself is expiring/expired,
+        refreshes via OIDC ``refresh_token`` first and then re-exchanges role creds.
         """
         try:
-            # Check if SSO token is expiring
-            if not template.aws_sso_token_expiry:
+            now_utc = datetime.now(UTC)
+            threshold_seconds = self.refresh_threshold_minutes * 60
+            oidc_expiry = _as_utc(template.aws_sso_token_expiry)
+            sts_expiry = _as_utc(template.aws_credentials_expiry)
+
+            if oidc_expiry is None and sts_expiry is None:
                 return False
 
-            now_utc = datetime.now(UTC)
-            time_until_expiry = template.aws_sso_token_expiry - now_utc
+            oidc_secs = (oidc_expiry - now_utc).total_seconds() if oidc_expiry is not None else float("inf")
+            sts_secs = (sts_expiry - now_utc).total_seconds() if sts_expiry is not None else float("inf")
+            soonest_secs = min(oidc_secs, sts_secs)
 
-            # Check for 24-hour warning
-            hours_until_expiry = time_until_expiry.total_seconds() / 3600
-            if 23 < hours_until_expiry < 25:  # 24 hour window
-                self._create_notification(
-                    db,
-                    title="SSO Credentials Expiring in 24 Hours",
-                    message=f"Credentials for '{template.name}' will expire tomorrow. Auto-refresh will attempt to renew them.",
-                    resource_type="credential_template",
-                    resource_id=template.id
-                )
-
-            # Check for 1-hour warning
-            if 0.9 < hours_until_expiry < 1.1:  # 1 hour window
-                self._create_notification(
-                    db,
-                    title="SSO Credentials Expiring in 1 Hour",
-                    message=f"Credentials for '{template.name}' will expire soon. Auto-refresh is attempting to renew them.",
-                    resource_type="credential_template",
-                    resource_id=template.id
-                )
-
-            # If expiring within threshold, refresh
-            if time_until_expiry.total_seconds() < (self.refresh_threshold_minutes * 60):
-                logger.info(f"SSO token for template '{template.name}' (ID {template.id}) expiring soon, refreshing...")
-
-                # Decrypt stored credentials
-                refresh_token = decrypt_value(template.aws_sso_refresh_token_encrypted)
-                client_secret = decrypt_value(template.aws_sso_client_secret_encrypted)
-
-                if not refresh_token or not client_secret:
-                    logger.error(f"Failed to decrypt SSO credentials for template {template.id}")
-                    return False
-
-                # Refresh the SSO access token
-                token_data = self.aws_auth.refresh_credentials(
-                    refresh_token=refresh_token,
-                    client_id=template.aws_sso_client_id,
-                    client_secret=client_secret,
-                    region=template.aws_sso_region or template.region
-                )
-
-                # Update SSO tokens
-                template.aws_sso_access_token_encrypted = encrypt_value(token_data['access_token'])
-
-                # Update refresh token if a new one was returned
-                if token_data.get('refresh_token'):
-                    template.aws_sso_refresh_token_encrypted = encrypt_value(token_data['refresh_token'])
-
-                # Update expiry
-                expires_in = token_data.get('expires_in', 28800)
-                template.aws_sso_token_expiry = datetime.now(UTC) + timedelta(seconds=expires_in)
-
-                # Get fresh AWS credentials if account/role configured
-                if template.aws_sso_account_id and template.aws_sso_role_name:
-                    credentials = self.aws_auth.get_account_credentials(
-                        access_token=token_data['access_token'],
-                        account_id=template.aws_sso_account_id,
-                        role_name=template.aws_sso_role_name,
-                        region=template.aws_sso_region or template.region
+            # Check for 24-hour and 1-hour OIDC warnings
+            if oidc_expiry is not None:
+                hours_until_oidc = oidc_secs / 3600
+                if 23 < hours_until_oidc < 25:
+                    self._create_notification(
+                        db,
+                        title="SSO Credentials Expiring in 24 Hours",
+                        message=f"Credentials for '{template.name}' will expire tomorrow. Auto-refresh will attempt to renew them.",
+                        resource_type="credential_template",
+                        resource_id=template.id
+                    )
+                if 0.9 < hours_until_oidc < 1.1:
+                    self._create_notification(
+                        db,
+                        title="SSO Credentials Expiring in 1 Hour",
+                        message=f"Credentials for '{template.name}' will expire soon. Auto-refresh is attempting to renew them.",
+                        resource_type="credential_template",
+                        resource_id=template.id
                     )
 
-                    # Update AWS credentials
-                    template.aws_access_key_id = credentials['access_key_id']
-                    template.aws_secret_access_key_encrypted = encrypt_value(credentials['secret_access_key'])
-                    template.aws_session_token_encrypted = encrypt_value(credentials['session_token'])
+            if soonest_secs >= threshold_seconds:
+                return False
 
-                    # Parse expiration
-                    expiration_str = credentials['expiration']
-                    template.aws_credentials_expiry = datetime.fromisoformat(expiration_str)
+            sso_region = template.aws_sso_region or template.region
+            access_token: str | None = None
 
-                # ENG-006: Background refresh loop manages its own transaction
-                db.commit()
+            # Fast path: OIDC access token is still well within validity, only STS role keys need renewal
+            if (
+                oidc_expiry is not None
+                and oidc_secs >= threshold_seconds
+                and template.aws_sso_access_token_encrypted
+                and template.aws_sso_account_id
+                and template.aws_sso_role_name
+            ):
+                cached_access = decrypt_value(template.aws_sso_access_token_encrypted)
+                if cached_access:
+                    try:
+                        logger.info(
+                            "STS role credentials for SSO template '%s' (ID %s) expiring soon; exchanging via valid OIDC access token...",
+                            template.name,
+                            template.id,
+                        )
+                        credentials = self.aws_auth.get_account_credentials(
+                            access_token=cached_access,
+                            account_id=template.aws_sso_account_id,
+                            role_name=template.aws_sso_role_name,
+                            region=sso_region,
+                        )
+                        template.aws_access_key_id = credentials['access_key_id']
+                        template.aws_secret_access_key_encrypted = encrypt_value(credentials['secret_access_key'])
+                        template.aws_session_token_encrypted = encrypt_value(credentials['session_token'])
+                        template.aws_credentials_expiry = _as_utc(datetime.fromisoformat(credentials['expiration']))
+                        template.last_successful_call_at = now_utc
+                        template.last_error_at = None
+                        template.last_error_code = None
+                        template.last_error_message = None
+                        db.commit()
+                        return True
+                    except Exception as exc:
+                        logger.warning(
+                            "Direct role credential exchange failed for template %s (%s); falling back to OIDC refresh",
+                            template.id,
+                            exc,
+                        )
 
-                logger.info(f"✓ Successfully refreshed SSO credentials for template '{template.name}' (ID {template.id})")
+            logger.info(f"SSO token for template '{template.name}' (ID {template.id}) expiring soon, refreshing...")
 
-                # Send success notification
-                self._create_notification(
-                    db,
-                    title="SSO Credentials Refreshed",
-                    message=f"Successfully refreshed credentials for '{template.name}'. New expiry: {template.aws_credentials_expiry.strftime('%Y-%m-%d %H:%M UTC') if template.aws_credentials_expiry else 'N/A'}",
-                    resource_type="credential_template",
-                    resource_id=template.id
+            # Decrypt stored credentials
+            refresh_token = decrypt_value(template.aws_sso_refresh_token_encrypted)
+            client_secret = decrypt_value(template.aws_sso_client_secret_encrypted)
+
+            if not refresh_token or not client_secret:
+                logger.error(f"Failed to decrypt SSO credentials for template {template.id}")
+                return False
+
+            # Refresh the SSO access token
+            token_data = self.aws_auth.refresh_credentials(
+                refresh_token=refresh_token,
+                client_id=template.aws_sso_client_id,
+                client_secret=client_secret,
+                region=sso_region,
+            )
+
+            access_token = token_data['access_token']
+            template.aws_sso_access_token_encrypted = encrypt_value(access_token)
+
+            if token_data.get('refresh_token'):
+                template.aws_sso_refresh_token_encrypted = encrypt_value(token_data['refresh_token'])
+
+            expires_in = token_data.get('expires_in', 28800)
+            template.aws_sso_token_expiry = datetime.now(UTC) + timedelta(seconds=expires_in)
+
+            # Get fresh AWS credentials if account/role configured
+            if template.aws_sso_account_id and template.aws_sso_role_name:
+                credentials = self.aws_auth.get_account_credentials(
+                    access_token=access_token,
+                    account_id=template.aws_sso_account_id,
+                    role_name=template.aws_sso_role_name,
+                    region=sso_region,
                 )
 
-                return True
+                template.aws_access_key_id = credentials['access_key_id']
+                template.aws_secret_access_key_encrypted = encrypt_value(credentials['secret_access_key'])
+                template.aws_session_token_encrypted = encrypt_value(credentials['session_token'])
+                template.aws_credentials_expiry = _as_utc(datetime.fromisoformat(credentials['expiration']))
 
-            return False
+            template.last_successful_call_at = datetime.now(UTC)
+            template.last_error_at = None
+            template.last_error_code = None
+            template.last_error_message = None
+
+            # ENG-006: Background refresh loop manages its own transaction
+            db.commit()
+
+            logger.info(f"✓ Successfully refreshed SSO credentials for template '{template.name}' (ID {template.id})")
+
+            self._create_notification(
+                db,
+                title="SSO Credentials Refreshed",
+                message=f"Successfully refreshed credentials for '{template.name}'. New expiry: {template.aws_credentials_expiry.strftime('%Y-%m-%d %H:%M UTC') if template.aws_credentials_expiry else 'N/A'}",
+                resource_type="credential_template",
+                resource_id=template.id
+            )
+
+            return True
 
         except Exception as e:
             logger.error(f"Failed to refresh SSO template {template.id}: {e}")

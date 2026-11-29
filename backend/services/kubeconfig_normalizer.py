@@ -19,8 +19,11 @@ SUPPORTED_EXEC_COMMANDS lists the exec plugins that Forge's worker containers sh
 Any other command causes KubeconfigUnportableError regardless of source.
 """
 import logging
+import posixpath
+import re
 from enum import Enum
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 
@@ -254,6 +257,7 @@ def rewrite_kubeconfig_for_tunnel(yaml_text: str, tunnel_port: int) -> str:
 
         cluster["server"] = f"https://127.0.0.1:{tunnel_port}"
 
+        # Failure mode guard — restore TLS verification when original was valid
         if has_ca and original_host and not was_insecure:
             # Restore verification: verify against the real hostname while
             # dialling the tunnel. CA stays; skip flag must NOT be set.
@@ -268,3 +272,164 @@ def rewrite_kubeconfig_for_tunnel(yaml_text: str, tunnel_port: int) -> str:
             cluster.pop("tls-server-name", None)
 
     return yaml.dump(doc, default_flow_style=False)
+
+
+# ---------------------------------------------------------------------------
+# EKS kubeconfig metadata & URL normalization helpers
+# ---------------------------------------------------------------------------
+
+_EKS_HOST_REGION_RE = re.compile(
+    r"\.([a-z]{2,4}-[a-z]+-\d+)\.eks\.amazonaws\.com(?::\d+)?(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def normalize_api_server_url(url: str | None) -> str:
+    """Canonicalize an API server URL for cross-source deduplication.
+
+    Lowercases scheme/host, strips trailing slashes, and strips an explicit
+    ``:443`` default port on ``https://`` URLs so equivalent EKS/K8s endpoints
+    compare identically.
+    """
+    if not url or not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.hostname:
+        return raw.rstrip("/").lower()
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower()
+    port = parsed.port
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    netloc = host if port is None or port == default_port else f"{host}:{port}"
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _parse_exec_flag(args: list[Any], *flag_names: str) -> str | None:
+    """Return the value for the first matching CLI flag in ``args`` (supports ``--k v`` and ``--k=v``)."""
+    str_args = [str(a) for a in args]
+    for i, token in enumerate(str_args):
+        for flag in flag_names:
+            if token == flag and i + 1 < len(str_args):
+                return str_args[i + 1].strip() or None
+            if token.startswith(f"{flag}="):
+                return token.split("=", 1)[1].strip() or None
+    return None
+
+
+def extract_region_from_eks_endpoint(api_server: str | None) -> str | None:
+    """Extract the AWS region from a standard EKS control-plane endpoint URL."""
+    if not api_server:
+        return None
+    m = _EKS_HOST_REGION_RE.search(api_server)
+    return m.group(1).lower() if m else None
+
+
+def extract_eks_kubeconfig_metadata(
+    kubeconfig: dict[str, Any] | None,
+    preferred_context: str | None = None,
+) -> dict[str, Any]:
+    """Inspect a parsed kubeconfig dict and extract EKS cluster identity and auth metadata.
+
+    Identifies EKS endpoints/exec plugins even when flags appear before
+    ``eks get-token`` (e.g. ``aws --region ap-southeast-1 --profile dev eks get-token ...``)
+    or when the context uses a custom alias instead of the real cluster name.
+    """
+    empty = {
+        "is_eks": False,
+        "eks_cluster_name": None,
+        "region": None,
+        "role_arn": None,
+        "source_profile": None,
+        "api_server": None,
+        "context_name": None,
+    }
+    if not isinstance(kubeconfig, dict):
+        return empty
+
+    contexts = kubeconfig.get("contexts") or []
+    clusters = kubeconfig.get("clusters") or []
+    users = kubeconfig.get("users") or []
+
+    ctx_name = preferred_context or kubeconfig.get("current-context")
+    if not ctx_name and contexts and isinstance(contexts[0], dict):
+        ctx_name = contexts[0].get("name")
+
+    target_cluster_ref = None
+    target_user_ref = None
+    for entry in contexts:
+        if isinstance(entry, dict) and entry.get("name") == ctx_name:
+            ctx_body = entry.get("context") or {}
+            target_cluster_ref = ctx_body.get("cluster")
+            target_user_ref = ctx_body.get("user")
+            break
+
+    api_server = None
+    for cl_entry in clusters:
+        if not isinstance(cl_entry, dict):
+            continue
+        if target_cluster_ref and cl_entry.get("name") != target_cluster_ref:
+            continue
+        api_server = (cl_entry.get("cluster") or {}).get("server")
+        break
+    if not api_server and clusters and isinstance(clusters[0], dict):
+        api_server = (clusters[0].get("cluster") or {}).get("server")
+
+    exec_block = None
+    for user_entry in users:
+        if not isinstance(user_entry, dict):
+            continue
+        if target_user_ref and user_entry.get("name") != target_user_ref:
+            continue
+        user_body = user_entry.get("user") or {}
+        if isinstance(user_body.get("exec"), dict):
+            exec_block = user_body["exec"]
+        break
+    if exec_block is None and users and isinstance(users[0], dict):
+        cand = (users[0].get("user") or {}).get("exec")
+        if isinstance(cand, dict):
+            exec_block = cand
+
+    endpoint_region = extract_region_from_eks_endpoint(api_server)
+    exec_cmd = posixpath.basename(str((exec_block or {}).get("command") or "")).lower()
+    exec_args = list((exec_block or {}).get("args") or [])
+    exec_env_map = {
+        str(e.get("name")): str(e.get("value"))
+        for e in ((exec_block or {}).get("env") or [])
+        if isinstance(e, dict) and e.get("name") and e.get("value") is not None
+    }
+
+    is_eks_exec = exec_cmd in ("aws", "aws-iam-authenticator") and any(
+        str(a) in ("get-token", "token", "-i", "--cluster-name") or str(a).startswith("--cluster-name=")
+        for a in exec_args
+    )
+    is_eks = bool(endpoint_region or is_eks_exec)
+
+    eks_cluster_name = _parse_exec_flag(exec_args, "--cluster-name", "-i")
+    if not eks_cluster_name:
+        for candidate in (target_cluster_ref, ctx_name):
+            if isinstance(candidate, str) and ":cluster/" in candidate:
+                eks_cluster_name = candidate.split(":cluster/", 1)[-1]
+                break
+
+    region = (
+        _parse_exec_flag(exec_args, "--region")
+        or endpoint_region
+        or exec_env_map.get("AWS_REGION")
+        or exec_env_map.get("AWS_DEFAULT_REGION")
+    )
+    role_arn = _parse_exec_flag(exec_args, "--role-arn", "-r")
+    source_profile = _parse_exec_flag(exec_args, "--profile") or exec_env_map.get("AWS_PROFILE")
+
+    return {
+        "is_eks": is_eks,
+        "eks_cluster_name": eks_cluster_name,
+        "region": region,
+        "role_arn": role_arn,
+        "source_profile": source_profile,
+        "api_server": api_server,
+        "context_name": ctx_name,
+    }

@@ -231,9 +231,37 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
 
     try {
       const text = await file.text();
-      // Base64 encode the kubeconfig
-      const base64 = btoa(text);
-      setFormData(prev => ({ ...prev, kubeconfig: base64 }));
+      // UTF-8 safe Base64 encoding (btoa throws on non-Latin1 characters)
+      const bytes = new TextEncoder().encode(text);
+      const binString = Array.from(bytes, (b) => String.fromCharCode(b)).join('');
+      const base64 = btoa(binString);
+
+      // Infer AWS EKS defaults when an EKS kubeconfig is uploaded so users do
+      // not accidentally register an `aws eks get-token` kubeconfig as `on-prem`.
+      const eksEndpointMatch = text.match(/https?:\/\/[^/\s]+\.([a-z]{2,4}-[a-z]+-\d+)\.eks\.amazonaws\.com/i);
+      const execRegionMatch = text.match(/--region[=\s]+["']?([a-z]{2,4}-[a-z]+-\d+)["']?/i);
+      const clusterNameMatch = text.match(/--cluster-name[=\s]+["']?([A-Za-z0-9._-]+)["']?/);
+      const isEksConfig =
+        Boolean(eksEndpointMatch) ||
+        (/command:\s*["']?(?:aws|aws-iam-authenticator)["']?/i.test(text) && /get-token/i.test(text));
+      const inferredRegion = execRegionMatch?.[1]?.toLowerCase() || eksEndpointMatch?.[1]?.toLowerCase();
+
+      setFormData(prev => ({
+        ...prev,
+        kubeconfig: base64,
+        ...(isEksConfig
+          ? {
+              cloud_provider:
+                !prev.cloud_provider || prev.cloud_provider === 'on-prem'
+                  ? 'aws'
+                  : prev.cloud_provider,
+              region: prev.region || inferredRegion || '',
+              name: prev.name || clusterNameMatch?.[1] || '',
+              ssh_tunnel_enabled: false,
+              ssh_credential_id: null,
+            }
+          : {}),
+      }));
       setKubeconfigFile(file);
       setKubeconfigError(null);
     } catch (_error) {
@@ -258,7 +286,9 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
     // Error handler: KUBECONFIG_UNPORTABLE → inline field message; all others → toast.
     // silent=true on the mutations means we own all error display here.
     const handleMutationError = (err: unknown) => {
-      const axiosErr = err as { response?: { data?: { error?: { code?: string; details?: { user_message?: string } } } } };
+      const axiosErr = err as {
+        response?: { data?: { error?: { code?: string; message?: string; details?: { user_message?: string } }; detail?: string } };
+      };
       const apiError = axiosErr?.response?.data?.error;
       if (apiError?.code === 'KUBECONFIG_UNPORTABLE') {
         setKubeconfigError(
@@ -266,7 +296,11 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
           'Kubeconfig is not portable. Please upload a flattened kubeconfig.'
         );
       } else {
-        notify.error('Failed to save cluster configuration', undefined, { category: 'credentials' });
+        const msg =
+          apiError?.message ||
+          axiosErr?.response?.data?.detail ||
+          'Failed to save cluster configuration';
+        notify.error(msg, undefined, { category: 'credentials' });
       }
     };
 

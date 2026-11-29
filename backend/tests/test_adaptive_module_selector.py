@@ -430,9 +430,10 @@ class TestMissingPrerequisites:
     @pytest.fixture
     def plan_no_sriov(self):
         scan = _base_scan({
+            "cluster_info": {"distribution": "on-prem", "cloud_provider": "on-prem"},
             "prerequisites": {
                 "sriov": {"status": "missing", "device_plugin": None, "nodes_with_vfs": 0, "total_vfs": 0, "node_details": []},
-            }
+            },
         })
         selector = AdaptiveModuleSelector(scan)
         return selector.plan_for_template("f5-bnk-2.2")
@@ -957,7 +958,10 @@ class TestBnk23Template:
         assert plan_22.global_warnings == plan_23.global_warnings
 
     def test_sriov_missing_warning_fires_same_as_2_2(self):
-        scan = _base_scan({"prerequisites": {"sriov": {"status": "missing"}}})
+        scan = _base_scan({
+            "cluster_info": {"distribution": "on-prem", "cloud_provider": "on-prem"},
+            "prerequisites": {"sriov": {"status": "missing"}},
+        })
         selector = AdaptiveModuleSelector(scan)
         plan_22 = selector.plan_for_template("f5-bnk-2.2")
         plan_23 = selector.plan_for_template("f5-bnk-2.3")

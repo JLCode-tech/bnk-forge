@@ -40,13 +40,23 @@ DEFAULT_ENABLED_PREREQUISITES: frozenset[str] = frozenset({
 LOCKED_PREREQUISITE_IDS: frozenset[str] = frozenset({"multus"})
 
 
-def resolve_enabled_prereqs(stored: list[str] | None) -> set[str]:
+def resolve_enabled_prereqs(
+    stored: list[str] | None,
+    *,
+    cloud_provider: str | None = None,
+) -> set[str]:
     """Return the effective enabled-prereq set for a cluster.
 
-    Stored ``None`` means "use defaults". Locked prereqs (multus) are always
-    included regardless of what was stored.
+    Stored ``None`` means "use defaults". On AWS/EKS clusters, HugePages-2Mi is
+    included by default so TMM pod scheduling failures are caught pre-deploy.
+    Locked prereqs (multus) are always included regardless of what was stored.
     """
-    base = set(stored) if stored is not None else set(DEFAULT_ENABLED_PREREQUISITES)
+    if stored is not None:
+        base = set(stored)
+    else:
+        base = set(DEFAULT_ENABLED_PREREQUISITES)
+        if (cloud_provider or "").lower() in ("aws", "eks"):
+            base.add("hugepages")
     base.update(LOCKED_PREREQUISITE_IDS)
     return base
 
@@ -175,6 +185,13 @@ _PREREQ_RECS: list[dict[str, Any]] = [
                 "title": "No storage classes found",
                 "description": "At least one storage class is required for persistent storage. BNK DSSM requires persistent volumes.",
                 "status": "deploy",
+            },
+            PrerequisiteStatus.PARTIAL: {
+                "severity": "required",
+                "title": "EKS EBS CSI storage driver missing",
+                "description_fn": lambda d: d.get("ebs_csi_warning")
+                or "Default StorageClass uses legacy in-tree EBS provisioner without ebs.csi.aws.com CSI driver.",
+                "status": "investigate",
             },
             # "no_default" is a pseudo-status handled in _storage_status()
             "no_default": {
@@ -360,6 +377,7 @@ def build_recommendations(
     platform_profile: str | None = None,
     platform_context: dict[str, Any] | None = None,
     enabled_prerequisites: set[str] | None = None,
+    cluster_info: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Build actionable recommendations based on scan results.
@@ -412,8 +430,99 @@ def build_recommendations(
     # BNK installation
     recs.extend(_bnk_recommendations(bnk_install))
 
+    # K8s version / worker sizing / EKS gp3 readiness checks
+    recs.extend(_cluster_readiness_recommendations(cluster_info, storage))
+
     # Platform-specific readiness truth (bounded to awareness/reporting).
     recs.extend(_platform_recommendations(platform_profile, prereq_data, platform_context))
+
+    return recs
+
+
+def _cluster_readiness_recommendations(
+    cluster_info: dict[str, Any] | None,
+    storage: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Emit BNK 2.4.1 version compatibility, worker node sizing, and EKS gp3 recommendations."""
+    recs: list[dict[str, Any]] = []
+    info = cluster_info or {}
+    version_status = info.get("version_status")
+    k8s_ver = info.get("version") or "unknown"
+
+    if version_status == "unsupported_old":
+        recs.append({
+            "id": "bnk-k8s-version",
+            "category": "prerequisite",
+            "severity": "required",
+            "title": f"Kubernetes {k8s_ver} is below BNK 2.4.1 minimum (1.32)",
+            "description": (
+                f"Cluster runs Kubernetes {k8s_ver}, while BNK 2.4.1 GA supports Kubernetes "
+                f"{info.get('min_supported_k8s', '1.32')}–{info.get('max_supported_k8s', '1.35')}. "
+                "Upgrade the control plane and node groups before deploying BNK 2.4.1."
+            ),
+            "module": None,
+            "status": "investigate",
+        })
+    elif version_status == "untested_new":
+        recs.append({
+            "id": "bnk-k8s-version",
+            "category": "prerequisite",
+            "severity": "info",
+            "title": f"Kubernetes {k8s_ver} exceeds BNK 2.4.1 tested max (1.35)",
+            "description": (
+                f"Cluster runs Kubernetes {k8s_ver}; BNK 2.4.1 GA is validated through Kubernetes "
+                f"{info.get('max_supported_k8s', '1.35')}."
+            ),
+            "module": None,
+            "status": "skip",
+        })
+
+    sizing = info.get("sizing_readiness") or {}
+    workers = sizing.get("worker_nodes") or 0
+    tmm_capable = sizing.get("tmm_capable_nodes") or 0
+    if workers > 0 and tmm_capable == 0:
+        max_cpu = sizing.get("max_worker_cpu_cores")
+        max_mem = sizing.get("max_worker_memory_gib")
+        archs = info.get("architectures") or []
+        arch_hint = (
+            "Consider Graviton m7g.2xlarge+ / c7gn.4xlarge+"
+            if archs == ["arm64"]
+            else "Consider m6i.2xlarge+ / m6i.4xlarge / c6in.4xlarge"
+        )
+        recs.append({
+            "id": "bnk-worker-sizing",
+            "category": "prerequisite",
+            "severity": "recommended",
+            "title": "Worker nodes undersized for BNK TMM",
+            "description": (
+                f"Largest worker node has {max_cpu} allocatable vCPU / {max_mem} GiB RAM "
+                f"(need >= 4 vCPU and >= 8 GiB RAM for Lab/Small CNE + TMM pods). {arch_hint}."
+            ),
+            "module": None,
+            "status": "investigate",
+        })
+
+    is_eks = (info.get("distribution") or "").lower() == "eks" or (
+        (info.get("cloud_provider") or "").lower() in ("aws", "eks")
+    )
+    if (
+        is_eks
+        and isinstance(storage, dict)
+        and storage.get("status") == PrerequisiteStatus.DETECTED
+        and not storage.get("has_gp3")
+    ):
+        recs.append({
+            "id": "eks-gp3-storage",
+            "category": "optimization",
+            "severity": "recommended",
+            "title": "Add gp3 StorageClass for EKS BNK 2.4.1",
+            "description": (
+                "No 'gp3' StorageClass detected. Forge's BNK 2.4.1 EKS overlay defaults "
+                "persistent volumes to 'gp3' (ebs.csi.aws.com)."
+            ),
+            "module": None,
+            "status": "investigate",
+        })
 
     return recs
 

@@ -11,6 +11,7 @@ from threading import Lock
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from core.cache import cache
 from core.errors import NotFoundError, handle_route_errors
 from core.k8s_resource_registry import list_resource_types
 from database import get_db
@@ -311,6 +312,12 @@ def scan_cluster(
             cached = _scan_cache.get(cluster_id)
             if cached and (now - cached[0]) < _SCAN_CACHE_TTL_SEC:
                 return cached[1]
+        try:
+            shared_cached = cache.get(f"cluster_scan:{cluster_id}")
+            if isinstance(shared_cached, dict):
+                return shared_cached
+        except Exception:
+            pass
 
     result = ClusterScanner(db).scan(cluster_id)
     db.commit()
@@ -323,6 +330,10 @@ def scan_cluster(
         for key in [k for k, (t, _) in _scan_cache.items() if t < stale_cutoff]:
             _scan_cache.pop(key, None)
         _scan_cache[cluster_id] = (write_mono, result)
+    try:
+        cache.set(f"cluster_scan:{cluster_id}", result, ttl_seconds=int(_SCAN_CACHE_TTL_SEC))
+    except Exception:
+        pass
     return result
 
 
@@ -346,7 +357,7 @@ def get_adaptive_module_plan(
     elif request.module_paths:
         plan = selector.plan_for_modules(request.module_paths)
     else:
-        plan = selector.plan_for_template("f5-bnk-2.2", sizing_profile=request.sizing_profile)
+        plan = selector.plan_for_template("f5-bnk-2.4.1", sizing_profile=request.sizing_profile)
     return plan.to_dict()
 
 

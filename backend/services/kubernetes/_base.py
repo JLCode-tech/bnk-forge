@@ -133,7 +133,7 @@ class KubernetesServiceBase:
             # static token instead of the exec plugin. This avoids the need for
             # the `aws` binary in the API container.
             try:
-                token = self._generate_eks_token(cluster, aws_env)
+                token = self._generate_eks_token(cluster, aws_env, kubeconfig_dict)
                 if token:
                     # Replace exec-based user auth with a static bearer token
                     for user_entry in kubeconfig_dict.get("users", []):
@@ -240,34 +240,62 @@ class KubernetesServiceBase:
         return api_client
 
     @staticmethod
-    def _generate_eks_token(cluster: KubernetesCluster, aws_env: dict) -> str | None:
+    def _generate_eks_token(
+        cluster: KubernetesCluster,
+        aws_env: dict,
+        kubeconfig_dict: dict | None = None,
+    ) -> str | None:
         """
         Generate an EKS bearer token using boto3 STS presigned GetCallerIdentity.
 
-        This is the Python-native equivalent of `aws eks get-token` and does not
-        require the AWS CLI binary.  The token is valid for ~15 minutes.
+        Resolves real EKS cluster name (from ``exec.args`` ``--cluster-name``,
+        ``meta_data.eks_cluster_name`` / ``cluster_arn``, or ARN context),
+        home region (``cluster.region``, ``--region``, EKS endpoint URL, or env),
+        and optional ``--role-arn`` assumption before signing.
 
         Returns:
             Base64-encoded presigned URL token prefixed with 'k8s-aws-v1.', or None on failure.
         """
         import base64
 
-        # Extract cluster name — must be the BARE EKS cluster name (not an ARN).
-        # Priority: meta_data.cluster_arn > context/name (with ARN-parse for both).
-        cluster_name = cluster.context or cluster.name
-        if cluster.meta_data and cluster.meta_data.get("cluster_arn"):
-            # ARN format: arn:aws:eks:region:account:cluster/name
-            arn_parts = cluster.meta_data["cluster_arn"].split("/")
-            if len(arn_parts) >= 2:
-                cluster_name = arn_parts[-1]
-        elif ":cluster/" in cluster_name:
-            # context or name is itself an ARN — extract bare name after ":cluster/"
-            cluster_name = cluster_name.split(":cluster/", 1)[-1]
+        from services.kubeconfig_normalizer import (
+            extract_eks_kubeconfig_metadata,
+            extract_region_from_eks_endpoint,
+        )
 
-        region = cluster.region or aws_env.get("AWS_REGION") or aws_env.get("AWS_DEFAULT_REGION") or "us-east-1"
+        meta = getattr(cluster, "meta_data", None) or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        kc_meta = (
+            extract_eks_kubeconfig_metadata(kubeconfig_dict, getattr(cluster, "context", None))
+            if kubeconfig_dict
+            else {}
+        )
+
+        # Extract cluster name — must be the BARE EKS cluster name (not an ARN or local context alias).
+        cluster_name = kc_meta.get("eks_cluster_name") or meta.get("eks_cluster_name")
+        if not cluster_name:
+            if meta.get("cluster_arn") and len(str(meta["cluster_arn"]).split("/")) >= 2:
+                cluster_name = str(meta["cluster_arn"]).split("/")[-1]
+            else:
+                cluster_name = getattr(cluster, "context", None) or cluster.name
+                if isinstance(cluster_name, str) and ":cluster/" in cluster_name:
+                    cluster_name = cluster_name.split(":cluster/", 1)[-1]
+
+        # The cluster's own home region MUST win over any inherited AWS_REGION /
+        # AWS_DEFAULT_REGION from the backend's process env.
+        region = (
+            getattr(cluster, "region", None)
+            or kc_meta.get("region")
+            or extract_region_from_eks_endpoint(getattr(cluster, "api_server", None))
+            or aws_env.get("AWS_REGION")
+            or aws_env.get("AWS_DEFAULT_REGION")
+            or "us-east-1"
+        )
+        role_arn = kc_meta.get("role_arn") or meta.get("eks_role_arn")
         access_key = aws_env.get("AWS_ACCESS_KEY_ID") or "default"
         cluster_id = getattr(cluster, "id", getattr(cluster, "name", "default"))
-        cache_key = f"eks_token:{cluster_id}:{cluster_name}:{region}:{access_key}"
+        cache_key = f"eks_token:{cluster_id}:{cluster_name}:{region}:{role_arn or ''}:{access_key}"
         # The token is a bearer credential; it is stored encrypted in Redis.
         cached = cache.get(cache_key)
         cached_token = decrypt_value_or_none(cached) if isinstance(cached, str) else None
@@ -283,17 +311,6 @@ class KubernetesServiceBase:
             logger.warning("boto3/botocore not available — cannot generate EKS token natively")
             return None
 
-        # Build STS credentials from the env we already set.
-        #
-        # The cluster's own region MUST win over any inherited AWS_REGION /
-        # AWS_DEFAULT_REGION from the backend's process env. EKS bearer tokens
-        # are signed against the regional STS endpoint and the EKS API server
-        # rejects tokens signed for a different region (401 Unauthorized). The
-        # backend's global env represents the deployer's environment, not the
-        # cluster's home region — picking up a stale env value here silently
-        # breaks every cluster outside that region.
-        region = cluster.region or aws_env.get("AWS_REGION") or aws_env.get("AWS_DEFAULT_REGION") or "us-east-1"
-
         session = boto3.Session(
             aws_access_key_id=aws_env.get("AWS_ACCESS_KEY_ID"),
             aws_secret_access_key=aws_env.get("AWS_SECRET_ACCESS_KEY"),
@@ -303,10 +320,6 @@ class KubernetesServiceBase:
 
         # Detect truly absent credentials via boto3's full resolution chain
         # (env vars, ~/.aws/credentials, IMDS, IRSA/web-identity token file).
-        # A non-None result means boto3 found SOME credentials — including
-        # ambient/IRSA/instance-role paths that have no explicit env keys.
-        # None means nothing whatsoever resolved; raise rather than producing
-        # a None-session 401 with no diagnostic context.
         if session.get_credentials() is None:
             from services.credentials_service import CredentialUnavailableError
 
@@ -315,14 +328,19 @@ class KubernetesServiceBase:
                 "bind a credential template or configure a default template."
             )
 
-        # Build a presigned STS GetCallerIdentity URL with x-k8s-aws-id as a
-        # signed header.  This is exactly what `aws eks get-token` does: it creates
-        # a SigV4-signed GET request to the regional STS endpoint with the cluster
-        # identity header included in the signature.  The signed URL becomes the
-        # bearer token after base64 encoding.
-        #
-        # Must use regional STS endpoint — EKS rejects tokens signed against
-        # the global sts.amazonaws.com endpoint.
+        if role_arn:
+            sts = session.client("sts", region_name=region)
+            assumed = sts.assume_role(
+                RoleArn=role_arn,
+                RoleSessionName="bnk-forge-eks",
+            )["Credentials"]
+            session = boto3.Session(
+                aws_access_key_id=assumed["AccessKeyId"],
+                aws_secret_access_key=assumed["SecretAccessKey"],
+                aws_session_token=assumed["SessionToken"],
+                region_name=region,
+            )
+
         regional_sts_url = f"https://sts.{region}.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15"
 
         credentials = session.get_credentials().get_frozen_credentials()
@@ -494,10 +512,53 @@ class KubernetesServiceBase:
             raise
         except ApiException as e:
             logger.error(f"Kubernetes API error during connection test: {e}")
-            return {"success": False, "message": f"Kubernetes API error: {e.reason}", "status_code": e.status}
+            msg = f"Kubernetes API error: {e.reason}"
+            if e.status in (401, 403) and cluster.cloud_provider in ("aws", "eks"):
+                caller_arn = self._resolve_aws_caller_arn(cluster)
+                arn_note = f" Authenticated AWS principal: {caller_arn}." if caller_arn else ""
+                if e.status == 401:
+                    msg = (
+                        f"EKS API rejected authentication (401 Unauthorized).{arn_note} "
+                        f"Verify that this IAM principal has an EKS Access Entry or aws-auth ConfigMap mapping "
+                        f"on cluster '{cluster.name}'."
+                    )
+                else:
+                    msg = (
+                        f"EKS RBAC denied access (403 Forbidden).{arn_note} "
+                        f"Grant cluster-admin or view RBAC permissions via EKS Access Entry."
+                    )
+            return {"success": False, "message": msg, "status_code": e.status}
         except Exception as e:
             logger.error(f"Connection test failed: {e}")
             return {"success": False, "message": str(e)}
+
+    def _resolve_aws_caller_arn(self, cluster: KubernetesCluster) -> str | None:
+        """Best-effort sts:GetCallerIdentity lookup for diagnostics on 401/403 EKS errors."""
+        try:
+            import boto3
+            from botocore.config import Config
+
+            from services.credentials_service import get_cloud_credentials_env
+
+            aws_env = get_cloud_credentials_env(cluster.project, self.db, strict=False)
+            region = cluster.region or aws_env.get("AWS_REGION") or aws_env.get("AWS_DEFAULT_REGION") or "us-east-1"
+            session = boto3.Session(
+                aws_access_key_id=aws_env.get("AWS_ACCESS_KEY_ID"),
+                aws_secret_access_key=aws_env.get("AWS_SECRET_ACCESS_KEY"),
+                aws_session_token=aws_env.get("AWS_SESSION_TOKEN"),
+                region_name=region,
+            )
+            role_arn = (cluster.meta_data or {}).get("eks_role_arn") if isinstance(cluster.meta_data, dict) else None
+            if role_arn:
+                return f"{role_arn} (via --role-arn)"
+            sts = session.client(
+                "sts",
+                region_name=region,
+                config=Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 1}),
+            )
+            return sts.get_caller_identity().get("Arn")
+        except Exception:
+            return None
 
     @with_breaker("cluster", target_id_arg="cluster_id")
     def _probe_api_server(self, cluster_id: int, api_client: client.ApiClient) -> Any:

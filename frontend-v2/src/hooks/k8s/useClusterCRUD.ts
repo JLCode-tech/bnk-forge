@@ -172,9 +172,10 @@ export function useDetectClusters() {
       }
 
       if (data.errors.length > 0) {
+        const firstErr = data.errors[0]?.error;
         notify.warning(
           `${data.errors.length} cluster(s) failed to register`,
-          "Check console for details",
+          firstErr || "Check console for details",
           { category: "cluster" },
         );
       }
