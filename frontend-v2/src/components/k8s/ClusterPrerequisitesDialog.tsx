@@ -34,7 +34,7 @@ const KNOWN_PREREQUISITES: { id: string; label: string; description: string }[] 
   {
     id: 'hugepages',
     label: 'HugePages',
-    description: 'Bare-metal/dedicated-node feature for low-latency workloads. Off by default.',
+    description: '2Mi HugePages for TMM data-plane memory performance (required on bare metal and EKS TMM nodes).',
   },
   {
     id: 'storage',
@@ -96,8 +96,9 @@ export function ClusterPrerequisitesDialog({ open, cluster, onOpenChange }: Clus
           <DialogTitle>Prerequisite checks</DialogTitle>
           <DialogDescription>
             Choose which prerequisite checks the scanner runs against{' '}
-            <span className="font-mono">{cluster?.name}</span>. Leave SR-IOV and HugePages off
-            unless this cluster runs on bare metal with dedicated data-plane hardware.
+            <span className="font-mono">{cluster?.name}</span>. HugePages-2Mi is enabled
+            automatically on EKS clusters; leave SR-IOV off unless running on bare metal
+            or dedicated SR-IOV hardware.
           </DialogDescription>
         </DialogHeader>
 

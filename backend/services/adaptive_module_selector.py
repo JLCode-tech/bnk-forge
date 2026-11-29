@@ -263,14 +263,25 @@ class AdaptiveModuleSelector:
                 "No ready nodes detected. Ensure the cluster is healthy before deploying."
             )
 
-        if template_slug in ("f5-bnk-2.2", "f5-bnk-2.3", "eks-bnk-smartllm-demo"):
+        is_bnk_template = template_slug in ("f5-bnk-2.2", "f5-bnk-2.3", "f5-bnk-2.4.1")
+        is_eks = (self.distribution or "").upper() == "EKS" or (
+            self.detected_platform_profile == "eks"
+        )
+
+        if is_bnk_template or template_slug == "eks-bnk-smartllm-demo":
             # BNK stack needs Multus
             if self.multus.get("status") == "missing":
                 plan.global_warnings.append(self._multus_missing_warning())
 
-        if template_slug in ("f5-bnk-2.2", "f5-bnk-2.3"):
-            # BNK needs SR-IOV (or at least VFs)
-            if self.sriov.get("status") == "missing":
+        if template_slug == "f5-bnk-2.4.1" and self.cluster_info.get("version_status") == "unsupported_old":
+            k8s_ver = self.cluster_info.get("version") or "unknown"
+            plan.global_blockers.append(
+                f"Kubernetes {k8s_ver} is below BNK 2.4.1 minimum supported version (1.32)."
+            )
+
+        if is_bnk_template:
+            # Standard AWS EKS uses host-device secondary ENIs rather than SR-IOV VFs
+            if self.sriov.get("status") == "missing" and not is_eks:
                 plan.global_warnings.append(
                     "No SR-IOV device plugin or virtual functions detected. BNK requires SR-IOV "
                     "for high-performance data-plane networking. Ensure SR-IOV is configured on "
@@ -279,10 +290,16 @@ class AdaptiveModuleSelector:
 
             # BNK needs HP nodes
             if self.hp_nodes == 0:
-                plan.global_warnings.append(
-                    "No high-performance nodes (label app=f5-tmm) detected. BNK TMM requires "
-                    "dedicated HP nodes with SR-IOV and HugePages."
-                )
+                if is_eks:
+                    plan.global_warnings.append(
+                        "No high-performance nodes (label app=f5-tmm or HugePages-2Mi) detected. "
+                        "EKS BNK TMM pods require 2Mi HugePages (or lab sizing overrides)."
+                    )
+                else:
+                    plan.global_warnings.append(
+                        "No high-performance nodes (label app=f5-tmm) detected. BNK TMM requires "
+                        "dedicated HP nodes with SR-IOV and HugePages."
+                    )
 
         if template_slug == "eks-bnk-smartllm-demo":
             # GenAI Gateway solution needs BNK to be installed
@@ -415,6 +432,13 @@ class AdaptiveModuleSelector:
         # Distribution-based CNI type
         if self.distribution == "EKS":
             overrides["cni_type"] = "host-device"
+            # On EKS, host-device secondary ENIs don't expose SR-IOV VF resources;
+            # replace the generic SR-IOV missing warning if that was the only warning.
+            warnings = [
+                w if "SR-IOV" not in w else
+                "Using EKS host-device CNI mode; verify Multus NADs and secondary ENIs on TMM worker nodes."
+                for w in warnings
+            ]
         elif self.distribution in ("AKS", "GKE"):
             overrides["cni_type"] = "host-device"
         # DPU environments would use "sf" but we don't auto-detect that
@@ -846,6 +870,7 @@ class AdaptiveModuleSelector:
     @staticmethod
     def _template_display_name(slug: str) -> str:
         names = {
+            "f5-bnk-2.4.1": "F5 BNK 2.4.1",
             "f5-bnk-2.2": "F5 BNK 2.2",
             "f5-bnk-2.3": "F5 BNK 2.3",
             "eks-bnk-smartllm-demo": "EKS + BNK Intelligent AI Load Balancing Demo",

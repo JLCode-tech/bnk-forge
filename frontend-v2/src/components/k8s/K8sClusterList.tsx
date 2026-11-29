@@ -372,6 +372,25 @@ export function K8sClusterList({
                   )}
                 </Button>
               )}
+              {isManagedCloudProject && (
+                <Button
+                  variant="outline"
+                  onClick={() => setDetectConfirmOpen(true)}
+                  disabled={detectEKSMutation.isPending}
+                >
+                  {detectEKSMutation.isPending ? (
+                    <>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      Discovering...
+                    </>
+                  ) : (
+                    <>
+                      <Search className="mr-2 h-4 w-4" />
+                      Discover Cloud Clusters
+                    </>
+                  )}
+                </Button>
+              )}
               <Button
                 variant={projectSshCredentialId ? "outline" : "default"}
                 onClick={handleAddCluster}

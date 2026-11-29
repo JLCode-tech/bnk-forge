@@ -597,6 +597,18 @@ export interface ClusterScanClusterInfo {
   distribution: 'EKS' | 'AKS' | 'GKE' | 'on-prem' | 'generic';
   cloud_provider: string;
   region: string | null;
+  version_status?: 'supported' | 'unsupported_old' | 'untested_new' | 'unknown';
+  bnk_241_k8s_compatible?: boolean | null;
+  min_supported_k8s?: string;
+  max_supported_k8s?: string;
+  architectures?: string[];
+  sizing_readiness?: {
+    worker_nodes: number;
+    tmm_capable_nodes: number;
+    prod_capable_nodes: number;
+    max_worker_cpu_cores: number | null;
+    max_worker_memory_gib: number | null;
+  };
   node_count: number;
   nodes_ready: number;
   hp_nodes: number;
@@ -633,6 +645,8 @@ export interface ClusterScanMultus {
     ready: number;
   } | null;
   running_pods: number;
+  nad_count?: number;
+  nads?: Array<{ name: string | null; namespace: string | null }>;
 }
 
 export interface ClusterScanSriov {
@@ -657,6 +671,9 @@ export interface ClusterScanSriov {
 export interface ClusterScanHugepages {
   status: 'detected' | 'missing' | 'partial' | 'unknown';
   nodes_with_hugepages: number;
+  max_2mi_gib?: number;
+  meets_lab_2mi_minimum?: boolean;
+  meets_small_2mi_minimum?: boolean;
   node_details: Array<{
     name: string;
     hugepages_2mi: string | null;
@@ -672,6 +689,8 @@ export interface ClusterScanStorage {
   default: string | null;
   has_gp3: boolean;
   has_gp2: boolean;
+  has_ebs_csi_driver?: boolean;
+  ebs_csi_warning?: string | null;
   classes: Array<{
     name: string;
     provisioner: string;
@@ -686,6 +705,8 @@ export interface ClusterScanGatewayApi {
   crds_installed: number;
   standard_crds_found: string[];
   standard_crds_missing: string[];
+  has_reference_grant?: boolean;
+  recommended_crds_missing?: string[];
   api_versions: string[];
   gatewayclasses: number;
   gateways: number;
@@ -855,7 +876,7 @@ export interface ClusterScanBnkInstall {
 
 export interface ClusterScanRecommendation {
   id: string;
-  category: 'prerequisite' | 'bnk_component' | 'optimization';
+  category: 'prerequisite' | 'bnk_component' | 'optimization' | 'access';
   severity: 'required' | 'recommended' | 'info';
   title: string;
   description: string;
@@ -880,6 +901,14 @@ export interface ClusterScanResponse {
     scanned_at: string;
     duration_ms: number;
     api_calls: number;
+    auth_status?: 'ok' | 'unauthorized' | 'insufficient_rbac';
+    auth_error?: {
+      status_code?: number;
+      caller_arn?: string | null;
+      forbidden_resources?: string[];
+      message?: string;
+      remediation?: string;
+    } | null;
   };
 }
 

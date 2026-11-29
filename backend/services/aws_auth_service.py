@@ -225,7 +225,7 @@ class AWSAuthService:
                 'access_key_id': credentials['accessKeyId'],
                 'secret_access_key': credentials['secretAccessKey'],
                 'session_token': credentials['sessionToken'],
-                'expiration': datetime.fromtimestamp(credentials['expiration'] / 1000).isoformat()
+                'expiration': datetime.fromtimestamp(credentials['expiration'] / 1000, tz=UTC).isoformat()
             }
 
         except (ClientError, BotoCoreError) as e:

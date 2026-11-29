@@ -263,11 +263,19 @@ def register_eks_cluster(db: Session, eks_module: ProjectModule) -> KubernetesCl
             ):
                 continue
             other_meta = getattr(other, "meta_data", None)
-            is_stale_auto_eks = isinstance(other_meta, dict) and (
-                str(other_meta.get("source_module_id")) == str(eks_module.id)
-                or (
-                    other_meta.get("auto_registered") is True
-                    and getattr(other, "cloud_provider", None) in ("aws", "eks")
+            is_cred_discovered = isinstance(other_meta, dict) and (
+                other_meta.get("discovery_source") == "credential_template"
+            )
+            is_stale_auto_eks = (
+                not is_cred_discovered
+                and isinstance(other_meta, dict)
+                and (
+                    str(other_meta.get("source_module_id")) == str(eks_module.id)
+                    or (
+                        other_meta.get("auto_registered") is True
+                        and other_meta.get("source_module_id") is not None
+                        and getattr(other, "cloud_provider", None) in ("aws", "eks")
+                    )
                 )
             )
             if is_stale_auto_eks:
@@ -342,89 +350,222 @@ def unregister_eks_cluster(db: Session, eks_module: ProjectModule, outputs: dict
 # ---------------------------------------------------------------------------
 
 
-def _boto3_session_from_template(template) -> Any:
+def _decrypt_template_aws_keys(template) -> tuple[str | None, str | None, str | None]:
+    """Decrypt stored AWS key, secret key, and session token from *template*."""
+    from core.encryption import decrypt_value
+
+    access_key = getattr(template, "aws_access_key_id", None)
+    secret_enc = getattr(template, "aws_secret_access_key_encrypted", None)
+    token_enc = getattr(template, "aws_session_token_encrypted", None)
+    secret_key = decrypt_value(secret_enc) if secret_enc else None
+    session_token = decrypt_value(token_enc) if token_enc else None
+    return access_key, secret_key, session_token
+
+
+def _boto3_session_from_template(template, db: Session | None = None) -> Any:
     """Build a boto3 Session from a CloudCredentialTemplate.
 
-    Reuses the same credential-resolution rules as CredentialTemplateService
-    so credential-template discovery never duplicates auth logic.
+    Handles DB-stored temporary STS credentials for AWS SSO templates (refreshing
+    on demand when ``db`` is available and STS keys are expired), static IAM keys,
+    and host AWS profiles with DB-cached fallback.
     """
+    from datetime import UTC, datetime
+
     import boto3
 
-    if template.aws_auth_method == "access_keys":
-        from core.encryption import decrypt_value
+    default_region = getattr(template, "region", None) or getattr(template, "aws_sso_region", None) or None
 
-        secret_key = (
-            decrypt_value(template.aws_secret_access_key_encrypted)
-            if template.aws_secret_access_key_encrypted
-            else None
-        )
-        session_token = (
-            decrypt_value(template.aws_session_token_encrypted) if template.aws_session_token_encrypted else None
-        )
+    if template.aws_auth_method == "access_keys":
+        access_key, secret_key, session_token = _decrypt_template_aws_keys(template)
         return boto3.Session(
-            aws_access_key_id=template.aws_access_key_id,
+            aws_access_key_id=access_key,
             aws_secret_access_key=secret_key,
             aws_session_token=session_token,
-            region_name=template.region or None,
+            region_name=default_region,
+        )
+
+    if template.aws_auth_method == "sso" or getattr(template, "aws_sso_enabled", False):
+        creds_expiry = getattr(template, "aws_credentials_expiry", None)
+        if creds_expiry is not None and creds_expiry.tzinfo is None:
+            creds_expiry = creds_expiry.replace(tzinfo=UTC)
+        now_utc = datetime.now(UTC)
+        needs_refresh = (
+            not getattr(template, "aws_access_key_id", None)
+            or not getattr(template, "aws_secret_access_key_encrypted", None)
+            or (creds_expiry is not None and now_utc >= creds_expiry)
+        )
+        if needs_refresh and db is not None and (
+            getattr(template, "aws_sso_refresh_token_encrypted", None)
+            or getattr(template, "aws_sso_access_token_encrypted", None)
+        ):
+            try:
+                from services.credential_template_service import CredentialTemplateService
+
+                CredentialTemplateService(db).refresh_sso(template.id)
+                db.refresh(template)
+            except Exception as exc:
+                logger.warning("On-demand SSO refresh failed for template %s: %s", getattr(template, "id", "?"), exc)
+
+        creds_expiry = getattr(template, "aws_credentials_expiry", None)
+        if creds_expiry is not None and creds_expiry.tzinfo is None:
+            creds_expiry = creds_expiry.replace(tzinfo=UTC)
+        access_key, secret_key, session_token = _decrypt_template_aws_keys(template)
+
+        if not access_key or not secret_key:
+            raise ValueError(
+                f"AWS SSO credentials for template '{template.name}' are not populated. "
+                "Authenticate via Settings → Cloud Credentials."
+            )
+        if creds_expiry is not None and datetime.now(UTC) >= creds_expiry:
+            raise ValueError(
+                f"AWS SSO credentials for template '{template.name}' have expired. "
+                "Refresh or re-authenticate in Settings → Cloud Credentials."
+            )
+
+        return boto3.Session(
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            aws_session_token=session_token,
+            region_name=default_region,
         )
 
     if template.aws_auth_method == "profile":
+        from botocore.exceptions import ProfileNotFound
+
         from services.credentials_service import attach_aws_cli_credential_cache
 
-        session = boto3.Session(profile_name=template.aws_profile, region_name=template.region or None)
-        attach_aws_cli_credential_cache(session)
-        return session
+        try:
+            session = boto3.Session(profile_name=template.aws_profile, region_name=default_region)
+            attach_aws_cli_credential_cache(session)
+            return session
+        except ProfileNotFound:
+            access_key, secret_key, session_token = _decrypt_template_aws_keys(template)
+            if access_key and secret_key:
+                return boto3.Session(
+                    aws_access_key_id=access_key,
+                    aws_secret_access_key=secret_key,
+                    aws_session_token=session_token,
+                    region_name=default_region,
+                )
+            raise
 
-    # SSO / default session — picks up whatever the SSO flow already populated.
-    return boto3.Session(region_name=template.region or None)
+    return boto3.Session(region_name=default_region)
 
 
-def list_eks_clusters_from_template(template) -> list[dict[str, Any]]:
-    """List EKS clusters reachable via *template* credentials.
+def _discover_enabled_aws_regions(session: Any, fallback_region: str | None) -> list[str]:
+    """Return enabled opt-in AWS regions visible to *session*, preserving fallback first."""
+    base_regions: list[str] = [fallback_region] if fallback_region else []
+    probe_region = fallback_region or session.region_name or "us-east-1"
+    try:
+        from botocore.config import Config
 
-    Returns a list of cluster info dicts with the keys required by
-    ``generate_eks_kubeconfig`` plus metadata for registration.
-    """
+        ec2 = session.client(
+            "ec2",
+            region_name=probe_region,
+            config=Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2}),
+        )
+        resp = ec2.describe_regions(
+            Filters=[{"Name": "opt-in-status", "Values": ["opt-in-not-required", "opted-in"]}]
+        )
+        discovered = [r["RegionName"] for r in resp.get("Regions", []) if r.get("RegionName")]
+        merged = list(dict.fromkeys([*base_regions, *sorted(discovered)]))
+        return merged or ([probe_region] if probe_region else [])
+    except Exception as exc:
+        logger.debug("ec2:DescribeRegions unavailable (%s); scanning single region %s", exc, probe_region)
+        return list(dict.fromkeys([r for r in base_regions if r] or [probe_region]))
+
+
+def _list_eks_in_region(session: Any, region: str) -> list[dict[str, Any]]:
+    """List and describe all EKS clusters in a single *region* using paginated API calls."""
+    from botocore.config import Config
     from botocore.exceptions import BotoCoreError, ClientError
 
-    from core.aws_config import adaptive_retry_config
+    cfg = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2, "mode": "adaptive"})
+    eks = session.client("eks", region_name=region, config=cfg)
 
-    session = _boto3_session_from_template(template)
-    region = template.region or session.region_name
-    if not region:
-        raise ValueError("AWS region is required to list EKS clusters")
-
+    cluster_names: list[str] = []
     try:
-        eks = session.client("eks", region_name=region, config=adaptive_retry_config())
-        response = eks.list_clusters()
-        cluster_names = response.get("clusters", [])
+        paginator = eks.get_paginator("list_clusters")
+        for page in paginator.paginate():
+            cluster_names.extend(page.get("clusters", []))
+    except (AttributeError, TypeError):
+        # Fallback for stub clients in tests without get_paginator
+        resp = eks.list_clusters()
+        cluster_names.extend(resp.get("clusters", []))
     except (ClientError, BotoCoreError) as e:
         raise RuntimeError(f"Failed to list EKS clusters in {region}: {e}") from e
 
-    clusters = []
+    results: list[dict[str, Any]] = []
     for name in cluster_names:
         try:
             detail = eks.describe_cluster(name=name)["cluster"]
         except (ClientError, BotoCoreError) as e:
-            logger.warning(f"Skipping EKS cluster {name}: describe_cluster failed: {e}")
+            logger.warning(f"Skipping EKS cluster {name} in {region}: describe_cluster failed: {e}")
             continue
 
         endpoint = detail.get("endpoint")
         ca_data = detail.get("certificateAuthority", {}).get("data")
         if not endpoint or not ca_data:
-            logger.warning(f"Skipping EKS cluster {name}: missing endpoint or CA data")
+            logger.warning(f"Skipping EKS cluster {name} in {region}: missing endpoint or CA data")
             continue
 
-        clusters.append(
+        arn = detail.get("arn") or ""
+        account_id = arn.split(":")[4] if len(arn.split(":")) >= 5 else None
+        results.append(
             {
                 "name": name,
                 "endpoint": endpoint,
                 "certificate_authority_data": ca_data,
                 "region": region,
                 "version": detail.get("version"),
-                "arn": detail.get("arn"),
-                "account_id": detail.get("arn", "").split(":")[4] if detail.get("arn") else None,
+                "arn": arn or None,
+                "account_id": account_id,
             }
         )
+    return results
+
+
+def list_eks_clusters_from_template(
+    template,
+    *,
+    regions: list[str] | None = None,
+    db: Session | None = None,
+) -> list[dict[str, Any]]:
+    """List EKS clusters reachable via *template* credentials across enabled AWS regions.
+
+    Queries ``ec2:DescribeRegions`` (falling back to the template's configured
+    region when EC2 DescribeRegions is denied or unsupported) so clusters living
+    outside the template's default region are still discovered.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    session = _boto3_session_from_template(template, db=db)
+    fallback_region = getattr(template, "region", None) or session.region_name or getattr(template, "aws_sso_region", None)
+
+    if regions:
+        target_regions = list(dict.fromkeys(r for r in regions if r))
+    else:
+        target_regions = _discover_enabled_aws_regions(session, fallback_region)
+
+    if not target_regions:
+        raise ValueError("AWS region is required to list EKS clusters")
+
+    if len(target_regions) == 1:
+        return _list_eks_in_region(session, target_regions[0])
+
+    clusters: list[dict[str, Any]] = []
+    region_errors: list[tuple[str, Exception]] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(target_regions))) as pool:
+        futures = {region: pool.submit(_list_eks_in_region, session, region) for region in target_regions}
+        for region, fut in futures.items():
+            try:
+                clusters.extend(fut.result())
+            except Exception as exc:
+                region_errors.append((region, exc))
+                logger.warning("EKS discovery failed in region %s: %s", region, exc)
+
+    if not clusters and region_errors and len(region_errors) == len(target_regions):
+        first_region, first_err = region_errors[0]
+        raise RuntimeError(f"Failed to list EKS clusters in {first_region}: {first_err}") from first_err
 
     return clusters

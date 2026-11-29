@@ -26,6 +26,14 @@ GATEWAY_API_STANDARD_CRDS = frozenset(
     }
 )
 
+# Full Gateway API standard-channel CRDs recommended for BNK 2.4.1 (1.2.0)
+GATEWAY_API_RECOMMENDED_CRDS = frozenset(
+    {
+        *GATEWAY_API_STANDARD_CRDS,
+        "referencegrants.gateway.networking.k8s.io",
+    }
+)
+
 # F5 CRD groups
 F5_CRD_GROUPS = frozenset(
     {"k8s.f5.com", "k8s.f5net.com", "gateway.k8s.f5.com", "gateway.k8s.f5net.com", "fic.f5.com"}

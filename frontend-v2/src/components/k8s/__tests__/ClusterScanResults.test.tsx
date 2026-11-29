@@ -713,7 +713,7 @@ describe('ClusterScanResults', () => {
     expect(screen.queryByText('Node Readiness')).not.toBeInTheDocument();
   });
 
-  it('offers F5 BNK 2.3 alongside F5 BNK 2.2 in the deployment-plan template selector', async () => {
+  it('offers F5 BNK 2.4.1 and F5 BNK 2.3 alongside F5 BNK 2.2 in the deployment-plan template selector', async () => {
     const user = userEvent.setup();
     render(<ClusterScanResults clusterId={1} clusterName="dev-cluster" />);
 
@@ -722,8 +722,84 @@ describe('ClusterScanResults', () => {
 
     await user.click(screen.getByRole('combobox'));
 
-    expect(await screen.findByRole('option', { name: 'F5 BNK 2.2' })).toBeInTheDocument();
+    expect(await screen.findByRole('option', { name: 'F5 BNK 2.4.1' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'F5 BNK 2.2' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'F5 BNK 2.3' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'BNK Demo Apps' })).toBeInTheDocument();
+  });
+
+  it('renders 401 authentication denied banner instead of Prerequisites Missing when auth_status is unauthorized', async () => {
+    server.use(
+      http.post('*/api/k8s/clusters/:clusterId/scan', () => {
+        return HttpResponse.json({
+          ...mockScanResult,
+          scan_metadata: {
+            ...mockScanResult.scan_metadata,
+            auth_status: 'unauthorized',
+            auth_error: {
+              status_code: 401,
+              caller_arn: 'arn:aws:sts::123456789012:assumed-role/SSO/demo',
+              message: 'Unauthorized',
+              remediation: 'Create an EKS Access Entry for this IAM principal.',
+            },
+          },
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<ClusterScanResults clusterId={1} clusterName="unmapped-eks" />);
+
+    await user.click(screen.getByRole('button', { name: /Scan Cluster/ }));
+
+    expect(await screen.findByText('Kubernetes Authentication Denied (401)')).toBeInTheDocument();
+    expect(screen.getByText(/arn:aws:sts::123456789012:assumed-role\/SSO\/demo/)).toBeInTheDocument();
+    expect(screen.getByText('Cluster Authentication Denied')).toBeInTheDocument();
+    expect(screen.queryByText('Prerequisites Missing')).not.toBeInTheDocument();
+  });
+
+  it('renders EKS BNK 2.4.1 readiness indicators when present in scan output', async () => {
+    server.use(
+      http.post('*/api/k8s/clusters/:clusterId/scan', () => {
+        return HttpResponse.json({
+          ...mockScanResult,
+          cluster_info: {
+            ...mockScanResult.cluster_info,
+            version: 'v1.32.9-eks-abc',
+            version_status: 'supported',
+            bnk_241_k8s_compatible: true,
+            min_supported_k8s: '1.32',
+            max_supported_k8s: '1.35',
+            architectures: ['amd64'],
+            sizing_readiness: {
+              worker_nodes: 3,
+              tmm_capable_nodes: 3,
+              prod_capable_nodes: 0,
+              max_worker_cpu_cores: 8,
+              max_worker_memory_gib: 32,
+            },
+          },
+          prerequisites: {
+            ...mockScanResult.prerequisites,
+            storage: {
+              ...mockScanResult.prerequisites.storage,
+              has_gp3: true,
+              has_gp2: true,
+              has_ebs_csi_driver: true,
+            },
+          },
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<ClusterScanResults clusterId={1} clusterName="eks-bnk-ready" />);
+
+    await user.click(screen.getByRole('button', { name: /Scan Cluster/ }));
+
+    expect(await screen.findByText('BNK 2.4.1 K8s')).toBeInTheDocument();
+    expect(screen.getByText('Supported (1.32–1.35)')).toBeInTheDocument();
+    expect(screen.getByText('gp3 Class')).toBeInTheDocument();
+    expect(screen.getByText('EBS CSI Driver')).toBeInTheDocument();
   });
 });

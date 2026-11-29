@@ -5,15 +5,19 @@ This is the ONLY I/O module in the scanner package.  All other modules
 are pure functions that transform the dicts returned by ``fetch_scan_data``.
 """
 
+from __future__ import annotations
+
 import base64
 import gzip
 import json
 import logging
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from typing import Any
 
 from kubernetes import client
+from kubernetes.client.rest import ApiException
 
 from core.k8s_types import ApiGroups
 from services.bnk_pod_discovery import discover_f5_pods
@@ -23,6 +27,40 @@ from services.scanner.nodes import parse_node
 from services.scanner.prereqs import pick_primary_multus_daemonset
 
 logger = logging.getLogger(__name__)
+
+
+def _record_auth_failure(
+    auth_tracker: dict[str, Any] | None,
+    auth_lock: Lock | None,
+    resource_name: str,
+    exc: Exception,
+) -> None:
+    """Record 401/403 ApiException details so scans distinguish RBAC failure from empty clusters."""
+    if auth_tracker is None or not isinstance(exc, ApiException):
+        return
+    status = getattr(exc, "status", None)
+    if status not in (401, 403):
+        return
+    reason = getattr(exc, "reason", None) or str(exc)
+
+    def _apply() -> None:
+        if status == 401:
+            auth_tracker["unauthorized"] = True
+            auth_tracker["status_code"] = 401
+        elif status == 403:
+            forbidden = auth_tracker.setdefault("forbidden_resources", [])
+            if resource_name not in forbidden:
+                forbidden.append(resource_name)
+            if auth_tracker.get("status_code") != 401:
+                auth_tracker["status_code"] = 403
+        if not auth_tracker.get("k8s_message"):
+            auth_tracker["k8s_message"] = str(reason)
+
+    if auth_lock is not None:
+        with auth_lock:
+            _apply()
+    else:
+        _apply()
 
 
 # API groups whose presence gates whole sets of CRD resource fetches. If
@@ -45,7 +83,12 @@ _CIS_API_GROUP = "cis.f5.com"
 _CIS_CONTROLLER_IMAGE = "f5networks/k8s-bigip-ctlr"
 
 
-def _discover_api_groups(api_client) -> frozenset[str]:
+def _discover_api_groups(
+    api_client,
+    *,
+    auth_tracker: dict[str, Any] | None = None,
+    auth_lock: Lock | None = None,
+) -> frozenset[str]:
     """Return the set of non-core API group names registered on the cluster.
 
     One cheap discovery call (~100ms). Returns an empty set on failure,
@@ -56,6 +99,7 @@ def _discover_api_groups(api_client) -> frozenset[str]:
         apis = client.ApisApi(api_client).get_api_versions(_request_timeout=5)
         return frozenset(g.name for g in (apis.groups or []))
     except Exception as e:
+        _record_auth_failure(auth_tracker, auth_lock, "api_groups", e)
         logger.warning(f"Scanner: API group discovery failed: {e}")
         return frozenset()
 
@@ -65,7 +109,12 @@ def _discover_api_groups(api_client) -> frozenset[str]:
 # ---------------------------------------------------------------------------
 
 
-def _fetch_version(api_client) -> dict[str, Any] | None:
+def _fetch_version(
+    api_client,
+    *,
+    auth_tracker: dict[str, Any] | None = None,
+    auth_lock: Lock | None = None,
+) -> dict[str, Any] | None:
     try:
         v = client.VersionApi(api_client).get_code()
         return {
@@ -77,16 +126,23 @@ def _fetch_version(api_client) -> dict[str, Any] | None:
             "build_date": v.build_date,
         }
     except Exception as e:
+        _record_auth_failure(auth_tracker, auth_lock, "version", e)
         logger.warning(f"Failed to fetch version: {e}")
         return None
 
 
-def _fetch_nodes(api_client) -> list[dict[str, Any]]:
+def _fetch_nodes(
+    api_client,
+    *,
+    auth_tracker: dict[str, Any] | None = None,
+    auth_lock: Lock | None = None,
+) -> list[dict[str, Any]]:
     try:
         v1 = client.CoreV1Api(api_client)
         resp = v1.list_node(_request_timeout=10)
         return [parse_node(n) for n in resp.items]
     except Exception as e:
+        _record_auth_failure(auth_tracker, auth_lock, "nodes", e)
         logger.warning(f"Failed to fetch nodes: {e}")
         return []
 
@@ -195,7 +251,12 @@ def _fetch_crds(api_client, target_groups: Iterable[str]) -> list[dict[str, Any]
     return results
 
 
-def _fetch_storage_classes(api_client) -> list[dict[str, Any]]:
+def _fetch_storage_classes(
+    api_client,
+    *,
+    auth_tracker: dict[str, Any] | None = None,
+    auth_lock: Lock | None = None,
+) -> list[dict[str, Any]]:
     try:
         storage = client.StorageV1Api(api_client)
         resp = storage.list_storage_class(_request_timeout=10)
@@ -220,16 +281,96 @@ def _fetch_storage_classes(api_client) -> list[dict[str, Any]]:
             for sc in resp.items
         ]
     except Exception as e:
+        _record_auth_failure(auth_tracker, auth_lock, "storageclasses", e)
         logger.warning(f"Failed to fetch storage classes: {e}")
         return []
 
 
-def _fetch_namespaces(api_client) -> list[str]:
+def _fetch_csi_drivers(api_client) -> frozenset[str]:
+    """Return installed Storage CSI driver names (e.g. ``ebs.csi.aws.com``)."""
+    try:
+        storage = client.StorageV1Api(api_client)
+        resp = storage.list_csi_driver(_request_timeout=10)
+        return frozenset(d.metadata.name for d in (resp.items or []) if d.metadata and d.metadata.name)
+    except Exception as e:
+        logger.debug("Failed to fetch CSIDrivers (non-fatal): %s", e)
+        return frozenset()
+
+
+def _fetch_nads(api_client) -> list[dict[str, Any]]:
+    """Return cluster-wide Multus NetworkAttachmentDefinition summaries when CRD is registered."""
+    try:
+        custom = client.CustomObjectsApi(api_client)
+        resp = custom.list_cluster_custom_object(
+            group="k8s.cni.cncf.io",
+            version="v1",
+            plural="network-attachment-definitions",
+            _request_timeout=10,
+        )
+        return [
+            {
+                "name": (item.get("metadata") or {}).get("name"),
+                "namespace": (item.get("metadata") or {}).get("namespace"),
+            }
+            for item in (resp.get("items") or [])
+            if isinstance(item, dict)
+        ]
+    except Exception as e:
+        logger.debug("Failed to fetch NetworkAttachmentDefinitions (non-fatal): %s", e)
+        return []
+
+
+def _fetch_cert_manager_pods(api_client) -> list[dict[str, Any]]:
+    """Fetch cert-manager pods from the default namespace plus any labeled deployments cluster-wide."""
+    pods = _fetch_pods_in_ns(api_client, "cert-manager")
+    seen = {(p.get("namespace"), p.get("name")) for p in pods}
+    try:
+        v1 = client.CoreV1Api(api_client)
+        resp = v1.list_pod_for_all_namespaces(
+            label_selector="app.kubernetes.io/instance=cert-manager",
+            _request_timeout=10,
+        )
+        for pod in resp.items or []:
+            key = (pod.metadata.namespace, pod.metadata.name)
+            if key in seen:
+                continue
+            seen.add(key)
+            pods.append(
+                {
+                    "name": pod.metadata.name,
+                    "namespace": pod.metadata.namespace,
+                    "phase": pod.status.phase if pod.status else "Unknown",
+                    "labels": dict(pod.metadata.labels or {}),
+                    "containers": [
+                        {
+                            "name": cs.name,
+                            "ready": cs.ready,
+                            "restart_count": cs.restart_count,
+                            "image": cs.image,
+                        }
+                        for cs in (pod.status.container_statuses or [])
+                    ]
+                    if pod.status
+                    else [],
+                }
+            )
+    except Exception:
+        pass
+    return pods
+
+
+def _fetch_namespaces(
+    api_client,
+    *,
+    auth_tracker: dict[str, Any] | None = None,
+    auth_lock: Lock | None = None,
+) -> list[str]:
     try:
         v1 = client.CoreV1Api(api_client)
         resp = v1.list_namespace(_request_timeout=10)
         return [ns.metadata.name for ns in resp.items]
     except Exception as e:
+        _record_auth_failure(auth_tracker, auth_lock, "namespaces", e)
         logger.warning(f"Failed to fetch namespaces: {e}")
         return []
 
@@ -768,16 +909,25 @@ def fetch_scan_data(
     preflight — skips ~12 sequential 404 round trips when those frameworks
     aren't installed on the cluster.
     """
+    auth_lock = Lock()
+    auth_tracker: dict[str, Any] = {
+        "unauthorized": False,
+        "forbidden_resources": [],
+        "status_code": None,
+        "k8s_message": None,
+    }
+
     # Preflight: one /apis call (~100ms) tells us which API groups exist,
     # so we can skip whole fetch clusters that would 404 anyway AND scope
     # the CRD discovery to only the groups that both exist and matter.
-    api_groups = _discover_api_groups(api_client)
+    api_groups = _discover_api_groups(api_client, auth_tracker=auth_tracker, auth_lock=auth_lock)
     has_bnk = bool(_BNK_API_GROUPS & api_groups)
     has_dpf = bool(_DPF_API_GROUPS & api_groups)
     has_kamaji = _KAMAJI_API_GROUP in api_groups
     has_gateway_api = ApiGroups.GATEWAY in api_groups
     has_cis = _CIS_API_GROUP in api_groups
     has_routes = "route.openshift.io" in api_groups
+    has_multus_crd = "k8s.cni.cncf.io" in api_groups
 
     # Only query CRDs for groups that (a) the scanner's analyzers consume
     # AND (b) actually exist on the cluster. Replaces the 15+ MB full CRD
@@ -813,13 +963,15 @@ def fetch_scan_data(
 
     with ThreadPoolExecutor(max_workers=16) as pool:
         # Core cluster data (always fetched)
-        version_f = pool.submit(_fetch_version, api_client)
-        nodes_f = pool.submit(_fetch_nodes, api_client)
+        version_f = pool.submit(_fetch_version, api_client, auth_tracker=auth_tracker, auth_lock=auth_lock)
+        nodes_f = pool.submit(_fetch_nodes, api_client, auth_tracker=auth_tracker, auth_lock=auth_lock)
         crds_f = pool.submit(_fetch_crds, api_client, crd_target_groups)
-        storage_f = pool.submit(_fetch_storage_classes, api_client)
-        namespaces_f = pool.submit(_fetch_namespaces, api_client)
+        storage_f = pool.submit(_fetch_storage_classes, api_client, auth_tracker=auth_tracker, auth_lock=auth_lock)
+        csi_drivers_f = pool.submit(_fetch_csi_drivers, api_client)
+        namespaces_f = pool.submit(_fetch_namespaces, api_client, auth_tracker=auth_tracker, auth_lock=auth_lock)
         daemonsets_f = pool.submit(_fetch_daemonsets, api_client)
         helm_f = pool.submit(_fetch_helm_releases, api_client)
+        nads_f = pool.submit(_fetch_nads, api_client) if has_multus_crd else None
 
         # BNK-specific: discover F5 pods across known namespaces (DRY with
         # health dashboard). Gate the cluster-wide sweep on BNK API group
@@ -830,7 +982,7 @@ def fetch_scan_data(
             include_sweep=has_bnk,
             extra_namespaces=extra_namespaces,
         )
-        cert_manager_pods_f = pool.submit(_fetch_pods_in_ns, api_client, "cert-manager")
+        cert_manager_pods_f = pool.submit(_fetch_cert_manager_pods, api_client)
         kube_system_pods_f = pool.submit(_fetch_pods_in_ns, api_client, "kube-system")
 
         # BNK CRD resources — gated on BNK API group presence.
@@ -956,6 +1108,8 @@ def fetch_scan_data(
     # `reached` is False iff none of them came back, so the caller can stamp
     # last_synced_at only on a scan that actually contacted the cluster.
     reached = bool(api_groups) or version_info is not None or bool(namespaces)
+    if not reached and auth_tracker["status_code"] in (401, 403):
+        auth_tracker["unauthorized"] = True
 
     # Multus pods must come from the DaemonSet's own namespace, not a hardcoded
     # kube-system (Issue #202): on OpenShift/ROKS Multus runs in
@@ -966,12 +1120,15 @@ def fetch_scan_data(
 
     return {
         "reached": reached,
+        "auth_diagnostics": auth_tracker,
         "version_info": version_info,
         "nodes": nodes_f.result(),
         "crds": crds,
         "crd_names": {c["name"] for c in crds},
         "crd_groups": {c["group"] for c in crds},
         "storage_classes": storage_f.result(),
+        "csi_drivers": csi_drivers_f.result(),
+        "nads": _or_empty(nads_f),
         "namespaces": namespaces,
         "daemonsets": daemonsets,
         "helm_releases": helm_f.result(),

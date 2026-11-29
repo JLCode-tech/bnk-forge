@@ -190,6 +190,20 @@ describe('K8sClusterList', () => {
         expect(screen.getByText('Discover Clusters via SSH')).toBeInTheDocument();
       });
     });
+
+    it('shows "Discover Cloud Clusters" button when empty and cloudProvider is aws', async () => {
+      server.use(
+        http.get(/\/api\/projects\/\d+\/k8s\/clusters/, () => {
+          return HttpResponse.json({ clusters: [], count: 0 });
+        }),
+      );
+
+      render(<K8sClusterList projectId={1} cloudProvider="aws" />);
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Discover Cloud Clusters' })).toBeInTheDocument();
+      });
+    });
   });
 
   // ─── Cluster Cards ─────────────────────────────────────────────────

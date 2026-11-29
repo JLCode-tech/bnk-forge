@@ -102,11 +102,19 @@ class ClusterScanner:
             data["crds"], data["cert_manager_pods"], data["helm_releases"]
         )
         multus = analyze_multus(
-            data["crds"], data["crd_names"], data["multus_pods"], data["daemonsets"]
+            data["crds"],
+            data["crd_names"],
+            data["multus_pods"],
+            data["daemonsets"],
+            nads=data.get("nads"),
         )
         sriov = analyze_sriov(data["nodes"], data["daemonsets"], data["kube_system_pods"])
         hugepages = analyze_hugepages(data["nodes"])
-        storage = analyze_storage(data["storage_classes"])
+        storage = analyze_storage(
+            data["storage_classes"],
+            csi_drivers=data.get("csi_drivers", frozenset()),
+            provider=cluster_info.get("distribution") or getattr(cluster, "cloud_provider", None),
+        )
         gateway_api = analyze_gateway_api(
             data["crds"], data["crd_names"], data["gateways"], data["gatewayclasses"]
         )
@@ -210,23 +218,103 @@ class ClusterScanner:
 
         from services.scanner.recommendations import resolve_enabled_prereqs
 
-        enabled_prereq_set = resolve_enabled_prereqs(cluster.enabled_prerequisites)
-
-        recommendations = build_recommendations(
-            cert_manager,
-            multus,
-            sriov,
-            hugepages,
-            storage,
-            gateway_api,
-            bnk_install,
-            dpf,
-            kamaji,
-            platform_context.detected_platform_profile,
-            platform_context.to_dict(),
-            enabled_prereq_set,
+        enabled_prereq_set = resolve_enabled_prereqs(
+            cluster.enabled_prerequisites,
+            cloud_provider=getattr(cluster, "cloud_provider", None),
         )
-        recommendations.extend(build_proxy_recommendations(existing_proxies))
+
+        auth_diag = data.get("auth_diagnostics") or {}
+        is_unauthorized = bool(auth_diag.get("unauthorized")) or (
+            not data.get("reached") and auth_diag.get("status_code") in (401, 403)
+        )
+        forbidden_resources: list[str] = list(auth_diag.get("forbidden_resources") or [])
+
+        auth_status = "ok"
+        auth_error: dict[str, Any] | None = None
+
+        if is_unauthorized:
+            auth_status = "unauthorized"
+            caller_arn = (
+                self.k8s_service._resolve_aws_caller_arn(cluster)
+                if getattr(cluster, "cloud_provider", None) in ("aws", "eks")
+                else None
+            )
+            remediation = (
+                f"Create an EKS Access Entry (or update aws-auth) for {caller_arn or 'the bound IAM role'} "
+                f"with AmazonEKSClusterAdminPolicy or AmazonEKSViewPolicy."
+                if getattr(cluster, "cloud_provider", None) in ("aws", "eks")
+                else "Verify the uploaded kubeconfig credentials or bearer token has API access."
+            )
+            auth_error = {
+                "status_code": auth_diag.get("status_code") or 401,
+                "caller_arn": caller_arn,
+                "message": auth_diag.get("k8s_message") or "Kubernetes API rejected authentication",
+                "remediation": remediation,
+            }
+            recommendations = [
+                {
+                    "id": "k8s-auth-access-entry",
+                    "category": "access",
+                    "severity": "required",
+                    "title": f"Cluster authentication denied ({auth_error['status_code']})",
+                    "description": (
+                        f"API server rejected Forge's token ({auth_error['message']}). "
+                        + (f"Caller identity: {caller_arn}. " if caller_arn else "")
+                        + remediation
+                    ),
+                    "module": None,
+                    "status": "investigate",
+                }
+            ]
+        else:
+            recommendations = build_recommendations(
+                cert_manager,
+                multus,
+                sriov,
+                hugepages,
+                storage,
+                gateway_api,
+                bnk_install,
+                dpf,
+                kamaji,
+                platform_context.detected_platform_profile,
+                platform_context.to_dict(),
+                enabled_prereq_set,
+                cluster_info=cluster_info,
+            )
+            recommendations.extend(build_proxy_recommendations(existing_proxies))
+            if forbidden_resources:
+                auth_status = "insufficient_rbac"
+                caller_arn = (
+                    self.k8s_service._resolve_aws_caller_arn(cluster)
+                    if getattr(cluster, "cloud_provider", None) in ("aws", "eks")
+                    else None
+                )
+                auth_error = {
+                    "status_code": 403,
+                    "caller_arn": caller_arn,
+                    "forbidden_resources": forbidden_resources,
+                    "message": f"RBAC denied access to: {', '.join(forbidden_resources)}",
+                    "remediation": (
+                        f"Grant read RBAC (nodes, namespaces, storageclasses, daemonsets) to {caller_arn or 'this principal'}."
+                    ),
+                }
+                recommendations.insert(
+                    0,
+                    {
+                        "id": "k8s-rbac-insufficient",
+                        "category": "access",
+                        "severity": "required",
+                        "title": "Partial Kubernetes RBAC (403 Forbidden)",
+                        "description": (
+                            f"Scan reached the cluster but lacked permission to list {', '.join(forbidden_resources)}. "
+                            + (f"Caller identity: {caller_arn}. " if caller_arn else "")
+                            + auth_error["remediation"]
+                        ),
+                        "module": None,
+                        "status": "investigate",
+                    },
+                )
 
         end_time = datetime.now(UTC)
         duration_ms = int((end_time - start_time).total_seconds() * 1000)
@@ -288,6 +376,8 @@ class ClusterScanner:
                 "scanned_at": start_time.isoformat(),
                 "duration_ms": duration_ms,
                 "api_calls": 22,
+                "auth_status": auth_status,
+                "auth_error": auth_error,
             },
             "platform_context": platform_context.to_dict(),
         }

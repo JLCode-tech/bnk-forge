@@ -24,7 +24,12 @@ from core.encryption import decrypt_value, encrypt_value
 from core.errors import BadRequestError, ConflictError, InternalError, classify_aws_subprocess_stderr
 from models import KubernetesCluster
 from services.base_service import BaseService
-from services.kubeconfig_normalizer import NormalizationSource, normalize_kubeconfig
+from services.kubeconfig_normalizer import (
+    NormalizationSource,
+    extract_eks_kubeconfig_metadata,
+    normalize_api_server_url,
+    normalize_kubeconfig,
+)
 from services.platform_context_service import PlatformContextService
 
 logger = logging.getLogger(__name__)
@@ -280,17 +285,35 @@ class ClusterManagementService(BaseService):
 
         kubeconfig_encrypted = encrypt_value(kubeconfig_yaml)
 
-        # Duplicate name check -- scoped to THIS project (#113). A global check
-        # let project A's "prod" block project B's "prod" and told B that A had
-        # a cluster by that name via the 409. The DB constraint is now
-        # (project_id, name) too (v2_153), so this is the user-facing guard in
-        # front of it, not the only thing standing between two tenants.
+        # Extract EKS endpoint / exec metadata (region, real --cluster-name, --role-arn, --profile)
+        eks_meta = extract_eks_kubeconfig_metadata(kubeconfig_dict, context)
+
+        # Duplicate name check -- scoped to THIS project (#113).
         existing = self.db.query(KubernetesCluster).filter(
             KubernetesCluster.project_id == project_id,
             KubernetesCluster.name == cluster_data.name,
         ).first()
         if existing:
             raise ConflictError("cluster", f"Cluster '{cluster_data.name}' already exists in this project")
+
+        # Duplicate endpoint check across non-localhost endpoints so uploading a
+        # kubeconfig under a custom alias doesn't duplicate a cloud-discovered row.
+        norm_endpoint = normalize_api_server_url(api_server)
+        is_localhost_tunneled = bool(
+            cluster_data.ssh_tunnel_enabled
+            and urlparse(api_server or "").hostname in ("127.0.0.1", "localhost", "::1")
+        )
+        if norm_endpoint and not is_localhost_tunneled:
+            project_rows = self.db.query(KubernetesCluster).filter(
+                KubernetesCluster.project_id == project_id
+            ).all()
+            for row in project_rows:
+                if normalize_api_server_url(getattr(row, "api_server", None)) == norm_endpoint:
+                    raise ConflictError(
+                        "cluster",
+                        f"Cluster endpoint {api_server} is already registered in this project "
+                        f"as '{row.name}' (ID {row.id}). Update the existing cluster instead.",
+                    )
 
         # Auto-extract SSH tunnel target from kubeconfig API server URL
         ssh_remote_host = cluster_data.ssh_remote_k8s_host or "localhost"
@@ -304,10 +327,25 @@ class ClusterManagementService(BaseService):
             if parsed_port:
                 ssh_remote_port = parsed_port
 
-        # Default cloud_provider to 'on-prem' if not specified — gives the platform
-        # detection something to work with instead of leaving it as 'unknown'.
-        # Subsequent scans can refine this (e.g. detect OpenShift via CRDs).
+        # Infer cloud_provider/region automatically when an EKS kubeconfig is uploaded
+        # with omitted or generic 'on-prem' provider selection.
         cloud_provider_value = cluster_data.cloud_provider or "on-prem"
+        region_value = cluster_data.region
+        meta_data: dict[str, Any] | None = None
+        if eks_meta["is_eks"]:
+            if not cluster_data.cloud_provider or (
+                cluster_data.cloud_provider == "on-prem" and not cluster_data.ssh_tunnel_enabled
+            ):
+                cloud_provider_value = "aws"
+            if not region_value and eks_meta["region"]:
+                region_value = eks_meta["region"]
+            meta_data = {"discovery_source": "manual_kubeconfig"}
+            if eks_meta["eks_cluster_name"]:
+                meta_data["eks_cluster_name"] = eks_meta["eks_cluster_name"]
+            if eks_meta["role_arn"]:
+                meta_data["eks_role_arn"] = eks_meta["role_arn"]
+            if eks_meta["source_profile"]:
+                meta_data["source_profile"] = eks_meta["source_profile"]
 
         cluster = KubernetesCluster(
             project_id=project_id,
@@ -316,13 +354,14 @@ class ClusterManagementService(BaseService):
             api_server=api_server,
             kubeconfig_encrypted=kubeconfig_encrypted,
             cloud_provider=cloud_provider_value,
-            region=cluster_data.region,
+            region=region_value,
             default_namespace=cluster_data.default_namespace,
             ssh_tunnel_enabled=cluster_data.ssh_tunnel_enabled or False,
             ssh_remote_k8s_host=ssh_remote_host,
             ssh_remote_k8s_port=ssh_remote_port,
             ssh_credential_id=cluster_data.ssh_credential_id,
             ssh_host_override=cluster_data.ssh_host_override or None,
+            meta_data=meta_data,
             status="active"
         )
 
@@ -478,6 +517,27 @@ class ClusterManagementService(BaseService):
                 kubeconfig_yaml, source=NormalizationSource.MANUAL_UPLOAD
             )
             cluster.kubeconfig_encrypted = encrypt_value(kubeconfig_yaml)
+            try:
+                parsed_kc = yaml.safe_load(kubeconfig_yaml)
+                eks_meta = extract_eks_kubeconfig_metadata(parsed_kc, cluster_data.context or cluster.context)
+                if eks_meta["is_eks"]:
+                    if cluster.cloud_provider in (None, "", "on-prem") and not cluster.ssh_tunnel_enabled:
+                        cluster.cloud_provider = "aws"
+                    if not cluster.region and not cluster_data.region and eks_meta["region"]:
+                        cluster.region = eks_meta["region"]
+                    updated_meta = dict(cluster.meta_data or {}) if isinstance(cluster.meta_data, dict) else {}
+                    if eks_meta["eks_cluster_name"]:
+                        updated_meta["eks_cluster_name"] = eks_meta["eks_cluster_name"]
+                    if eks_meta["role_arn"]:
+                        updated_meta["eks_role_arn"] = eks_meta["role_arn"]
+                    elif "eks_role_arn" in updated_meta:
+                        updated_meta.pop("eks_role_arn", None)
+                    if eks_meta["source_profile"]:
+                        updated_meta["source_profile"] = eks_meta["source_profile"]
+                    if updated_meta:
+                        cluster.meta_data = updated_meta
+            except Exception:
+                pass
 
         if cluster_data.cloud_provider is not None:
             cluster.cloud_provider = cluster_data.cloud_provider

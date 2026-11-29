@@ -397,15 +397,21 @@ export function ClusterScanResults({
     ({ status }) => status === "detected",
   ).length;
 
+  const authStatus = scan_metadata?.auth_status;
+  const authError = scan_metadata?.auth_error;
   const bnkStatus = bnk_install?.status as string;
   const overallStatus: PrereqStatus =
-    bnkStatus === "installed" && requiredMissingCount === 0
-      ? "detected"
-      : requiredMissingCount > 0
-        ? "missing"
-        : requiredPartialCount > 0
-          ? "partial"
-          : "detected";
+    authStatus === "unauthorized"
+      ? "missing"
+      : authStatus === "insufficient_rbac"
+        ? "partial"
+        : bnkStatus === "installed" && requiredMissingCount === 0
+          ? "detected"
+          : requiredMissingCount > 0
+            ? "missing"
+            : requiredPartialCount > 0
+              ? "partial"
+              : "detected";
 
   const overallConfig = statusConfig[overallStatus];
   const OverallIcon = overallConfig.icon;
@@ -418,6 +424,37 @@ export function ClusterScanResults({
 
   return (
     <div className="space-y-6">
+      {(authStatus === "unauthorized" || authStatus === "insufficient_rbac") && authError && (
+        <div
+          className={cn(
+            "rounded-lg border p-4 space-y-1.5",
+            authStatus === "unauthorized"
+              ? "bg-destructive/10 border-destructive/30 text-destructive"
+              : "bg-warning/10 border-warning/30 text-warning",
+          )}
+        >
+          <div className="flex items-center gap-2 font-semibold text-sm">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>
+              {authStatus === "unauthorized"
+                ? `Kubernetes Authentication Denied (${authError.status_code ?? 401})`
+                : "Partial Kubernetes RBAC (403 Forbidden)"}
+            </span>
+          </div>
+          {authError.message && (
+            <p className="text-xs text-foreground">{authError.message}</p>
+          )}
+          {authError.caller_arn && (
+            <p className="text-xs font-mono text-muted-foreground">
+              Principal: {authError.caller_arn}
+            </p>
+          )}
+          {authError.remediation && (
+            <p className="text-xs text-muted-foreground">{authError.remediation}</p>
+          )}
+        </div>
+      )}
+
       {/* Overall Status Banner */}
       <div
         className={cn(
@@ -430,13 +467,15 @@ export function ClusterScanResults({
           <OverallIcon className={cn("h-6 w-6", overallConfig.color)} />
           <div>
             <h2 className="font-semibold text-lg">
-              {overallStatus === "detected"
-                ? "Cluster Ready"
-                : overallStatus === "missing"
-                  ? "Prerequisites Missing"
-                  : overallStatus === "partial"
-                    ? "Partial Configuration"
-                    : "Scan Complete"}
+              {authStatus === "unauthorized"
+                ? "Cluster Authentication Denied"
+                : overallStatus === "detected"
+                  ? "Cluster Ready"
+                  : overallStatus === "missing"
+                    ? "Prerequisites Missing"
+                    : overallStatus === "partial"
+                      ? "Partial Configuration"
+                      : "Scan Complete"}
             </h2>
             <p className={cn("text-sm", "text-muted-foreground")}>
               {cluster_info?.distribution} {cluster_info?.version}
@@ -614,12 +653,38 @@ export function ClusterScanResults({
             value={cluster_info?.version || "Unknown"}
             mono
           />
+          {cluster_info?.version_status && cluster_info.version_status !== "unknown" && (
+            <StatRow
+              label="BNK 2.4.1 K8s"
+              value={
+                cluster_info.bnk_241_k8s_compatible
+                  ? `Supported (${cluster_info.min_supported_k8s ?? "1.32"}–${cluster_info.max_supported_k8s ?? "1.35"})`
+                  : `Below min (${cluster_info.min_supported_k8s ?? "1.32"})`
+              }
+              status={cluster_info.bnk_241_k8s_compatible ? "detected" : "missing"}
+            />
+          )}
           <StatRow
             label="Nodes"
             value={cluster_info?.nodes_ready ?? 0}
             total={cluster_info?.node_count ?? 0}
             suffix="ready"
           />
+          {cluster_info?.architectures && cluster_info.architectures.length > 0 && (
+            <StatRow
+              label="Architecture"
+              value={cluster_info.architectures.join(", ")}
+              mono
+            />
+          )}
+          {cluster_info?.sizing_readiness && cluster_info.sizing_readiness.worker_nodes > 0 && (
+            <StatRow
+              label="TMM-Capable Workers"
+              value={cluster_info.sizing_readiness.tmm_capable_nodes}
+              total={cluster_info.sizing_readiness.worker_nodes}
+              status={cluster_info.sizing_readiness.tmm_capable_nodes > 0 ? "detected" : "partial"}
+            />
+          )}
           {cluster_info?.hp_nodes > 0 && (
             <StatRow
               label="HP Nodes (f5-tmm)"
@@ -756,6 +821,12 @@ export function ClusterScanResults({
                 />
               </>
             )}
+            {prerequisites?.multus?.nad_count !== undefined && (
+              <StatRow
+                label="NADs Configured"
+                value={prerequisites.multus.nad_count}
+              />
+            )}
           </ScanCard>
         )}
 
@@ -878,6 +949,28 @@ export function ClusterScanResults({
                 value={prerequisites.storage.default}
                 mono
               />
+            )}
+            {cluster_info?.distribution === "EKS" && (
+              <>
+                <StatRow
+                  label="gp3 Class"
+                  value={prerequisites?.storage?.has_gp3 ? "Available" : "Missing"}
+                  status={prerequisites?.storage?.has_gp3 ? "detected" : "partial"}
+                />
+                <StatRow
+                  label="EBS CSI Driver"
+                  value={prerequisites?.storage?.has_ebs_csi_driver ? "Installed" : "Not Detected"}
+                  status={prerequisites?.storage?.has_ebs_csi_driver ? "detected" : "partial"}
+                />
+              </>
+            )}
+            {prerequisites?.storage?.ebs_csi_warning && (
+              <div className="flex items-start gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 text-warning shrink-0 mt-0.5" />
+                <span className="text-xs text-warning">
+                  {prerequisites.storage.ebs_csi_warning}
+                </span>
+              </div>
             )}
             {!prerequisites?.storage?.default &&
               (prerequisites?.storage?.count ?? 0) > 0 && (
@@ -1699,7 +1792,7 @@ const confidenceConfig: Record<ConfidenceLevel, { color: string }> = {
 function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
   const planMutation = useAdaptiveModulePlan();
   const [selectedTemplate, setSelectedTemplate] =
-    useState<string>("f5-bnk-2.2");
+    useState<string>("f5-bnk-2.4.1");
   const [showVariables, setShowVariables] = useState(false);
   const [labSizing, setLabSizing] = useState(false);
 
@@ -1727,6 +1820,7 @@ function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
               <SelectValue placeholder="Select template" />
             </SelectTrigger>
             <SelectContent>
+              <SelectItem value="f5-bnk-2.4.1">F5 BNK 2.4.1</SelectItem>
               <SelectItem value="f5-bnk-2.2">F5 BNK 2.2</SelectItem>
               <SelectItem value="f5-bnk-2.3">F5 BNK 2.3</SelectItem>
               <SelectItem value="bnk-demo-apps">BNK Demo Apps</SelectItem>
