@@ -380,6 +380,12 @@ def _test_gcp_template(template: Any) -> dict[str, Any]:
         }
 
 
+def _parse_iso_utc(value: str) -> datetime:
+    """Parse an ISO timestamp and normalize naive values to UTC."""
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
 class CredentialTemplateService:
     """Service layer for cloud credential template operations."""
 
@@ -1022,22 +1028,46 @@ class CredentialTemplateService:
         template.last_error_code = None
         template.last_error_message = None
 
-        # Get account credentials — wrapped separately so SSO token is saved even if
-        # the role credential exchange fails (e.g. wrong account_id/role_name)
+        # Get account credentials immediately — fail clearly if role assumption
+        # fails (e.g. typo in aws_sso_account_id / aws_sso_role_name), rather than
+        # reporting green SSO login with empty STS credentials.
         if template.aws_sso_account_id and template.aws_sso_role_name:
             try:
                 credentials = auth_service.get_account_credentials(
                     access_token=token_data["access_token"],
                     account_id=template.aws_sso_account_id,
                     role_name=template.aws_sso_role_name,
-                    region=template.aws_sso_region,
+                    region=template.aws_sso_region or template.region,
                 )
                 template.aws_access_key_id = credentials["access_key_id"]
                 template.aws_secret_access_key_encrypted = encrypt_value(credentials["secret_access_key"])
                 template.aws_session_token_encrypted = encrypt_value(credentials["session_token"])
-                template.aws_credentials_expiry = datetime.fromisoformat(credentials["expiration"])
+                template.aws_credentials_expiry = _parse_iso_utc(credentials["expiration"])
+                template.aws_sso_enabled = True
+                template.aws_auth_method = "sso"
             except Exception as e:
                 logger.warning(f"SSO token obtained but credential exchange failed: {e}")
+                err_msg = (
+                    f"SSO login succeeded, but IAM role credential exchange failed for account "
+                    f"{template.aws_sso_account_id} / role {template.aws_sso_role_name}: {e}"
+                )
+                template.last_error_at = datetime.now(UTC)
+                template.last_error_code = "sso_role_exchange_failed"
+                template.last_error_message = err_msg
+                self._create_audit_log("sso_auth_role_failed", template, "failed", {"error": err_msg})
+                return {
+                    "success": False,
+                    "error": err_msg,
+                    "message": err_msg,
+                    "data": {
+                        "authenticated_at": template.aws_sso_authenticated_at.isoformat(),
+                        "token_expiry": template.aws_sso_token_expiry.isoformat() if template.aws_sso_token_expiry else None,
+                        "has_credentials": False,
+                    },
+                }
+        else:
+            template.aws_sso_enabled = True
+            template.aws_auth_method = "sso"
 
         self._create_audit_log(
             "sso_auth_completed",
@@ -1119,46 +1149,89 @@ class CredentialTemplateService:
                 },
             }
 
-        if not template.aws_sso_refresh_token_encrypted:
-            raise BadRequestError("No refresh token available. Please re-authenticate.")
-
-        refresh_token = decrypt_value(template.aws_sso_refresh_token_encrypted)
-        client_secret = decrypt_value(template.aws_sso_client_secret_encrypted)
-        if not refresh_token or not client_secret:
-            raise InternalError("Failed to decrypt SSO credentials")
-
         auth_service = AWSAuthService()
-        try:
-            token_data = auth_service.refresh_credentials(
-                refresh_token=refresh_token,
-                client_id=template.aws_sso_client_id,
-                client_secret=client_secret,
-                region=template.aws_sso_region,
-            )
-        except AppError:
-            raise
-        except Exception as e:
-            self._create_audit_log("sso_credentials_refresh_failed", template, "failed", {"error": str(e)})
-            raise InternalError(f"Failed to refresh SSO credentials: {str(e)}")
+        sso_region = template.aws_sso_region or template.region
+        now_utc = datetime.now(UTC)
 
-        template.aws_sso_access_token_encrypted = encrypt_value(token_data["access_token"])
-        if token_data.get("refresh_token"):
-            template.aws_sso_refresh_token_encrypted = encrypt_value(token_data["refresh_token"])
+        # Two separate SSO clocks exist: OIDC accessToken (~8h) and STS role
+        # credentials (~1h). If the OIDC accessToken is still fresh, we can mint
+        # fresh STS role credentials via sso:GetRoleCredentials without forcing an
+        # OIDC refresh; otherwise refresh via OIDC refresh_token first.
+        token_expiry = template.aws_sso_token_expiry
+        if token_expiry and token_expiry.tzinfo is None:
+            token_expiry = token_expiry.replace(tzinfo=UTC)
 
-        expires_in = token_data.get("expires_in", 28800)
-        template.aws_sso_token_expiry = datetime.now(UTC) + timedelta(seconds=expires_in)
+        current_access_token = (
+            decrypt_value(template.aws_sso_access_token_encrypted)
+            if template.aws_sso_access_token_encrypted
+            else None
+        )
+        oidc_still_valid = bool(
+            current_access_token
+            and token_expiry is not None
+            and (token_expiry - now_utc).total_seconds() > 300
+        )
 
-        if template.aws_sso_account_id and template.aws_sso_role_name:
-            credentials = auth_service.get_account_credentials(
-                access_token=token_data["access_token"],
-                account_id=template.aws_sso_account_id,
-                role_name=template.aws_sso_role_name,
-                region=template.aws_sso_region,
-            )
-            template.aws_access_key_id = credentials["access_key_id"]
-            template.aws_secret_access_key_encrypted = encrypt_value(credentials["secret_access_key"])
-            template.aws_session_token_encrypted = encrypt_value(credentials["session_token"])
-            template.aws_credentials_expiry = datetime.fromisoformat(credentials["expiration"])
+        refreshed_via_access_token = False
+        if oidc_still_valid and template.aws_sso_account_id and template.aws_sso_role_name:
+            try:
+                credentials = auth_service.get_account_credentials(
+                    access_token=current_access_token,
+                    account_id=template.aws_sso_account_id,
+                    role_name=template.aws_sso_role_name,
+                    region=sso_region,
+                )
+                template.aws_access_key_id = credentials["access_key_id"]
+                template.aws_secret_access_key_encrypted = encrypt_value(credentials["secret_access_key"])
+                template.aws_session_token_encrypted = encrypt_value(credentials["session_token"])
+                template.aws_credentials_expiry = _parse_iso_utc(credentials["expiration"])
+                refreshed_via_access_token = True
+            except Exception as exc:
+                logger.info("Cached SSO access token rejected for template %s (%s); falling back to OIDC refresh", template.id, exc)
+
+        if not refreshed_via_access_token:
+            if not template.aws_sso_refresh_token_encrypted:
+                raise BadRequestError("No refresh token available. Please re-authenticate.")
+
+            refresh_token = decrypt_value(template.aws_sso_refresh_token_encrypted)
+            client_secret = decrypt_value(template.aws_sso_client_secret_encrypted)
+            if not refresh_token or not client_secret:
+                raise InternalError("Failed to decrypt SSO credentials")
+
+            try:
+                token_data = auth_service.refresh_credentials(
+                    refresh_token=refresh_token,
+                    client_id=template.aws_sso_client_id,
+                    client_secret=client_secret,
+                    region=sso_region,
+                )
+            except AppError:
+                raise
+            except Exception as e:
+                self._create_audit_log("sso_credentials_refresh_failed", template, "failed", {"error": str(e)})
+                raise InternalError(f"Failed to refresh SSO credentials: {str(e)}")
+
+            template.aws_sso_access_token_encrypted = encrypt_value(token_data["access_token"])
+            if token_data.get("refresh_token"):
+                template.aws_sso_refresh_token_encrypted = encrypt_value(token_data["refresh_token"])
+
+            expires_in = token_data.get("expires_in", 28800)
+            template.aws_sso_token_expiry = datetime.now(UTC) + timedelta(seconds=expires_in)
+
+            if template.aws_sso_account_id and template.aws_sso_role_name:
+                credentials = auth_service.get_account_credentials(
+                    access_token=token_data["access_token"],
+                    account_id=template.aws_sso_account_id,
+                    role_name=template.aws_sso_role_name,
+                    region=sso_region,
+                )
+                template.aws_access_key_id = credentials["access_key_id"]
+                template.aws_secret_access_key_encrypted = encrypt_value(credentials["secret_access_key"])
+                template.aws_session_token_encrypted = encrypt_value(credentials["session_token"])
+                template.aws_credentials_expiry = _parse_iso_utc(credentials["expiration"])
+
+        template.aws_sso_enabled = True
+        template.aws_auth_method = "sso"
 
         # Credential refresh succeeded — clear any stale failed-observation badge.
         _now = datetime.now(UTC)

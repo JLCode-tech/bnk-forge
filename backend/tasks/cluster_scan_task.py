@@ -13,10 +13,13 @@ import logging
 from typing import Any
 
 from celery_app import celery_app
+from core.cache import cache
 from database import get_db_context
 from services.cluster_scanner import ClusterScanner
 
 logger = logging.getLogger(__name__)
+
+_SCAN_CACHE_TTL_SECONDS = 600
 
 
 @celery_app.task(name="tasks.cluster_scan.scan_cluster_async", bind=True)
@@ -30,8 +33,13 @@ def scan_cluster_async(self: Any, cluster_id: int) -> None:
     """
     try:
         with get_db_context() as db:
-            ClusterScanner(db).scan(cluster_id)
+            scan_result = ClusterScanner(db).scan(cluster_id)
             db.commit()
+            if isinstance(scan_result, dict):
+                try:
+                    cache.set(f"cluster_scan:{cluster_id}", scan_result, ttl_seconds=_SCAN_CACHE_TTL_SECONDS)
+                except Exception:
+                    pass
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.warning("scan_cluster_async failed for cluster_id=%s: %s", cluster_id, exc)
 

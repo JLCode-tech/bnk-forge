@@ -14,6 +14,47 @@ _QUANTITY_MULTIPLIERS = {
 }
 
 
+_CPU_RE = re.compile(r"^([\d.]+)(m)?$")
+
+
+def parse_cpu_cores(value: Any) -> float | None:
+    """Parse a Kubernetes CPU quantity (e.g. ``'4'``, ``'3890m'``) into float cores."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    m = _CPU_RE.match(text)
+    if not m:
+        return None
+    try:
+        amount = float(m.group(1))
+    except ValueError:
+        return None
+    return round(amount / 1000.0, 3) if m.group(2) == "m" else amount
+
+
+def parse_memory_gib(value: Any) -> float | None:
+    """Parse a Kubernetes memory/hugepages quantity (e.g. ``'15932Mi'``, ``'4Gi'``) into GiB."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    match = _QUANTITY_RE.match(text)
+    if not match:
+        return None
+    number, suffix = match.groups()
+    try:
+        amount = float(number)
+    except ValueError:
+        return None
+    multiplier = _QUANTITY_MULTIPLIERS.get(suffix or "", None)
+    if multiplier is None:
+        return None
+    return round((amount * multiplier) / (1024**3), 3)
+
+
 def _quantity_is_positive(value: Any) -> bool:
     """Return True if a Kubernetes resource quantity string is non-zero.
 
@@ -95,9 +136,12 @@ def parse_node(node) -> dict[str, Any]:
         ),
         "allocatable": {
             "cpu": allocatable.get("cpu"),
+            "cpu_cores": parse_cpu_cores(allocatable.get("cpu")),
             "memory": allocatable.get("memory"),
+            "memory_gib": parse_memory_gib(allocatable.get("memory")),
             "pods": allocatable.get("pods"),
             "hugepages_2mi": allocatable.get("hugepages-2Mi"),
+            "hugepages_2mi_gib": parse_memory_gib(allocatable.get("hugepages-2Mi")),
             "hugepages_1gi": allocatable.get("hugepages-1Gi"),
             "sriov_resources": _sriov_resources(allocatable),
         },

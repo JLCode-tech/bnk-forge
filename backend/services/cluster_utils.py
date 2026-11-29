@@ -198,19 +198,27 @@ def _write_kubeconfig(cluster: KubernetesCluster, db: Session) -> str:
         # CA allows it, legacy skip only as a fallback (#7).
         kubeconfig_content = rewrite_kubeconfig_for_tunnel(kubeconfig_content, tunnel_port)
 
-    # For EKS/AWS clusters, set AWS credentials in environment
-    # The kubeconfig's 'aws eks get-token' command will use these
+    # For EKS/AWS clusters, mint a short-lived k8s-aws-v1 bearer token via boto3
+    # STS presigned URL and rewrite the kubeconfig user to a static token
+    # (mirroring the GKE path below and KubernetesService.load_kubeconfig).
+    # This eliminates dependence on host `~/.aws` profiles (`--profile`), `--role-arn`
+    # CLI flags, and thread-unsafe process-global `os.environ` mutations for helm/tofu.
     if cluster.cloud_provider in ["eks", "aws"]:
+        import yaml as yaml_lib
+
         from services.credentials_service import get_cloud_credentials_env
+        from services.kubernetes._base import KubernetesServiceBase
+
         project = cluster.project
-        aws_env = get_cloud_credentials_env(project, db)
-
-        # Set AWS credentials in current process environment
-        for key, value in aws_env.items():
-            if key.startswith('AWS_'):
-                os.environ[key] = value
-
-        logger.info(f"Set AWS credentials for EKS cluster {cluster.name}")
+        aws_env = get_cloud_credentials_env(project, db, strict=True)
+        kubeconfig_dict = yaml_lib.safe_load(kubeconfig_content) or {}
+        token = KubernetesServiceBase._generate_eks_token(cluster, aws_env, kubeconfig_dict)
+        if token:
+            for user_entry in kubeconfig_dict.get("users", []):
+                if isinstance(user_entry, dict):
+                    user_entry["user"] = {"token": token}
+            kubeconfig_content = yaml_lib.dump(kubeconfig_dict, default_flow_style=False)
+            logger.info("Injected boto3 EKS bearer token into temp kubeconfig for %s", cluster.name)
 
     # For GKE/GCP clusters, mint an OAuth access token via google-auth and
     # rewrite the kubeconfig user to a static bearer token.  Required for

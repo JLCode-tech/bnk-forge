@@ -14,12 +14,35 @@ from services.scanner.constants import (
     DPF_CRD_GROUPS,
     DPF_SERVICE_CRDS,
     GATEWAY_API_CRD_GROUPS,
+    GATEWAY_API_RECOMMENDED_CRDS,
     GATEWAY_API_STANDARD_CRDS,
     KAMAJI_CORE_CRDS,
     KAMAJI_CRD_GROUPS,
     PrerequisiteStatus,
 )
-from services.scanner.nodes import is_kind_cluster, is_local_cluster
+from services.scanner.nodes import is_kind_cluster, is_local_cluster, parse_cpu_cores, parse_memory_gib
+
+# BNK 2.4.1 GA Kubernetes minor range (from bnk_releases release registry)
+_BNK_241_MIN_K8S = (1, 32)
+_BNK_241_MAX_K8S = (1, 35)
+
+
+def _parse_k8s_major_minor(version_info: dict | None) -> tuple[int, int] | None:
+    """Parse numeric (major, minor) from version_info (handles EKS suffixes like ``'32+'``)."""
+    if not version_info:
+        return None
+    major_raw = str(version_info.get("major") or "")
+    minor_raw = str(version_info.get("minor") or "")
+    m_maj = re.match(r"^(\d+)", major_raw.strip())
+    m_min = re.match(r"^(\d+)", minor_raw.strip())
+    if m_maj and m_min:
+        return int(m_maj.group(1)), int(m_min.group(1))
+    git_v = str(version_info.get("git_version") or "")
+    m_git = re.search(r"v?(\d+)\.(\d+)", git_v)
+    if m_git:
+        return int(m_git.group(1)), int(m_git.group(2))
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Cluster Info
@@ -29,10 +52,56 @@ from services.scanner.nodes import is_kind_cluster, is_local_cluster
 def analyze_cluster_info(
     cluster, version_info: dict | None, nodes: list[dict], namespaces: list[str]
 ) -> dict[str, Any]:
-    """Analyze basic cluster information and distribution."""
+    """Analyze basic cluster information, BNK 2.4.1 K8s version compatibility, and worker sizing."""
     distribution = _detect_distribution(cluster, nodes)
     ready_nodes = [n for n in nodes if n.get("ready")]
     hp_nodes = [n for n in nodes if n.get("is_hp_node")]
+
+    k8s_mm = _parse_k8s_major_minor(version_info)
+    if k8s_mm is None:
+        version_status = "unknown"
+        bnk_241_compatible: bool | None = None
+    elif k8s_mm < _BNK_241_MIN_K8S:
+        version_status = "unsupported_old"
+        bnk_241_compatible = False
+    elif k8s_mm > _BNK_241_MAX_K8S:
+        version_status = "untested_new"
+        bnk_241_compatible = True
+    else:
+        version_status = "supported"
+        bnk_241_compatible = True
+
+    worker_nodes = [
+        n for n in nodes
+        if not set(n.get("roles") or []).issubset({"control-plane", "master"})
+    ] or nodes
+    worker_cpus: list[float] = []
+    worker_mems: list[float] = []
+    tmm_capable_nodes = 0
+    prod_capable_nodes = 0
+    architectures: set[str] = set()
+
+    for n in worker_nodes:
+        arch = n.get("architecture")
+        if arch:
+            architectures.add(str(arch))
+        alloc = n.get("allocatable") or {}
+        cpu_c = alloc.get("cpu_cores")
+        if cpu_c is None and alloc.get("cpu") is not None:
+            cpu_c = parse_cpu_cores(alloc.get("cpu"))
+        mem_g = alloc.get("memory_gib")
+        if mem_g is None and alloc.get("memory") is not None:
+            mem_g = parse_memory_gib(alloc.get("memory"))
+        if cpu_c is not None:
+            worker_cpus.append(float(cpu_c))
+        if mem_g is not None:
+            worker_mems.append(float(mem_g))
+        if cpu_c is not None and mem_g is not None:
+            # Small/Lab CNE+TMM floor: ~3.5+ allocatable vCPU and ~7.5+ GiB RAM (m6i.xlarge+ / c5n.2xlarge+)
+            if cpu_c >= 3.5 and mem_g >= 7.5:
+                tmm_capable_nodes += 1
+            if cpu_c >= 7.5 and mem_g >= 15.0:
+                prod_capable_nodes += 1
 
     return {
         "version": version_info.get("git_version") if version_info else None,
@@ -42,6 +111,18 @@ def analyze_cluster_info(
         "distribution": distribution,
         "cloud_provider": cluster.cloud_provider,
         "region": cluster.region,
+        "version_status": version_status,
+        "bnk_241_k8s_compatible": bnk_241_compatible,
+        "min_supported_k8s": "1.32",
+        "max_supported_k8s": "1.35",
+        "architectures": sorted(architectures),
+        "sizing_readiness": {
+            "worker_nodes": len(worker_nodes) if nodes else 0,
+            "tmm_capable_nodes": tmm_capable_nodes,
+            "prod_capable_nodes": prod_capable_nodes,
+            "max_worker_cpu_cores": max(worker_cpus) if worker_cpus else None,
+            "max_worker_memory_gib": max(worker_mems) if worker_mems else None,
+        },
         "node_count": len(nodes),
         "nodes_ready": len(ready_nodes),
         "hp_nodes": len(hp_nodes),
@@ -215,32 +296,12 @@ def analyze_multus(
     crd_names: set[str],
     multus_pods: list[dict],
     daemonsets: list[dict],
+    nads: list[dict] | None = None,
 ) -> dict[str, Any]:
-    """Detect Multus CNI installation.
-
-    ``multus_pods`` are the pods fetched from the Multus DaemonSet's own
-    namespace (kube-system on vanilla k8s, openshift-multus on ROKS/OpenShift —
-    Issue #202), so the running-pod count reflects reality regardless of layout.
-    """
+    """Detect Multus CNI installation and NetworkAttachmentDefinition CR instances."""
     has_nad_crd = "network-attachment-definitions.k8s.cni.cncf.io" in crd_names
-
-    # Shared with fetch._multus_daemonset_namespace: whichever DaemonSet this
-    # picks is the same one whose namespace was queried for pods, so the
-    # reported DaemonSet and the counted pods always describe the same object.
     primary_ds = pick_primary_multus_daemonset(daemonsets)
 
-    # running_pods counts Running pods whose name carries "multus" *within the
-    # primary DaemonSet's own namespace* — that is the only namespace fetch
-    # queries (fetch._fetch_multus_pods). Consequences of that scope:
-    #   * a "multus"-named sibling DaemonSet in a DIFFERENT namespace (e.g. one
-    #     whose pods land outside openshift-multus) is NOT counted here;
-    #   * a sibling co-located in the SAME namespace — real OpenShift runs
-    #     "multus" and "multus-additional-cni-plugins" together in
-    #     openshift-multus — IS counted, so this can exceed the primary
-    #     DaemonSet's ready number.
-    # It is a display metric ("N Multus pods running"), not per-DaemonSet
-    # attribution: a name match over one namespace, deliberately not pod
-    # ownerReferences / DaemonSet selector matching (which we do not fetch).
     running_multus_pods = [
         p
         for p in multus_pods
@@ -248,26 +309,34 @@ def analyze_multus(
     ]
 
     multus_daemonset_info = None
+    ds_has_ready = False
     if primary_ds:
+        ready_count = primary_ds.get("ready") or 0
+        ds_has_ready = ready_count > 0
         multus_daemonset_info = {
             "name": primary_ds.get("name"),
             "namespace": primary_ds.get("namespace"),
             "desired": primary_ds.get("desired"),
-            "ready": primary_ds.get("ready"),
+            "ready": ready_count,
         }
 
-    if has_nad_crd and (running_multus_pods or primary_ds):
+    # Require actual running Multus pods OR ready > 0 on the DaemonSet so a 0/N
+    # CrashLoopBackOff Multus DaemonSet reports PARTIAL instead of false DETECTED.
+    if has_nad_crd and (running_multus_pods or ds_has_ready):
         status = PrerequisiteStatus.DETECTED
-    elif has_nad_crd:
+    elif has_nad_crd or primary_ds:
         status = PrerequisiteStatus.PARTIAL
     else:
         status = PrerequisiteStatus.MISSING
 
+    nad_list = list(nads or [])
     return {
         "status": status,
         "nad_crd_installed": has_nad_crd,
         "daemonset": multus_daemonset_info,
         "running_pods": len(running_multus_pods),
+        "nad_count": len(nad_list),
+        "nads": nad_list,
     }
 
 
@@ -339,10 +408,14 @@ def analyze_sriov(
 def analyze_hugepages(nodes: list[dict]) -> dict[str, Any]:
     """Detect HugePages configuration on nodes."""
     nodes_with_hugepages = []
+    max_2mi_gib = 0.0
     for n in nodes:
         alloc = n.get("allocatable", {})
         hp_2mi = alloc.get("hugepages_2mi")
         hp_1gi = alloc.get("hugepages_1gi")
+        hp_2mi_gib = parse_memory_gib(hp_2mi) or 0.0
+        if hp_2mi_gib > max_2mi_gib:
+            max_2mi_gib = hp_2mi_gib
 
         # Explicit parens for clarity (and binds tighter than or)
         if (hp_2mi and hp_2mi != "0") or (hp_1gi and hp_1gi != "0"):
@@ -350,6 +423,7 @@ def analyze_hugepages(nodes: list[dict]) -> dict[str, Any]:
                 {
                     "name": n["name"],
                     "hugepages_2mi": hp_2mi,
+                    "hugepages_2mi_gib": hp_2mi_gib,
                     "hugepages_1gi": hp_1gi,
                     "instance_type": n.get("instance_type"),
                     "is_hp_node": n.get("is_hp_node", False),
@@ -361,6 +435,9 @@ def analyze_hugepages(nodes: list[dict]) -> dict[str, Any]:
     return {
         "status": status,
         "nodes_with_hugepages": len(nodes_with_hugepages),
+        "max_2mi_gib": round(max_2mi_gib, 3),
+        "meets_lab_2mi_minimum": max_2mi_gib >= 1.9,
+        "meets_small_2mi_minimum": max_2mi_gib >= 2.9,
         "node_details": nodes_with_hugepages,
     }
 
@@ -370,8 +447,13 @@ def analyze_hugepages(nodes: list[dict]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def analyze_storage(storage_classes: list[dict]) -> dict[str, Any]:
-    """Analyze available storage classes."""
+def analyze_storage(
+    storage_classes: list[dict],
+    *,
+    csi_drivers: frozenset[str] = frozenset(),
+    provider: str | None = None,
+) -> dict[str, Any]:
+    """Analyze available storage classes and EKS EBS CSI driver readiness."""
     default = next((sc for sc in storage_classes if sc.get("is_default")), None)
     has_gp3 = any(
         sc["name"] == "gp3" or "gp3" in sc.get("provisioner", "")
@@ -381,8 +463,30 @@ def analyze_storage(storage_classes: list[dict]) -> dict[str, Any]:
         sc["name"] == "gp2" or "gp2" in sc.get("provisioner", "")
         for sc in storage_classes
     )
+    has_ebs_csi_driver = "ebs.csi.aws.com" in csi_drivers
+    has_csi_storage_class = any(sc.get("provisioner") == "ebs.csi.aws.com" for sc in storage_classes)
+    has_in_tree_ebs_default = bool(default and default.get("provisioner") == "kubernetes.io/aws-ebs")
 
-    status = PrerequisiteStatus.DETECTED if storage_classes else PrerequisiteStatus.MISSING
+    ebs_csi_warning: str | None = None
+    is_eks = (provider or "").lower() in ("eks", "aws")
+    if is_eks and storage_classes:
+        if has_in_tree_ebs_default and not has_ebs_csi_driver:
+            ebs_csi_warning = (
+                f"Default StorageClass '{default['name']}' uses deprecated in-tree provisioner "
+                "kubernetes.io/aws-ebs without ebs.csi.aws.com CSIDriver; PVCs for BNK DSSM will hang Pending."
+            )
+        elif not has_ebs_csi_driver and not has_csi_storage_class and has_gp2 and not has_gp3:
+            ebs_csi_warning = (
+                "AWS EBS CSI driver (ebs.csi.aws.com) was not detected. Enable aws-ebs-csi-driver "
+                "and configure a gp3 default StorageClass."
+            )
+
+    if not storage_classes:
+        status = PrerequisiteStatus.MISSING
+    elif ebs_csi_warning:
+        status = PrerequisiteStatus.PARTIAL
+    else:
+        status = PrerequisiteStatus.DETECTED
 
     return {
         "status": status,
@@ -390,6 +494,8 @@ def analyze_storage(storage_classes: list[dict]) -> dict[str, Any]:
         "default": default.get("name") if default else None,
         "has_gp3": has_gp3,
         "has_gp2": has_gp2,
+        "has_ebs_csi_driver": has_ebs_csi_driver,
+        "ebs_csi_warning": ebs_csi_warning,
         "classes": storage_classes,
     }
 
@@ -412,6 +518,7 @@ def analyze_gateway_api(
 
     found_standard = GATEWAY_API_STANDARD_CRDS & crd_names
     missing_standard = GATEWAY_API_STANDARD_CRDS - crd_names
+    missing_recommended = GATEWAY_API_RECOMMENDED_CRDS - crd_names
 
     versions: set[str] = set()
     for c in gateway_crds:
@@ -429,6 +536,8 @@ def analyze_gateway_api(
         "crds_installed": len(gateway_crds),
         "standard_crds_found": sorted(found_standard),
         "standard_crds_missing": sorted(missing_standard),
+        "recommended_crds_missing": sorted(missing_recommended),
+        "has_reference_grant": "referencegrants.gateway.networking.k8s.io" in crd_names,
         "api_versions": sorted(versions),
         "gatewayclasses": len(gatewayclasses),
         "gateways": len(gateways),
