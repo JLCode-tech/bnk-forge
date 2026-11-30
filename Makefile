@@ -65,6 +65,9 @@ else
 endif
 
 PYTEST_BASE = python -m pytest
+# Run test files in parallel across available cores while keeping each file's tests
+# together in one worker (--dist loadfile) to avoid cross-file fixture races.
+PYTEST_PARALLEL ?= -n auto --dist loadfile
 # --cov enables coverage; --cov-fail-under=0 overrides pyproject.toml's fail_under
 # so individual suite runs don't fail on partial coverage. The full suite
 # coverage threshold is enforced by `make coverage-backend`.
@@ -91,7 +94,7 @@ endif
         test test-backend test-backend-unit test-backend-component test-backend-legacy test-frontend \
         test-proxy test-operator test-db test-contracts test-e2e test-e2e-tier1 test-e2e-tier2 \
         test-integration test-integration-full build-frontend-check smoke-mcp-live mcp-readiness mcp-recreate \
-        lint lint-backend lint-frontend shellcheck coverage quick-check version-check pre-push push install-hooks setup-hooks \
+        lint lint-backend lint-frontend shellcheck coverage quick-check version-check pre-push pre-push-smart promote-main push install-hooks setup-hooks \
         dev-setup security-audit docker-check docker-verify docker-validate \
         openapi openapi-types openapi-check openapi-types-check typecheck-backend typecheck-frontend \
         build build-retry build-backend build-frontend build-worker build-agent build-all \
@@ -736,14 +739,14 @@ test-backend-unit: $(BACKEND_PREREQ)
 	@echo ""
 	@echo "=== Backend Unit Tests ==="
 	@cd backend && $(BACKEND_VENV) \
-	  $(PYTEST_BASE) tests/unit/ --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
+	  $(PYTEST_BASE) tests/unit/ $(PYTEST_PARALLEL) --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
 
 test-backend-component: SUITE = component
 test-backend-component: $(BACKEND_PREREQ)
 	@echo ""
 	@echo "=== Backend Component Tests ==="
 	@cd backend && $(BACKEND_VENV) \
-	  $(PYTEST_BASE) tests/component/ --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
+	  $(PYTEST_BASE) tests/component/ $(PYTEST_PARALLEL) --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
 
 test-contracts: SUITE = contract
 test-contracts: $(BACKEND_PREREQ)
@@ -762,7 +765,7 @@ test-integration: $(BACKEND_PREREQ)
 	@echo ""
 	@echo "=== Integration Tests (non-full marker set) ==="
 	@cd backend && $(BACKEND_VENV) \
-	  $(PYTEST_BASE) tests/integration/ -m 'not full' --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
+	  $(PYTEST_BASE) tests/integration/ -m 'not full' $(PYTEST_PARALLEL) --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
 
 # SUITE is integration-full, not integration: the artifact filenames are derived
 # from it, and CI now runs both targets in one job.
@@ -771,7 +774,7 @@ test-integration-full: $(BACKEND_PREREQ)
 	@echo ""
 	@echo "=== Full-Mode Integration Tests (requires running Docker stack) ==="
 	@cd backend && $(BACKEND_VENV) \
-	  $(PYTEST_BASE) tests/integration/ -m full --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
+	  $(PYTEST_BASE) tests/integration/ -m full $(PYTEST_PARALLEL) --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
 
 test-e2e: test-e2e-tier1
 
@@ -843,7 +846,7 @@ test-backend-legacy: $(BACKEND_PREREQ)
 	    --ignore=tests/integration \
 	    --ignore=tests/contract \
 	    --ignore=tests/migrations \
-	    --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
+	    $(PYTEST_PARALLEL) --tb=short -q $(PYTEST_COV) $(PYTEST_COV_REPORT) $(PYTEST_JUNIT)
 
 build-frontend-check: $(FRONTEND_PREREQ)
 	@echo ""
@@ -865,6 +868,7 @@ version-check:
 	@echo ""
 	@echo "=== Version Artifact Consistency (Helm tag/appVersion, frontend, operator) ==="
 	@bash scripts/sync-version-artifacts.sh --check
+	@bash scripts/check-trivyignore.sh
 
 # ── Quick check (~15s): lint + types + contracts ────────────────────────────
 # Run before every commit. Catches most CI failures instantly.
@@ -912,6 +916,110 @@ pre-push: quick-check ci-gates
 	@echo "========================================="
 	@echo "  Pre-push checks passed — safe to push"
 	@echo "========================================="
+
+# ── Path-aware pre-push (default in git hook; set FULL_PREPUSH=1 for all) ───
+pre-push-smart: ci-gates check-migrations
+	@set -e; \
+	  range="$${PREPUSH_RANGE:-}"; \
+	  changed=""; \
+	  if [ -n "$$range" ] && [ "$$range" != "__DEFAULT__" ]; then \
+	    changed="$$(git diff --name-only "$$range" 2>/dev/null || true)"; \
+	  else \
+	    for base in '@{upstream}' 'origin/staging' 'origin/main' 'HEAD~1'; do \
+	      if git rev-parse --verify --quiet "$$base" >/dev/null 2>&1; then \
+	        changed="$$(git diff --name-only "$$base..HEAD" 2>/dev/null || true)"; \
+	        break; \
+	      fi; \
+	    done; \
+	  fi; \
+	  run_all=0; run_be=0; run_fe=0; run_op=0; run_px=0; \
+	  if [ -z "$$changed" ]; then \
+	    run_all=1; \
+	  else \
+	    while IFS= read -r f; do \
+	      case "$$f" in \
+	        Makefile|.github/workflows/ci.yml) run_all=1 ;; \
+	        backend/openapi.json) run_be=1; run_fe=1 ;; \
+	        backend/*|requirements*.txt) run_be=1 ;; \
+	        frontend-v2/*) run_fe=1 ;; \
+	        bnk-operator/*) run_op=1 ;; \
+	        proxy/*) run_px=1 ;; \
+	      esac; \
+	    done <<< "$$changed"; \
+	  fi; \
+	  if [ "$$run_all" = "1" ]; then \
+	    run_be=1; run_fe=1; run_op=1; run_px=1; \
+	  fi; \
+	  echo ""; \
+	  echo "=== Path-aware pre-push (be=$$run_be fe=$$run_fe op=$$run_op px=$$run_px all=$$run_all) ==="; \
+	  if [ "$$run_be" = "0" ] && [ "$$run_fe" = "0" ] && [ "$$run_op" = "0" ] && [ "$$run_px" = "0" ]; then \
+	    echo "  No component code paths changed — CI gates passed; skipping component suites."; \
+	    exit 0; \
+	  fi; \
+	  failed=""; pids=""; names=""; \
+	  if [ "$$run_be" = "1" ]; then \
+	    make lint-backend typecheck-backend openapi-check; \
+	    ( set -o pipefail; make test-backend-unit 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names backend-unit"; \
+	    ( set -o pipefail; make test-backend-component 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names backend-component"; \
+	    ( set -o pipefail; make test-backend-legacy 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names backend-legacy"; \
+	    ( set -o pipefail; make test-contracts 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names contracts"; \
+	    ( set -o pipefail; make test-db 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names db-migrations"; \
+	  fi; \
+	  if [ "$$run_fe" = "1" ]; then \
+	    ( set -o pipefail; make lint-frontend 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names lint-frontend"; \
+	    ( set -o pipefail; make openapi-types-check typecheck-frontend 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names tsc"; \
+	    ( set -o pipefail; make test-frontend 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names frontend"; \
+	  fi; \
+	  if [ "$$run_op" = "1" ]; then \
+	    ( set -o pipefail; make test-operator 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names operator"; \
+	  fi; \
+	  if [ "$$run_px" = "1" ] || [ "$$run_be" = "1" ]; then \
+	    ( set -o pipefail; make test-proxy 2>&1 | tail -3 ) & pids="$$pids $$!"; names="$$names proxy"; \
+	  fi; \
+	  set -- $$names; \
+	  for p in $$pids; do \
+	    if ! wait "$$p"; then failed="$$failed $$1"; fi; \
+	    shift; \
+	  done; \
+	  if [ -n "$$failed" ]; then \
+	    echo ""; \
+	    echo "========================================="; \
+	    echo "  FAILED:$$failed"; \
+	    echo "========================================="; \
+	    exit 1; \
+	  fi; \
+	  echo ""; \
+	  echo "=== Path-aware pre-push passed ==="
+
+# ── Batched staging -> main promotion PR ─────────────────────────────────────
+promote-main:
+	@set -euo pipefail; \
+	  git fetch origin main staging; \
+	  ahead="$$(git log --oneline origin/main..origin/staging)"; \
+	  if [ -z "$$ahead" ]; then \
+	    echo "origin/staging has no commits ahead of origin/main — nothing to promote."; \
+	    exit 1; \
+	  fi; \
+	  echo "=== Commits queued on staging for main ==="; \
+	  printf '%s\n' "$$ahead"; \
+	  STAGING_SHA="$$(git rev-parse origin/staging)"; \
+	  ci_status="$$(gh run list --workflow=ci.yml --branch=staging --commit="$$STAGING_SHA" --limit 5 --json status,conclusion --jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo 0)"; \
+	  if [ "$$ci_status" -lt 1 ]; then \
+	    echo "::error::staging tip $$STAGING_SHA does not yet have a completed green CI run — wait before promoting"; \
+	    exit 1; \
+	  fi; \
+	  existing="$$(gh pr list --base main --head staging --state open --json url --jq '.[0].url // empty')"; \
+	  if [ -n "$$existing" ]; then \
+	    echo "Promotion PR already open: $$existing"; \
+	    exit 0; \
+	  fi; \
+	  title="promote(staging): $${PROMOTE_SUMMARY:-batch release promotion}"; \
+	  body=$$(printf 'Promote green staging batch to main:\n\n%s\n' "$$ahead"); \
+	  if [ "$${DRY_RUN:-0}" = "1" ]; then \
+	    printf 'DRY_RUN: gh pr create --base main --head staging --title %q\n' "$$title"; \
+	  else \
+	    gh pr create --base main --head staging --title "$$title" --body "$$body"; \
+	  fi
 
 push: pre-push
 	@echo ""
@@ -1018,27 +1126,49 @@ dev-setup: backend/.venv/bin/activate bnk-operator/.venv/bin/activate frontend-v
 	@echo "  frontend-v2/node_modules ✓"
 
 backend/.venv/bin/activate: backend/requirements.txt backend/requirements-dev.txt
-	@echo ""
-	@echo "=== Creating backend/.venv ==="
-	@cd backend && (python3.11 -m venv .venv || python3 -m venv .venv) && \
-	  .venv/bin/pip install --upgrade pip && \
-	  .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
-	@touch $@
+	@if [ -L backend/.venv ] && [ -x backend/.venv/bin/python ]; then \
+	  echo "=== Reusing symlinked backend/.venv ==="; \
+	  touch -h backend/.venv/bin/activate 2>/dev/null || touch backend/.venv/bin/activate; \
+	else \
+	  echo ""; \
+	  echo "=== Creating backend/.venv ==="; \
+	  PY_BIN=""; \
+	  for cand in python3.11 python3.12 /opt/homebrew/bin/python3.11 /opt/homebrew/bin/python3.12 python3; do \
+	    if command -v "$$cand" >/dev/null 2>&1; then PY_BIN="$$cand"; break; fi; \
+	  done; \
+	  cd backend && "$$PY_BIN" -m venv .venv && \
+	    .venv/bin/pip install --upgrade pip && \
+	    .venv/bin/pip install -r requirements.txt -r requirements-dev.txt && \
+	    touch .venv/bin/activate; \
+	fi
 
 bnk-operator/.venv/bin/activate: bnk-operator/requirements.txt bnk-operator/requirements-dev.txt
-	@echo ""
-	@echo "=== Creating bnk-operator/.venv ==="
-	@cd bnk-operator && python3 -m venv .venv && \
-	  source .venv/bin/activate && \
-	  pip install --upgrade pip && \
-	  pip install -r requirements.txt -r requirements-dev.txt
-	@touch $@
+	@if [ -L bnk-operator/.venv ] && [ -x bnk-operator/.venv/bin/python ]; then \
+	  echo "=== Reusing symlinked bnk-operator/.venv ==="; \
+	  touch -h bnk-operator/.venv/bin/activate 2>/dev/null || touch bnk-operator/.venv/bin/activate; \
+	else \
+	  echo ""; \
+	  echo "=== Creating bnk-operator/.venv ==="; \
+	  PY_BIN=""; \
+	  for cand in python3.12 python3.11 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11 python3; do \
+	    if command -v "$$cand" >/dev/null 2>&1; then PY_BIN="$$cand"; break; fi; \
+	  done; \
+	  cd bnk-operator && "$$PY_BIN" -m venv .venv && \
+	    source .venv/bin/activate && \
+	    pip install --upgrade pip && \
+	    pip install -r requirements.txt -r requirements-dev.txt && \
+	    touch .venv/bin/activate; \
+	fi
 
 frontend-v2/node_modules: frontend-v2/package.json frontend-v2/package-lock.json
-	@echo ""
-	@echo "=== Installing frontend-v2 dependencies ==="
-	@cd frontend-v2 && npm ci
-	@touch $@
+	@if [ -L frontend-v2/node_modules ]; then \
+	  echo "=== Reusing symlinked frontend-v2/node_modules ==="; \
+	else \
+	  echo ""; \
+	  echo "=== Installing frontend-v2 dependencies ==="; \
+	  cd frontend-v2 && npm ci; \
+	  touch node_modules; \
+	fi
 
 # ─── Git Hooks ───────────────────────────────────────────────────────────────
 
@@ -1157,7 +1287,9 @@ help:
 	@echo ""
 	@echo "CI & Push"
 	@echo "  make quick-check           Fast check (~15s): lint + mypy + openapi types"
+	@echo "  make pre-push-smart        Path-aware pre-push used by git hook (FULL_PREPUSH=1 overrides)"
 	@echo "  make pre-push              Full CI mirror (~90s parallel): quick-check + all tests"
+	@echo "  make promote-main          Open staging -> main promotion PR after green staging CI"
 	@echo "  make push                  Run checks, push, then verify CI is green"
 	@echo ""
 	@echo "Code Generation"

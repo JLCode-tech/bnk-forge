@@ -1616,7 +1616,14 @@ class TestCancelStopsRealWork:
             or {"killed": ["abc123def456"], "reachable": True, "error": None}
         )
 
-        with patch("celery_app.celery_app"),              patch("services.execution.task_dispatch.get_engine_type", return_value="container"),              patch("tasks.container_tasks.kill_module_containers") as mock_task,              patch("services.module_lock.ModuleLockService") as mock_lock:
+        # Pre-import before patching celery_app so container_tasks decorators bind to
+        # the real Celery app rather than leaking a MagicMock across pytest-xdist workers.
+        import tasks.container_tasks  # noqa: F401
+
+        with patch("tasks.container_tasks.kill_module_containers") as mock_task, \
+             patch("celery_app.celery_app"), \
+             patch("services.execution.task_dispatch.get_engine_type", return_value="container"), \
+             patch("services.module_lock.ModuleLockService") as mock_lock:
             mock_task.apply_async.return_value = dispatched
             mock_lock.return_value.force_release.side_effect = lambda mid: order.append("unlock")
 
