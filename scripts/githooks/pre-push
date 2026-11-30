@@ -93,7 +93,12 @@ echo "========================================="
 echo ""
 
 # Use the Makefile target — keeps logic in one place
-make pre-push
+# Path-aware by default; set FULL_PREPUSH=1 to force the full test matrix.
+if [ "${FULL_PREPUSH:-0}" = "1" ]; then
+  make pre-push
+else
+  PREPUSH_RANGE="${prepush_range:-}" make pre-push-smart
+fi
 
 echo ""
 echo "========================================="

@@ -42,6 +42,14 @@ fi
 
 echo "gitleaks scanning range: ${range:-<all history>}  (repo: $repo_dir)"
 
+# Resolve shared .git dir when running inside a linked `git worktree` so the
+# containerized git invocation can follow `.git` gitdir pointers read-only.
+git_common_dir="$(git -C "$repo_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+worktree_mount=()
+if [ -n "$git_common_dir" ] && [ "$git_common_dir" != "$repo_dir/.git" ]; then
+  worktree_mount=(-v "$git_common_dir:$git_common_dir:ro")
+fi
+
 # safe.directory whitelists the mount so git 2.35.2+ does not refuse it for
 # dubious ownership (the image runs as root; the checkout is owned by another
 # uid). GIT_CONFIG_* needs no writable HOME, unlike `git config --global`.
@@ -50,11 +58,27 @@ echo "gitleaks scanning range: ${range:-<all history>}  (repo: $repo_dir)"
 # r3 Major). Depth 2 covers e.g. a key inside a .tar.gz inside a .zip.
 out="$(docker run --rm \
   -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
-  -v "$repo_dir:/repo:ro" -w /repo "$IMAGE" detect \
+  -v "$repo_dir:/repo:ro" ${worktree_mount[@]+"${worktree_mount[@]}"} -w /repo "$IMAGE" detect \
   --source=/repo --config=/repo/.github/.gitleaks.toml --redact --verbose \
   --max-archive-depth 2 \
   ${range:+--log-opts="$range"} 2>&1)"
 rc=$?
+
+# Developer macOS Docker Desktop setups sometimes hold a stale `ghcr.io` cred
+# in the host keychain (`Unable to find image ... denied`) when pulling public
+# GHCR images; if a local `gitleaks` binary is installed, fall back cleanly and
+# run all four anti-vacuity assertions below against its output.
+if [ "$rc" -ne 0 ] \
+  && grep -q "Unable to find image" <<< "$out" \
+  && grep -qiE "denied|unauthorized" <<< "$out" \
+  && command -v gitleaks >/dev/null 2>&1; then
+  echo "docker pull for $IMAGE blocked by local registry auth; using local gitleaks ($(gitleaks version 2>/dev/null || echo unknown))"
+  out="$(gitleaks detect \
+    --source="$repo_dir" --config="$repo_dir/.github/.gitleaks.toml" --redact --verbose \
+    --max-archive-depth 2 \
+    ${range:+--log-opts="$range"} 2>&1)"
+  rc=$?
+fi
 printf '%s\n' "$out"
 
 # Strip ANSI so parsing is robust whether or not gitleaks colourises.

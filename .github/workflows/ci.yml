@@ -50,6 +50,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 env:
   PYTHON_VERSION: "3.11"
@@ -74,6 +75,8 @@ jobs:
       docker: ${{ steps.filter.outputs.docker }}
       scripts: ${{ steps.filter.outputs.scripts }}
       ci: ${{ steps.filter.outputs.ci }}
+      tree_attested: ${{ steps.attest.outputs.tree_attested }}
+      attested_by: ${{ steps.attest.outputs.attested_by }}
     steps:
       - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v3
@@ -93,12 +96,55 @@ jobs:
             docker:
               - 'backend/Dockerfile'
               - 'frontend-v2/Dockerfile'
+              - 'bnk-operator/Dockerfile'
+              - 'mcp-server/Dockerfile'
+              - 'proxy/Dockerfile'
+              - 'docker-bake.hcl'
               - 'docker-compose*.yml'
+              - '.github/.trivyignore'
             scripts:
               - 'scripts/**'
             ci:
               - '.github/workflows/**'
               - 'Makefile'
+      - name: Check same-day staging tree-SHA attestation
+        id: attest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_EVENT: ${{ github.event_name }}
+          TARGET_BASE: ${{ github.base_ref }}
+          TARGET_REF: ${{ github.ref }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          attested="false"
+          attested_by=""
+          if { [ "$TARGET_EVENT" = "pull_request" ] && [ "$TARGET_BASE" = "main" ]; } || \
+             { [ "$TARGET_EVENT" = "push" ] && [ "$TARGET_REF" = "refs/heads/main" ]; }; then
+            CUR_TREE="$(git rev-parse HEAD^{tree})"
+            TODAY_UTC="$(date -u +%Y-%m-%d)"
+            echo "Checking same-day staging CI Gate attestation for tree $CUR_TREE ($TODAY_UTC UTC)..."
+            RUNS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=push&branch=staging&status=completed&per_page=15" 2>/dev/null || echo '{"workflow_runs":[]}')"
+            while IFS=$'\t' read -r run_id head_sha started_at; do
+              [ -n "$run_id" ] || continue
+              [ "$head_sha" != "$CURRENT_SHA" ] || continue
+              case "$started_at" in
+                "${TODAY_UTC}"*) ;;
+                *) continue ;;
+              esac
+              CAND_TREE="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${head_sha}" --jq '.tree.sha' 2>/dev/null || true)"
+              [ "$CAND_TREE" = "$CUR_TREE" ] || continue
+              GATE_OK="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=50" --jq '[.jobs[] | select(.name == "CI Gate" and .conclusion == "success")] | length' 2>/dev/null || echo 0)"
+              if [ "$GATE_OK" -ge 1 ]; then
+                attested="true"
+                attested_by="staging@${head_sha:0:7} (run ${run_id}, tree ${CUR_TREE:0:12})"
+                echo "Attestation HIT: $attested_by"
+                break
+              fi
+            done < <(echo "$RUNS_JSON" | jq -r '.workflow_runs[] | select(.conclusion == "success") | [.id, .head_sha, .run_started_at] | @tsv')
+          fi
+          echo "tree_attested=$attested" >> "$GITHUB_OUTPUT"
+          echo "attested_by=$attested_by" >> "$GITHUB_OUTPUT"
 
   # ══════════════════════════════════════════════════════════════════════════
   # PHASE 1: Cheap & Fast (~60s) — Lint + Unit Tests
@@ -107,7 +153,7 @@ jobs:
   lint-backend:
     name: "P1 · Lint Backend"
     needs: changes
-    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -311,7 +357,7 @@ jobs:
   lint-frontend:
     name: "P1 · Lint Frontend"
     needs: changes
-    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -329,7 +375,7 @@ jobs:
   typecheck-backend:
     name: "P1 · TypeCheck Backend (mypy)"
     needs: changes
-    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -346,7 +392,7 @@ jobs:
   openapi-check:
     name: "P1 · OpenAPI Spec Freshness"
     needs: changes
-    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -363,7 +409,7 @@ jobs:
   typecheck-frontend:
     name: "P1 · TypeCheck Frontend (tsc)"
     needs: changes
-    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -393,7 +439,7 @@ jobs:
   unit-tests-backend:
     name: "P1 · Unit Tests · Backend"
     needs: changes
-    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -420,7 +466,7 @@ jobs:
   unit-tests-frontend:
     name: "P1 · Unit Tests · Frontend"
     needs: changes
-    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -438,7 +484,7 @@ jobs:
   unit-tests-operator:
     name: "P1 · Unit Tests · Operator"
     needs: changes
-    if: needs.changes.outputs.operator == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.operator == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -465,7 +511,7 @@ jobs:
   contract-tests:
     name: "P1 · Contract Tests"
     needs: changes
-    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -493,7 +539,7 @@ jobs:
   mcp-tests:
     name: "P1 · MCP Server Tests (advisory)"
     needs: changes
-    if: needs.changes.outputs.mcp == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.mcp == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -511,7 +557,7 @@ jobs:
   artifact-network-self-test:
     name: "P1 · Artifact Network Self-Test"
     needs: changes
-    if: needs.changes.outputs.scripts == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.scripts == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -525,7 +571,7 @@ jobs:
   migration-collision-check:
     name: "P1 · Migration Collision Check (vs staging)"
     needs: changes
-    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.scripts == 'true' || needs.changes.outputs.ci == 'true'
+    if: needs.changes.outputs.tree_attested != 'true' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.scripts == 'true' || needs.changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -540,9 +586,10 @@ jobs:
 
   component-tests-backend:
     name: "P2 · Component Tests · Backend"
-    needs: [changes, lint-backend, typecheck-backend, openapi-check, unit-tests-backend, contract-tests]
+    needs: [changes, lint-backend, typecheck-backend, openapi-check]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -571,9 +618,10 @@ jobs:
 
   legacy-tests-backend:
     name: "P2 · Legacy Tests · Backend"
-    needs: [changes, lint-backend, typecheck-backend, openapi-check, unit-tests-backend, contract-tests]
+    needs: [changes, lint-backend, typecheck-backend, openapi-check]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -602,9 +650,10 @@ jobs:
 
   proxy-validation:
     name: "P2 · Proxy Config"
-    needs: [changes, lint-backend, typecheck-backend, openapi-check, unit-tests-backend]
+    needs: [changes, lint-backend, typecheck-backend, openapi-check]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -633,9 +682,10 @@ jobs:
 
   db-migration-check:
     name: "P2 · DB Migrations"
-    needs: [changes, lint-backend, typecheck-backend, openapi-check, unit-tests-backend]
+    needs: [changes, lint-backend, typecheck-backend, openapi-check]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -664,9 +714,10 @@ jobs:
 
   migration-roundtrip:
     name: "P2 · Migration Round-Trip (Postgres)"
-    needs: [changes, lint-backend, typecheck-backend, openapi-check, unit-tests-backend]
+    needs: [changes, lint-backend, typecheck-backend, openapi-check]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -745,9 +796,10 @@ jobs:
 
   migration-upgrade-from-release:
     name: "P2 · Migration Upgrade From Released Version (Postgres)"
-    needs: [changes, lint-backend, typecheck-backend, openapi-check, unit-tests-backend]
+    needs: [changes, lint-backend, typecheck-backend, openapi-check]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -939,9 +991,10 @@ jobs:
 
   frontend-build:
     name: "P2 · Build · Frontend"
-    needs: [changes, lint-frontend, typecheck-frontend, unit-tests-frontend]
+    needs: [changes, lint-frontend, typecheck-frontend]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -965,9 +1018,10 @@ jobs:
 
   integration-tests-backend:
     name: "P3 · Integration Tests · Backend"
-    needs: [changes, component-tests-backend, legacy-tests-backend, proxy-validation, db-migration-check, migration-roundtrip]
+    needs: [changes, lint-backend, typecheck-backend, openapi-check]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.backend == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -1013,9 +1067,10 @@ jobs:
 
   security-audit:
     name: "P4 · Security Audit"
-    needs: [changes, integration-tests-backend, frontend-build]
+    needs: [changes, lint-backend, lint-frontend]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
@@ -1044,9 +1099,10 @@ jobs:
 
   docker-build:
     name: "P4 · Docker Build + Scan"
-    needs: [changes, integration-tests-backend, frontend-build]
+    needs: [changes, version-consistency, shellcheck, secret-scan]
     if: |
       always() &&
+      needs.changes.outputs.tree_attested != 'true' &&
       (needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true' || needs.changes.outputs.docker == 'true' || needs.changes.outputs.ci == 'true') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
@@ -1062,8 +1118,8 @@ jobs:
           target: api
           tags: bnk-forge-api:latest
           load: true
-          cache-from: type=gha,scope=backend
-          cache-to: type=gha,mode=max,scope=backend
+          cache-from: type=gha,scope=backend-api
+          cache-to: type=gha,mode=max,scope=backend-api
       - name: Build Worker image (full tooling)
         uses: docker/build-push-action@v6
         with:
@@ -1072,8 +1128,8 @@ jobs:
           target: worker
           tags: bnk-forge-worker:latest
           load: true
-          cache-from: type=gha,scope=backend
-          cache-to: type=gha,mode=max,scope=backend
+          cache-from: type=gha,scope=backend-worker
+          cache-to: type=gha,mode=max,scope=backend-worker
       - name: Build Beat image (slim)
         uses: docker/build-push-action@v6
         with:
@@ -1082,8 +1138,8 @@ jobs:
           target: beat
           tags: bnk-forge-beat:latest
           load: true
-          cache-from: type=gha,scope=backend
-          cache-to: type=gha,mode=max,scope=backend
+          cache-from: type=gha,scope=backend-beat
+          cache-to: type=gha,mode=max,scope=backend-beat
 
       # The images are already built and loaded above, so this costs a few
       # seconds. It exists because settings.VERSION silently fell back to
@@ -1296,6 +1352,10 @@ jobs:
           # "never evaluated". A non-success `changes` fails the gate outright.
           changes_result="${{ needs.changes.result }}"
           echo "changes (change-detection): $changes_result"
+          echo "tree_attested: ${{ needs.changes.outputs.tree_attested }} (${{ needs.changes.outputs.attested_by }})"
+          if [ "${{ needs.changes.outputs.tree_attested }}" = "true" ]; then
+            echo "CI Gate attested via ${{ needs.changes.outputs.attested_by }}" >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [ "$changes_result" != "success" ]; then
             echo "::error::change-detection job did not succeed ($changes_result) -- every downstream gate was skipped, so the gate cannot certify anything. Failing."
             failed=true

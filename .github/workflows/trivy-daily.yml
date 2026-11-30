@@ -1,0 +1,129 @@
+name: Trivy Daily Hygiene
+
+on:
+  schedule:
+    # 01:15 UTC daily — catches Debian/upstream fixes and approaching exp: dates
+    # out-of-band before a PR hits UTC midnight rollover.
+    - cron: '15 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trivy-hygiene:
+    name: "Trivy Expiry & Upstream Fix Audit"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Validate .github/.trivyignore expiry dates (14-day warn window)
+        env:
+          WARN_DAYS: "14"
+        run: bash scripts/check-trivyignore.sh
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          target: api
+          tags: bnk-forge-api:latest
+          load: true
+          cache-from: type=gha,scope=backend-api
+          cache-to: type=gha,mode=max,scope=backend-api
+
+      - name: Build Worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          target: worker
+          tags: bnk-forge-worker:latest
+          load: true
+          cache-from: type=gha,scope=backend-worker
+          cache-to: type=gha,mode=max,scope=backend-worker
+
+      - name: Build MCP image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./mcp-server
+          tags: bnk-forge-mcp:latest
+          load: true
+          cache-from: type=gha,scope=mcp
+          cache-to: type=gha,mode=max,scope=mcp
+
+      - name: Build Operator image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./bnk-operator
+          target: runtime
+          tags: bnk-forge-operator:latest
+          load: true
+          cache-from: type=gha,scope=operator
+          cache-to: type=gha,mode=max,scope=operator
+
+      - name: Run Trivy CRITICAL gate + upstream-fix check
+        run: |
+          set -euo pipefail
+          docker volume create trivy-cache >/dev/null
+          run_trivy() {
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v trivy-cache:/root/.cache/trivy \
+              -v "$PWD/.github/.trivyignore:/.trivyignore:ro" \
+              aquasec/trivy:0.62.1 image "$@"
+          }
+
+          failed=0
+          for image in bnk-forge-api:latest bnk-forge-worker:latest bnk-forge-mcp:latest bnk-forge-operator:latest; do
+            echo "::group::Trivy gate $image"
+            if ! run_trivy --ignorefile /.trivyignore --scanners vuln --quiet --severity CRITICAL --exit-code 1 "$image"; then
+              echo "::error::Trivy found unignored CRITICAL CVE(s) in $image"
+              failed=1
+            fi
+            run_trivy --scanners vuln --quiet --severity CRITICAL --format json "$image" > "/tmp/$(echo "$image" | tr ':/' '__').json" || true
+            echo "::endgroup::"
+          done
+
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json, re
+
+          with open(".github/.trivyignore", encoding="utf-8") as fh:
+              suppressed = set(re.findall(r"^(CVE-\d+-\d+)\b", fh.read(), re.M))
+
+          fixable = {}
+          for path in sorted(glob.glob("/tmp/bnk-forge-*.json")):
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      data = json.loads(fh.read(), strict=False)
+              except Exception:
+                  continue
+              img = path.rsplit("/", 1)[-1].replace(".json", "")
+              for res in data.get("Results") or []:
+                  for v in res.get("Vulnerabilities") or []:
+                      vid = v.get("VulnerabilityID")
+                      fix = v.get("FixedVersion") or ""
+                      if vid in suppressed and fix:
+                          fixable[(vid, v.get("PkgName", ""))] = (img, v.get("InstalledVersion", ""), fix)
+
+          print("## Trivy Daily Hygiene")
+          print("")
+          if fixable:
+              print("Suppressed CVEs that now report an upstream `FixedVersion`:")
+              print("")
+              print("| CVE | Package | Image | Installed | Fixed Version |")
+              print("|-----|---------|-------|-----------|---------------|")
+              for (vid, pkg), (img, inst, fix) in sorted(fixable.items()):
+                  print(f"| {vid} | `{pkg}` | `{img}` | `{inst}` | `{fix}` |")
+                  import sys
+                  print(f"::warning::{vid} in {pkg} ({img}) now has upstream fix: {fix}", file=sys.stderr)
+          else:
+              print("No newly fixable suppressed CRITICAL CVEs detected.")
+          PY
+
+          if [ "$failed" = "1" ]; then
+            exit 1
+          fi
