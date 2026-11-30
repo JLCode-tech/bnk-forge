@@ -583,15 +583,16 @@ def get_upgrade_status(db: Session = Depends(get_db)):
 
     # Reconcile in-progress DB state when this backend process was recreated by upgrade.sh.
     if state.get("status") == "in_progress" and not SystemService.is_upgrade_in_progress():
-        if SystemService.is_upgrader_container_running():
+        if SystemService.is_upgrader_container_running() is True:
             return UpgradeStateResponse(**state).model_dump()
-        if state.get("new_version") and SystemService.read_installed_version() == state.get("new_version"):
+        installed_ver = SystemService.read_installed_version()
+        if isinstance(installed_ver, str) and state.get("new_version") and installed_ver == state.get("new_version"):
             from datetime import UTC, datetime
 
             state["status"] = "completed"
             state["current_phase"] = "complete"
             state["phase_label"] = "Upgrade complete"
-            state["completed_at"] = datetime.now(UTC).isoformat() + "Z"
+            state["completed_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             svc._save_upgrade_state(state)
         else:
             state["status"] = "interrupted"
