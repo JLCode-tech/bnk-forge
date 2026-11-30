@@ -4,6 +4,13 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.4.0 (2026-11-30) — minor bump
+
+- Merge pull request #21 from JLCode-tech/staging
+- Merge pull request #20 from JLCode-tech/feat/ci-parallel-attest-and-trivy-guard
+- fix(tests): guard mock truthiness in upgrade status route and prevent celery_app import poisoning under xdist
+- feat(ci): parallelize CI DAG, add tree-SHA attestation, trivyignore guard, and fix detached GUI upgrade
+
 ## v4.3.8 (2026-11-30) — patch bump
 
 - Merge pull request #19 from JLCode-tech/staging
