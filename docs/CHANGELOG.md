@@ -4,6 +4,12 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.5.1 (2026-11-30) — patch bump
+
+- Merge pull request #25 from JLCode-tech/staging
+- Merge pull request #24 from JLCode-tech/fix/gui-upgrade-sigpipe-and-staging-sync
+- fix(upgrade): eliminate SIGPIPE exit 141, preserve restart state, and sync staging on release
+
 ## v4.5.0 (2026-11-30) — minor bump
 
 - Merge pull request #23 from JLCode-tech/staging
