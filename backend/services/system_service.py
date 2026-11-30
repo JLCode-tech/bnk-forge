@@ -14,6 +14,7 @@ Covers:
 
 import logging
 import os
+import shlex
 import subprocess
 import threading
 import time
@@ -51,6 +52,26 @@ def _resolve_host_user_home(host_repo_path: str, explicit_home: str | None = Non
     if len(parts) >= 2 and parts[0] in ("home", "Users"):
         return f"/{parts[0]}/{parts[1]}"
     return "/root"
+
+
+def _resolve_compose_project_name(host_repo_path: str) -> str:
+    """Resolve the Docker Compose project name used by the running stack."""
+    explicit = os.environ.get("COMPOSE_PROJECT_NAME", "").strip()
+    if explicit:
+        return explicit
+    try:
+        res = subprocess.run(
+            ["docker", "inspect", "-f", '{{index .Config.Labels "com.docker.compose.project"}}', "bnk-forge-backend"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        label = (res.stdout or "").strip()
+        if res.returncode == 0 and label and label != "<no value>":
+            return label
+    except Exception:
+        pass
+    return os.path.basename(host_repo_path.rstrip("/")) or "bnk-forge"
 
 
 class SystemService:
@@ -577,12 +598,7 @@ class SystemService:
             "error": None,
         }
 
-        version_paths = ["/app/VERSION", "/VERSION", "VERSION", "/app/data/VERSION"]
-        for version_file in version_paths:
-            if os.path.exists(version_file):
-                with open(version_file) as f:
-                    result["current_version"] = f.read().strip()
-                break
+        result["current_version"] = self.read_installed_version()
 
         min_upgrade_paths = ["/app/MIN_UPGRADE_FROM", "/MIN_UPGRADE_FROM", "MIN_UPGRADE_FROM"]
         for min_file in min_upgrade_paths:
@@ -700,6 +716,30 @@ class SystemService:
     # ================================================================
 
     _upgrade_in_progress = False
+    _UPGRADER_CONTAINER_NAME = "bnk-forge-upgrader"
+
+    @staticmethod
+    def read_installed_version() -> str:
+        """Read the currently running installed VERSION file."""
+        for version_file in ["/app/VERSION", "/VERSION", "VERSION", "/app/data/VERSION"]:
+            if os.path.exists(version_file):
+                with open(version_file) as f:
+                    return f.read().strip()
+        return "unknown"
+
+    @classmethod
+    def is_upgrader_container_running(cls) -> bool:
+        """Check whether the detached upgrader container is still active across restarts."""
+        try:
+            res = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", cls._UPGRADER_CONTAINER_NAME],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return res.returncode == 0 and res.stdout.strip() == "true"
+        except Exception:
+            return False
 
     @classmethod
     def is_upgrade_in_progress(cls) -> bool:
@@ -836,13 +876,7 @@ class SystemService:
 
         # 1. Version verification
         upgrade_state = self.get_upgrade_state()
-        version_paths = ["/app/VERSION", "/VERSION", "VERSION", "/app/data/VERSION"]
-        current_version = "unknown"
-        for vp in version_paths:
-            if os.path.exists(vp):
-                with open(vp) as f:
-                    current_version = f.read().strip()
-                break
+        current_version = self.read_installed_version()
 
         expected_version = upgrade_state.get("new_version") if upgrade_state else None
         if expected_version and current_version == expected_version:
@@ -1104,35 +1138,73 @@ class SystemService:
                     host_repo_path,
                     os.environ.get("HOST_USER_HOME"),
                 )
+                compose_project = _resolve_compose_project_name(host_repo_path)
 
                 _publish_upgrade_msg("Launching upgrade container...", "info")
                 log_lines.append("Launching upgrade container...")
 
+                if not SystemService.is_upgrader_container_running():
+                    subprocess.run(
+                        ["docker", "rm", "-f", SystemService._UPGRADER_CONTAINER_NAME],
+                        capture_output=True,
+                        timeout=10,
+                    )
+
+                safe_repo = shlex.quote(host_repo_path)
                 docker_cmd = [
                     "docker",
                     "run",
+                    "-d",
                     "--rm",
+                    "--name",
+                    SystemService._UPGRADER_CONTAINER_NAME,
+                    "-e",
+                    f"COMPOSE_PROJECT_NAME={compose_project}",
                     "-v",
-                    f"{host_repo_path}:/repo",
+                    f"{host_repo_path}:{host_repo_path}",
                     "-v",
                     "/var/run/docker.sock:/var/run/docker.sock",
                     "-v",
                     f"{host_user_home}:/host-home:ro",
                     "-w",
-                    "/repo",
+                    host_repo_path,
                     "--network",
                     "host",
                     "docker:cli",
                     "sh",
                     "-c",
-                    "apk add --no-cache bash git && ([ -f /host-home/.gitconfig ] && cp /host-home/.gitconfig /root/.gitconfig || true) && git config --global --add safe.directory /repo && bash upgrade.sh",
+                    (
+                        "apk add --no-cache bash git && "
+                        "([ -f /host-home/.gitconfig ] && cp /host-home/.gitconfig /root/.gitconfig || true) && "
+                        f"git config --global --add safe.directory {safe_repo} && "
+                        'bash upgrade.sh; rc=$?; echo "##EXIT:$rc"; exit $rc'
+                    ),
                 ]
-                process = subprocess.Popen(docker_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                launch = subprocess.run(docker_cmd, capture_output=True, text=True, timeout=30)
+                if launch.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed to start upgrade container: {(launch.stderr or launch.stdout or '').strip()}"
+                    )
+
+                process = subprocess.Popen(
+                    ["docker", "logs", "-f", SystemService._UPGRADER_CONTAINER_NAME],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                script_exit_code: int | None = None
                 try:
                     for line in iter(process.stdout.readline, ""):
                         if not line:
                             break
                         stripped = line.rstrip()
+
+                        if stripped.startswith("##EXIT:"):
+                            try:
+                                script_exit_code = int(stripped[7:].strip())
+                            except ValueError:
+                                pass
+                            continue
 
                         # Parse ##PHASE:xxx markers from upgrade.sh
                         if stripped.startswith("##PHASE:"):
@@ -1157,7 +1229,12 @@ class SystemService:
                 except Exception:
                     pass
 
-                exit_code = process.wait()
+                stream_exit = process.wait()
+                exit_code = (
+                    script_exit_code
+                    if script_exit_code is not None
+                    else (0 if current_phase == "complete" else (stream_exit if stream_exit is not None else 1))
+                )
                 if exit_code != 0:
                     error_msg = _exit_code_msgs.get(exit_code, f"Unknown error (exit code {exit_code})")
                     logger.error(f"Upgrade failed with exit code {exit_code}: {error_msg}")

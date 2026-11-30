@@ -581,11 +581,22 @@ def get_upgrade_status(db: Session = Depends(get_db)):
     if state is None:
         return UpgradeStateResponse(status="none").model_dump()
 
-    # If the DB says in_progress but the class variable says no upgrade running,
-    # the backend restarted mid-upgrade. Mark it as unknown/stale.
+    # Reconcile in-progress DB state when this backend process was recreated by upgrade.sh.
     if state.get("status") == "in_progress" and not SystemService.is_upgrade_in_progress():
-        state["status"] = "interrupted"
-        state["phase_label"] = "Upgrade was interrupted (backend restarted)"
+        if SystemService.is_upgrader_container_running() is True:
+            return UpgradeStateResponse(**state).model_dump()
+        installed_ver = SystemService.read_installed_version()
+        if isinstance(installed_ver, str) and state.get("new_version") and installed_ver == state.get("new_version"):
+            from datetime import UTC, datetime
+
+            state["status"] = "completed"
+            state["current_phase"] = "complete"
+            state["phase_label"] = "Upgrade complete"
+            state["completed_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            svc._save_upgrade_state(state)
+        else:
+            state["status"] = "interrupted"
+            state["phase_label"] = "Upgrade was interrupted (backend restarted)"
 
     return UpgradeStateResponse(**state).model_dump()
 
