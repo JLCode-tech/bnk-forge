@@ -734,11 +734,11 @@ export default function SystemUpgrade() {
                         </code>{" "}
                         is not set. Add it to{" "}
                         <code className="px-1 py-0.5 rounded bg-muted text-xs">
-                          docker-compose.yml
+                          docker-compose.override.yml
                         </code>{" "}
                         under backend environment (e.g.,{" "}
                         <code className="text-xs">
-                          HOST_REPO_PATH=/home/user/bnk-forge-v2
+                          HOST_REPO_PATH=/opt/bnk-forge
                         </code>
                         ).
                       </p>
@@ -750,7 +750,7 @@ export default function SystemUpgrade() {
                       <p>
                         Docker socket not mounted. Copy{" "}
                         <code className="px-1 py-0.5 rounded bg-muted text-xs">
-                          docker-compose.override.example.yml
+                          docs/compose/docker-compose.override.example.yml
                         </code>{" "}
                         to{" "}
                         <code className="px-1 py-0.5 rounded bg-muted text-xs">
@@ -763,7 +763,7 @@ export default function SystemUpgrade() {
                     <p className="text-xs mt-1 text-warning/80">
                       You can still upgrade via SSH:{" "}
                       <code>
-                        cd ~/bnk-forge-v2 &&{" "}
+                        cd ~/bnk-forge &&{" "}
                         {recommendedCommand || "./upgrade.sh"}
                       </code>
                     </p>
@@ -997,7 +997,7 @@ export default function SystemUpgrade() {
                     Check the upgrade output below for details. You can also
                     upgrade via SSH:{" "}
                     <code className="px-1 py-0.5 rounded bg-muted text-xs">
-                      cd ~/bnk-forge-v2 && ./upgrade.sh
+                      cd ~/bnk-forge && ./upgrade.sh
                     </code>
                   </p>
                 </div>
