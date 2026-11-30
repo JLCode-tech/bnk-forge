@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.5.0 (2026-11-30) — minor bump
+
+- Merge pull request #23 from JLCode-tech/staging
+- feat(catalog): remove hardcoded BNK pins and harden brownfield EKS flows (#22)
+
 ## v4.4.0 (2026-11-30) — minor bump
 
 - Merge pull request #21 from JLCode-tech/staging
