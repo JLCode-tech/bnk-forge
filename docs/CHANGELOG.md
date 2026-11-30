@@ -4,6 +4,12 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.5.2 (2026-11-30) — patch bump
+
+- Merge pull request #27 from JLCode-tech/staging
+- Merge pull request #26 from JLCode-tech/fix/gui-upgrade-timeout-and-reexec
+- fix(upgrade): self-re-exec updated upgrade.sh and extend UI polling timeout to 15m
+
 ## v4.5.1 (2026-11-30) — patch bump
 
 - Merge pull request #25 from JLCode-tech/staging
