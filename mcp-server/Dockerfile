@@ -8,6 +8,10 @@
 # python:3.11-slim — digest-pinned (Slice B / #300); re-pin when bumping the tag.
 FROM python:3.11-slim@sha256:f9fa7f851e38bfb19c9de3afbc4b86ae7176ea7aaf94535c31df5458d5849457 AS base
 
+# Pull Debian trixie-security point-release fixes (e.g., perl-base 5.40.1-6+deb13u1
+# for CVE-2026-13221 / CVE-2026-42496 / CVE-2026-8376) ahead of digest-pinned base refresh.
+RUN apt-get update && apt-get install -y --only-upgrade perl-base && rm -rf /var/lib/apt/lists/*
+
 LABEL maintainer="BNK-Forge Team"
 LABEL description="MCP Server for BNK-Forge — AI-accessible tools for F5 BIG-IP Next for Kubernetes"
 

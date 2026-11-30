@@ -263,21 +263,23 @@ RUN apt-get purge -y --auto-remove unzip && rm -rf /var/lib/apt/lists/*
 # Target: API — FastAPI + Uvicorn (slim, no CLI tools)
 # =============================================================================
 # For: backend service (uvicorn). Runs the HTTP API server.
-# Needs: helm, kubectl (for synchronous K8s/Helm API operations)
-# Does NOT need: tofu, aws, docker, git (those are worker-only)
+# Needs: helm, kubectl (for synchronous K8s/Helm API operations), docker CLI (for GUI System Upgrade)
+# Does NOT need: tofu, aws, git (those are worker-only)
 #
-# OPT-001 (revised): COPY helm+kubectl from tooling-deps instead of downloading.
+# OPT-001 (revised): COPY helm+kubectl+docker from tooling-deps instead of downloading.
 # tooling-deps extends base (not app-base), so it's code-change-independent.
 # The first build downloads tools once; subsequent builds reuse the cached
 # tooling-deps layer regardless of Python code changes.
 #
 FROM app-base AS api
 
-# OPT-001: Copy helm + kubectl + oras from tooling-deps (code-change-independent cache)
+# OPT-001: Copy helm + kubectl + oras + docker CLI from tooling-deps (code-change-independent cache)
 # oras is needed here: GET /{id}/tags and POST /{id}/tags:pull run in uvicorn, not Celery.
+# docker CLI is needed here when GUI System Upgrade is enabled via HOST_REPO_PATH + docker.sock mount.
 COPY --from=tooling-deps /usr/local/bin/helm    /usr/local/bin/helm
 COPY --from=tooling-deps /usr/local/bin/kubectl /usr/local/bin/kubectl
 COPY --from=tooling-deps /usr/local/bin/oras    /usr/local/bin/oras
+COPY --from=tooling-deps /usr/bin/docker        /usr/bin/docker
 
 # Create helm cache/config dirs for bnkforge user
 RUN mkdir -p /home/bnkforge/.cache/helm /home/bnkforge/.config/helm && \
