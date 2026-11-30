@@ -5,7 +5,7 @@
  * error states, upgrade state recovery (UP-003/UP-014).
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@/test/test-utils';
+import { render, screen, waitFor, fireEvent, act } from '@/test/test-utils';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
 import SystemUpgrade from '../SystemUpgrade';
@@ -200,5 +200,100 @@ describe('SystemUpgrade', () => {
     await waitFor(() => {
       expect(screen.getByText('Upgrade Now')).toBeInTheDocument();
     });
+  });
+
+  it('tracks in-progress migrations via /upgrade/status past 5 minutes and completes without timing out', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let upgradeTriggered = false;
+      let pollCount = 0;
+      server.use(
+        http.post('*/api/system/upgrade', () => {
+          upgradeTriggered = true;
+          return HttpResponse.json({
+            status: 'upgrading',
+            message: 'Upgrade started',
+            old_version: '4.4.0',
+            new_version: '4.5.1',
+          });
+        }),
+        http.get('*/api/system/upgrade/status', () => {
+          if (!upgradeTriggered) {
+            return HttpResponse.json({ status: 'none', log: [] });
+          }
+          pollCount += 1;
+          if (pollCount <= 2) {
+            return HttpResponse.json({
+              status: 'in_progress',
+              old_version: '4.4.0',
+              new_version: '4.5.1',
+              current_phase: 'migrate',
+              phase_label: 'Running database migrations',
+              log: [],
+            });
+          }
+          return HttpResponse.json({
+            status: 'completed',
+            old_version: '4.4.0',
+            new_version: '4.5.1',
+            current_phase: 'complete',
+            phase_label: 'Upgrade complete',
+            log: [],
+          });
+        }),
+        http.get('*/api/system/version', () =>
+          HttpResponse.json({
+            current_version: pollCount > 2 ? '4.5.1' : '4.4.0',
+            latest_version: '4.5.1',
+            update_available: pollCount <= 2,
+            commits_behind: pollCount <= 2 ? 1 : 0,
+            upgrade_readiness: {
+              host_repo_path_set: true,
+              docker_socket_available: true,
+              upgrade_ready: true,
+              upgrade_in_progress: false,
+            },
+          })
+        ),
+        http.get('*/api/system/upgrade/verify', () =>
+          HttpResponse.json({
+            verdict: 'healthy',
+            checks: {},
+            timestamp: '2026-12-01T00:00:00Z',
+          })
+        ),
+      );
+
+      render(<SystemUpgrade />);
+
+      const upgradeBtn = await screen.findByText('Upgrade Now');
+      fireEvent.click(upgradeBtn);
+      const confirmBtns = await screen.findAllByRole('button', {
+        name: /Upgrade Now/i,
+      });
+      fireEvent.click(confirmBtns[confirmBtns.length - 1]);
+
+      await waitFor(() => {
+        expect(screen.getByText('Upgrading System')).toBeInTheDocument();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_500);
+      });
+      expect(
+        screen.getByText('Running database migrations...'),
+      ).toBeInTheDocument();
+
+      // Advance past the old 5-minute (300s) timeout threshold; should complete cleanly instead of timing out
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(310_000);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('Upgrade Complete')).toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

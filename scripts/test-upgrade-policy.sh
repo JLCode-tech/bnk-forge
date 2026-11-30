@@ -339,24 +339,25 @@ assert_output_contains "reaches restart phase" "##PHASE:restart" "$OUTPUT"
 echo ""
 
 # ---------------------------------------------------------------------------
-# Test 8: Self-pull byte-offset invariant & large diff SIGPIPE immunity (exit 141)
+# Test 8: Self-re-exec on upgrade.sh update & large diff SIGPIPE immunity (exit 141)
 # ---------------------------------------------------------------------------
-echo "Test group: self-pull byte-offset & large diff SIGPIPE immunity"
+echo "Test group: self-re-exec & large diff SIGPIPE immunity"
 
-HEADER_BYTES=$(head -n 217 "$REPO_ROOT/upgrade.sh" | wc -c | tr -d ' ')
-assert_exit_code "lines 1-217 of upgrade.sh preserve exact 7759-byte self-pull offset" 7759 "$HEADER_BYTES"
-
-# Push a 75-file commit (>1 KB diffstat) with a bumped VERSION to remote
+# Push a commit that modifies upgrade.sh itself (adds a marker after Phase 1)
+# alongside 75 other files (>1 KB diffstat) and bumps VERSION.
 mkdir -p many_files
 for idx in $(seq 1 75); do
     printf 'line %s\n' "$idx" > "many_files/file_${idx}.txt"
 done
+sed 's/^# Sync policy check:/echo "SELF_REEXEC_MARKER_ACTIVE"\n# Sync policy check:/' upgrade.sh > upgrade.sh.next
+mv upgrade.sh.next upgrade.sh
+chmod +x upgrade.sh
 echo "3.2.0" > VERSION
-git add many_files VERSION
-git commit -q -m "feat: add 75 files and bump to 3.2.0"
+git add many_files upgrade.sh VERSION
+git commit -q -m "feat: update upgrade.sh, add 75 files, and bump to 3.2.0"
 git push -q origin staging
 
-# Reset local back one commit so ./upgrade.sh pulls the 75-file commit and reaches restart (exit 3)
+# Reset local back one commit so ./upgrade.sh pulls the new upgrade.sh and re-execs
 git reset -q --hard HEAD~1
 
 set +e
@@ -364,7 +365,9 @@ OUTPUT=$(./upgrade.sh --skip-build --skip-disk-check 2>&1)
 RC=$?
 set -e
 
-assert_exit_code "large multi-file pull does not fail with SIGPIPE (141)" 3 "$RC"
+assert_exit_code "large multi-file pull with updated upgrade.sh does not fail with SIGPIPE (141)" 3 "$RC"
+assert_output_contains "re-exec handoff logged when upgrade.sh changes" "continuing with updated upgrader script" "$OUTPUT"
+assert_output_contains "newly pulled upgrade.sh code runs after re-exec" "SELF_REEXEC_MARKER_ACTIVE" "$OUTPUT"
 assert_output_contains "large multi-file pull reaches restart phase" "##PHASE:restart" "$OUTPUT"
 
 echo ""

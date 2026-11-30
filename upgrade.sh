@@ -97,10 +97,12 @@ version_lt() {
     return 1
 }
 
-echo "##PHASE:start"
-echo "BNK-Forge Upgrade"
-echo "=================================="
-echo ""
+if [ "${UPGRADE_REEXECED:-0}" != "1" ]; then
+    echo "##PHASE:start"
+    echo "BNK-Forge Upgrade"
+    echo "=================================="
+    echo ""
+fi
 
 # ---------------------------------------------------------------------------
 # Detect docker compose
@@ -119,10 +121,11 @@ if [ "$(uname -s)" = "Darwin" ] && [ -f "docker-compose.yml" ] && [ -f "docker-c
     COMPOSE="$COMPOSE -f docker-compose.yml -f docker-compose.local.yml"
 fi
 
-# Record current version for comparison
-OLD_VERSION=$(cat VERSION 2>/dev/null || echo "unknown")
-OLD_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-echo "Current version: ${OLD_VERSION} (commit: ${OLD_COMMIT})"
+# Record current version for comparison (preserved across self-re-exec after pull)
+OLD_VERSION="${PRE_PULL_VERSION:-$(cat VERSION 2>/dev/null || echo "unknown")}"
+OLD_COMMIT="${PRE_PULL_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")}"
+if [ "${UPGRADE_REEXECED:-0}" != "1" ]; then
+    echo "Current version: ${OLD_VERSION} (commit: ${OLD_COMMIT})"
 
 # ---------------------------------------------------------------------------
 # Phase 0: Preflight policy checks
@@ -202,6 +205,11 @@ if [ "$LOCAL_ONLY" = false ]; then
         if [ "$OLD_COMMIT" != "$NEW_COMMIT" ]; then
             echo "  Updated: ${OLD_COMMIT} -> ${NEW_COMMIT}"
             git diff --stat --stat-count=10 "${OLD_COMMIT}..${NEW_COMMIT}" || true
+            PULL_CHANGED_FILES=$(git diff --name-only "${OLD_COMMIT}..${NEW_COMMIT}" 2>/dev/null || true)
+            if grep -qx "upgrade.sh" <<< "$PULL_CHANGED_FILES"; then
+                echo "  ↻ upgrade.sh updated — continuing with updated upgrader script..."
+                exec env UPGRADE_REEXECED=1 PRE_PULL_COMMIT="$OLD_COMMIT" PRE_PULL_VERSION="$OLD_VERSION" bash "$0" "$@"
+            fi
         else
             echo "  Already up to date."
         fi
@@ -214,6 +222,7 @@ if [ "$LOCAL_ONLY" = false ]; then
     fi
 else
     echo "Local mode: skipping git pull"
+fi
 fi
 
 # Sync policy check: in --local mode, HEAD must match origin/staging unless overridden.
