@@ -97,6 +97,9 @@ describe('SystemUpgrade', () => {
     await waitFor(() => {
       expect(screen.getByText('GUI Upgrade Not Configured')).toBeInTheDocument();
     });
+    expect(screen.getByText('docs/compose/docker-compose.override.example.yml')).toBeInTheDocument();
+    expect(screen.getByText(/cd ~\/bnk-forge &&/)).toBeInTheDocument();
+    expect(screen.queryByText(/bnk-forge-v2/)).not.toBeInTheDocument();
   });
 
   it('shows version check error when GitHub fetch fails', async () => {

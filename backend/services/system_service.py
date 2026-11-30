@@ -40,6 +40,19 @@ from services.kubernetes_service import KubernetesService
 logger = logging.getLogger(__name__)
 
 
+def _resolve_host_user_home(host_repo_path: str, explicit_home: str | None = None) -> str:
+    """Resolve the host user's home directory from HOST_USER_HOME or HOST_REPO_PATH."""
+    if explicit_home:
+        cleaned = explicit_home.strip().rstrip("/")
+        return cleaned or "/root"
+    parts = [p for p in (host_repo_path or "").split("/") if p]
+    if parts and parts[0] == "root":
+        return "/root"
+    if len(parts) >= 2 and parts[0] in ("home", "Users"):
+        return f"/{parts[0]}/{parts[1]}"
+    return "/root"
+
+
 class SystemService:
     """Service layer for system monitoring and administration."""
 
@@ -1087,9 +1100,9 @@ class SystemService:
                 log_lines.append(f"Starting upgrade: {old_version} -> {new_version}")
 
                 host_repo_path = os.environ.get("HOST_REPO_PATH", "")
-                host_user_home = os.environ.get(
-                    "HOST_USER_HOME",
-                    f"/home/{host_repo_path.split('/')[2] if len(host_repo_path.split('/')) > 2 else 'root'}",
+                host_user_home = _resolve_host_user_home(
+                    host_repo_path,
+                    os.environ.get("HOST_USER_HOME"),
                 )
 
                 _publish_upgrade_msg("Launching upgrade container...", "info")
@@ -1104,7 +1117,7 @@ class SystemService:
                     "-v",
                     "/var/run/docker.sock:/var/run/docker.sock",
                     "-v",
-                    f"{host_user_home}/.gitconfig:/root/.gitconfig:ro",
+                    f"{host_user_home}:/host-home:ro",
                     "-w",
                     "/repo",
                     "--network",
@@ -1112,7 +1125,7 @@ class SystemService:
                     "docker:cli",
                     "sh",
                     "-c",
-                    "apk add --no-cache bash git && bash upgrade.sh",
+                    "apk add --no-cache bash git && ([ -f /host-home/.gitconfig ] && cp /host-home/.gitconfig /root/.gitconfig || true) && git config --global --add safe.directory /repo && bash upgrade.sh",
                 ]
                 process = subprocess.Popen(docker_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 try:

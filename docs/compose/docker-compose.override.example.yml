@@ -1,11 +1,19 @@
 # Optional overrides for development / GUI upgrade feature
-# Copy this file to docker-compose.override.yml to activate.
+# Copy this file to docker-compose.override.yml at the repo root to activate.
 #
 # SEC-004: The Docker socket grants full Docker daemon access (root-equivalent).
 # Only mount it if you need the GUI "Upgrade Now" button (System → Upgrade).
 # In production, use SSH + upgrade.sh instead.
+#
+# If the host's /var/run/docker.sock group GID is not 999 (check with:
+# `stat -c '%g' /var/run/docker.sock`), uncomment `group_add` and set that GID.
 
 services:
   backend:
+    # group_add:
+    #   - "988"
+    environment:
+      HOST_REPO_PATH: ${HOST_REPO_PATH:-/opt/bnk-forge}
+      HOST_USER_HOME: ${HOST_USER_HOME:-/root}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

@@ -35,6 +35,7 @@ ENV HELM_SHA256_arm64=bfb14953295d5324d47ab55f3dfba6da28d46c848978c8fbf412d4271b
 # Downloads tarball, verifies SHA256, installs, then removes curl.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends curl ca-certificates && \
+    apt-get install -y --only-upgrade perl-base && \
     curl --retry 3 --retry-delay 2 --retry-connrefused -fsSL \
       "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${TARGETARCH}.tar.gz" -o helm.tar.gz && \
     EXPECTED=$(eval echo \$HELM_SHA256_${TARGETARCH}) && \
