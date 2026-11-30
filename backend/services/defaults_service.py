@@ -41,7 +41,7 @@ SYSTEM_DEFAULTS = {
         "category": "module_library",
     },
     "module_library.git_ref": {
-        "value": "release/2.4.1",
+        "value": "release/2.4",
         "value_type": "string",
         "description": "Git branch or tag for module library",
         "category": "module_library",
@@ -357,6 +357,7 @@ def seed_defaults(db: Session) -> int:
         },
         "module_library.git_ref": {
             "release/2.2",
+            "release/2.4.1",
         },
     }
 

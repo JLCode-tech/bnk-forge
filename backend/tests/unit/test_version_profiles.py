@@ -59,12 +59,12 @@ def service(db_session):
 class TestBnkDeployableReleaseServiceSeed:
     """Tests for seed_profiles()."""
 
-    def test_seed_creates_five_releases(self, service, db_session):
+    def test_seed_creates_six_releases(self, service, db_session):
         count = service.seed_profiles()
         db_session.commit()
-        assert count == 5
+        assert count == 6
         releases = db_session.query(BnkDeployableRelease).all()
-        assert len(releases) == 5
+        assert len(releases) == 6
 
     def test_seed_idempotent_second_call_returns_zero(self, service, db_session):
         service.seed_profiles()
@@ -115,9 +115,28 @@ class TestBnkDeployableReleaseServiceSeed:
         assert r.is_default is False
         assert r.is_active is True
         assert r.bnk_cr_kind == "CNEInstance"
-        assert r.bnk_manifest_version == "2.4.1-3.2850.1-0.0.9"
-        assert r.flo_version == "v2.30.1-0.0.8"
-        assert r.k8s_version == "1.35.0"
+        assert r.bnk_manifest_version == "2.4.1-3.3175.0-0.0.527"
+        assert r.flo_version == "v2.30.0-0.11.4"
+        assert r.k8s_version == "1.33.0"
+
+    def test_seed_creates_bnk_243_release_and_repairs_stale_241(self, service, db_session):
+        service.seed_profiles()
+        db_session.commit()
+        r243 = db_session.query(BnkDeployableRelease).filter_by(name="bnk-2.4.3").first()
+        assert r243 is not None
+        assert r243.bnk_manifest_version == "2.4.3-3.3175.0-0.0.671"
+        assert r243.flo_version == "v2.30.0-0.11.8"
+        assert r243.k8s_version == "1.33.0"
+
+        # Simulate historical stale v2_163 row and confirm seed_profiles repairs it cleanly
+        r241 = db_session.query(BnkDeployableRelease).filter_by(name="bnk-2.4.1").first()
+        r241.bnk_manifest_version = "2.4.1-3.2850.1-0.0.9"
+        r241.flo_version = "v2.30.1-0.0.8"
+        db_session.commit()
+        service.seed_profiles()
+        db_session.refresh(r241)
+        assert r241.bnk_manifest_version == "2.4.1-3.3175.0-0.0.527"
+        assert r241.flo_version == "v2.30.0-0.11.4"
 
     def test_single_default_invariant_after_seed(self, service, db_session):
         """Exactly one release may have is_default=True after seed."""
@@ -128,12 +147,12 @@ class TestBnkDeployableReleaseServiceSeed:
         assert defaults[0].name == "bnk-2.2"
 
     def test_seed_partial_idempotency(self, service, db_session):
-        """If one release exists, seed only creates the four missing ones."""
+        """If one release exists, seed only creates the five missing ones."""
         db_session.add(BnkDeployableRelease(**BNK_21_PROFILE))
         db_session.commit()
         count = service.seed_profiles()
         db_session.commit()
-        assert count == 4  # bnk-2.2, bnk-2.3.1, bnk-2.4, and bnk-2.4.1 were missing
+        assert count == 5
 
     def test_oci_refresh_matches_seeded_24_row(self, service, db_session):
         """The 2.4 seed carries the real CNEInstance manifestVersion, so an OCI
@@ -148,7 +167,7 @@ class TestBnkDeployableReleaseServiceSeed:
             overrides={},
         )
         assert result == "updated"
-        assert db_session.query(BnkDeployableRelease).count() == 5
+        assert db_session.query(BnkDeployableRelease).count() == 6
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +187,7 @@ class TestBnkDeployableReleaseServiceList:
         service.seed_profiles()
         db_session.commit()
         result = service.list_profiles()
-        assert len(result.releases) == 5
+        assert len(result.releases) == 6
 
     def test_list_ordered_by_name(self, service, db_session):
         service.seed_profiles()

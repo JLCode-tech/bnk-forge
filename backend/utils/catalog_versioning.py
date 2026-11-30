@@ -56,6 +56,24 @@ def version_sort_key(version: str | None) -> tuple:
 
 # Canonical blueprint family and variant mappings for known blueprint IDs.
 _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
+    "aws-eks-bnk-secure": {
+        "family_id": "aws-eks-bnk",
+        "family_name": "AWS EKS \u2014 F5 BNK Full Stack",
+        "deployment_pattern": "greenfield_full_stack",
+        "variant_key": "secure",
+        "variant_label": "Secure + Bastion",
+        "bnk_version": "2.4",
+        "is_recommended": False,
+    },
+    "aws-eks-bnk-traffic": {
+        "family_id": "aws-eks-bnk",
+        "family_name": "AWS EKS \u2014 F5 BNK Full Stack",
+        "deployment_pattern": "greenfield_full_stack",
+        "variant_key": "traffic",
+        "variant_label": "Traffic-Ready (HP Nodes) (Recommended)",
+        "bnk_version": "2.4",
+        "is_recommended": True,
+    },
     "aws-eks-bnk241-secure": {
         "family_id": "aws-eks-bnk",
         "family_name": "AWS EKS \u2014 F5 BNK Full Stack",
@@ -98,7 +116,7 @@ _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
         "deployment_pattern": "greenfield_full_stack",
         "variant_key": "standard",
         "variant_label": "Standard (Managed Nodes Only)",
-        "bnk_version": "2.4.1",
+        "bnk_version": "2.4",
         "is_recommended": False,
     },
     "aws-eks-cluster-create-with-hp-nodes": {
@@ -107,7 +125,7 @@ _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
         "deployment_pattern": "greenfield_full_stack",
         "variant_key": "hp-nodes",
         "variant_label": "With HP TMM Nodes (Customizable)",
-        "bnk_version": "2.4.1",
+        "bnk_version": "2.4",
         "is_recommended": False,
     },
     "aws-eks-existing-cluster": {
@@ -116,7 +134,7 @@ _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
         "deployment_pattern": "existing_cluster_overlay",
         "variant_key": "standard",
         "variant_label": "Standard (Existing Nodes)",
-        "bnk_version": "2.4.1",
+        "bnk_version": "2.4",
         "is_recommended": True,
     },
     "aws-eks-existing-cluster-with-hp-nodes": {
@@ -125,7 +143,7 @@ _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
         "deployment_pattern": "existing_cluster_overlay",
         "variant_key": "hp-nodes",
         "variant_label": "With HP TMM Nodes (Recommended for TMM)",
-        "bnk_version": "2.4.1",
+        "bnk_version": "2.4",
         "is_recommended": False,
     },
     "aws-eks-existing-cluster-bnk241": {
@@ -170,8 +188,8 @@ _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
         "deployment_pattern": "workload_validation",
         "variant_key": "observability",
         "variant_label": "Live Observability + Validation",
-        "bnk_version": "2.3.0",
-        "is_recommended": False,
+        "bnk_version": "2.4",
+        "is_recommended": True,
     },
     "aws-k8s-foundation": {
         "family_id": "aws-k8s-foundation",
@@ -411,7 +429,7 @@ _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
 
 
 def normalize_bnk_version(raw: str | None) -> str | None:
-    """Normalize BNK release strings ('2.3' -> '2.3.0', '2.2' -> '2.2.0', '2.4.1' -> '2.4.1')."""
+    """Normalize BNK release strings ('2.3' -> '2.3.0', '2.2' -> '2.2.0', preserving '2.4', '2.4.1', '2.4.3', 'latest')."""
     if not raw or not isinstance(raw, str):
         return None
     cleaned = raw.strip().lstrip("vV")
@@ -421,8 +439,6 @@ def normalize_bnk_version(raw: str | None) -> str | None:
         return "2.3.0"
     if cleaned in ("2.2", "2.2.0", "2.2+"):
         return "2.2.0"
-    if cleaned == "2.4":
-        return "2.4.1"
     return cleaned
 
 

@@ -599,6 +599,8 @@ export interface ClusterScanClusterInfo {
   region: string | null;
   version_status?: 'supported' | 'unsupported_old' | 'untested_new' | 'unknown';
   bnk_241_k8s_compatible?: boolean | null;
+  target_bnk_track?: string;
+  target_bnk_label?: string;
   min_supported_k8s?: string;
   max_supported_k8s?: string;
   architectures?: string[];

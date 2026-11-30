@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from models.bnk_deployable_release import BnkDeployableRelease
 from models.enums import ReleaseSourceType
 from modules.bare_metal.bnk_prerequisites import parse_component_versions
+from services.bnk_compatibility_service import BnkCompatibilityService
 
 logger = logging.getLogger(__name__)
 
@@ -223,18 +224,24 @@ class DeployableReleaseRefreshService:
             existing.full_manifest = component_versions
             # Backfill bnk_release_id if it was previously unresolved.
             if existing.bnk_release_id is None:
-                existing.bnk_release_id = self._resolve_bnk_release_id(flo_version)
+                existing.bnk_release_id = self._resolve_bnk_release_id(
+                    flo_version, manifest_version=manifest_version
+                )
             if source_id is not None:
                 existing.source_id = source_id
                 existing.last_synced = datetime.now(UTC)
             return "updated"
 
         # INSERT — resolve FK and build a complete row.
-        bnk_release_id = self._resolve_bnk_release_id(flo_version)
+        bnk_release_id = self._resolve_bnk_release_id(
+            flo_version, manifest_version=manifest_version
+        )
+        base_ver = manifest_version.split("-")[0]
+        compat = BnkCompatibilityService.get_track_compatibility(self.db, base_ver)
         name = overrides.get("name") or _derive_name(manifest_version)
         display_name = (
             overrides.get("display_name")
-            or f"BNK {manifest_version.split('-')[0]} (OCI)"
+            or f"BNK {base_ver} (OCI)"
         )
 
         row_data: dict = {
@@ -248,16 +255,24 @@ class DeployableReleaseRefreshService:
             "bnk_manifest_version": manifest_version,
             "bnk_cr_kind": overrides.get("bnk_cr_kind", _DEFAULT_CR_KIND),
             "flo_version": flo_version,
-            # Host-substrate fields — not in the manifest; supply via overrides
-            # or backfill later. Empty strings satisfy the nullable=False constraint.
-            "k8s_version": overrides.get("k8s_version", _UNKNOWN_VERSION),
+            # Host-substrate fields — enrich from compatibility matrix defaults when absent.
+            "k8s_version": overrides.get("k8s_version", compat.get("recommended_k8s") or _UNKNOWN_VERSION),
             "doca_version": overrides.get("doca_version", _UNKNOWN_VERSION),
             "containerd_version": overrides.get("containerd_version", _UNKNOWN_VERSION),
             "runc_version": overrides.get("runc_version", _UNKNOWN_VERSION),
             "calico_version": overrides.get("calico_version", _UNKNOWN_VERSION),
-            "cert_manager_version": overrides.get("cert_manager_version", _UNKNOWN_VERSION),
-            "gateway_api_version": overrides.get("gateway_api_version", _UNKNOWN_VERSION),
-            "multus_version": overrides.get("multus_version", _UNKNOWN_VERSION),
+            "cert_manager_version": overrides.get(
+                "cert_manager_version",
+                compat.get("cert_manager_version") or _UNKNOWN_VERSION,
+            ),
+            "gateway_api_version": overrides.get(
+                "gateway_api_version",
+                (compat.get("gateway_api_version") or "").lstrip("v") or _UNKNOWN_VERSION,
+            ),
+            "multus_version": overrides.get(
+                "multus_version",
+                (compat.get("multus_version") or "").lstrip("v") or _UNKNOWN_VERSION,
+            ),
             "sriov_version": overrides.get("sriov_version", _UNKNOWN_VERSION),
             "storage_class_type": overrides.get("storage_class_type", "local-path"),
             "storage_provisioner": overrides.get(
@@ -274,7 +289,9 @@ class DeployableReleaseRefreshService:
         self.db.add(BnkDeployableRelease(**row_data))
         return "inserted"
 
-    def _resolve_bnk_release_id(self, flo_version: str) -> int | None:
+    def _resolve_bnk_release_id(
+        self, flo_version: str, manifest_version: str | None = None
+    ) -> int | None:
         """Read-only lookup of BnkRelease.id via ReleaseRegistryService.resolve_ga.
 
         Returns the FK to link the deployable release to its GA-label row.
@@ -284,7 +301,10 @@ class DeployableReleaseRefreshService:
         try:
             from services.release_registry_service import ReleaseRegistryService
 
-            info = ReleaseRegistryService(self.db).resolve_ga(flo_version=flo_version)
+            info = ReleaseRegistryService(self.db).resolve_ga(
+                flo_version=flo_version,
+                manifest_version=manifest_version,
+            )
             return info.release_id if info else None
         except Exception:
             return None

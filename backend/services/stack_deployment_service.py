@@ -13,6 +13,7 @@ needs intermediate commits for progress tracking.
 import base64
 import json
 import logging
+import time
 from datetime import UTC, datetime
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -373,6 +374,15 @@ class StackDeploymentService:
         token = value.strip()
         if token.count(".") != 2:
             return False, "JWT must have three dot-separated segments"
+        try:
+            payload_b64 = token.split(".")[1]
+            padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+            payload_obj = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+            if isinstance(payload_obj, dict) and isinstance(payload_obj.get("exp"), (int, float)):
+                if float(payload_obj["exp"]) <= time.time():
+                    return False, "JWT license token is expired (exp claim is in the past)"
+        except Exception:
+            pass
         return True, None
 
     @staticmethod
@@ -381,24 +391,40 @@ class StackDeploymentService:
             return False, "cne_pull_secret is empty"
 
         raw = value.strip()
-        try:
-            decoded = base64.b64decode(raw).decode("utf-8")
-        except Exception as exc:
-            return False, f"cne_pull_secret is not valid base64: {exc}"
+        parsed: object = None
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+            except Exception as exc:
+                return False, f"cne_pull_secret is not valid JSON: {exc}"
+        else:
+            try:
+                padded = raw + "=" * (-len(raw) % 4)
+                decoded = base64.b64decode(padded).decode("utf-8")
+            except Exception as exc:
+                return False, f"cne_pull_secret is not valid base64: {exc}"
 
-        try:
-            parsed = json.loads(decoded)
-        except Exception as exc:
-            return False, f"cne_pull_secret decoded content is not valid JSON: {exc}"
+            try:
+                parsed = json.loads(decoded)
+            except Exception as exc:
+                return False, f"cne_pull_secret decoded content is not valid JSON: {exc}"
 
-        auths = parsed.get("auths") if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict):
+            return False, "cne_pull_secret must decode to a JSON object"
+
+        # Format A: GCP Service Account JSON (raw or base64)
+        if parsed.get("type") == "service_account" and parsed.get("private_key"):
+            return True, None
+
+        # Format B: Docker config JSON (`{"auths": {"repo.f5.com": {"auth": ...}}}`)
+        auths = parsed.get("auths")
         if not isinstance(auths, dict):
-            return False, "cne_pull_secret JSON must contain an 'auths' object"
+            return False, "cne_pull_secret JSON must contain an 'auths' object or be a GCP service_account key"
 
         host_entry = auths.get("repo.f5.com")
         if not isinstance(host_entry, dict):
             return False, "cne_pull_secret auths must include repo.f5.com"
-        if not host_entry.get("auth"):
+        if not host_entry.get("auth") and not (host_entry.get("username") and host_entry.get("password")):
             return False, "cne_pull_secret auths.repo.f5.com.auth is missing"
 
         return True, None
@@ -1656,7 +1682,18 @@ class StackDeploymentService:
         modules_to_delete = []
 
         for module in existing_modules:
-            if module.status == ModuleStatus.DESTROYED:
+            reused_existing = bool(
+                (isinstance(module.variables, dict) and module.variables.get("_forge_reused_existing"))
+                or (isinstance(module.variable_overrides, dict) and module.variable_overrides.get("_forge_reused_existing"))
+            )
+            if reused_existing:
+                logger.info(
+                    "Module %s (%s) marked _forge_reused_existing — skipping destroy to preserve pre-existing cluster resource",
+                    module.id,
+                    module.path_in_project,
+                )
+                modules_to_delete.append(module)
+            elif module.status == ModuleStatus.DESTROYED:
                 # Already destroyed, just remove the module record
                 modules_to_delete.append(module)
             elif module.status in transitional_statuses:

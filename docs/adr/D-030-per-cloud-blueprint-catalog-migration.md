@@ -1,17 +1,16 @@
 # D-030 — Per-Cloud Blueprint Catalog Migration (EKS → AKS → GKE), off the combined modules repo
 
-- **Status:** Proposed
-- **Date:** 2026-06-13
-- **Related ADRs:** D-028 (unified blueprint catalog — the consuming *system* this builds on), D-029 (EKS+BNK blueprint e2e reliability — surfaced the gap and is the EKS reference implementation), D-021 (proxy migration), D-019 (dynamic-by-default)
-- **Tracking issue:** _to be filed_ (pending sign-off on the D-030 direction)
+- **Status:** Adopted & Active (updated for `release/2.4` dynamic zero-pinning model)
+- **Date:** 2026-06-13 (Updated 2026-11-30)
+- **Related ADRs:** D-028 (unified blueprint catalog — the consuming *system* this builds on), D-029 (EKS+BNK blueprint e2e reliability — surfaced the gap and is the EKS reference implementation), D-021 (proxy migration), D-019 (dynamic-by-default), ADR-494 (BNK release management consolidation)
+- **Tracking issue:** _completed in external catalog zero-pinning rollout_
 
 ## Context
 
-Forge has **two parallel catalog systems**, and BNK cloud deploys are mid-transition between them:
+Forge previously maintained **two parallel catalog systems** plus hardcoded release/chart pins:
 
-1. **Legacy — the combined module library.** `backend/data/stack_templates.json` (`bnk-on-k8s`) references flat module paths (`bnk/flo`, `bnk/cneinstance`, `k8s/cert-manager`, …) resolved from the **combined** repo `bnk-forge-modules` (DB setting `module_library.git_url` = `https://github.com/JLCode-tech/bnk-forge-modules.git`, ref `release/2.2`, seeded in `backend/services/defaults_service.py`). Deploys run through `StackDeploymentService.create_project_modules_from_template`.
-
-2. **Current direction — per-cloud blueprint catalogs.** The actual EKS+BNK deploy is **blueprint-driven**: `BlueprintSource` rows point forge at per-cloud catalog repos (e.g. `bnk-forge-aws-eks-cluster`), whose `blueprints/*/forge-blueprint.json` compose the `eks-cluster-*` modules with their inputs. Forge is a *consumer* — `BlueprintSyncService.sync_git_source()` imports blueprint releases; `ImportedBlueprintService.create_project_from_release()` resolves `${…}` references and creates `ProjectModule` rows. Cloud-agnostic primitives live in **`bnk-forge-catalog-shared`** and are **vendored** into each per-cloud catalog via `scripts/vendor-refresh.sh`.
+1. **Legacy — the combined module library & in-tree cloud blueprints.** Cloud/K8s duplicates in `backend/data/stack_templates.json` (`bnk-on-k8s`, `bnk-241-on-k8s`, `aws-k8s-foundation`) and `backend/data/blueprints/` are now retired (`is_active: false`) so they do not drift from external catalogs.
+2. **Active single source of truth — per-cloud blueprint & module catalogs.** `BlueprintSource` and `ModuleSource` rows track the `release/<minor>` track (`release/2.4`) on `bnk-forge-catalog-shared` and per-cloud repos (`bnk-forge-catalog-aws-eks`, with Azure/GCP following the same pattern). Blueprints accept track selectors (`"2.4"`, `"latest"`, or exact tags) resolved live from FAR OCI (`repo.f5.com/release/f5-bigip-k8s-manifest`) while `catalog/bnk-compatibility.json` populates `BnkCompatibilityService`.
 
 **The blueprint — not the module — is the deploy unit.** Modules exist only to support a blueprint. D-029 made this concrete: the honest-readiness gates were correctly built as cloud-agnostic shared modules and vendored/wired into `eks-cluster-cneinstall`, but they do not take effect in a deploy until the **blueprint** is updated (a `BlueprintRelease` version bump — releases are structurally immutable — plus correct input wiring). The legacy `bnk-on-k8s` / combined-repo path was a red herring for the live EKS deploy.
 

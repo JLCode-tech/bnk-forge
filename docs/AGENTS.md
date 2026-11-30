@@ -109,3 +109,20 @@ major). One repo-specific trap worth stating outright:
 
 ---
 
+## Zero-Pinning & External Catalog Guardrails (NEVER Rules)
+
+- **NEVER hardcode F5 BNK release builds, Helm chart versions, or container image tags in `bnk-forge`**
+  (e.g., no `2.4.x-<build>` or `v2.30.x` pins, and NEVER invent or hardcode unverified pre-GA pins).
+  Authoritative chart BOMs and release tags come exclusively from F5 Artifact Registry
+  (`repo.f5.com/release/f5-bigip-k8s-manifest`) via `release_source_oci.py` / `ReleaseRegistryService`.
+- **NEVER duplicate external catalog modules or cloud blueprints in `backend/data/blueprints/` or `backend/data/stack_templates.json`**.
+  `bnk-forge-catalog-shared` and the per-cloud catalog repositories (`bnk-forge-catalog-aws-eks`,
+  etc.) synced from their `release/<minor>` track (`release/2.4`) are the single source of truth.
+- **NEVER inject runtime HCL or shell string-replacement hotfixes in `backend/services/execution/opentofu_runtime.py`**.
+  Fix module or script defects directly in the external catalog repository and sync the updated pack/blueprint release.
+- **NEVER create Alembic migrations to seed, pin, or update BNK release versions**.
+  Compatibility metadata comes declaratively from `catalog/bnk-compatibility.json` via
+  `BnkCompatibilityService`, and live release manifests sync at runtime from FAR OCI.
+
+---
+

@@ -75,8 +75,13 @@
     ],
     "variable_templates": {},
     "prerequisites": [],
-    "tags": ["kubernetes", "aws", "production", "foundation"],
-    "is_active": true,
+    "tags": [
+      "kubernetes",
+      "aws",
+      "production",
+      "foundation"
+    ],
+    "is_active": false,
     "is_featured": true,
     "version": "1.0.1",
     "created_by": "system",
@@ -146,8 +151,13 @@
       }
     },
     "prerequisites": [],
-    "tags": ["kubernetes", "aws", "demo", "production"],
-    "is_active": true,
+    "tags": [
+      "kubernetes",
+      "aws",
+      "demo",
+      "production"
+    ],
+    "is_active": false,
     "is_featured": true,
     "version": "1.0.0",
     "created_by": "system",
@@ -247,8 +257,12 @@
         "variables": {
           "gateway_name": "demo-gw",
           "gateway_namespace": "bnk-gw",
-          "allowed_source_ranges": ["10.0.0.0/8"],
-          "blocked_source_ranges": ["198.51.100.0/24"]
+          "allowed_source_ranges": [
+            "10.0.0.0/8"
+          ],
+          "blocked_source_ranges": [
+            "198.51.100.0/24"
+          ]
         }
       },
       {
@@ -627,8 +641,15 @@
         "description": "Base64-encoded F5 FAR service account key JSON content (injected into k8s/bnk-prerequisites). Falls back to encrypted System Default if not set in project."
       }
     ],
-    "tags": ["bnk", "f5", "gateway-api", "2.2", "aws", "eks"],
-    "is_active": true,
+    "tags": [
+      "bnk",
+      "f5",
+      "gateway-api",
+      "2.2",
+      "aws",
+      "eks"
+    ],
+    "is_active": false,
     "is_featured": true,
     "requires_existing_cluster": true,
     "version": "1.0.0",
@@ -801,7 +822,7 @@
       "gke",
       "openshift"
     ],
-    "is_active": true,
+    "is_active": false,
     "is_featured": true,
     "version": "1.0.0",
     "created_by": "system",
@@ -820,7 +841,7 @@
     "estimated_cost": "License-dependent",
     "difficulty": "intermediate",
     "maturity": "production-ready",
-    "bnk_version": "2.4.1",
+    "bnk_version": "2.4",
     "outcomes": [
       "F5 Lifecycle Operator (FLO) managing all BNK components",
       "TMM data-plane with full BNK component suite",
@@ -871,7 +892,7 @@
           "operator_namespace": "f5-operator",
           "utils_namespace": "f5-utils",
           "gateway_namespace": "bnk-gw",
-          "bnk_manifest_version": "2.4.1-3.2850.1-0.0.9"
+          "bnk_manifest_version": "2.4"
         }
       },
       {
@@ -933,7 +954,7 @@
         "variables": {
           "instance_name": "bnk-instance",
           "namespace": "f5-operator",
-          "manifest_version": "2.4.1-3.2850.1-0.0.9",
+          "manifest_version": "2.4",
           "deployment_size": "Small",
           "whole_cluster": true,
           "dpu_enabled": false,
@@ -992,8 +1013,15 @@
         "description": "Base64-encoded F5 FAR service account key JSON content (injected into k8s/bnk-prerequisites). Falls back to encrypted System Default if not set in project."
       }
     ],
-    "tags": ["bnk", "f5", "gateway-api", "2.4.1", "aws", "eks"],
-    "is_active": true,
+    "tags": [
+      "bnk",
+      "f5",
+      "gateway-api",
+      "2.4.1",
+      "aws",
+      "eks"
+    ],
+    "is_active": false,
     "is_featured": true,
     "requires_existing_cluster": true,
     "version": "1.0.0",
@@ -1013,7 +1041,7 @@
     "estimated_cost": "License-dependent",
     "difficulty": "advanced",
     "maturity": "alpha",
-    "bnk_version": "2.4.1",
+    "bnk_version": "2.4",
     "outcomes": [
       "F5 Lifecycle Operator (FLO) managing all BNK components",
       "TMM data-plane with full BNK component suite",
@@ -1033,7 +1061,7 @@
           "operator_namespace": "f5-operator",
           "utils_namespace": "f5-utils",
           "gateway_namespace": "bnk-gw",
-          "bnk_manifest_version": "2.4.1-3.2850.1-0.0.9"
+          "bnk_manifest_version": "2.4"
         }
       },
       {
@@ -1095,7 +1123,7 @@
         "variables": {
           "instance_name": "bnk-instance",
           "namespace": "f5-operator",
-          "manifest_version": "2.4.1-3.2850.1-0.0.9",
+          "manifest_version": "2.4",
           "deployment_size": "Small",
           "whole_cluster": true,
           "dpu_enabled": false,
@@ -1166,7 +1194,7 @@
       "gke",
       "openshift"
     ],
-    "is_active": true,
+    "is_active": false,
     "is_featured": true,
     "version": "1.0.0",
     "created_by": "system",
@@ -1224,7 +1252,13 @@
         "description": "Ubuntu host with kind, kubectl, and Docker installed"
       }
     ],
-    "tags": ["ubuntu", "kind", "development", "on-prem", "local"],
+    "tags": [
+      "ubuntu",
+      "kind",
+      "development",
+      "on-prem",
+      "local"
+    ],
     "is_active": true,
     "is_featured": false,
     "version": "1.0.0",
@@ -1278,7 +1312,12 @@
         "description": "Existing OpenShift/OKD cluster with admin access"
       }
     ],
-    "tags": ["openshift", "ocp", "enterprise", "on-prem"],
+    "tags": [
+      "openshift",
+      "ocp",
+      "enterprise",
+      "on-prem"
+    ],
     "is_active": true,
     "is_featured": false,
     "version": "1.0.0",
@@ -1349,7 +1388,12 @@
         "description": "Azure credentials with permissions to create AKS clusters"
       }
     ],
-    "tags": ["azure", "aks", "cloud", "infrastructure"],
+    "tags": [
+      "azure",
+      "aks",
+      "cloud",
+      "infrastructure"
+    ],
     "is_active": true,
     "is_featured": false,
     "version": "1.0.0",
@@ -1421,7 +1465,12 @@
         "description": "GCP credentials with permissions to create GKE clusters"
       }
     ],
-    "tags": ["gcp", "gke", "cloud", "infrastructure"],
+    "tags": [
+      "gcp",
+      "gke",
+      "cloud",
+      "infrastructure"
+    ],
     "is_active": true,
     "is_featured": false,
     "version": "1.0.0",
@@ -1606,7 +1655,13 @@
         "description": "Registered bare-metal host with SSH access, BlueField DPU, and completed discovery"
       }
     ],
-    "tags": ["bare-metal", "dpu", "bluefield", "k8s", "infrastructure"],
+    "tags": [
+      "bare-metal",
+      "dpu",
+      "bluefield",
+      "k8s",
+      "infrastructure"
+    ],
     "is_active": true,
     "is_featured": true,
     "version": "1.0.0",
@@ -1891,7 +1946,13 @@
         "description": "Base64-encoded F5 FAR service account key JSON content (injected into k8s/bnk-prerequisites). Falls back to encrypted System Default if not set in project."
       }
     ],
-    "tags": ["bare-metal", "dpu", "bluefield", "bnk", "on-prem"],
+    "tags": [
+      "bare-metal",
+      "dpu",
+      "bluefield",
+      "bnk",
+      "on-prem"
+    ],
     "is_active": true,
     "is_featured": false,
     "version": "1.0.0",
@@ -2184,7 +2245,13 @@
         "description": "Base64-encoded F5 FAR service account key JSON content (injected into k8s/bnk-prerequisites). Falls back to encrypted System Default if not set in project."
       }
     ],
-    "tags": ["bare-metal", "dpu", "bluefield", "bnk", "on-prem"],
+    "tags": [
+      "bare-metal",
+      "dpu",
+      "bluefield",
+      "bnk",
+      "on-prem"
+    ],
     "is_active": true,
     "is_featured": false,
     "version": "1.0.0",

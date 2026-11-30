@@ -410,10 +410,10 @@ class TestExtractBnkVersion:
     def test_accepts_direct_classified_pods_dict(self):
         classified = {
             "flo": [
-                {"name": "flo", "containers": [{"name": "flo", "image": "repo.f5.com/flo:v2.30.1-0.0.8"}]}
+                {"name": "flo", "containers": [{"name": "flo", "image": "repo.f5.com/flo:v2.30.0-0.11.8"}]}
             ]
         }
-        assert extract_bnk_version(classified) == "2.4.1"
+        assert extract_bnk_version(classified) == "2.4.3"
 
     def test_empty_and_invalid_inputs(self):
         assert extract_bnk_version(None) is None

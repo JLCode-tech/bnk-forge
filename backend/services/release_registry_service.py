@@ -22,11 +22,14 @@ against registry rows without overwriting curated clouddocs rows.
 import logging
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy.orm import Session
 
+from models.bnk_deployable_release import BnkDeployableRelease
 from models.bnk_release import BnkRelease
 from models.enums import ReleaseSourceType
+from services.bnk_compatibility_service import BnkCompatibilityService
 from services.bnk_upgrade_service import parse_version
 
 logger = logging.getLogger(__name__)
@@ -68,14 +71,13 @@ class ReleaseRegistryService:
         manifest_version: str | None = None,
     ) -> GaInfo | None:
         """
-        Resolve BNK GA metadata from a FLO chart version or manifest version.
+        Resolve BNK GA metadata from a manifest version or FLO chart version.
 
-        Tries in order:
-          1. flo_version_prefix match  (primary — most reliable)
-          2. flo_version_min/max range (secondary — handles edge cases)
-          3. manifest_version exact    (tertiary — often unavailable from scan)
-
-        Returns None if no active registry row matches.
+        Resolution priority:
+          1. exact `manifest_version` match on active `BnkRelease` (and base version)
+          2. exact `flo_version` match on active `BnkDeployableRelease` linked to active `BnkRelease`
+          3. `flo_version_prefix` match sorted by longest prefix descending
+          4. `flo_version_min`/`flo_version_max` range match
         """
         active_releases = (
             self.db.query(BnkRelease)
@@ -83,15 +85,51 @@ class ReleaseRegistryService:
             .all()
         )
 
-        if flo_version:
-            fv = flo_version.lstrip("v")
-
-            # Pass 1: prefix match
+        # Pass 1: exact manifest_version (and base X.Y.Z without build suffix)
+        if manifest_version:
+            mv_clean = manifest_version.strip()
+            mv_base = BnkCompatibilityService.strip_build_suffix(mv_clean)
             for rel in active_releases:
-                if rel.flo_version_prefix and self._prefix_matches(fv, rel.flo_version_prefix):
+                if rel.manifest_version and rel.manifest_version in {mv_clean, mv_base}:
                     return self._to_ga_info(rel)
 
-            # Pass 2: range match (flo_version_min / flo_version_max)
+        if flo_version:
+            fv = flo_version.lstrip("v").strip()
+
+            # Pass 2: exact flo_version on BnkDeployableRelease
+            dep_rows = (
+                self.db.query(BnkDeployableRelease)
+                .filter(BnkDeployableRelease.is_active == True)  # noqa: E712
+                .all()
+            )
+            rel_by_id = {rel.id: rel for rel in active_releases}
+            for dep in dep_rows:
+                if (dep.flo_version or "").lstrip("v").strip() == fv:
+                    if dep.bnk_release_id and dep.bnk_release_id in rel_by_id:
+                        rel = rel_by_id[dep.bnk_release_id]
+                        dep_base = BnkCompatibilityService.strip_build_suffix(dep.bnk_manifest_version)
+                        compat = BnkCompatibilityService.get_track_compatibility(self.db, dep_base)
+                        return GaInfo(
+                            label=f"BNK {dep_base} GA" if dep_base else rel.ga_label,
+                            manifest_version=dep.bnk_manifest_version or rel.manifest_version,
+                            min_k8s=compat.get("k8s_min") or rel.min_k8s,
+                            max_k8s=compat.get("k8s_max") or rel.max_k8s,
+                            source_type=rel.source_type,
+                            source_url=rel.source_url,
+                            release_id=rel.id,
+                        )
+
+            # Pass 3: prefix match sorted by longest prefix descending
+            prefix_candidates = sorted(
+                (rel for rel in active_releases if rel.flo_version_prefix),
+                key=lambda r: len((r.flo_version_prefix or "").lstrip("v")),
+                reverse=True,
+            )
+            for rel in prefix_candidates:
+                if self._prefix_matches(fv, rel.flo_version_prefix):
+                    return self._to_ga_info(rel)
+
+            # Pass 4: range match (flo_version_min / flo_version_max)
             parsed = parse_version(fv)
             for rel in active_releases:
                 if rel.flo_version_min and rel.flo_version_max:
@@ -100,13 +138,113 @@ class ReleaseRegistryService:
                     if lo <= parsed < hi:
                         return self._to_ga_info(rel)
 
-        # Pass 3: manifest_version exact match
-        if manifest_version:
-            for rel in active_releases:
-                if rel.manifest_version and rel.manifest_version == manifest_version:
-                    return self._to_ga_info(rel)
-
         return None
+
+    def get_track_currency(self, installed_version: str | None) -> dict[str, Any] | None:
+        """Compare an installed BNK version against newest known patch in its track."""
+        base_ver = BnkCompatibilityService.strip_build_suffix(installed_version)
+        if not base_ver:
+            return None
+        track = BnkCompatibilityService.extract_minor_track(base_ver)
+        if not track:
+            return None
+
+        matrix = BnkCompatibilityService.load_matrix(self.db)
+        candidates: set[str] = {base_ver}
+        for ver_key in (matrix.get("release_notes") or {}):
+            stripped = BnkCompatibilityService.strip_build_suffix(ver_key)
+            if stripped and BnkCompatibilityService.extract_minor_track(stripped) == track:
+                candidates.add(stripped)
+        for dep in (
+            self.db.query(BnkDeployableRelease)
+            .filter(BnkDeployableRelease.is_active == True)  # noqa: E712
+            .all()
+        ):
+            stripped = BnkCompatibilityService.strip_build_suffix(dep.bnk_manifest_version)
+            if stripped and BnkCompatibilityService.extract_minor_track(stripped) == track:
+                candidates.add(stripped)
+        for rel in (
+            self.db.query(BnkRelease)
+            .filter(BnkRelease.is_active == True)  # noqa: E712
+            .all()
+        ):
+            stripped = BnkCompatibilityService.strip_build_suffix(rel.manifest_version)
+            if stripped and BnkCompatibilityService.extract_minor_track(stripped) == track:
+                candidates.add(stripped)
+
+        latest_in_track = max(candidates, key=parse_version)
+        upgrade_available = parse_version(latest_in_track) > parse_version(base_ver)
+        return {
+            "installed_version": base_ver,
+            "track": track,
+            "latest_in_track": latest_in_track,
+            "upgrade_recommended": upgrade_available,
+            "installed_note": BnkCompatibilityService.get_release_note(self.db, base_ver),
+            "latest_note": BnkCompatibilityService.get_release_note(self.db, latest_in_track),
+        }
+
+    def sync_bnk_releases_from_entries(self, entries: list[dict]) -> dict[str, int]:
+        """Ensure active BnkRelease rows exist for parsed OCI manifest entries."""
+        created = 0
+        updated = 0
+        for entry in entries:
+            mv = str(entry.get("manifest_version") or "").strip()
+            comp = entry.get("component_versions") or {}
+            flo = str(comp.get("charts/f5-lifecycle-operator") or "").lstrip("v").strip()
+            if not mv or not flo:
+                continue
+            base_ver = BnkCompatibilityService.strip_build_suffix(mv) or mv
+            compat = BnkCompatibilityService.get_track_compatibility(self.db, base_ver)
+            ga_label = f"BNK {base_ver} GA"
+            flo_prefix = "-".join(flo.split(".")[:3]) if "-" in flo else ".".join(flo.split(".")[:2])
+            if "-" in flo:
+                # e.g. 2.30.0-0.11.8 -> exact patch prefix 2.30.0-0.11.8 (or preserve existing)
+                flo_prefix = flo
+
+            existing = (
+                self.db.query(BnkRelease)
+                .filter(BnkRelease.ga_label == ga_label)
+                .first()
+            )
+            if existing is None:
+                self.db.add(
+                    BnkRelease(
+                        ga_label=ga_label,
+                        product_line="BNK",
+                        flo_version_prefix=flo_prefix,
+                        flo_version_min=flo,
+                        flo_version_max=None,
+                        manifest_version=mv,
+                        min_k8s=compat.get("k8s_min"),
+                        max_k8s=compat.get("k8s_max"),
+                        source_type=ReleaseSourceType.OCI,
+                        notes=f"Synced from FAR OCI manifest {mv} (FLO {flo})",
+                        is_active=True,
+                    )
+                )
+                created += 1
+            else:
+                changed = False
+                if existing.manifest_version != mv:
+                    existing.manifest_version = mv
+                    changed = True
+                if not existing.flo_version_prefix:
+                    existing.flo_version_prefix = flo_prefix
+                    changed = True
+                if compat.get("k8s_min") and existing.min_k8s != compat.get("k8s_min"):
+                    existing.min_k8s = compat.get("k8s_min")
+                    changed = True
+                if compat.get("k8s_max") and existing.max_k8s != compat.get("k8s_max"):
+                    existing.max_k8s = compat.get("k8s_max")
+                    changed = True
+                if not existing.is_active:
+                    existing.is_active = True
+                    changed = True
+                if changed:
+                    updated += 1
+        if created + updated > 0:
+            self.db.flush()
+        return {"created": created, "updated": updated}
 
     def get_or_create_observed(self, flo_version: str) -> int:
         """
@@ -211,16 +349,15 @@ class ReleaseRegistryService:
     @staticmethod
     def _prefix_matches(flo_version: str, prefix: str) -> bool:
         """
-        Return True if flo_version starts with prefix + ".".
+        Return True if flo_version matches prefix on a version/build boundary.
 
         Handles both "v"-stripped and raw versions.
         E.g.: "2.21.13-0.0.28" matches prefix "2.21"
-              "1.198.4-0.1.36"  matches prefix "1.198"
+              "2.30.0-0.11.8"  matches prefix "2.30.0-0.11" and "2.30"
         """
-        # Strip any leading 'v' from both sides for comparison
         fv = flo_version.lstrip("v")
         pfx = prefix.lstrip("v")
-        return bool(re.match(r"^" + re.escape(pfx) + r"\.", fv))
+        return fv == pfx or bool(re.match(r"^" + re.escape(pfx) + r"[.\-]", fv))
 
     @staticmethod
     def _to_ga_info(rel: BnkRelease) -> GaInfo:

@@ -2,8 +2,8 @@
   "schema_version": 1,
   "blueprint": {
     "id": "aws-k8s-foundation",
-    "version": "1.0.1",
-    "name": "AWS EKS \u2014 Cluster Foundation",
+    "version": "1.0.2",
+    "name": "AWS EKS — Cluster Foundation",
     "description": "Provisions AWS VPC, IAM, and an EKS cluster with optional high-performance nodes for BNK. Use this first, then deploy BNK Platform on top."
   },
   "family_id": "aws-k8s-foundation",
@@ -20,7 +20,12 @@
   "difficulty": "intermediate",
   "maturity": "beta",
   "bnk_version": null,
-  "tags": ["kubernetes", "aws", "production", "foundation"],
+  "tags": [
+    "kubernetes",
+    "aws",
+    "production",
+    "foundation"
+  ],
   "outcomes": [
     "VPC with public and private subnets across two AZs",
     "EKS cluster with configurable node count and instance type",
@@ -103,5 +108,6 @@
       "description": "DPDK/SR-IOV enabled nodes for BNK TMM and control plane workloads"
     }
   ],
-  "is_featured": true
+  "is_featured": true,
+  "is_active": false
 }
