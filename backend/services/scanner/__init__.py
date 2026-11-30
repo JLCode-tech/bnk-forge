@@ -33,6 +33,7 @@ from services.scanner.prereqs import (
     analyze_cis,
     analyze_cluster_info,
     analyze_dpf,
+    analyze_eks_readiness,
     analyze_gateway_api,
     analyze_hugepages,
     analyze_kamaji,
@@ -96,7 +97,7 @@ class ClusterScanner:
 
         # Analysis (pure functions — no I/O)
         cluster_info = analyze_cluster_info(
-            cluster, data["version_info"], data["nodes"], data["namespaces"]
+            cluster, data["version_info"], data["nodes"], data["namespaces"], db=self.db
         )
         cert_manager = analyze_cert_manager(
             data["crds"], data["cert_manager_pods"], data["helm_releases"]
@@ -114,6 +115,14 @@ class ClusterScanner:
             data["storage_classes"],
             csi_drivers=data.get("csi_drivers", frozenset()),
             provider=cluster_info.get("distribution") or getattr(cluster, "cloud_provider", None),
+        )
+        eks_readiness = analyze_eks_readiness(
+            cluster_info,
+            data["nodes"],
+            daemonsets=data.get("daemonsets"),
+            kube_system_pods=data.get("kube_system_pods"),
+            storage=storage,
+            cluster=cluster,
         )
         gateway_api = analyze_gateway_api(
             data["crds"], data["crd_names"], data["gateways"], data["gatewayclasses"]
@@ -161,6 +170,7 @@ class ClusterScanner:
         # FLO chart version (e.g. "2.21.13-0.0.28") resolves to a release-line registry
         # row (version-line granularity, not exact build).  Unrecognised versions upsert
         # an observed row so the information is preserved for the drift signal.
+        running_release_currency: dict[str, Any] | None = None
         try:
             from services.bnk_upgrade_service import detect_current_bnk_version
             from services.release_registry_service import ReleaseRegistryService
@@ -169,6 +179,11 @@ class ClusterScanner:
             if running_flo is not None:
                 registry = ReleaseRegistryService(self.db)
                 ga = registry.resolve_ga(flo_version=running_flo)
+                running_release_currency = registry.get_track_currency(
+                    (ga.manifest_version if ga and ga.manifest_version else None)
+                    or (ga.label if ga else None)
+                    or bnk_install.get("bnk_version")
+                )
                 # SAVEPOINT: if get_or_create_observed's internal flush raises a
                 # DB-level error, only this savepoint is rolled back, leaving the
                 # outer session intact for the subsequent platform-context flush.
@@ -281,6 +296,8 @@ class ClusterScanner:
                 platform_context.to_dict(),
                 enabled_prereq_set,
                 cluster_info=cluster_info,
+                eks_readiness=eks_readiness,
+                release_currency=running_release_currency,
             )
             recommendations.extend(build_proxy_recommendations(existing_proxies))
             if forbidden_resources:
@@ -368,6 +385,8 @@ class ClusterScanner:
                 "cis": cis,
             },
             "bnk_install": bnk_install,
+            "eks_readiness": eks_readiness,
+            "release_currency": running_release_currency,
             "recommendations": recommendations,
             # Effective enabled-prereq set for this cluster, so the UI can
             # render only the prerequisite status cards the user opted into.

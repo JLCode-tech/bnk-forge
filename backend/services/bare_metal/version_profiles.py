@@ -123,7 +123,7 @@ BNK_24_RELEASE = {
     },
 }
 
-# BNK 2.4.1 GA — verified against CloudDocs 2.4.1 release notes
+# BNK 2.4.1 GA — verified against live FAR OCI manifest
 BNK_241_RELEASE = {
     "name": "bnk-2.4.1",
     "display_name": "BNK 2.4.1 (GA)",
@@ -131,10 +131,50 @@ BNK_241_RELEASE = {
     "is_default": False,
     "is_active": True,
     "source_type": "manual",
-    "bnk_manifest_version": "2.4.1-3.2850.1-0.0.9",
+    "bnk_manifest_version": "2.4.1-3.3175.0-0.0.527",
     "bnk_cr_kind": "CNEInstance",
-    "flo_version": "v2.30.1-0.0.8",
-    "k8s_version": "1.35.0",
+    "flo_version": "v2.30.0-0.11.4",
+    "k8s_version": "1.33.0",
+    "doca_version": "3.2.0",
+    "containerd_version": "1.7.23",
+    "runc_version": "1.2.1",
+    "calico_version": "3.28.1",
+    "cert_manager_version": "v1.16.2",
+    "gateway_api_version": "1.2.0",
+    "multus_version": "4.1.0",
+    "sriov_version": "1.4.0",
+    "storage_class_type": "local-path",
+    "storage_provisioner": "rancher.io/local-path",
+    "feature_flags": {
+        "ipv6": True,
+        "tmm_node_labels": True,
+        "infra_crd": True,
+        "gateway_settings": True,
+        "egress_gateway": True,
+        "epp_ai": True,
+        "agentic_mcp": True,
+        "gaie_inference": True,
+        "observer_telemetry": True,
+        "llm_gateway": True,
+        "cne_ha": True,
+        "bgp_bmp": True,
+        "pseudocni_dpu": True,
+        "analytics_24": True,
+    },
+}
+
+# BNK 2.4.3 GA — latest 2.4 maintenance release verified against live FAR OCI manifest
+BNK_243_RELEASE = {
+    "name": "bnk-2.4.3",
+    "display_name": "BNK 2.4.3 (GA)",
+    "description": "BNK 2.4.3 General Availability release integrating cumulative dataplane/TMM, FLO, CWC, f5ingress, and cert-manager fixes",
+    "is_default": False,
+    "is_active": True,
+    "source_type": "manual",
+    "bnk_manifest_version": "2.4.3-3.3175.0-0.0.671",
+    "bnk_cr_kind": "CNEInstance",
+    "flo_version": "v2.30.0-0.11.8",
+    "k8s_version": "1.33.0",
     "doca_version": "3.2.0",
     "containerd_version": "1.7.23",
     "runc_version": "1.2.1",
@@ -169,6 +209,7 @@ SEED_RELEASES = [
     BNK_231_RELEASE,
     BNK_24_RELEASE,
     BNK_241_RELEASE,
+    BNK_243_RELEASE,
 ]
 
 
@@ -206,6 +247,7 @@ class BnkDeployableReleaseService:
         bnk_release_id_241 = self._resolve_bnk_release_id("2.30")
 
         seeded = 0
+        repaired = 0
         for release_data in SEED_RELEASES:
             existing = (
                 self.db.query(BnkDeployableRelease).filter(BnkDeployableRelease.name == release_data["name"]).first()
@@ -214,12 +256,43 @@ class BnkDeployableReleaseService:
                 row_data = dict(release_data)
                 if release_data["name"] == "bnk-2.3.1" and bnk_release_id_231 is not None:
                     row_data["bnk_release_id"] = bnk_release_id_231
-                elif release_data["name"] in ("bnk-2.4", "bnk-2.4.1") and bnk_release_id_241 is not None:
+                elif release_data["name"] in ("bnk-2.4", "bnk-2.4.1", "bnk-2.4.3") and bnk_release_id_241 is not None:
                     row_data["bnk_release_id"] = bnk_release_id_241
                 self.db.add(BnkDeployableRelease(**row_data))
                 seeded += 1
                 logger.info("Seeded BNK deployable release: %s", release_data["name"])
-        if seeded > 0:
+            elif existing.name == "bnk-2.4.1" and (
+                existing.bnk_manifest_version == "2.4.1-3.2850.1-0.0.9"
+                or existing.flo_version == "v2.30.1-0.0.8"
+            ):
+                existing.bnk_manifest_version = BNK_241_RELEASE["bnk_manifest_version"]
+                existing.flo_version = BNK_241_RELEASE["flo_version"]
+                existing.k8s_version = BNK_241_RELEASE["k8s_version"]
+                repaired += 1
+
+        # Idempotently repair historical pre-GA 2.4.1 BnkRelease rows from v2_163 migration
+        try:
+            from models.bnk_release import BnkRelease
+
+            stale_rel_rows = (
+                self.db.query(BnkRelease)
+                .filter(
+                    (BnkRelease.manifest_version == "2.4.1-3.2850.1-0.0.9")
+                    | (BnkRelease.flo_version_min == "2.30.1")
+                )
+                .all()
+            )
+            for rel_row in stale_rel_rows:
+                if rel_row.manifest_version == "2.4.1-3.2850.1-0.0.9":
+                    rel_row.manifest_version = BNK_241_RELEASE["bnk_manifest_version"]
+                    repaired += 1
+                if rel_row.flo_version_min == "2.30.1":
+                    rel_row.flo_version_min = "2.30.0-0.11"
+                    repaired += 1
+        except Exception:
+            pass
+
+        if seeded > 0 or repaired > 0:
             self.db.flush()
         return seeded
 

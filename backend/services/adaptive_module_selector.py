@@ -263,7 +263,16 @@ class AdaptiveModuleSelector:
                 "No ready nodes detected. Ensure the cluster is healthy before deploying."
             )
 
-        is_bnk_template = template_slug in ("f5-bnk-2.2", "f5-bnk-2.3", "f5-bnk-2.4.1")
+        is_bnk_template = template_slug in (
+            "f5-bnk-2.2",
+            "f5-bnk-2.3",
+            "f5-bnk-2.4",
+            "f5-bnk-2.4.1",
+            "aws-eks-existing-cluster",
+            "aws-eks-existing-cluster-with-hp-nodes",
+            "aws-eks-bnk-traffic",
+            "aws-eks-bnk-secure",
+        ) or (template_slug or "").startswith(("aws-eks-bnk", "aws-eks-existing"))
         is_eks = (self.distribution or "").upper() == "EKS" or (
             self.detected_platform_profile == "eks"
         )
@@ -273,10 +282,20 @@ class AdaptiveModuleSelector:
             if self.multus.get("status") == "missing":
                 plan.global_warnings.append(self._multus_missing_warning())
 
-        if template_slug == "f5-bnk-2.4.1" and self.cluster_info.get("version_status") == "unsupported_old":
+        is_24_plus = template_slug in (
+            "f5-bnk-2.4",
+            "f5-bnk-2.4.1",
+            "aws-eks-existing-cluster",
+            "aws-eks-existing-cluster-with-hp-nodes",
+            "aws-eks-bnk-traffic",
+            "aws-eks-bnk-secure",
+        ) or (template_slug or "").startswith(("aws-eks-bnk", "aws-eks-existing"))
+        if is_24_plus and self.cluster_info.get("version_status") == "unsupported_old":
             k8s_ver = self.cluster_info.get("version") or "unknown"
+            min_k8s = self.cluster_info.get("min_supported_k8s", "1.32")
+            target_label = self.cluster_info.get("target_bnk_label", "BNK 2.4")
             plan.global_blockers.append(
-                f"Kubernetes {k8s_ver} is below BNK 2.4.1 minimum supported version (1.32)."
+                f"Kubernetes {k8s_ver} is below {target_label} minimum supported version ({min_k8s})."
             )
 
         if is_bnk_template:
@@ -477,11 +496,12 @@ class AdaptiveModuleSelector:
         }
 
         if status == "detected" and total_running >= 3:
-            # Fully operational cert-manager — skip
+            # Fully operational cert-manager — skip and mark reused so stack destroy won't remove it
             return ModuleAction(
                 path=path, name=name, action="skip", required=required, order=order,
                 confidence="high",
                 reason=f"cert-manager v{version or 'unknown'} is fully operational ({total_running} pods running).",
+                variable_overrides={"_forge_reused_existing": True},
                 detected_info=detected,
             )
         elif status == "detected":
@@ -766,13 +786,69 @@ class AdaptiveModuleSelector:
             reason="No specific scan data affects this module. Ready to deploy.",
         )
 
+    def _analyze_install_multus(
+        self, path: str, name: str, required: bool, order: int, template_slug: str | None
+    ) -> ModuleAction:
+        multus_status = self.multus.get("status", "missing")
+        detected = {
+            "status": multus_status,
+            "version": self.multus.get("version"),
+            "running_pods": self.multus.get("running_pods", 0),
+        }
+        if multus_status == "detected":
+            return ModuleAction(
+                path=path,
+                name=name,
+                action="skip",
+                required=required,
+                order=order,
+                confidence="high",
+                reason="Multus CNI DaemonSet is already installed on this cluster; reusing existing Multus.",
+                variable_overrides={"install_multus": False, "_forge_reused_existing": True},
+                detected_info=detected,
+            )
+        if multus_status == "partial":
+            return ModuleAction(
+                path=path,
+                name=name,
+                action="investigate",
+                required=required,
+                order=order,
+                confidence="medium",
+                reason="Multus CNI appears partially installed. Verify DaemonSet pods before deploying.",
+                detected_info=detected,
+            )
+        return ModuleAction(
+            path=path,
+            name=name,
+            action="deploy",
+            required=required,
+            order=order,
+            confidence="high",
+            reason="Multus CNI not detected. Deploying Multus DaemonSet.",
+            detected_info=detected,
+        )
+
     # Module path → analyzer method mapping
     _MODULE_ANALYZERS: dict[str, Any] = {
         "k8s/bnk-prerequisites": _analyze_bnk_prerequisites,
+        "modules/eks-cluster-install-bnk-prereqs": _analyze_bnk_prerequisites,
+        "eks-cluster-install-bnk-prereqs": _analyze_bnk_prerequisites,
+        "bnk-prerequisites": _analyze_bnk_prerequisites,
         "k8s/network-setup": _analyze_network_setup,
         "k8s/cert-manager": _analyze_cert_manager,
+        "modules/eks-cluster-install-cert-manager": _analyze_cert_manager,
+        "eks-cluster-install-cert-manager": _analyze_cert_manager,
+        "cert-manager": _analyze_cert_manager,
+        "modules/eks-cluster-install-multus": _analyze_install_multus,
+        "eks-cluster-install-multus": _analyze_install_multus,
+        "install-multus": _analyze_install_multus,
         "bnk/flo": _analyze_flo,
+        "modules/eks-cluster-install-flo": _analyze_flo,
+        "eks-cluster-install-flo": _analyze_flo,
         "bnk/cneinstance": _analyze_cneinstance,
+        "modules/eks-cluster-cneinstall": _analyze_cneinstance,
+        "eks-cluster-cneinstall": _analyze_cneinstance,
         "bnk/bnk-vlans": _analyze_bnk_vlans,
         "bnk/bnk-gatewayclass": _analyze_bnk_gatewayclass,
         "bnk/gateway": _analyze_bnk_gateway,

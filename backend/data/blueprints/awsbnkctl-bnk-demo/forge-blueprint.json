@@ -2,8 +2,8 @@
   "schema_version": 1,
   "blueprint": {
     "id": "awsbnkctl-bnk-demo",
-    "version": "1.4.1",
-    "name": "AWS EKS \u2014 CLI Demo Reference (awsbnkctl)",
+    "version": "1.4.2",
+    "name": "AWS EKS — CLI Demo Reference (awsbnkctl)",
     "description": "Deploy the awsbnkctl bnk-demo topology from the Forge UI. Choose your sizing and interface pattern, then Plan to validate the rendered cluster.yaml with awsbnkctl up --dry-run (zero AWS spend), or Deploy to provision the real AWS infrastructure with awsbnkctl up --auto. Optional demo add-ons and post-deploy use-cases are available under Advanced."
   },
   "family_id": "awsbnkctl-bnk-demo",
@@ -20,7 +20,14 @@
   "difficulty": "beginner",
   "maturity": "reference",
   "bnk_version": "2.2+",
-  "tags": ["awsbnkctl", "cli", "demo", "aws", "bnk", "infrastructure"],
+  "tags": [
+    "awsbnkctl",
+    "cli",
+    "demo",
+    "aws",
+    "bnk",
+    "infrastructure"
+  ],
   "outcomes": [
     "Rendered awsbnkctl cluster.yaml with your chosen topology",
     "Plan validates the config with awsbnkctl up --dry-run (zero AWS spend)",
@@ -90,11 +97,26 @@
         "required": false,
         "order": 2,
         "options": [
-          { "label": "m5.2xlarge (8 vCPU / 32 GiB)", "value": "m5.2xlarge" },
-          { "label": "m5.4xlarge (16 vCPU / 64 GiB)", "value": "m5.4xlarge" },
-          { "label": "m6i.2xlarge (8 vCPU / 32 GiB)", "value": "m6i.2xlarge" },
-          { "label": "m6i.4xlarge (16 vCPU / 64 GiB)", "value": "m6i.4xlarge" },
-          { "label": "c5.2xlarge (8 vCPU / 16 GiB)", "value": "c5.2xlarge" },
+          {
+            "label": "m5.2xlarge (8 vCPU / 32 GiB)",
+            "value": "m5.2xlarge"
+          },
+          {
+            "label": "m5.4xlarge (16 vCPU / 64 GiB)",
+            "value": "m5.4xlarge"
+          },
+          {
+            "label": "m6i.2xlarge (8 vCPU / 32 GiB)",
+            "value": "m6i.2xlarge"
+          },
+          {
+            "label": "m6i.4xlarge (16 vCPU / 64 GiB)",
+            "value": "m6i.4xlarge"
+          },
+          {
+            "label": "c5.2xlarge (8 vCPU / 16 GiB)",
+            "value": "c5.2xlarge"
+          },
           {
             "label": "t3.xlarge (4 vCPU / 16 GiB — dev only)",
             "value": "t3.xlarge"
@@ -109,8 +131,14 @@
         "required": false,
         "order": 3,
         "options": [
-          { "label": "1.35", "value": "1.35" },
-          { "label": "1.34", "value": "1.34" }
+          {
+            "label": "1.35",
+            "value": "1.35"
+          },
+          {
+            "label": "1.34",
+            "value": "1.34"
+          }
         ]
       },
       {
@@ -177,8 +205,14 @@
         "required": false,
         "order": 11,
         "options": [
-          { "label": "t3.small (2 vCPU / 2 GiB)", "value": "t3.small" },
-          { "label": "t3.medium (2 vCPU / 4 GiB)", "value": "t3.medium" }
+          {
+            "label": "t3.small (2 vCPU / 2 GiB)",
+            "value": "t3.small"
+          },
+          {
+            "label": "t3.medium (2 vCPU / 4 GiB)",
+            "value": "t3.medium"
+          }
         ]
       },
       {
@@ -197,9 +231,18 @@
         "required": false,
         "order": 13,
         "options": [
-          { "label": "24 hours", "value": "24h" },
-          { "label": "48 hours", "value": "48h" },
-          { "label": "72 hours", "value": "72h" }
+          {
+            "label": "24 hours",
+            "value": "24h"
+          },
+          {
+            "label": "48 hours",
+            "value": "48h"
+          },
+          {
+            "label": "72 hours",
+            "value": "72h"
+          }
         ]
       },
       {
@@ -222,7 +265,10 @@
             "label": "c5n.2xlarge (8 vCPU / 21 GiB — recommended minimum)",
             "value": "c5n.2xlarge"
           },
-          { "label": "c5n.4xlarge (16 vCPU / 42 GiB)", "value": "c5n.4xlarge" }
+          {
+            "label": "c5n.4xlarge (16 vCPU / 42 GiB)",
+            "value": "c5n.4xlarge"
+          }
         ]
       },
       {
@@ -233,9 +279,18 @@
         "required": false,
         "order": 16,
         "options": [
-          { "label": "Good", "value": "Good" },
-          { "label": "Better", "value": "Better" },
-          { "label": "Best", "value": "Best" }
+          {
+            "label": "Good",
+            "value": "Good"
+          },
+          {
+            "label": "Better",
+            "value": "Better"
+          },
+          {
+            "label": "Best",
+            "value": "Best"
+          }
         ]
       },
       {
@@ -290,10 +345,22 @@
             "value": "all",
             "description": "All demos + all 9 scenarios including amber (egress-snat, ai-token-counting, ai-semantic-cache)"
           },
-          { "label": "Demo: HTTP/2", "value": "http2" },
-          { "label": "Demo: Diameter", "value": "diameter" },
-          { "label": "Demo: Ingress Migration", "value": "ingress-migration" },
-          { "label": "Demo: BIG-IP CIS", "value": "bigip-cis" },
+          {
+            "label": "Demo: HTTP/2",
+            "value": "http2"
+          },
+          {
+            "label": "Demo: Diameter",
+            "value": "diameter"
+          },
+          {
+            "label": "Demo: Ingress Migration",
+            "value": "ingress-migration"
+          },
+          {
+            "label": "Demo: BIG-IP CIS",
+            "value": "bigip-cis"
+          },
           {
             "label": "Scenario: HTTP Routing E2E",
             "value": "http-routing-e2e"
@@ -306,7 +373,10 @@
             "label": "Scenario: Proxy Protocol L4",
             "value": "proxy-protocol-l4"
           },
-          { "label": "Scenario: Multi-VIP", "value": "multi-vip" },
+          {
+            "label": "Scenario: Multi-VIP",
+            "value": "multi-vip"
+          },
           {
             "label": "Scenario: External Resource Pool",
             "value": "external-resource-pool"
@@ -315,7 +385,10 @@
             "label": "Scenario: AI Inference E2E",
             "value": "ai-inference-e2e"
           },
-          { "label": "Scenario: Egress SNAT (amber)", "value": "egress-snat" },
+          {
+            "label": "Scenario: Egress SNAT (amber)",
+            "value": "egress-snat"
+          },
           {
             "label": "Scenario: AI Token Counting (amber)",
             "value": "ai-token-counting"
@@ -369,8 +442,11 @@
         "bnkctl_action": "demo-usecases"
       },
       "optional": false,
-      "depends_on": ["awsbnkctl-bnk-demo"],
+      "depends_on": [
+        "awsbnkctl-bnk-demo"
+      ],
       "description": "Runs awsbnkctl demo/scenarios after the cluster is up (skipped when usecases=none)"
     }
-  ]
+  ],
+  "is_active": false
 }

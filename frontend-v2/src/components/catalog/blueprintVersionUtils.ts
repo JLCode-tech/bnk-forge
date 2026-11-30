@@ -40,7 +40,8 @@ function parseVersion(v: string): ParsedVersion | null {
 }
 
 /**
- * Normalize BNK release strings ('v2.4.1', '2.4.1', '2.4', '2.3.x', '2.3.0') -> '2.4.1' | '2.3' | '2.2'
+ * Normalize BNK release strings ('v2.4.3', '2.4.1', '2.4', '2.3.x', '2.3.0')
+ * preserving explicit patch/track selectors ('2.4', '2.4.1', '2.4.3', 'latest').
  */
 export function normalizeBnkVersion(raw?: string | null): string | null {
   if (!raw) return null;
@@ -60,13 +61,8 @@ export function normalizeBnkVersion(raw?: string | null): string | null {
   ) {
     return "2.2";
   }
-  if (
-    cleaned === "2.4" ||
-    cleaned === "2.4.x" ||
-    cleaned === "2.4.0" ||
-    cleaned.startsWith("2.4.1")
-  ) {
-    return "2.4.1";
+  if (cleaned === "2.4.x" || cleaned === "2.4") {
+    return "2.4";
   }
   return cleaned;
 }
@@ -196,6 +192,24 @@ export interface CanonicalBlueprintMeta {
 
 const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
   // AWS EKS — F5 BNK Full Stack
+  "aws-eks-bnk-secure": {
+    family_id: "aws-eks-bnk",
+    family_name: "AWS EKS — F5 BNK Full Stack",
+    deployment_pattern: "full-stack",
+    variant_key: "secure",
+    variant_label: "Secure + Bastion",
+    bnk_version: "2.4",
+    is_recommended: false,
+  },
+  "aws-eks-bnk-traffic": {
+    family_id: "aws-eks-bnk",
+    family_name: "AWS EKS — F5 BNK Full Stack",
+    deployment_pattern: "full-stack",
+    variant_key: "traffic",
+    variant_label: "Traffic-Ready (HP Nodes) (Recommended)",
+    bnk_version: "2.4",
+    is_recommended: true,
+  },
   "aws-eks-bnk241-secure": {
     family_id: "aws-eks-bnk",
     family_name: "AWS EKS — F5 BNK Full Stack",
@@ -266,9 +280,9 @@ const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
     family_name: "AWS EKS — F5 BNK on Existing Cluster",
     deployment_pattern: "existing-cluster",
     variant_key: "standard",
-    variant_label: "Existing Cluster (Managed Nodes)",
-    bnk_version: "2.4.1",
-    is_recommended: false,
+    variant_label: "Existing Cluster (Managed Nodes) (Recommended)",
+    bnk_version: "2.4",
+    is_recommended: true,
   },
   "aws-eks-existing-cluster-with-hp-nodes": {
     family_id: "aws-eks-existing-cluster-bnk",
@@ -276,7 +290,7 @@ const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
     deployment_pattern: "existing-cluster",
     variant_key: "hp-nodes",
     variant_label: "Existing Cluster + HP TMM Nodes",
-    bnk_version: "2.4.1",
+    bnk_version: "2.4",
     is_recommended: false,
   },
   "aws-eks-existing-cluster-bnk241": {
@@ -626,6 +640,8 @@ export function resolveBlueprintFamilyMeta(item: {
 }
 
 const EXTERNAL_AWS_EKS_BNK_IDS = new Set([
+  "aws-eks-bnk-secure",
+  "aws-eks-bnk-traffic",
   "aws-eks-bnk241-secure",
   "aws-eks-bnk241-traffic",
   "aws-eks-bnk23-secure",

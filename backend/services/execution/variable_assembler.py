@@ -481,10 +481,11 @@ def build_variables(
     # AWS-specific variables — only inject for AWS projects
     if project.cloud_provider == "aws":
         region = project.region or get_default(db, "cloud.aws.default_region")
-        variables["region"] = region
-        variables["aws_region"] = region  # backward compat with modules using var.aws_region
+        if region:
+            variables.setdefault("region", region)
+            variables.setdefault("aws_region", region)  # backward compat with modules using var.aws_region
 
-        # Add aws_profile if credential template uses profile auth
+        # Resolve AWS profile when using profile auth (static/SSO rely on env/session creds)
         if project.credential_template_id:
             template = (
                 db.query(CloudCredentialTemplate)
@@ -493,10 +494,30 @@ def build_variables(
             )
             if template and template.aws_auth_method == "profile" and template.aws_profile:
                 variables["aws_profile"] = template.aws_profile
+            elif template and template.aws_auth_method in ("static", "sso", "iam_role"):
+                variables.setdefault("aws_profile", "")
             else:
-                variables["aws_profile"] = "default"
+                variables.setdefault("aws_profile", "default")
         else:
-            variables["aws_profile"] = "default"
+            variables.setdefault("aws_profile", "default")
+
+        # Low-precedence cluster name fallback for attached brownfield EKS clusters
+        try:
+            from models import KubernetesCluster
+
+            primary_eks = (
+                db.query(KubernetesCluster)
+                .filter(
+                    KubernetesCluster.project_id == project.id,
+                    KubernetesCluster.cloud_provider.in_(["aws", "eks"]),
+                )
+                .order_by(KubernetesCluster.id.asc())
+                .first()
+            )
+            if primary_eks and primary_eks.name:
+                variables.setdefault("eks_cluster_name", primary_eks.name)
+        except Exception:
+            pass
 
     if project.cloud_provider == "ibm" and project.region:
         variables["region"] = project.region

@@ -54,6 +54,10 @@ _F5_CLEANUP_GROUPS = [
     "k8s.f5net.com",
     "gateway.k8s.f5net.com",
     "gateway.k8s.f5.com",
+    "fic.f5.com",
+    "inference.f5.com",
+    "inference.k8s.f5.com",
+    "metrics.f5.com",
 ]
 
 # Known F5 BNK CRD groups and their resources
@@ -185,8 +189,9 @@ class FinalizerCleanupService:
             if envelope.crds:
                 targets = []
                 for crd in envelope.crds:
-                    if crd.group and crd.version and crd.plural:
-                        targets.append((crd.group, crd.version, crd.plural))
+                    grp = (crd.group or "").strip()
+                    if grp and crd.version and crd.plural:
+                        targets.append((grp, crd.version, crd.plural))
                 if targets:
                     return targets
         except Exception:
@@ -223,7 +228,10 @@ class FinalizerCleanupService:
 
                     # Check if finalizers should be removed
                     should_remove = force or any(
-                        f in KNOWN_SAFE_FINALIZERS or f.startswith("k8s.f5")
+                        f in KNOWN_SAFE_FINALIZERS
+                        or f.startswith("k8s.f5")
+                        or ".f5.com/" in f
+                        or ".f5net.com/" in f
                         for f in finalizers
                     )
 

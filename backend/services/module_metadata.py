@@ -420,6 +420,7 @@ class ModuleMetadataValidator:
         "user",
         "module",
         "auto",
+        "cluster",
         "credential_template",
         "project",
         "project_secret",

@@ -117,10 +117,11 @@ describe("compareBlueprintVersions", () => {
   });
 
   describe("normalizeBnkVersion & family grouping metadata", () => {
-    it("normalizes 2.4 and 2.4.x to 2.4.1 and 2.3.0 to 2.3", () => {
-      expect(normalizeBnkVersion("2.4")).toBe("2.4.1");
-      expect(normalizeBnkVersion("2.4.x")).toBe("2.4.1");
+    it("preserves 2.4 track and 2.4.1/2.4.3 patch versions while normalizing 2.3.0 to 2.3", () => {
+      expect(normalizeBnkVersion("2.4")).toBe("2.4");
+      expect(normalizeBnkVersion("2.4.x")).toBe("2.4");
       expect(normalizeBnkVersion("2.4.1")).toBe("2.4.1");
+      expect(normalizeBnkVersion("2.4.3")).toBe("2.4.3");
       expect(normalizeBnkVersion("2.3")).toBe("2.3");
       expect(normalizeBnkVersion("2.3.0")).toBe("2.3");
       expect(normalizeBnkVersion(null)).toBeNull();

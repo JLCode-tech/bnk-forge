@@ -2,9 +2,9 @@
   "schema_version": 1,
   "blueprint": {
     "id": "bnk-on-k8s-generic",
-    "version": "1.0.0",
-    "name": "F5 BNK Platform \u2014 Kubernetes Overlay",
-    "description": "Deploys F5 BNK 2.2 on any Kubernetes cluster \u2014 on-prem, AKS, GKE, or OpenShift. Uses generic defaults (SR-IOV CNI, no cloud-specific ENI management). Requires manual network and storage configuration for your environment."
+    "version": "1.0.1",
+    "name": "F5 BNK Platform — Kubernetes Overlay",
+    "description": "Deploys F5 BNK 2.2 on any Kubernetes cluster — on-prem, AKS, GKE, or OpenShift. Uses generic defaults (SR-IOV CNI, no cloud-specific ENI management). Requires manual network and storage configuration for your environment."
   },
   "family_id": "bnk-on-k8s",
   "deployment_pattern": "existing_cluster_overlay",
@@ -165,7 +165,7 @@
       },
       "optional": false,
       "depends_on": [],
-      "description": "Creates CNEInstance CR \u2014 triggers FLO to deploy TMM and all BNK components. Configure storage class and PCI device names for your platform."
+      "description": "Creates CNEInstance CR — triggers FLO to deploy TMM and all BNK components. Configure storage class and PCI device names for your platform."
     },
     {
       "id": "bnk-bnk-vlans",
@@ -183,7 +183,7 @@
       },
       "optional": false,
       "depends_on": [],
-      "description": "Creates F5SPKVlan CRs \u2014 sets TMM self-IPs on data-plane interfaces. No cloud-specific ENI management (aws_region left empty)."
+      "description": "Creates F5SPKVlan CRs — sets TMM self-IPs on data-plane interfaces. No cloud-specific ENI management (aws_region left empty)."
     },
     {
       "id": "bnk-bnk-gatewayclass",
@@ -199,5 +199,6 @@
       "description": "Creates GatewayClass for BNK"
     }
   ],
-  "is_featured": true
+  "is_featured": true,
+  "is_active": false
 }

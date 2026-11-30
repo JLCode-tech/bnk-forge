@@ -200,6 +200,11 @@ def register_eks_cluster(db: Session, eks_module: ProjectModule) -> KubernetesCl
     )
     cluster_version = _out_val(outputs, "cluster_version") or _out_val(outputs, "eks_cluster_version")
     oidc_provider_url = _out_val(outputs, "oidc_provider_url") or _out_val(outputs, "cluster_oidc_issuer_url")
+    mod_path = (
+        (getattr(eks_module, "path_in_project", None) or "").rstrip("/")
+        or (getattr(getattr(eks_module, "library_module", None), "path", None) or "").rstrip("/")
+    )
+    is_brownfield_register = mod_path.endswith("-register")
     meta_payload = {
         "auto_registered": True,
         "source_module_id": eks_module.id,
@@ -208,6 +213,8 @@ def register_eks_cluster(db: Session, eks_module: ProjectModule) -> KubernetesCl
         "nodegroup_name": _out_val(outputs, "nodegroup_name"),
         "nodegroup_status": _out_val(outputs, "nodegroup_status"),
     }
+    if is_brownfield_register:
+        meta_payload["pre_existing"] = True
 
     # Check if cluster already registered by name in this project
     existing = (
@@ -227,6 +234,12 @@ def register_eks_cluster(db: Session, eks_module: ProjectModule) -> KubernetesCl
     if existing:
         existing_meta = getattr(existing, "meta_data", None)
         merged_meta = {**(existing_meta if isinstance(existing_meta, dict) else {}), **meta_payload}
+        if isinstance(existing_meta, dict) and (
+            existing_meta.get("discovery_source")
+            or existing_meta.get("pre_existing")
+            or not existing_meta.get("source_module_id")
+        ):
+            merged_meta["pre_existing"] = True
         existing.name = cluster_name
         existing.context = cluster_name
         existing.api_server = cluster_endpoint
@@ -336,6 +349,36 @@ def unregister_eks_cluster(db: Session, eks_module: ProjectModule, outputs: dict
 
     if cluster:
         cluster_name = cluster.name
+        cand_meta = getattr(cluster, "meta_data", None)
+        mod_path = (
+            (getattr(eks_module, "path_in_project", None) or "").rstrip("/")
+            or (getattr(getattr(eks_module, "library_module", None), "path", None) or "").rstrip("/")
+        )
+        is_brownfield = (
+            mod_path.endswith("-register")
+            or (
+                isinstance(cand_meta, dict)
+                and (
+                    cand_meta.get("pre_existing") is True
+                    or bool(cand_meta.get("discovery_source"))
+                )
+            )
+        )
+        if is_brownfield:
+            if isinstance(cand_meta, dict):
+                updated_meta = dict(cand_meta)
+                updated_meta["auto_registered"] = False
+                updated_meta.pop("source_module_id", None)
+                cluster.meta_data = updated_meta
+            db.commit()
+            logger.info(
+                "Preserved pre-existing brownfield EKS cluster %s (id=%s) on module %s destroy",
+                cluster_name,
+                cluster.id,
+                eks_module.id,
+            )
+            return False
+
         db.delete(cluster)
         db.commit()
         logger.info(f"Unregistered EKS cluster {cluster_name} (id={cluster.id}) from Kubernetes page")

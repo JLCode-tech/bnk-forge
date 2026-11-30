@@ -58,9 +58,12 @@ class ProjectContext:
     storage_provisioner: str | None = None
     bnk_cr_kind: str | None = None
 
-    # Derived flags
+    # Derived flags / cloud runtime defaults
     is_bare_metal: bool = False
     is_dpu_enabled: bool = False
+    cloud_provider: str | None = None
+    container_platform: str | None = None
+    tmm_default_mtu: int | None = None
 
     def as_low_precedence_vars(self) -> dict[str, Any]:
         """Export non-None fields as a flat dict for low-precedence injection."""
@@ -73,6 +76,7 @@ class ProjectContext:
             "bnk_manifest_version", "flo_version", "cert_manager_version",
             "storage_class_type", "storage_provisioner",
             "bnk_cr_kind",
+            "cloud_provider", "container_platform", "tmm_default_mtu",
             "is_bare_metal", "is_dpu_enabled",
         ):
             v = getattr(self, k)
@@ -161,6 +165,25 @@ def resolve_project_context(
         if derived:
             kwargs["dpu_internal_vlan_ipv4"] = derived
             kwargs["is_dpu_enabled"] = True
+
+    if not kwargs.get("is_bare_metal"):
+        try:
+            from models import KubernetesCluster, Project
+
+            proj = db.query(Project).filter(Project.id == project_id).first()
+            cluster = (
+                db.query(KubernetesCluster)
+                .filter(KubernetesCluster.project_id == project_id)
+                .first()
+            )
+            proj_cp = (getattr(proj, "cloud_provider", None) or "").lower()
+            cl_cp = (getattr(cluster, "cloud_provider", None) or "").lower()
+            if proj_cp in ("aws", "eks") or cl_cp in ("aws", "eks"):
+                kwargs.setdefault("cloud_provider", "aws")
+                kwargs.setdefault("container_platform", "AWS")
+                kwargs.setdefault("tmm_default_mtu", 1500)
+        except Exception:
+            pass
 
     logger.info(
         "resolve_project_context(project=%d, host=%s): is_dpu_enabled=%s, is_bare_metal=%s, "

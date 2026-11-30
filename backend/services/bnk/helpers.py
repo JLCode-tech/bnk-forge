@@ -397,8 +397,9 @@ _NON_VERSION_CONTAINER_NAMES: frozenset[str] = frozenset(
 )
 
 _FLO_PREFIX_TO_BNK: list[tuple[str, str]] = [
-    ("2.30.1", "2.4.1"),
+    ("2.30.0-0.11.8", "2.4.3"),
     ("2.30.0-0.11", "2.4.1"),
+    ("2.30.1", "2.4.1"),
     ("2.30", "2.4"),
     ("2.21", "2.3"),
     ("2.20", "2.3"),
@@ -416,12 +417,7 @@ def _resolve_flo_version_to_bnk(tag: str) -> str | None:
     if not cleaned:
         return None
 
-    # 1. Match known FLO chart release prefixes (e.g. 2.30.0-0.11 -> 2.4.1, 2.9 -> 2.2)
-    for prefix, bnk_ver in _FLO_PREFIX_TO_BNK:
-        if cleaned.startswith(prefix):
-            return bnk_ver
-
-    # 2. DB ReleaseRegistryService if database is reachable
+    # 1. DB ReleaseRegistryService if database is reachable
     try:
         from database import SessionLocal
         from services.release_registry_service import ReleaseRegistryService
@@ -434,6 +430,11 @@ def _resolve_flo_version_to_bnk(tag: str) -> str | None:
                     return m.group(1)
     except Exception:
         pass
+
+    # 2. Match known FLO chart release prefixes (e.g. 2.30.0-0.11.8 -> 2.4.3, 2.9 -> 2.2)
+    for prefix, bnk_ver in _FLO_PREFIX_TO_BNK:
+        if cleaned.startswith(prefix):
+            return bnk_ver
 
     # 3. In-memory bnk_upgrade_service version ranges (only for known FLO chart prefixes)
     if cleaned.startswith("1.19") or cleaned.startswith("2.9.") or cleaned.startswith("2.2") or cleaned.startswith("2.30."):

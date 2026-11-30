@@ -2,9 +2,9 @@
   "schema_version": 1,
   "blueprint": {
     "id": "bnk-on-k8s",
-    "version": "1.0.0",
-    "name": "F5 BNK Platform \u2014 Kubernetes Overlay",
-    "description": "Deploys F5 BNK 2.2 on AWS EKS with optimized defaults \u2014 host-device CNI, gp3 storage, ENI secondary IP assignment. Battle-tested and production-ready. Requires jwt_token and cne_pull_secret."
+    "version": "1.0.1",
+    "name": "F5 BNK Platform — Kubernetes Overlay",
+    "description": "Deploys F5 BNK 2.2 on AWS EKS with optimized defaults — host-device CNI, gp3 storage, ENI secondary IP assignment. Battle-tested and production-ready. Requires jwt_token and cne_pull_secret."
   },
   "family_id": "bnk-on-k8s",
   "deployment_pattern": "existing_cluster_overlay",
@@ -20,7 +20,14 @@
   "difficulty": "intermediate",
   "maturity": "production-ready",
   "bnk_version": "2.2.0",
-  "tags": ["bnk", "f5", "gateway-api", "2.2", "aws", "eks"],
+  "tags": [
+    "bnk",
+    "f5",
+    "gateway-api",
+    "2.2",
+    "aws",
+    "eks"
+  ],
   "outcomes": [
     "F5 Lifecycle Operator (FLO) managing all BNK components",
     "TMM data-plane with full BNK component suite",
@@ -155,7 +162,7 @@
       },
       "optional": false,
       "depends_on": [],
-      "description": "Creates CNEInstance CR \u2014 triggers FLO to deploy TMM and all BNK components"
+      "description": "Creates CNEInstance CR — triggers FLO to deploy TMM and all BNK components"
     },
     {
       "id": "bnk-bnk-vlans",
@@ -172,7 +179,7 @@
       },
       "optional": false,
       "depends_on": [],
-      "description": "Creates F5SPKVlan CRs \u2014 sets TMM self-IPs on data-plane interfaces. Prefix lengths are configured directly; NAD CIDR/IPAM is not used in this flow."
+      "description": "Creates F5SPKVlan CRs — sets TMM self-IPs on data-plane interfaces. Prefix lengths are configured directly; NAD CIDR/IPAM is not used in this flow."
     },
     {
       "id": "bnk-bnk-gatewayclass",
@@ -220,5 +227,6 @@
       "cni_type": "sriov"
     }
   },
-  "is_featured": true
+  "is_featured": true,
+  "is_active": false
 }

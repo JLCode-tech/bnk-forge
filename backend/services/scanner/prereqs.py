@@ -8,6 +8,7 @@ All functions are pure (dict in → dict out) with no I/O.
 import re
 from typing import Any
 
+from services.bnk_compatibility_service import BnkCompatibilityService
 from services.scanner.constants import (
     CERT_MANAGER_EXPECTED_CRDS,
     DPF_CORE_CRDS,
@@ -22,9 +23,47 @@ from services.scanner.constants import (
 )
 from services.scanner.nodes import is_kind_cluster, is_local_cluster, parse_cpu_cores, parse_memory_gib
 
-# BNK 2.4.1 GA Kubernetes minor range (from bnk_releases release registry)
-_BNK_241_MIN_K8S = (1, 32)
-_BNK_241_MAX_K8S = (1, 35)
+# Fallback Kubernetes minor range when BnkCompatibilityService has no DB session
+_BNK_24_MIN_K8S = (1, 32)
+_BNK_24_MAX_K8S = (1, 35)
+
+# EC2 instance max-ENI limits by size tier for TMM multi-NIC placement checks.
+_EC2_SIZE_MAX_ENIS: dict[str, int] = {
+    "nano": 2,
+    "micro": 2,
+    "small": 3,
+    "medium": 3,
+    "large": 3,
+    "xlarge": 4,
+    "2xlarge": 4,
+    "4xlarge": 8,
+    "8xlarge": 8,
+    "9xlarge": 8,
+    "12xlarge": 8,
+    "16xlarge": 15,
+    "18xlarge": 15,
+    "24xlarge": 15,
+    "32xlarge": 15,
+    "48xlarge": 15,
+    "metal": 15,
+}
+
+
+def _estimate_ec2_max_enis(instance_type: str | None) -> int | None:
+    """Return estimated AWS EC2 max ENIs per instance from its size suffix."""
+    if not instance_type or "." not in instance_type:
+        return None
+    size = instance_type.strip().lower().rsplit(".", 1)[-1]
+    return _EC2_SIZE_MAX_ENIS.get(size)
+
+
+def _parse_mm_string(raw: str | None, fallback: tuple[int, int]) -> tuple[int, int]:
+    if not raw:
+        return fallback
+    m = re.match(r"^\s*v?(\d+)\.(\d+)", str(raw))
+    if not m:
+        return fallback
+    return int(m.group(1)), int(m.group(2))
 
 
 def _parse_k8s_major_minor(version_info: dict | None) -> tuple[int, int] | None:
@@ -50,9 +89,27 @@ def _parse_k8s_major_minor(version_info: dict | None) -> tuple[int, int] | None:
 
 
 def analyze_cluster_info(
-    cluster, version_info: dict | None, nodes: list[dict], namespaces: list[str]
+    cluster,
+    version_info: dict | None,
+    nodes: list[dict],
+    namespaces: list[str],
+    *,
+    db=None,
+    target_track: str = "2.4",
 ) -> dict[str, Any]:
-    """Analyze basic cluster information, BNK 2.4.1 K8s version compatibility, and worker sizing."""
+    """Analyze basic cluster info, track K8s compatibility from BnkCompatibilityService, and worker sizing."""
+    compat = BnkCompatibilityService.get_track_compatibility(db, target_track)
+    resolved_track = str(compat.get("track") or target_track or "2.4")
+    target_label = str(compat.get("label") or f"BNK {resolved_track}")
+    min_k8s_str = str(compat.get("k8s_min") or "1.32")
+    max_k8s_str = str(compat.get("k8s_max") or "1.35")
+    min_k8s_tuple = _parse_mm_string(min_k8s_str, _BNK_24_MIN_K8S)
+    max_k8s_tuple = _parse_mm_string(max_k8s_str, _BNK_24_MAX_K8S)
+    min_vcpu = float(compat.get("min_worker_vcpu") or 4)
+    min_mem_gb = float(compat.get("min_worker_memory_gb") or 8)
+    cpu_floor = max(1.0, min_vcpu - 0.5)
+    mem_floor = max(1.0, min_mem_gb - 0.5)
+
     distribution = _detect_distribution(cluster, nodes)
     ready_nodes = [n for n in nodes if n.get("ready")]
     hp_nodes = [n for n in nodes if n.get("is_hp_node")]
@@ -61,10 +118,10 @@ def analyze_cluster_info(
     if k8s_mm is None:
         version_status = "unknown"
         bnk_241_compatible: bool | None = None
-    elif k8s_mm < _BNK_241_MIN_K8S:
+    elif k8s_mm < min_k8s_tuple:
         version_status = "unsupported_old"
         bnk_241_compatible = False
-    elif k8s_mm > _BNK_241_MAX_K8S:
+    elif k8s_mm > max_k8s_tuple:
         version_status = "untested_new"
         bnk_241_compatible = True
     else:
@@ -97,8 +154,7 @@ def analyze_cluster_info(
         if mem_g is not None:
             worker_mems.append(float(mem_g))
         if cpu_c is not None and mem_g is not None:
-            # Small/Lab CNE+TMM floor: ~3.5+ allocatable vCPU and ~7.5+ GiB RAM (m6i.xlarge+ / c5n.2xlarge+)
-            if cpu_c >= 3.5 and mem_g >= 7.5:
+            if cpu_c >= cpu_floor and mem_g >= mem_floor:
                 tmm_capable_nodes += 1
             if cpu_c >= 7.5 and mem_g >= 15.0:
                 prod_capable_nodes += 1
@@ -113,8 +169,10 @@ def analyze_cluster_info(
         "region": cluster.region,
         "version_status": version_status,
         "bnk_241_k8s_compatible": bnk_241_compatible,
-        "min_supported_k8s": "1.32",
-        "max_supported_k8s": "1.35",
+        "target_bnk_track": resolved_track,
+        "target_bnk_label": target_label,
+        "min_supported_k8s": min_k8s_str,
+        "max_supported_k8s": max_k8s_str,
         "architectures": sorted(architectures),
         "sizing_readiness": {
             "worker_nodes": len(worker_nodes) if nodes else 0,
@@ -122,6 +180,10 @@ def analyze_cluster_info(
             "prod_capable_nodes": prod_capable_nodes,
             "max_worker_cpu_cores": max(worker_cpus) if worker_cpus else None,
             "max_worker_memory_gib": max(worker_mems) if worker_mems else None,
+            "min_worker_vcpu": int(min_vcpu),
+            "min_worker_memory_gb": int(min_mem_gb),
+            "min_tmm_enis": int(compat.get("min_tmm_enis") or 3),
+            "dssm_quorum_nodes": int(compat.get("dssm_quorum_nodes") or 3),
         },
         "node_count": len(nodes),
         "nodes_ready": len(ready_nodes),
@@ -141,6 +203,100 @@ def analyze_cluster_info(
         # the privileged CNI-plugin / core_pattern probe (issue #387).
         "is_kind": is_kind_cluster(nodes),
         "is_local": is_local_cluster(nodes),
+    }
+
+
+def analyze_eks_readiness(
+    cluster_info: dict[str, Any],
+    nodes: list[dict[str, Any]],
+    *,
+    daemonsets: list[dict[str, Any]] | None = None,
+    kube_system_pods: list[dict[str, Any]] | None = None,
+    storage: dict[str, Any] | None = None,
+    cluster=None,
+) -> dict[str, Any]:
+    """Evaluate brownfield AWS EKS readiness (VPC CNI, EC2 ENIs, AMI/OS, dSSM quorum, CSI/ALB/OIDC)."""
+    dist = (cluster_info.get("distribution") or "").lower()
+    cp = (cluster_info.get("cloud_provider") or "").lower()
+    if dist != "eks" and cp not in ("aws", "eks"):
+        return {"applicable": False}
+
+    sizing = cluster_info.get("sizing_readiness") or {}
+    min_tmm_enis = int(sizing.get("min_tmm_enis") or 3)
+    quorum_target = int(sizing.get("dssm_quorum_nodes") or 3)
+
+    ds_list = daemonsets or []
+    ks_pods = kube_system_pods or []
+    vpc_cni_detected = any(
+        (ds.get("name") == "aws-node" and ds.get("namespace") == "kube-system")
+        for ds in ds_list
+    ) or any(
+        str(pod.get("name") or "").startswith("aws-node")
+        for pod in ks_pods
+    )
+    alb_controller_detected = any(
+        "aws-load-balancer-controller" in str(pod.get("name") or "")
+        for pod in ks_pods
+    )
+
+    fargate_nodes: list[str] = []
+    bottlerocket_nodes: list[str] = []
+    role_bnk_nodes: list[str] = []
+    undersized_eni_nodes: list[dict[str, Any]] = []
+    edge_eni_nodes: list[dict[str, Any]] = []
+    eni_capable_nodes = 0
+    ready_workers = 0
+
+    for n in nodes:
+        labels = n.get("labels") or {}
+        name = n.get("name") or "unknown"
+        os_image = str(n.get("os_image") or "")
+        instance_type = n.get("instance_type")
+        if n.get("ready"):
+            ready_workers += 1
+        if labels.get("eks.amazonaws.com/compute-type") == "fargate" or name.startswith("fargate-"):
+            fargate_nodes.append(name)
+        if "bottlerocket" in os_image.lower():
+            bottlerocket_nodes.append(name)
+        if labels.get("role") == "bnk" or labels.get("node-role.kubernetes.io/f5-tmm") is not None:
+            role_bnk_nodes.append(name)
+
+        max_enis = _estimate_ec2_max_enis(instance_type)
+        if max_enis is not None:
+            if max_enis < min_tmm_enis:
+                undersized_eni_nodes.append(
+                    {"name": name, "instance_type": instance_type, "max_enis": max_enis}
+                )
+            else:
+                eni_capable_nodes += 1
+                if max_enis == min_tmm_enis:
+                    edge_eni_nodes.append(
+                        {"name": name, "instance_type": instance_type, "max_enis": max_enis}
+                    )
+
+    meta = getattr(cluster, "meta_data", None) or {}
+    oidc_configured = bool(
+        meta.get("oidc_issuer_url")
+        or meta.get("cluster_oidc_issuer_url")
+    )
+    stor = storage or {}
+    return {
+        "applicable": True,
+        "vpc_cni_detected": vpc_cni_detected,
+        "alb_controller_detected": alb_controller_detected,
+        "oidc_configured": oidc_configured,
+        "has_ebs_csi_driver": bool(stor.get("has_ebs_csi_driver")),
+        "has_gp3": bool(stor.get("has_gp3")),
+        "ready_workers": ready_workers,
+        "dssm_quorum_target": quorum_target,
+        "dssm_quorum_met": ready_workers >= quorum_target,
+        "min_tmm_enis": min_tmm_enis,
+        "eni_capable_nodes": eni_capable_nodes,
+        "undersized_eni_nodes": undersized_eni_nodes,
+        "edge_eni_nodes": edge_eni_nodes,
+        "fargate_nodes": fargate_nodes,
+        "bottlerocket_nodes": bottlerocket_nodes,
+        "role_bnk_nodes": role_bnk_nodes,
     }
 
 

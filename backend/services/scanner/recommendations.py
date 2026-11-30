@@ -378,6 +378,8 @@ def build_recommendations(
     platform_context: dict[str, Any] | None = None,
     enabled_prerequisites: set[str] | None = None,
     cluster_info: dict[str, Any] | None = None,
+    eks_readiness: dict[str, Any] | None = None,
+    release_currency: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Build actionable recommendations based on scan results.
@@ -430,8 +432,15 @@ def build_recommendations(
     # BNK installation
     recs.extend(_bnk_recommendations(bnk_install))
 
-    # K8s version / worker sizing / EKS gp3 readiness checks
-    recs.extend(_cluster_readiness_recommendations(cluster_info, storage))
+    # K8s version / worker sizing / EKS gp3 & brownfield readiness checks
+    recs.extend(
+        _cluster_readiness_recommendations(
+            cluster_info,
+            storage,
+            eks_readiness=eks_readiness,
+            release_currency=release_currency,
+        )
+    )
 
     # Platform-specific readiness truth (bounded to awareness/reporting).
     recs.extend(_platform_recommendations(platform_profile, prereq_data, platform_context))
@@ -442,23 +451,29 @@ def build_recommendations(
 def _cluster_readiness_recommendations(
     cluster_info: dict[str, Any] | None,
     storage: dict[str, Any] | None,
+    *,
+    eks_readiness: dict[str, Any] | None = None,
+    release_currency: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Emit BNK 2.4.1 version compatibility, worker node sizing, and EKS gp3 recommendations."""
+    """Emit track K8s compatibility, worker sizing, EKS brownfield readiness, and patch currency."""
     recs: list[dict[str, Any]] = []
     info = cluster_info or {}
     version_status = info.get("version_status")
     k8s_ver = info.get("version") or "unknown"
+    target_label = str(info.get("target_bnk_label") or f"BNK {info.get('target_bnk_track', '2.4')}")
+    min_k8s = info.get("min_supported_k8s", "1.32")
+    max_k8s = info.get("max_supported_k8s", "1.35")
 
     if version_status == "unsupported_old":
         recs.append({
             "id": "bnk-k8s-version",
             "category": "prerequisite",
             "severity": "required",
-            "title": f"Kubernetes {k8s_ver} is below BNK 2.4.1 minimum (1.32)",
+            "title": f"Kubernetes {k8s_ver} is below {target_label} minimum ({min_k8s})",
             "description": (
-                f"Cluster runs Kubernetes {k8s_ver}, while BNK 2.4.1 GA supports Kubernetes "
-                f"{info.get('min_supported_k8s', '1.32')}–{info.get('max_supported_k8s', '1.35')}. "
-                "Upgrade the control plane and node groups before deploying BNK 2.4.1."
+                f"Cluster runs Kubernetes {k8s_ver}, while {target_label} supports Kubernetes "
+                f"{min_k8s}–{max_k8s}. "
+                f"Upgrade the control plane and node groups before deploying {target_label}."
             ),
             "module": None,
             "status": "investigate",
@@ -468,10 +483,10 @@ def _cluster_readiness_recommendations(
             "id": "bnk-k8s-version",
             "category": "prerequisite",
             "severity": "info",
-            "title": f"Kubernetes {k8s_ver} exceeds BNK 2.4.1 tested max (1.35)",
+            "title": f"Kubernetes {k8s_ver} exceeds {target_label} tested max ({max_k8s})",
             "description": (
-                f"Cluster runs Kubernetes {k8s_ver}; BNK 2.4.1 GA is validated through Kubernetes "
-                f"{info.get('max_supported_k8s', '1.35')}."
+                f"Cluster runs Kubernetes {k8s_ver}; {target_label} is validated through Kubernetes "
+                f"{max_k8s}."
             ),
             "module": None,
             "status": "skip",
@@ -480,6 +495,8 @@ def _cluster_readiness_recommendations(
     sizing = info.get("sizing_readiness") or {}
     workers = sizing.get("worker_nodes") or 0
     tmm_capable = sizing.get("tmm_capable_nodes") or 0
+    min_vcpu = int(sizing.get("min_worker_vcpu") or 4)
+    min_mem = int(sizing.get("min_worker_memory_gb") or 8)
     if workers > 0 and tmm_capable == 0:
         max_cpu = sizing.get("max_worker_cpu_cores")
         max_mem = sizing.get("max_worker_memory_gib")
@@ -496,7 +513,7 @@ def _cluster_readiness_recommendations(
             "title": "Worker nodes undersized for BNK TMM",
             "description": (
                 f"Largest worker node has {max_cpu} allocatable vCPU / {max_mem} GiB RAM "
-                f"(need >= 4 vCPU and >= 8 GiB RAM for Lab/Small CNE + TMM pods). {arch_hint}."
+                f"(need >= {min_vcpu} vCPU and >= {min_mem} GiB RAM for Lab/Small CNE + TMM pods). {arch_hint}."
             ),
             "module": None,
             "status": "investigate",
@@ -515,13 +532,138 @@ def _cluster_readiness_recommendations(
             "id": "eks-gp3-storage",
             "category": "optimization",
             "severity": "recommended",
-            "title": "Add gp3 StorageClass for EKS BNK 2.4.1",
+            "title": f"Add gp3 StorageClass for EKS {target_label}",
             "description": (
-                "No 'gp3' StorageClass detected. Forge's BNK 2.4.1 EKS overlay defaults "
+                f"No 'gp3' StorageClass detected. Forge's {target_label} EKS overlay defaults "
                 "persistent volumes to 'gp3' (ebs.csi.aws.com)."
             ),
             "module": None,
             "status": "investigate",
+        })
+
+    if isinstance(eks_readiness, dict) and eks_readiness.get("applicable"):
+        fargate = eks_readiness.get("fargate_nodes") or []
+        if fargate:
+            recs.append({
+                "id": "eks-fargate-unsupported",
+                "category": "prerequisite",
+                "severity": "required",
+                "title": f"Fargate compute nodes detected ({len(fargate)})",
+                "description": (
+                    "F5 BNK TMM requires EC2 worker nodes with hugepages and Multus secondary ENIs; "
+                    "add an EC2 managed node group or use a -with-hp-nodes blueprint."
+                ),
+                "module": None,
+                "status": "investigate",
+            })
+
+        bottlerocket = eks_readiness.get("bottlerocket_nodes") or []
+        if bottlerocket:
+            recs.append({
+                "id": "eks-bottlerocket-tmm",
+                "category": "prerequisite",
+                "severity": "recommended",
+                "title": f"Bottlerocket OS nodes detected ({len(bottlerocket)})",
+                "description": (
+                    "Bottlerocket restricts host-level hugepage/sysctl setup needed by DPDK TMM nodes; "
+                    "prefer AL2023 EC2 node groups for role=bnk TMM workers."
+                ),
+                "module": None,
+                "status": "investigate",
+            })
+
+        if not eks_readiness.get("vpc_cni_detected"):
+            recs.append({
+                "id": "eks-vpc-cni-missing",
+                "category": "prerequisite",
+                "severity": "required",
+                "title": "AWS VPC CNI (aws-node) DaemonSet not detected",
+                "description": (
+                    "EKS brownfield dataplane NAD attachment expects the aws-node VPC CNI DaemonSet "
+                    "in kube-system."
+                ),
+                "module": None,
+                "status": "investigate",
+            })
+
+        undersized_enis = eks_readiness.get("undersized_eni_nodes") or []
+        edge_enis = eks_readiness.get("edge_eni_nodes") or []
+        min_enis = int(eks_readiness.get("min_tmm_enis") or 3)
+        if undersized_enis:
+            sample = ", ".join(f"{n['name']} ({n.get('instance_type')}: {n.get('max_enis')} ENIs)" for n in undersized_enis[:3])
+            recs.append({
+                "id": "eks-instance-eni-capacity",
+                "category": "prerequisite",
+                "severity": "required",
+                "title": f"Worker instances lack {min_enis}+ ENIs for TMM",
+                "description": (
+                    f"Nodes {sample} support fewer than {min_enis} ENIs (mgmt + external + internal). "
+                    "Scale to .xlarge+ or deploy dedicated HP TMM nodes."
+                ),
+                "module": None,
+                "status": "investigate",
+            })
+        elif edge_enis and not (eks_readiness.get("role_bnk_nodes")):
+            sample = ", ".join(f"{n['name']} ({n.get('instance_type')}: 3 ENIs)" for n in edge_enis[:3])
+            recs.append({
+                "id": "eks-instance-eni-headroom",
+                "category": "optimization",
+                "severity": "recommended",
+                "title": "Worker instances at 3-ENI boundary for TMM",
+                "description": (
+                    f"Nodes {sample} max out at 3 ENIs total; dedicated external+internal TMM ENIs "
+                    "leave minimal pod IP headroom unless .xlarge+ (4+ ENIs) or HP TMM nodes are used."
+                ),
+                "module": None,
+                "status": "investigate",
+            })
+
+        if not eks_readiness.get("dssm_quorum_met"):
+            target_q = int(eks_readiness.get("dssm_quorum_target") or 3)
+            ready_w = int(eks_readiness.get("ready_workers") or 0)
+            recs.append({
+                "id": "eks-dssm-quorum",
+                "category": "prerequisite",
+                "severity": "recommended",
+                "title": f"dSSM HA quorum needs {target_q} ready worker nodes (found {ready_w})",
+                "description": (
+                    f"F5 dSSM Sentinel HA expects {target_q} worker nodes. Either scale the node group "
+                    "or set dSSM single-node PoC override on constrained lab clusters."
+                ),
+                "module": None,
+                "status": "investigate",
+            })
+
+        if not eks_readiness.get("alb_controller_detected") and not eks_readiness.get("oidc_configured"):
+            recs.append({
+                "id": "eks-oidc-alb-readiness",
+                "category": "optimization",
+                "severity": "info",
+                "title": "OIDC / AWS Load Balancer Controller not detected",
+                "description": (
+                    "For LoadBalancer Services and IRSA permissions on brownfield EKS, ensure EKS OIDC "
+                    "or AWS Load Balancer Controller / FIC IPAM is configured as required."
+                ),
+                "module": None,
+                "status": "skip",
+            })
+
+    if isinstance(release_currency, dict) and release_currency.get("upgrade_recommended"):
+        installed_v = release_currency.get("installed_version")
+        latest_v = release_currency.get("latest_in_track")
+        track_v = release_currency.get("track") or "2.4"
+        latest_note = (release_currency.get("latest_note") or {}).get("summary") or ""
+        recs.append({
+            "id": "bnk-release-currency",
+            "category": "bnk_component",
+            "severity": "recommended",
+            "title": f"BNK {latest_v} available in {track_v} track (running {installed_v})",
+            "description": (
+                f"Cluster runs BNK {installed_v}; {latest_v} is available. "
+                f"{latest_note}".strip()
+            ),
+            "module": None,
+            "status": "upgrade",
         })
 
     return recs

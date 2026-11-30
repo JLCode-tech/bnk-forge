@@ -167,9 +167,16 @@ class ReleaseSourceService:
         self.db.flush()
 
         try:
-            from services.bare_metal.deployable_release_refresh import DeployableReleaseRefreshService
+            from services.bare_metal.deployable_release_refresh import (
+                DeployableReleaseRefreshService,
+                parse_manifest_yaml,
+            )
+            from services.release_registry_service import ReleaseRegistryService
 
             with self.db.begin_nested():
+                ReleaseRegistryService(self.db).sync_bnk_releases_from_entries(
+                    parse_manifest_yaml(manifest_yaml)
+                )
                 result = DeployableReleaseRefreshService(self.db).refresh_deployable_releases_from_oci(
                     manifest_yaml, source_id=source_id
                 )
@@ -288,7 +295,13 @@ class ReleaseSourceService:
 
                     # DB upsert inside savepoint for isolation.
                     try:
+                        from services.bare_metal.deployable_release_refresh import parse_manifest_yaml
+                        from services.release_registry_service import ReleaseRegistryService
+
                         with self.db.begin_nested():
+                            ReleaseRegistryService(self.db).sync_bnk_releases_from_entries(
+                                parse_manifest_yaml(manifest_yaml)
+                            )
                             result = DeployableReleaseRefreshService(
                                 self.db
                             ).refresh_deployable_releases_from_oci(
