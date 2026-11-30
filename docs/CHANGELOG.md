@@ -4,6 +4,13 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.3.8 (2026-11-30) — patch bump
+
+- Merge pull request #19 from JLCode-tech/staging
+- Merge pull request #18 from JLCode-tech/fix/gui-upgrade-docker-and-paths
+- fix(security): upgrade perl-base in mcp/operator images and refresh trivyignore
+- fix(system): include docker CLI in api image and harden GUI upgrade paths
+
 ## v4.3.7 (2026-11-29) — patch bump
 
 - Merge pull request #17 from JLCode-tech/staging
