@@ -11,6 +11,7 @@
 # still failing on a real leak, a git error, a missing summary, and an unresolvable
 # range.
 set -uo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCAN="$HERE/../secret-scan.sh"
