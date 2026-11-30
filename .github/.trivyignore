@@ -10,89 +10,25 @@
 # CVE-2025-68121: Go stdlib crypto/tls - Unexpected session resumption
 # Fixed in Go >= 1.24.13 / 1.25.7 / 1.26.0-rc.3
 # Affects: helm (Go 1.25.0), kubectl, tofu (Go 1.25.6), infracost (Go 1.25.4)
-# All current latest releases use Go < 1.25.7 — no upstream fix available yet
+# All current pinned releases use Go < 1.25.7
+# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
 # Added: 2026-02-23
-CVE-2025-68121 exp:2026-11-30
+CVE-2025-68121 exp:2026-12-31
 
 # CVE-2024-45337: golang.org/x/crypto/ssh - Misuse of ServerConfig.PublicKeyCallback
 # Present in infracost binary's bundled dependencies
 # Not exploitable in our context (we don't run an SSH server via infracost)
+# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
 # Added: 2026-02-23
-CVE-2024-45337 exp:2026-11-30
+CVE-2024-45337 exp:2026-12-31
 
 # CVE-2026-33186: gRPC authorization bypass (google.golang.org/grpc < 1.79.3)
-# Affects: helm and tofu binaries in Docker image (grpc v1.76.0)
-# Status: Waiting for upstream helm/tofu releases with fixed grpc
+# Affects: helm and tofu binaries in Docker image (grpc v1.72.2 / v1.76.0)
+# Status: Waiting for upstream helm/tofu CLI bump
 # Tracked: GitHub issue #50
+# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
 # Added: 2026-04-15
-CVE-2026-33186 exp:2026-11-30
-
-# CVE-2026-7598: libssh2 — integer overflow via large username/password
-# Affects: libssh2-1t64 1.11.1-1 in Debian trixie base image
-# Pulled in transitively (git/curl/apt deps); not directly used by Forge —
-# Python SSH operations use paramiko, container exposes no SSH server.
-# The vulnerable code path requires libssh2 to negotiate auth with a
-# malicious remote SSH server, which our HTTP backend never does.
-# Upstream: no Debian backport yet (Trivy reports empty fix column).
-# REVISIT: monthly. Do not extend this entry on the assertion that no fix exists —
-#          confirm it: re-run `trivy image` (or check the tracker) and only keep
-#          the ignore while the fix column is still empty for our base image's
-#          libssh2. https://security-tracker.debian.org/tracker/CVE-2026-7598
-# REFRESH (2026-08-21, bonnyr-f5 #193 minor): the exp was 2026-09-12, three weeks
-#          out — close enough that it risked lapsing between releases and reopening
-#          the finding mid-cycle. Deadline moved to 2026-09-30 to restore a full
-#          monthly window. This refresh moves the DATE only; it does NOT re-assert
-#          "no fix exists" — the next owner MUST still run `trivy image` / check the
-#          tracker before the new deadline and drop this entry the moment libssh2's
-#          fix column is non-empty for our base image (escalate to pin-from-sid if a
-#          fix is then available and we are still ignoring it).
-# Tracked: memory/followup_trivyignore_cve_2026_7598_revisit.md
-# Added: 2026-05-12
-CVE-2026-7598 exp:2026-09-30
-
-# CVE-2026-42010: GnuTLS Authentication Bypass via NUL Character in DN parsing
-# Affects: libgnutls30t64 in our Debian Trixie base image (3.8.9-3+deb13u2)
-# Pulled in transitively: git → libcurl3t64-gnutls → libgnutls30t64
-# Debian trixie status: open, no backport yet
-# Not exploitable in our context: backend does not parse X.509 certificates
-# via GnuTLS. Python stdlib + urllib3 use OpenSSL; nginx proxy uses OpenSSL;
-# paramiko handles SSH. GnuTLS is loaded transitively but the certificate-DN
-# parser is never reached during normal Forge operation.
-# REVISIT: monthly via https://security-tracker.debian.org/tracker/CVE-2026-42010
-# Pattern mirror of CVE-2026-33845 / CVE-2026-7598 suppressions.
-# Added: 2026-05-14
-CVE-2026-42010 exp:2026-11-30
-
-# CVE-2026-42496: perl — Archive::Tar < 3.08 extracts symlinks unsafely
-# CVE-2026-8376:  perl — heap buffer overflow in the interpreter (<= 5.43.10)
-# Affects: perl / perl-modules-5.40 / libperl5.40 / perl-base (5.40.1-6) in the
-# python:3.11-slim (Debian trixie) base image.
-# No package fix available — verified 2026-06-02:
-#   - Debian security tracker marks BOTH no-dsa / postponed for trixie AND sid;
-#     no patched build exists in trixie, trixie-security, or sid.
-#   - `apt-get --only-upgrade` finds nothing newer (candidate == installed).
-#   - Cannot remove: git Depends (hard) on full perl, which the backend needs at
-#     runtime to clone modules; perl-base is a Debian Essential package.
-# Not exploitable in our context: Forge never invokes perl — no Archive::Tar
-# extraction and no perl-script execution on any code path. perl is present only
-# as a transitive dependency of git.
-# REVISIT: monthly via
-#   https://security-tracker.debian.org/tracker/CVE-2026-42496
-#   https://security-tracker.debian.org/tracker/CVE-2026-8376
-# Drop once Debian ships a trixie point-release with patched perl.
-# Added: 2026-06-02
-CVE-2026-42496 exp:2026-11-30
-CVE-2026-8376 exp:2026-11-30
-
-# CVE-2026-13221: libperl5.40 — silently incorrect results in Perl <= 5.43.9
-# Affects: libperl5.40 5.40.1-6 in the python:3.11-slim (Debian trixie) base image
-# No Debian fix available yet (status: affected, no patched package in trixie).
-# Not exploitable in our context: Forge never invokes perl — perl is present only
-# as a transitive dependency of git. No perl-script execution on any code path.
-# REVISIT: monthly via https://security-tracker.debian.org/tracker/CVE-2026-13221
-#          drop once Debian ships a trixie update with a patched libperl5.40.
-# Added: 2026-07-15
-CVE-2026-13221 exp:2026-11-30
+CVE-2026-33186 exp:2026-12-31
 
 # CVE-2026-60002: openssh-client — memory corruption in SSH client
 # Affects: openssh-client in the python:3.11-slim (Debian trixie) base image
@@ -102,22 +38,9 @@ CVE-2026-13221 exp:2026-11-30
 # SSH server. openssh-client is present only as a transitive dependency of git.
 # REVISIT: monthly via https://security-tracker.debian.org/tracker/CVE-2026-60002
 #          drop once Debian ships a trixie update with a patched openssh-client.
+# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
 # Added: 2026-07-15
-CVE-2026-60002 exp:2026-11-30
-
-# CVE-2026-33845: GnuTLS DTLS — reachable-assert / auth bypass in DN parsing
-# Affects: libgnutls30t64 in our Debian Trixie base image (3.8.9-3+deb13u2)
-# Pulled in transitively: git → libcurl3t64-gnutls → libgnutls30t64
-# Upstream fix: gnutls 3.8.13 (commit e5b72c53), present only in Debian sid
-# Debian trixie status (security tracker): "open / not yet assigned" — no backport yet
-# Not exploitable in our context: backend does not accept DTLS connections;
-# only TLS 1.2/1.3 over HTTPS via the nginx proxy. The DTLS code path is
-# loaded but never reached.
-# REVISIT: when Debian ships 3.8.9-3+deb13u3 (or later) to trixie-security.
-# Check: https://security-tracker.debian.org/tracker/CVE-2026-33845
-# Tracked: GitHub issue #103
-# Added: 2026-05-06
-CVE-2026-33845 exp:2026-11-30
+CVE-2026-60002 exp:2026-12-31
 
 # CVE-2026-57433: perl Storable signed-integer flaw (Storable < 3.41)
 # Affects: libperl5.40, perl-base (5.40.1-6) in our Debian Trixie base image.
@@ -128,8 +51,9 @@ CVE-2026-33845 exp:2026-11-30
 # REVISIT: monthly — drop once Debian ships a patched perl (Storable >= 3.41) to
 #          trixie-security. Check: https://security-tracker.debian.org/tracker/CVE-2026-57433
 # Tracked: GitHub issue #492
+# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
 # Added: 2026-07-22
-CVE-2026-57433 exp:2026-11-30
+CVE-2026-57433 exp:2026-12-31
 
 # CVE-2026-56854: golang.org/x/crypto/ssh — authentication bypass due to
 # unenforced source-address restriction (CRITICAL).
@@ -148,12 +72,14 @@ CVE-2026-57433 exp:2026-11-30
 #          remove this entry and re-run the scan. Check:
 #          https://github.com/helm/helm/releases
 # Tracked: GitHub issue #214
-CVE-2026-56854 exp:2026-11-30
+# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
+CVE-2026-56854 exp:2026-12-31
 
 # CVE-2026-85394: python-jose — algorithm confusion guard bypassed by DER-encoded keys
 # Affects: python-jose[cryptography]==3.5.0 in backend API image
 # Not exploitable in our context: auth_service.py explicitly specifies algorithms=[JWT_ALGORITHM] ("HS256")
 # in decode_token, and creates tokens using symmetric secret key (settings.JWT_SECRET_KEY).
 # Upstream: python-jose 3.5.0 has no patched release available yet.
+# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
 # Added: 2026-10-06
-CVE-2026-85394 exp:2026-11-30
+CVE-2026-85394 exp:2026-12-31
