@@ -390,16 +390,57 @@ export default function SystemUpgrade() {
 
   const startHealthPolling = useCallback(
     (oldVersion: string) => {
-      // Poll version endpoint. Completion = version changed from old to new.
-      // Backend being unreachable is expected during upgrade — just keep polling.
+      // Poll persisted upgrade state + version endpoint. Completion requires
+      // either state === "completed" or (no active upgrade and version changed).
+      // Backend being unreachable is expected during restart — just keep polling.
       const poll = setInterval(async () => {
         try {
+          let stateStatus: string | null = null;
+          try {
+            const upgradeState = await api.getUpgradeStatus();
+            stateStatus = upgradeState?.status ?? null;
+            if (upgradeState?.status === "in_progress") {
+              if (upgradeState.current_phase) {
+                advanceToPhase(upgradeState.current_phase);
+              }
+              if (upgradeState.phase_label) {
+                setUpgradeStatus(`${upgradeState.phase_label}...`);
+              }
+              return;
+            }
+            if (
+              upgradeState?.status === "failed" ||
+              upgradeState?.status === "interrupted"
+            ) {
+              clearInterval(poll);
+              healthPollRef.current = null;
+              stopHealthPolling();
+              setIsUpgrading(false);
+              setUpgradeFailed(true);
+              advanceToPhase("failed");
+              const errorLine = [...(upgradeState.log ?? [])]
+                .reverse()
+                .find((l) => l.startsWith("ERROR:"));
+              const errMsg =
+                errorLine ||
+                upgradeState.phase_label ||
+                "Upgrade failed — check log for details";
+              setUpgradeStatus(errMsg);
+              notify.error(errMsg);
+              return;
+            }
+          } catch {
+            // /upgrade/status may be unavailable mid-restart; fall through to /version
+          }
+
           const versionData = (await api.getSystemVersion()) as VersionInfo;
           if (
-            versionData.current_version &&
-            versionData.current_version !== oldVersion
+            stateStatus === "completed" ||
+            (stateStatus !== "in_progress" &&
+              versionData.current_version &&
+              versionData.current_version !== oldVersion)
           ) {
-            // Version changed — upgrade succeeded
+            // Upgrade completed cleanly
             clearInterval(poll);
             healthPollRef.current = null;
             stopHealthPolling();
@@ -423,7 +464,7 @@ export default function SystemUpgrade() {
 
       healthPollRef.current = poll;
 
-      // Timeout after 5 minutes
+      // Timeout after 15 minutes (covers cold Docker builds + migrations + health gates)
       healthTimeoutRef.current = setTimeout(() => {
         clearInterval(poll);
         healthPollRef.current = null;
@@ -433,8 +474,8 @@ export default function SystemUpgrade() {
         setUpgradeStatus(
           "Upgrade timed out. Services may still be starting — check the System Monitor tab.",
         );
-        notify.error("Upgrade timed out after 5 minutes");
-      }, 300_000);
+        notify.error("Upgrade timed out after 15 minutes");
+      }, 900_000);
     },
     [
       stopHealthPolling,
