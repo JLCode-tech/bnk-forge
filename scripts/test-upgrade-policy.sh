@@ -16,6 +16,7 @@
 #
 
 set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -334,6 +335,37 @@ set -e
 assert_exit_code "--skip-build skips build and reaches restart phase" 3 "$RC"
 assert_output_contains "--skip-build logged" "Skipping image build \(--skip-build\)" "$OUTPUT"
 assert_output_contains "reaches restart phase" "##PHASE:restart" "$OUTPUT"
+
+echo ""
+
+# ---------------------------------------------------------------------------
+# Test 8: Self-pull byte-offset invariant & large diff SIGPIPE immunity (exit 141)
+# ---------------------------------------------------------------------------
+echo "Test group: self-pull byte-offset & large diff SIGPIPE immunity"
+
+HEADER_BYTES=$(head -n 217 "$REPO_ROOT/upgrade.sh" | wc -c | tr -d ' ')
+assert_exit_code "lines 1-217 of upgrade.sh preserve exact 7759-byte self-pull offset" 7759 "$HEADER_BYTES"
+
+# Push a 75-file commit (>1 KB diffstat) with a bumped VERSION to remote
+mkdir -p many_files
+for idx in $(seq 1 75); do
+    printf 'line %s\n' "$idx" > "many_files/file_${idx}.txt"
+done
+echo "3.2.0" > VERSION
+git add many_files VERSION
+git commit -q -m "feat: add 75 files and bump to 3.2.0"
+git push -q origin staging
+
+# Reset local back one commit so ./upgrade.sh pulls the 75-file commit and reaches restart (exit 3)
+git reset -q --hard HEAD~1
+
+set +e
+OUTPUT=$(./upgrade.sh --skip-build --skip-disk-check 2>&1)
+RC=$?
+set -e
+
+assert_exit_code "large multi-file pull does not fail with SIGPIPE (141)" 3 "$RC"
+assert_output_contains "large multi-file pull reaches restart phase" "##PHASE:restart" "$OUTPUT"
 
 echo ""
 

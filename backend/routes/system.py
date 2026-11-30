@@ -581,20 +581,45 @@ def get_upgrade_status(db: Session = Depends(get_db)):
     if state is None:
         return UpgradeStateResponse(status="none").model_dump()
 
-    # Reconcile in-progress DB state when this backend process was recreated by upgrade.sh.
-    if state.get("status") == "in_progress" and not SystemService.is_upgrade_in_progress():
+    # Reconcile in-progress/interrupted DB state when this backend process was recreated by upgrade.sh.
+    if state.get("status") in ("in_progress", "interrupted") and not SystemService.is_upgrade_in_progress():
         if SystemService.is_upgrader_container_running() is True:
+            state["status"] = "in_progress"
             return UpgradeStateResponse(**state).model_dump()
         installed_ver = SystemService.read_installed_version()
-        if isinstance(installed_ver, str) and state.get("new_version") and installed_ver == state.get("new_version"):
+        raw_container_state = SystemService.get_upgrader_container_state()
+        if isinstance(raw_container_state, tuple) and len(raw_container_state) == 2:
+            c_status, c_exit = raw_container_state
+        else:
+            c_status, c_exit = None, None
+        if (
+            isinstance(installed_ver, str)
+            and state.get("new_version")
+            and installed_ver == state.get("new_version")
+        ) or (c_status == "exited" and c_exit == 0):
             from datetime import UTC, datetime
 
             state["status"] = "completed"
             state["current_phase"] = "complete"
             state["phase_label"] = "Upgrade complete"
             state["completed_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            SystemService.invalidate_version_cache()
             svc._save_upgrade_state(state)
-        else:
+        elif c_status == "exited" and isinstance(c_exit, int) and not isinstance(c_exit, bool) and c_exit != 0:
+            from datetime import UTC, datetime
+
+            state["status"] = "failed"
+            state["current_phase"] = "failed"
+            state["phase_label"] = "Upgrade failed"
+            state["completed_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            logs = list(state.get("log") or [])
+            err_line = f"ERROR: Upgrader exited with code {c_exit}"
+            if not any(err_line in line for line in logs):
+                logs.append(err_line)
+            state["log"] = logs[-200:]
+            SystemService.invalidate_version_cache()
+            svc._save_upgrade_state(state)
+        elif state.get("status") == "in_progress":
             state["status"] = "interrupted"
             state["phase_label"] = "Upgrade was interrupted (backend restarted)"
 

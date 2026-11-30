@@ -580,25 +580,25 @@ class SystemService:
     # Version & Upgrade
     # ================================================================
 
-    def get_system_version(self) -> dict[str, Any]:
+    def get_system_version(self, force_refresh: bool = False) -> dict[str, Any]:
         """Get current and available system versions."""
         from core.cache import cache
 
+        installed_version = self.read_installed_version()
         cache_key = "system:version"
-        cached = cache.get(cache_key)
-        if cached is not None:
-            return cached
+        if not force_refresh:
+            cached = cache.get(cache_key)
+            if isinstance(cached, dict) and cached.get("current_version") == installed_version:
+                return cached
 
         result = {
-            "current_version": "unknown",
+            "current_version": installed_version,
             "latest_version": "unknown",
             "min_upgrade_from": "3.1.6",
             "update_available": False,
             "commits_behind": 0,
             "error": None,
         }
-
-        result["current_version"] = self.read_installed_version()
 
         min_upgrade_paths = ["/app/MIN_UPGRADE_FROM", "/MIN_UPGRADE_FROM", "MIN_UPGRADE_FROM"]
         for min_file in min_upgrade_paths:
@@ -726,6 +726,40 @@ class SystemService:
                 with open(version_file) as f:
                     return f.read().strip()
         return "unknown"
+
+    @staticmethod
+    def invalidate_version_cache() -> None:
+        """Invalidate the cached system:version payload in Redis."""
+        try:
+            from core.cache import cache
+
+            cache.delete("system:version")
+        except Exception:
+            pass
+
+    @classmethod
+    def get_upgrader_container_state(cls) -> tuple[str | None, int | None]:
+        """Return (status, exit_code) for the detached upgrader container, or (None, None)."""
+        try:
+            res = subprocess.run(
+                [
+                    "docker",
+                    "inspect",
+                    "-f",
+                    "{{.State.Status}}:{{.State.ExitCode}}",
+                    cls._UPGRADER_CONTAINER_NAME,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            out = (res.stdout or "").strip()
+            if res.returncode != 0 or ":" not in out:
+                return None, None
+            status_raw, code_raw = out.split(":", 1)
+            return status_raw.strip() or None, int(code_raw.strip())
+        except Exception:
+            return None, None
 
     @classmethod
     def is_upgrader_container_running(cls) -> bool:
@@ -987,7 +1021,7 @@ class SystemService:
                 "message": "An upgrade is already in progress",
             }
 
-        version_info = self.get_system_version()
+        version_info = self.get_system_version(force_refresh=True)
         if not version_info.get("update_available"):
             return {
                 "status": "no_update",
@@ -1105,6 +1139,7 @@ class SystemService:
             4: "Database migration failed — services running but DB may be inconsistent",
             5: "Services did not become healthy within timeout",
             6: "Pre-flight policy or version compatibility check failed",
+            141: "Upgrade stream interrupted (SIGPIPE / exit code 141)",
         }
 
         # Keep limited log buffer for DB persistence (avoid unbounded growth)
@@ -1155,7 +1190,6 @@ class SystemService:
                     "docker",
                     "run",
                     "-d",
-                    "--rm",
                     "--name",
                     SystemService._UPGRADER_CONTAINER_NAME,
                     "-e",
@@ -1230,11 +1264,21 @@ class SystemService:
                     pass
 
                 stream_exit = process.wait()
+                if script_exit_code is None:
+                    if SystemService.is_upgrader_container_running() is True:
+                        logger.info("Backend restarting while detached upgrader container continues")
+                        return
+                    raw_container_state = SystemService.get_upgrader_container_state()
+                    if isinstance(raw_container_state, tuple) and len(raw_container_state) == 2:
+                        c_status, c_exit = raw_container_state
+                        if c_status == "exited" and isinstance(c_exit, int) and not isinstance(c_exit, bool):
+                            script_exit_code = c_exit
                 exit_code = (
                     script_exit_code
                     if script_exit_code is not None
                     else (0 if current_phase == "complete" else (stream_exit if stream_exit is not None else 1))
                 )
+                SystemService.invalidate_version_cache()
                 if exit_code != 0:
                     error_msg = _exit_code_msgs.get(exit_code, f"Unknown error (exit code {exit_code})")
                     logger.error(f"Upgrade failed with exit code {exit_code}: {error_msg}")

@@ -889,6 +889,13 @@ jobs:
         run: |
           git push origin "${REF_NAME}"
           git push origin "v${{ needs.preflight.outputs.new_version }}"
+          if [ "${REF_NAME}" = "main" ]; then
+            git fetch --quiet origin staging || true
+            if git rev-parse --verify --quiet origin/staging >/dev/null 2>&1 && \
+               git merge-base --is-ancestor origin/staging HEAD; then
+              git push origin HEAD:refs/heads/staging || echo "::warning::Could not fast-forward staging to ${REF_NAME}; sync manually."
+            fi
+          fi
 
       - name: Build release distribution tarball
         run: make dist
@@ -1075,6 +1082,13 @@ jobs:
         run: |
           git push origin "${REF_NAME}"
           git push origin "v${{ needs.preflight.outputs.new_version }}"
+          if [ "${REF_NAME}" = "main" ]; then
+            git fetch --quiet origin staging || true
+            if git rev-parse --verify --quiet origin/staging >/dev/null 2>&1 && \
+               git merge-base --is-ancestor origin/staging HEAD; then
+              git push origin HEAD:refs/heads/staging || echo "::warning::Could not fast-forward staging to ${REF_NAME}; sync manually."
+            fi
+          fi
 
       - name: Build release distribution tarball
         run: make dist

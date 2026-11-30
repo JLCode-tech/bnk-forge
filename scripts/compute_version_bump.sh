@@ -202,7 +202,9 @@ if [[ "${SELF_TEST:-0}" == "1" ]]; then
   # SELF_TEST is an inherited environment variable — without unsetting it
   # here, run_test's recursive script invocations below would also enter
   # self-test mode and recurse indefinitely (fork bomb).
-  unset SELF_TEST
+  # Also clear GIT_* env vars (e.g. GIT_DIR exported by `git push` hooks in
+  # worktrees) so throwaway `git init` repos never mutate the parent repo.
+  unset SELF_TEST GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
   # Expand the literal `\n` escape in a fixture to real newlines. Done with awk
   # (linear) rather than bash `${_b//\\n/$'\n'}`: that global parameter-expansion
