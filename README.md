@@ -263,12 +263,11 @@ docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts
 
 ## Configuration & First Steps
 
-### 1. Configure the Module Library
-To enable pre-packaged deployment blueprints after logging in:
-1. Navigate to **Settings > Defaults**.
-2. Set **Module Library Git URL** to: `https://github.com/JLCode-tech/bnk-forge-modules.git`
-3. Set **Module Library Git Ref** to: `release/4.0` (or `release/2.2` for BNK 2.2 environments)
-4. Go to **Settings > Environment Config** and click **Sync Modules**.
+### 1. Configure External Blueprint & Module Catalogs
+By default, Forge seeds and tracks external catalogs on the `release/2.4` minor track (`bnk-forge-catalog-shared` and `bnk-forge-catalog-aws-eks`). If customizing:
+1. Navigate to **Settings > Blueprint Sources** / **Settings > Module Sources** (or **Settings > Defaults**).
+2. Confirm the external catalog repositories point at your target track branch (e.g. `release/2.4` or `auto`).
+3. Click **Sync** to ingest blueprints, deployment packs, and `catalog/bnk-compatibility.json`, and configure your FAR release source in **Settings > Release Sources** to pull live OCI BOMs.
 
 ### 2. Connect Your Kubernetes Clusters
 You can register clusters either automatically via [**`bnkctl up`**](https://github.com/JLCode-tech/bnkctl) (`forge.enabled: true` in `cluster.yaml`) or manually via kubeconfig:

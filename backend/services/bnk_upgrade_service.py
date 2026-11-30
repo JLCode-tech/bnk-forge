@@ -116,13 +116,20 @@ class _VersionRange:
 # Ranges are checked in order — first match wins.
 # Keep them sorted newest-first so the most recent match is found first.
 _VERSION_RANGES: list[_VersionRange] = [
-    # BNK 2.4.1 — FLO chart 2.30.1+ (prefix 2.30.1) or 2.30.0-0.11+
-    # Source: CloudDocs BNK 2.4.1 GA release notes (FLO v2.30.1-0.0.8, v2.30.0-0.11.4)
+    # BNK 2.4.3 — FLO chart v2.30.0-0.11.8+
+    _VersionRange(
+        min_version=parse_version("2.30.0-0.11.8"),
+        max_version=parse_version("3.0.0"),
+        label="BNK 2.4.3 GA",
+        min_k8s="1.32",
+        max_k8s="1.35",
+    ),
+    # BNK 2.4.1 — FLO chart v2.30.0-0.11.x (and legacy 2.30.1+ refs)
     _VersionRange(
         min_version=parse_version("2.30.0-0.11"),
-        max_version=parse_version("3.0.0"),
+        max_version=parse_version("2.30.0-0.11.8"),
         label="BNK 2.4.1 GA",
-        min_k8s="1.30",
+        min_k8s="1.32",
         max_k8s="1.35",
     ),
     # BNK 2.4 — FLO chart 2.30.0.x (prefix 2.30.0)
@@ -131,7 +138,7 @@ _VERSION_RANGES: list[_VersionRange] = [
         min_version=parse_version("2.30.0"),
         max_version=parse_version("2.30.0-0.11"),
         label="BNK 2.4 GA",
-        min_k8s="1.30",
+        min_k8s="1.32",
         max_k8s="1.35",
     ),
     # BNK 2.3 — FLO chart 2.21.x (new 2.x.x scheme)
@@ -214,14 +221,14 @@ BNK_241_KNOWN_ISSUES: dict[str, dict[str, str]] = {
 
 
 def is_bnk_241_target(target_version: str | None) -> bool:
-    """Return True when target_version maps to BNK 2.4.1 GA (FLO 2.30.1+ or manifest 2.4.1*)."""
+    """Return True when target_version maps to BNK 2.4.1+ GA (2.4.1, 2.4.2, 2.4.3, FLO 2.30.0-0.11+)."""
     if not target_version:
         return False
-    cleaned = target_version.lstrip("v")
-    if cleaned.startswith("2.4.1"):
+    cleaned = target_version.lstrip("v").strip()
+    if cleaned in {"2.4", "latest"} or cleaned.startswith(("2.4.1", "2.4.2", "2.4.3")):
         return True
     info = get_known_version_info(target_version)
-    return bool(info and info.get("label") == "BNK 2.4.1 GA")
+    return bool(info and info.get("label") in {"BNK 2.4.1 GA", "BNK 2.4.3 GA"})
 
 
 def evaluate_bnk_241_pre_upgrade_checks(

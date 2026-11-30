@@ -797,7 +797,7 @@ describe('ClusterScanResults', () => {
 
     await user.click(screen.getByRole('button', { name: /Scan Cluster/ }));
 
-    expect(await screen.findByText('BNK 2.4.1 K8s')).toBeInTheDocument();
+    expect(await screen.findByText('BNK 2.4 K8s')).toBeInTheDocument();
     expect(screen.getByText('Supported (1.32–1.35)')).toBeInTheDocument();
     expect(screen.getByText('gp3 Class')).toBeInTheDocument();
     expect(screen.getByText('EBS CSI Driver')).toBeInTheDocument();

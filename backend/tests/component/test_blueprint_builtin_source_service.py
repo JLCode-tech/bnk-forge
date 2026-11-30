@@ -89,10 +89,10 @@ def test_sync_builtin_source_loads_aws_eks_cluster_demo(db):
         .first()
     )
     assert release is not None
-    assert release.blueprint_version == "1.1.0"
+    assert release.blueprint_version == "1.1.1"
     assert release.release_state == "imported"
     assert release.validation_state == "valid"
-    assert release.is_active is True
+    assert release.is_active is False
 
 
 # ---------------------------------------------------------------------------

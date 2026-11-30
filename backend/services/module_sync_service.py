@@ -22,6 +22,8 @@ from sqlalchemy.sql import func
 
 from models import ModuleLibrary, ModuleSource
 from services.audit_service import create_audit_log
+from services.blueprint_default_source_service import resolve_latest_release_branch
+from services.bnk_compatibility_service import BnkCompatibilityService
 from services.git_auth_service import GitAuthService
 from services.module_metadata import (
     ModuleMetadataValidator,
@@ -110,7 +112,8 @@ class ModuleSyncService:
         if source.source_type != 'git':
             raise ValueError(f"Source {source.name} is not a Git source")
 
-        logger.info(f"Syncing Git source: {source.name} ({source.url})")
+        source_name = str(source.name)
+        logger.info(f"Syncing Git source: {source_name} ({source.url})")
 
         # Update sync status
         source.sync_status = 'syncing'
@@ -138,6 +141,9 @@ class ModuleSyncService:
             # Clone repository
             temp_dir = self._clone_repository(source)
             logger.info(f"Cloned repository to: {temp_dir}")
+            BnkCompatibilityService.ingest_from_directory(
+                self.db, temp_dir, source_name=source_name
+            )
 
             # Manifest-first discovery for external deployment packs (DEPLOY-ENGINE-EXT-004a).
             pack_paths = self._find_pack_modules(temp_dir)
@@ -561,6 +567,8 @@ class ModuleSyncService:
         # already checked out at that ref. Using a shallow branch clone followed
         # by `git checkout <tag>` fails because `--depth 1` does not fetch tags.
         clone_ref = source.git_ref or source.branch
+        if clone_ref and str(clone_ref).strip().lower() in {"auto", "latest", "latest-release"}:
+            clone_ref = resolve_latest_release_branch(safe_source_url)
         if clone_ref:
             git_cmd.extend(['--branch', clone_ref])
 

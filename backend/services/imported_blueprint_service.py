@@ -188,7 +188,7 @@ class ImportedBlueprintService:
 
         # Sources that forge resolves from project context at create/deploy time —
         # these must be hidden from the user-facing create form.
-        CONTEXT_RESOLVED_SOURCES = {"credential_template", "project", "project_secret", "module"}
+        CONTEXT_RESOLVED_SOURCES = {"cluster", "credential_template", "project", "project_secret", "module"}
 
         # Collect input names that the blueprint itself declares as context-resolved.
         # Module-declared vars with the same name are also hidden (blueprint wins).
@@ -385,6 +385,7 @@ class ImportedBlueprintService:
             variables = self._apply_blueprint_input_defaults(manifest, variables)
             variables = self._apply_credential_template_inheritance(request, variables)
             variables = self._apply_explicit_input_source_mappings(manifest, request, variables)
+            self._validate_secret_inputs_preflight(variables)
             project = project_service._get_project(project_id)
             StackService(self.db)._persist_stack_variable_defaults(project, variables)
             self.db.flush()
@@ -460,6 +461,7 @@ class ImportedBlueprintService:
         variables = self._apply_credential_template_inheritance(project, variables)
         variables = self._apply_explicit_input_source_mappings(manifest, project, variables)
         self._reject_surviving_inherit_sentinels(variables)
+        self._validate_secret_inputs_preflight(variables)
         StackService(self.db)._persist_stack_variable_defaults(project, variables)
         self.db.flush()
 
@@ -482,11 +484,31 @@ class ImportedBlueprintService:
 
         created_module_ids = self._create_release_modules(release, manifest, modules, project_id, variables)
 
+        stack = StackInstance(
+            project_id=project_id,
+            template_id=None,
+            blueprint_release_id=release.id,
+            name=f"{release.blueprint_name} ({release.blueprint_version})",
+            status=StackInstanceStatus.PENDING,
+            variables=variables or {},
+            current_step=0,
+            total_steps=len(created_module_ids),
+        )
+        self.db.add(stack)
+        self.db.flush()
+
+        if created_module_ids:
+            self.db.query(ProjectModule).filter(ProjectModule.id.in_(created_module_ids)).update(
+                {ProjectModule.stack_instance_id: stack.id}, synchronize_session=False
+            )
+        self.db.commit()
+
         return {
             "success": True,
             "project_id": project_id,
             "project_name": project.name,
             "blueprint_release_id": release.id,
+            "stack_instance_id": stack.id,
             "module_count": len(created_module_ids),
             "created_module_ids": created_module_ids,
             "message": f"Added blueprint '{release.blueprint_name}' modules to project '{project.name}'.",
@@ -542,7 +564,7 @@ class ImportedBlueprintService:
         # Collect input names that the blueprint declares as context-resolved.
         # These are filled by Forge at deploy time (credentials, project region, secrets)
         # and must not be validated as missing/empty at create time.
-        _CONTEXT_RESOLVED_SOURCES = {"credential_template", "project", "project_secret", "module"}
+        _CONTEXT_RESOLVED_SOURCES = {"cluster", "credential_template", "project", "project_secret", "module"}
         _manifest_inputs = manifest.get("inputs") or {}
         blueprint_context_resolved_names: set[str] = {
             item["name"]
@@ -778,6 +800,35 @@ class ImportedBlueprintService:
             fill("ibmcloud_api_key", decrypt_value_or_none(template.ibmcloud_api_key_encrypted))
         return resolved
 
+    @staticmethod
+    def _validate_secret_inputs_preflight(variables: dict[str, Any]) -> None:
+        """Fail fast on real `cne_pull_secret` JSON or 3-segment `jwt_token` strings when invalid/expired."""
+        if not isinstance(variables, dict):
+            return
+        from services.stack_deployment_service import StackDeploymentService
+
+        pull_secret = variables.get("cne_pull_secret")
+        if isinstance(pull_secret, str):
+            ps_stripped = pull_secret.strip()
+            if ps_stripped and (ps_stripped.startswith("{") or len(ps_stripped) > 40):
+                ok, err = StackDeploymentService._validate_cne_pull_secret(ps_stripped)
+                if not ok:
+                    raise BadRequestError(
+                        f"Invalid cne_pull_secret: {err}",
+                        code="INVALID_CNE_PULL_SECRET",
+                    )
+
+        jwt_token = variables.get("jwt_token")
+        if isinstance(jwt_token, str):
+            jwt_stripped = jwt_token.strip()
+            if jwt_stripped and jwt_stripped.count(".") == 2:
+                ok, err = StackDeploymentService._validate_jwt_token(jwt_stripped)
+                if not ok:
+                    raise BadRequestError(
+                        f"Invalid jwt_token: {err}",
+                        code="INVALID_JWT_TOKEN",
+                    )
+
     def _apply_explicit_input_source_mappings(
         self, manifest: dict[str, Any], request: Any, variables: dict[str, Any]
     ) -> dict[str, Any]:
@@ -794,6 +845,16 @@ class ImportedBlueprintService:
                 .first()
             )
 
+        project_id = getattr(request, "id", None)
+        cluster = None
+        if project_id is not None:
+            cluster = (
+                self.db.query(KubernetesCluster)
+                .filter(KubernetesCluster.project_id == project_id)
+                .order_by(KubernetesCluster.id.asc())
+                .first()
+            )
+
         project_region = getattr(request, "region", None)
 
         for input_def in all_inputs:
@@ -804,12 +865,30 @@ class ImportedBlueprintService:
             source = input_def.get("source")
             source_field = input_def.get("source_field")
             default_value = input_def.get("default")
-            if not name or not source or not source_field:
+            if not name or not source:
                 continue
 
             current_value = resolved.get(name)
-            should_override = _is_inherit_request(current_value) or current_value == default_value
+            should_override = _is_inherit_request(current_value) or current_value == default_value or not current_value
             if not should_override:
+                continue
+
+            if source == "cluster" and cluster is not None:
+                cmeta = getattr(cluster, "meta_data", None) or {}
+                eff_field = source_field or name
+                if eff_field in ("name", "cluster_name", "eks_cluster_name"):
+                    resolved[name] = cluster.name
+                elif eff_field in ("region", "aws_region") and cluster.region:
+                    resolved[name] = cluster.region
+                elif eff_field in ("version", "kubernetes_version", "eks_cluster_version") and cluster.version:
+                    resolved[name] = cluster.version
+                elif eff_field in ("oidc_issuer_url", "cluster_oidc_issuer_url"):
+                    oidc = cmeta.get("oidc_issuer_url") or cmeta.get("cluster_oidc_issuer_url")
+                    if oidc:
+                        resolved[name] = oidc
+                continue
+
+            if not source_field:
                 continue
 
             if source == "project":
@@ -821,14 +900,32 @@ class ImportedBlueprintService:
                         resolved[name] = project_name
                 continue
 
-            if source == "credential_template" and template is not None and template.provider == "ibm":
-                if source_field == "ibmcloud_resource_group" and template.ibmcloud_resource_group:
-                    resolved[name] = template.ibmcloud_resource_group
-                elif source_field == "ibmcloud_api_key" and template.ibmcloud_api_key_encrypted:
-                    decrypted_api_key = decrypt_value_or_none(template.ibmcloud_api_key_encrypted)
-                    if decrypted_api_key:
-                        resolved[name] = decrypted_api_key
-                elif source_field == "region" and template.region:
-                    resolved[name] = template.region
+            if source == "credential_template" and template is not None:
+                if template.provider == "ibm":
+                    if source_field == "ibmcloud_resource_group" and template.ibmcloud_resource_group:
+                        resolved[name] = template.ibmcloud_resource_group
+                    elif source_field == "ibmcloud_api_key" and template.ibmcloud_api_key_encrypted:
+                        decrypted_api_key = decrypt_value_or_none(template.ibmcloud_api_key_encrypted)
+                        if decrypted_api_key:
+                            resolved[name] = decrypted_api_key
+                    elif source_field == "region" and template.region:
+                        resolved[name] = template.region
+                elif template.provider == "aws":
+                    if source_field in ("region", "aws_region") and template.region:
+                        resolved[name] = template.region
+                    elif source_field == "aws_profile" and template.aws_profile:
+                        resolved[name] = template.aws_profile
+                    elif source_field == "aws_access_key_id" and getattr(template, "aws_access_key_encrypted", None):
+                        val = decrypt_value_or_none(template.aws_access_key_encrypted)
+                        if val:
+                            resolved[name] = val
+                    elif source_field == "aws_secret_access_key" and getattr(template, "aws_secret_key_encrypted", None):
+                        val = decrypt_value_or_none(template.aws_secret_key_encrypted)
+                        if val:
+                            resolved[name] = val
+                    elif source_field == "aws_session_token" and getattr(template, "aws_session_token_encrypted", None):
+                        val = decrypt_value_or_none(template.aws_session_token_encrypted)
+                        if val:
+                            resolved[name] = val
 
         return resolved

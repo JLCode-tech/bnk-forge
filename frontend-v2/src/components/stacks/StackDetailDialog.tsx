@@ -124,6 +124,8 @@ const EXISTING_PROJECT_ONLY_TEMPLATE_SLUGS = new Set([
   "bnk-241-on-k8s",
   "bnk-on-k8s-generic",
   "bnk-241-on-k8s-generic",
+  "aws-eks-existing-cluster",
+  "aws-eks-existing-cluster-with-hp-nodes",
   "f5-bnk-2.2",
   "ocp-connection",
   "ubuntu-kind-foundation",
@@ -136,6 +138,8 @@ const EXISTING_CLUSTER_REQUIRED_TEMPLATE_SLUGS = new Set([
   "bnk-241-on-k8s",
   "bnk-on-k8s-generic",
   "bnk-241-on-k8s-generic",
+  "aws-eks-existing-cluster",
+  "aws-eks-existing-cluster-with-hp-nodes",
   "f5-bnk-2.2",
   "ocp-connection",
 ]);

@@ -69,8 +69,8 @@ class TestEnsureDefaultCatalogSources:
         names = {s.name for s in sources}
         assert names == {"bnk-forge-modules-shared", "bnk-forge-modules-aws-eks"}
         for s in sources:
-            assert s.branch == "release/2.4.1"
-            assert s.git_ref == "release/2.4.1"
+            assert s.branch == "release/2.4"
+            assert s.git_ref == "release/2.4"
             assert s.is_active is True
 
         # Second call is idempotent
@@ -83,7 +83,7 @@ class TestEnsureDefaultCatalogSources:
             name="custom-shared-name",
             source_type="git",
             url="https://github.com/JLCode-tech/bnk-forge-catalog-shared.git/",
-            branch="",
+            branch="release/2.4.1",
             git_ref=None,
             sync_status="pending",
             is_active=False,
@@ -99,8 +99,8 @@ class TestEnsureDefaultCatalogSources:
 
         db.refresh(existing)
         assert existing.is_active is False
-        assert existing.branch == "release/2.4.1"
-        assert existing.git_ref == "release/2.4.1"
+        assert existing.branch == "release/2.4"
+        assert existing.git_ref == "release/2.4"
         assert db.query(BlueprintSource).filter(BlueprintSource.source_type == "git").count() == 2
 
     def test_creates_default_catalog_module_sources_and_is_idempotent(self, db):
@@ -115,8 +115,8 @@ class TestEnsureDefaultCatalogSources:
             "official-bnk-forge-modules",
         }
         for s in sources:
-            assert s.branch == "release/2.4.1"
-            assert s.git_ref == "release/2.4.1"
+            assert s.branch == "release/2.4"
+            assert s.git_ref == "release/2.4"
             assert s.is_active is True
 
         sources_again = ensure_default_catalog_module_sources(db)
@@ -144,5 +144,5 @@ class TestEnsureDefaultCatalogSources:
         assert len(active_sources) == 2
         db.refresh(existing)
         assert existing.is_active is False
-        assert existing.branch == "release/2.4.1"
-        assert existing.git_ref == "release/2.4.1"
+        assert existing.branch == "release/2.4"
+        assert existing.git_ref == "release/2.4"

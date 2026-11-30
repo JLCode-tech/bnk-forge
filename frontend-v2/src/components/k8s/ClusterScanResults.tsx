@@ -655,7 +655,11 @@ export function ClusterScanResults({
           />
           {cluster_info?.version_status && cluster_info.version_status !== "unknown" && (
             <StatRow
-              label="BNK 2.4.1 K8s"
+              label={
+                cluster_info.target_bnk_label
+                  ? `${cluster_info.target_bnk_label} K8s`
+                  : "BNK 2.4 K8s"
+              }
               value={
                 cluster_info.bnk_241_k8s_compatible
                   ? `Supported (${cluster_info.min_supported_k8s ?? "1.32"}–${cluster_info.max_supported_k8s ?? "1.35"})`
@@ -1820,6 +1824,7 @@ function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
               <SelectValue placeholder="Select template" />
             </SelectTrigger>
             <SelectContent>
+              <SelectItem value="f5-bnk-2.4">F5 BNK 2.4 (Latest)</SelectItem>
               <SelectItem value="f5-bnk-2.4.1">F5 BNK 2.4.1</SelectItem>
               <SelectItem value="f5-bnk-2.2">F5 BNK 2.2</SelectItem>
               <SelectItem value="f5-bnk-2.3">F5 BNK 2.3</SelectItem>

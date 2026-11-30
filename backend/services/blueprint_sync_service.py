@@ -22,6 +22,7 @@ from services.blueprint_manifest_service import (
     BlueprintManifestValidationError,
     validate_blueprint_manifest,
 )
+from services.bnk_compatibility_service import BnkCompatibilityService
 from services.git_auth_service import GitAuthService
 from services.module_sync_service import ModuleSyncService
 from utils.catalog_versioning import canonical_json_sha256, deactivate_older_active_blueprint_releases
@@ -65,6 +66,9 @@ class BlueprintSyncService:
 
         try:
             temp_dir = self._clone_repository(source)
+            BnkCompatibilityService.ingest_from_directory(
+                self.db, temp_dir, source_name=source.name
+            )
             discovered_blueprints = self._discover_blueprint_manifests(temp_dir, source)
             results["blueprints_found"] = len(discovered_blueprints)
 

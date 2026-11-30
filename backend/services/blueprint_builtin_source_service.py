@@ -100,6 +100,21 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
             normalized_dict = validated.model_dump(mode="json")
             content_sha = _content_sha256(normalized_dict)
 
+            manifest_is_active = bool(manifest_dict.get("is_active", True))
+            if not manifest_is_active:
+                active_priors = (
+                    db.query(BlueprintRelease)
+                    .filter(BlueprintRelease.blueprint_source_id == source.id)
+                    .filter(BlueprintRelease.blueprint_id == blueprint_id)
+                    .filter(BlueprintRelease.is_active == True)  # noqa: E712
+                    .all()
+                )
+                for rel in active_priors:
+                    rel.is_active = False
+                    rel.state_reason = "Retired in-tree duplicate superseded by external catalog"
+                if active_priors:
+                    db.flush()
+
             existing = (
                 db.query(BlueprintRelease)
                 .filter(BlueprintRelease.blueprint_source_id == source.id)
@@ -109,6 +124,10 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
             )
 
             if existing is not None:
+                if not manifest_is_active and existing.is_active:
+                    existing.is_active = False
+                    existing.state_reason = "Retired in-tree duplicate superseded by external catalog"
+                    db.flush()
                 if existing.content_sha256 == content_sha:
                     results["releases_existing"] += 1
                     continue
@@ -128,7 +147,9 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
                 .first()
             )
             inherited_is_active = (
-                prior_release.is_active if prior_release is not None else bool(manifest_dict.get("is_active", True))
+                False
+                if not manifest_is_active
+                else (prior_release.is_active if prior_release is not None else True)
             )
 
             catalog_service.create_release(

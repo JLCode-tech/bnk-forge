@@ -23,9 +23,13 @@ Credential shape detection (mirrors bnk_ssh_base.py:400-421):
 import base64
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -66,32 +70,119 @@ def _host_for(source: "ReleaseSource") -> str:
 
 
 def _detect_credential(cred: str) -> tuple[str, str]:
-    """Return (username, password) for helm registry login.
+    """Return (username, password) for helm registry login and HTTPS OCI APIs.
 
-    Two credential shapes:
-    1. Base64 SA key JSON → username="_json_key_base64", password=cred (the
-       raw base64 string, not decoded — helm expects base64 on stdin).
-    2. Base64-encoded dockerconfigjson with "auths" → extract user:pass from
-       the first matching "auth" entry.
+    Credential shapes:
+    1. Raw GCP SA key JSON (contains `"type": "service_account"` and `"private_key"`)
+       → base64-encode cleanly and return ("_json_key_base64", b64_json).
+    2. Raw dockerconfigjson with `"auths"` → extract user:pass from first auth entry.
+    3. Base64-encoded dockerconfigjson with `"auths"` → extract user:pass from first auth entry.
+    4. Base64 SA key JSON → username="_json_key_base64", password=cred.
 
     Falls back to the SA key shape on any decoding / parse error.
     """
+    stripped = (cred or "").strip()
+
+    def _extract_auths(data: dict) -> tuple[str, str] | None:
+        auths = data.get("auths")
+        if not isinstance(auths, dict):
+            return None
+        for _host_key, auth_data in auths.items():
+            if not isinstance(auth_data, dict):
+                continue
+            if "auth" in auth_data and auth_data["auth"]:
+                user_pass = base64.b64decode(auth_data["auth"]).decode("utf-8")
+                username, _, password = user_pass.partition(":")
+                return username, password
+            if auth_data.get("username") and auth_data.get("password"):
+                return str(auth_data["username"]), str(auth_data["password"])
+        return None
+
+    if stripped.startswith("{"):
+        try:
+            raw_obj = json.loads(stripped)
+            if isinstance(raw_obj, dict):
+                if raw_obj.get("type") == "service_account" and raw_obj.get("private_key"):
+                    encoded = base64.b64encode(stripped.encode("utf-8")).decode("ascii")
+                    return "_json_key_base64", encoded
+                parsed_auth = _extract_auths(raw_obj)
+                if parsed_auth is not None:
+                    return parsed_auth
+        except Exception:
+            pass
+
     try:
         # Pad the base64 string to avoid binascii.Error on missing padding.
-        decoded_bytes = base64.b64decode(cred + "==")
+        decoded_bytes = base64.b64decode(stripped + "==")
         decoded_str = decoded_bytes.decode("utf-8")
         if '"auths"' in decoded_str:
             data = json.loads(decoded_str)
-            for _host_key, auth_data in data.get("auths", {}).items():
-                if "auth" in auth_data:
-                    user_pass = base64.b64decode(auth_data["auth"]).decode("utf-8")
-                    username, _, password = user_pass.partition(":")
-                    return username, password
+            parsed_auth = _extract_auths(data)
+            if parsed_auth is not None:
+                return parsed_auth
     except Exception:
         pass  # Fall through to SA key shape.
 
     # Raw base64 SA key: helm accepts it as the password with _json_key_base64 user.
-    return "_json_key_base64", cred
+    return "_json_key_base64", stripped
+
+
+_SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9]+(?:[.-][0-9]+)*))?$")
+
+
+def _tag_sort_key(tag: str) -> tuple[int, ...]:
+    """Sort stable tags descending by (major, minor, patch, build_nums...)."""
+    m = _SEMVER_TAG_RE.match(tag.strip())
+    if not m:
+        return (0, 0, 0)
+    base = [int(m.group(1)), int(m.group(2)), int(m.group(3))]
+    if m.group(4):
+        base.extend(int(part) for part in re.split(r"[.-]", m.group(4)))
+        base.append(1)
+    else:
+        base.append(0)
+    return tuple(base)
+
+
+def resolve_manifest_tag(tags: list[str], selector: str | None = None) -> str | None:
+    """Resolve a selector ('2.4', 'latest', '2.4.3', or build tag) from OCI tags."""
+    cleaned_tags = [t.strip() for t in tags if t and t.strip()]
+    if not cleaned_tags:
+        return None
+
+    stable = [t for t in cleaned_tags if _SEMVER_TAG_RE.match(t)]
+    sel = (selector or "").strip()
+
+    if not sel or sel.lower() in {"latest", "auto", "default"}:
+        if not stable:
+            return None
+        return max(stable, key=_tag_sort_key)
+
+    # Full tag exact match
+    if sel in cleaned_tags:
+        return sel
+
+    # Minor track selector: "2.4" or "2.4.x"
+    minor_match = re.match(r"^v?(\d+\.\d+)(?:\.x)?$", sel)
+    if minor_match:
+        prefix = f"{minor_match.group(1)}."
+        candidates = [t for t in stable if t.lstrip("v").startswith(prefix)]
+        if candidates:
+            return max(candidates, key=_tag_sort_key)
+        return None
+
+    # Patch selector without build suffix: "2.4.3" -> "2.4.3" or newest "2.4.3-<build>"
+    patch_match = re.match(r"^v?(\d+\.\d+\.\d+)$", sel)
+    if patch_match:
+        base_ver = patch_match.group(1)
+        candidates = [
+            t
+            for t in stable
+            if t.lstrip("v") == base_ver or t.lstrip("v").startswith(f"{base_ver}-")
+        ]
+        if candidates:
+            return max(candidates, key=_tag_sort_key)
+    return None
 
 
 class OciRegistrySession:
@@ -100,16 +191,81 @@ class OciRegistrySession:
     Do not instantiate directly — use registry_session() instead.
     """
 
-    def __init__(self, host: str, config_dir: str) -> None:
+    def __init__(
+        self,
+        host: str,
+        config_dir: str,
+        username: str = "",
+        password: str = "",
+    ) -> None:
         self._host = host
         self._config_file = str(Path(config_dir) / "config.json")
+        self._username = username
+        self._password = password
+
+    def _list_tags_via_https(self) -> list[str]:
+        """Query OCI Distribution v2 /_token + /v2/.../tags/list over HTTPS."""
+        basic_raw = f"{self._username}:{self._password}".encode()
+        basic_hdr = "Basic " + base64.b64encode(basic_raw).decode("ascii")
+        tags_url = f"https://{self._host}/v2/{MANIFEST_REPO_PATH}/tags/list?n=500"
+
+        token: str | None = None
+        token_url = (
+            f"https://{self._host}/_token?"
+            + urllib.parse.urlencode(
+                {
+                    "service": self._host,
+                    "scope": f"repository:{MANIFEST_REPO_PATH}:pull",
+                }
+            )
+        )
+        try:
+            req = urllib.request.Request(token_url, headers={"Authorization": basic_hdr})
+            with urllib.request.urlopen(req, timeout=_TAGS_TIMEOUT) as resp:
+                tok_data = json.loads(resp.read().decode("utf-8"))
+                token = tok_data.get("token") or tok_data.get("access_token")
+        except urllib.error.HTTPError:
+            token = None
+
+        auth_hdr = f"Bearer {token}" if token else basic_hdr
+        req_tags = urllib.request.Request(tags_url, headers={"Authorization": auth_hdr})
+        try:
+            with urllib.request.urlopen(req_tags, timeout=_TAGS_TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return [str(t).strip() for t in (data.get("tags") or []) if str(t).strip()]
+        except urllib.error.HTTPError as err:
+            if err.code == 401 and "www-authenticate" in {k.lower() for k in err.headers.keys()}:
+                www_auth = err.headers.get("WWW-Authenticate", "")
+                realm_m = re.search(r'realm="([^"]+)"', www_auth)
+                if realm_m:
+                    params = {}
+                    for key in ("service", "scope"):
+                        km = re.search(rf'{key}="([^"]+)"', www_auth)
+                        if km:
+                            params[key] = km.group(1)
+                    sep = "&" if "?" in realm_m.group(1) else "?"
+                    dyn_url = realm_m.group(1) + (sep + urllib.parse.urlencode(params) if params else "")
+                    dyn_req = urllib.request.Request(dyn_url, headers={"Authorization": basic_hdr})
+                    with urllib.request.urlopen(dyn_req, timeout=_TAGS_TIMEOUT) as resp:
+                        tok_data = json.loads(resp.read().decode("utf-8"))
+                        token = tok_data.get("token") or tok_data.get("access_token")
+                    if token:
+                        req_tags2 = urllib.request.Request(
+                            tags_url, headers={"Authorization": f"Bearer {token}"}
+                        )
+                        with urllib.request.urlopen(req_tags2, timeout=_TAGS_TIMEOUT) as resp2:
+                            data = json.loads(resp2.read().decode("utf-8"))
+                            return [str(t).strip() for t in (data.get("tags") or []) if str(t).strip()]
+            raise
 
     def list_tags(self) -> list[str]:
-        """List tags for the manifest repo via oras.
+        """List tags for the manifest repo via HTTPS OCI v2, falling back to oras."""
+        if self._username and self._password:
+            try:
+                return self._list_tags_via_https()
+            except Exception as exc:
+                logger.debug("HTTPS OCI v2 tag listing failed for %s (%s); falling back to oras", self._host, exc)
 
-        Returns raw tag strings (verbatim from the registry).
-        Raises RuntimeError on oras failure.
-        """
         result = subprocess.run(
             [
                 "oras",
@@ -237,7 +393,12 @@ def registry_session(source: "ReleaseSource") -> Generator[OciRegistrySession, N
                 f"helm registry login to {host!r} failed (exit {result.returncode}): {stderr}"
             )
 
-        yield OciRegistrySession(host=host, config_dir=config_dir)
+        yield OciRegistrySession(
+            host=host,
+            config_dir=config_dir,
+            username=username,
+            password=password,
+        )
     finally:
         # Remove the temp config dir — no credential lingers on disk.
         shutil.rmtree(config_dir, ignore_errors=True)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import subprocess
 
 from sqlalchemy.orm import Session
 
@@ -12,19 +14,23 @@ from services.git_auth_service import GitAuthService
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_CATALOG_BRANCH = "release/2.4"
+LEGACY_CATALOG_BRANCHES = {"", "release/2.2", "release/2.4.1"}
+_RELEASE_HEAD_RE = re.compile(r"refs/heads/(release/(\d+(?:\.\d+)*))$")
+
 DEFAULT_CATALOG_BLUEPRINT_SOURCES: tuple[dict[str, str], ...] = (
     {
         "name": "bnk-forge-modules-shared",
         "url": "https://github.com/JLCode-tech/bnk-forge-catalog-shared",
-        "branch": "release/2.4.1",
-        "git_ref": "release/2.4.1",
+        "branch": DEFAULT_CATALOG_BRANCH,
+        "git_ref": DEFAULT_CATALOG_BRANCH,
         "description": "Official shared BNK Forge blueprint and module catalog",
     },
     {
         "name": "bnk-forge-modules-aws-eks",
         "url": "https://github.com/JLCode-tech/bnk-forge-catalog-aws-eks.git",
-        "branch": "release/2.4.1",
-        "git_ref": "release/2.4.1",
+        "branch": DEFAULT_CATALOG_BRANCH,
+        "git_ref": DEFAULT_CATALOG_BRANCH,
         "description": "Official AWS EKS + F5 BNK blueprint and module catalog",
     },
 )
@@ -33,25 +39,69 @@ DEFAULT_CATALOG_MODULE_SOURCES: tuple[dict[str, str], ...] = (
     {
         "name": "bnk-forge-modules-aws-eks modules",
         "url": "https://github.com/JLCode-tech/bnk-forge-catalog-aws-eks.git",
-        "branch": "release/2.4.1",
-        "git_ref": "release/2.4.1",
+        "branch": DEFAULT_CATALOG_BRANCH,
+        "git_ref": DEFAULT_CATALOG_BRANCH,
         "description": "Auto-created from blueprint source 'bnk-forge-modules-aws-eks'",
     },
     {
         "name": "bnk-forge-modules-shared modules",
         "url": "https://github.com/JLCode-tech/bnk-forge-catalog-shared",
-        "branch": "release/2.4.1",
-        "git_ref": "release/2.4.1",
+        "branch": DEFAULT_CATALOG_BRANCH,
+        "git_ref": DEFAULT_CATALOG_BRANCH,
         "description": "Auto-created from blueprint source 'bnk-forge-modules-shared'",
     },
     {
         "name": "official-bnk-forge-modules",
         "url": "https://github.com/JLCode-tech/bnk-forge-modules.git",
-        "branch": "release/2.4.1",
-        "git_ref": "release/2.4.1",
+        "branch": DEFAULT_CATALOG_BRANCH,
+        "git_ref": DEFAULT_CATALOG_BRANCH,
         "description": "Canonical official module catalog source",
     },
 )
+
+
+def _release_branch_sort_key(ver: str) -> tuple[int, int, int, int]:
+    """Order `release/2.5` > `release/2.4` > `release/2.4.1` cleanly."""
+    parts = [int(p) for p in ver.split(".")]
+    major = parts[0] if len(parts) > 0 else 0
+    minor = parts[1] if len(parts) > 1 else 0
+    patch = parts[2] if len(parts) > 2 else 0
+    is_track = 1 if len(parts) <= 2 else 0
+    return (major, minor, patch, is_track)
+
+
+def resolve_latest_release_branch(
+    repo_url: str,
+    *,
+    fallback: str = DEFAULT_CATALOG_BRANCH,
+    timeout_seconds: float = 5.0,
+) -> str:
+    """Resolve the newest `release/<minor>` branch via `git ls-remote --heads`."""
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", "--heads", repo_url, "refs/heads/release/*"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return fallback
+        candidates: list[tuple[tuple[int, int, int, int], str]] = []
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            m = _RELEASE_HEAD_RE.match(parts[1].strip())
+            if m:
+                candidates.append((_release_branch_sort_key(m.group(2)), m.group(1)))
+        if not candidates:
+            return fallback
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    except Exception as exc:
+        logger.debug("Release branch discovery failed for %s (%s); using %s", repo_url, exc, fallback)
+        return fallback
 
 
 def _normalize_git_url(url: str | None) -> str:
@@ -156,9 +206,9 @@ def ensure_default_catalog_blueprint_sources(db: Session) -> list[BlueprintSourc
             None,
         )
         if matched is not None:
-            if not (matched.branch or "").strip() or matched.branch == "release/2.2":
+            if (matched.branch or "").strip() in LEGACY_CATALOG_BRANCHES:
                 matched.branch = spec["branch"]
-            if not (matched.git_ref or "").strip() or matched.git_ref == "release/2.2":
+            if (matched.git_ref or "").strip() in LEGACY_CATALOG_BRANCHES:
                 matched.git_ref = spec["git_ref"]
             db.flush()
             if matched.is_active:
@@ -212,9 +262,9 @@ def ensure_default_catalog_module_sources(db: Session) -> list[ModuleSource]:
             None,
         )
         if matched is not None:
-            if not (matched.branch or "").strip() or matched.branch == "release/2.2":
+            if (matched.branch or "").strip() in LEGACY_CATALOG_BRANCHES:
                 matched.branch = spec["branch"]
-            if not (matched.git_ref or "").strip() or matched.git_ref == "release/2.2":
+            if (matched.git_ref or "").strip() in LEGACY_CATALOG_BRANCHES:
                 matched.git_ref = spec["git_ref"]
             db.flush()
             if matched.is_active:
