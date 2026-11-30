@@ -14,6 +14,7 @@
 #   M-6a  — there is NO already-merged exemption (removed as dead code); the release-
 #            bot fingerprint is single-sourced and release.yml's inline copy matches.
 set -uo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"

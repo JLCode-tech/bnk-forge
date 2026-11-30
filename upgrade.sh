@@ -186,7 +186,7 @@ else
     echo "  ⚠ Disk check script not found or not executable: ./scripts/check-disk-space.sh"
 fi
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------
 # Phase 1: Pull latest code
 # ---------------------------------------------------------------------------
 echo ""
@@ -201,7 +201,7 @@ if [ "$LOCAL_ONLY" = false ]; then
         NEW_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
         if [ "$OLD_COMMIT" != "$NEW_COMMIT" ]; then
             echo "  Updated: ${OLD_COMMIT} -> ${NEW_COMMIT}"
-            git diff --stat "${OLD_COMMIT}..${NEW_COMMIT}" 2>/dev/null | head -10
+            git diff --stat --stat-count=10 "${OLD_COMMIT}..${NEW_COMMIT}" || true
         else
             echo "  Already up to date."
         fi
@@ -303,50 +303,65 @@ MCP_CHANGED=false
 AGENT_CHANGED=false
 REQUIREMENTS_CHANGED=false
 
-if [ "$OLD_COMMIT" != "unknown" ] && [ "$CURRENT_COMMIT" != "unknown" ] && [ "$OLD_COMMIT" != "$CURRENT_COMMIT" ]; then
-    echo "Detecting changes: ${OLD_COMMIT} → ${CURRENT_COMMIT}..."
-    CHANGED_FILES=$(git diff --name-only "$OLD_COMMIT" "$CURRENT_COMMIT" 2>/dev/null || echo "")
+GIT_META_DIR=$(git rev-parse --git-dir 2>/dev/null || echo ".git")
+DEPLOYED_COMMIT_FILE="${GIT_META_DIR}/bnk-forge-deployed-commit"
+DIFF_BASE_COMMIT="$OLD_COMMIT"
+if [ -f "$DEPLOYED_COMMIT_FILE" ]; then
+    SAVED_DEPLOYED=$(tr -d '[:space:]' < "$DEPLOYED_COMMIT_FILE" 2>/dev/null || echo "")
+    if [ -n "$SAVED_DEPLOYED" ] && git rev-parse --verify --quiet "${SAVED_DEPLOYED}^{commit}" >/dev/null 2>&1; then
+        DIFF_BASE_COMMIT=$(git rev-parse --short "${SAVED_DEPLOYED}^{commit}")
+    fi
+elif [[ "$OLD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && git rev-parse --verify --quiet "v${OLD_VERSION}^{commit}" >/dev/null 2>&1; then
+    TAG_COMMIT=$(git rev-parse --short "v${OLD_VERSION}^{commit}")
+    if [ "$TAG_COMMIT" != "$CURRENT_COMMIT" ]; then
+        DIFF_BASE_COMMIT="$TAG_COMMIT"
+    fi
+fi
+
+if [ "$DIFF_BASE_COMMIT" != "unknown" ] && [ "$CURRENT_COMMIT" != "unknown" ] && [ "$DIFF_BASE_COMMIT" != "$CURRENT_COMMIT" ]; then
+    echo "Detecting changes: ${DIFF_BASE_COMMIT} → ${CURRENT_COMMIT}..."
+    CHANGED_FILES=$(git diff --name-only "$DIFF_BASE_COMMIT" "$CURRENT_COMMIT" 2>/dev/null || echo "")
     
     if [ -n "$CHANGED_FILES" ]; then
         # Check requirements.txt changes (triggers full backend rebuild)
-        if echo "$CHANGED_FILES" | grep -q "^backend/requirements"; then
+        if grep -q "^backend/requirements" <<< "$CHANGED_FILES"; then
             REQUIREMENTS_CHANGED=true
             BACKEND_CHANGED=true
             echo "  ⚠ requirements.txt changed — will rebuild all backend targets"
         fi
         
         # Check backend changes
-        if echo "$CHANGED_FILES" | grep -q "^backend/"; then
+        if grep -q "^backend/" <<< "$CHANGED_FILES"; then
             BACKEND_CHANGED=true
         fi
         
         # Check frontend changes
-        if echo "$CHANGED_FILES" | grep -q "^frontend-v2/"; then
+        if grep -q "^frontend-v2/" <<< "$CHANGED_FILES"; then
             FRONTEND_CHANGED=true
         fi
         
         # Check proxy changes
-        if echo "$CHANGED_FILES" | grep -q "^proxy/"; then
+        if grep -q "^proxy/" <<< "$CHANGED_FILES"; then
             PROXY_CHANGED=true
         fi
 
         # Check MCP server changes
-        if echo "$CHANGED_FILES" | grep -qE "^(mcp_server/|Dockerfile\.mcp)"; then
+        if grep -qE "^(mcp-server/|mcp_server/|Dockerfile\.mcp)" <<< "$CHANGED_FILES"; then
             MCP_CHANGED=true
         fi
 
         # Check AI Agent changes
-        if echo "$CHANGED_FILES" | grep -qE "^(agent/|proxy/Dockerfile\.agent|Dockerfile\.agent)"; then
+        if grep -qE "^(agent/|cmd/|pkg/|go\.mod|proxy/Dockerfile\.agent|Dockerfile\.agent)" <<< "$CHANGED_FILES"; then
             AGENT_CHANGED=true
         fi
         
         # VERSION changes affect frontend (baked in at build time)
-        if echo "$CHANGED_FILES" | grep -q "^VERSION$"; then
+        if grep -q "^VERSION$" <<< "$CHANGED_FILES"; then
             FRONTEND_CHANGED=true
         fi
         
         # docker-compose changes require full rebuild
-        if echo "$CHANGED_FILES" | grep -q "^docker-compose"; then
+        if grep -q "^docker-compose" <<< "$CHANGED_FILES"; then
             echo "  ⚠ docker-compose.yml changed — will rebuild all"
             BACKEND_CHANGED=true
             FRONTEND_CHANGED=true
@@ -371,11 +386,11 @@ SERVICES_TO_RESTART=""
 
 if [ "$BACKEND_CHANGED" = true ]; then
     echo "  → Backend changed"
-    SERVICES_TO_BUILD="$SERVICES_TO_BUILD backend"
+    SERVICES_TO_BUILD="$SERVICES_TO_BUILD backend celery-worker celery-beat"
     SERVICES_TO_RESTART="backend celery-worker celery-worker-2 celery-beat"
     if [ "$REQUIREMENTS_CHANGED" = true ]; then
-        # Requirements change means we need to rebuild worker too (different base)
-        SERVICES_TO_BUILD="$SERVICES_TO_BUILD celery-worker celery-beat"
+        # Requirements change already triggers full backend/worker/beat rebuild
+        echo "  → Rebuilding API, workers, and beat with updated dependencies"
     fi
 fi
 
@@ -505,7 +520,7 @@ fi
 echo ""
 echo "##PHASE:migrate"
 
-if docker inspect -f '{{.State.Running}}' bnk-forge-postgres 2>/dev/null | grep -q true; then
+if [ "$(docker inspect -f '{{.State.Running}}' bnk-forge-postgres 2>/dev/null || echo false)" = "true" ]; then
     mkdir -p ./backups
     BACKUP_FILE="./backups/pre-upgrade-${OLD_VERSION}-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
     echo "Creating pre-migration database backup: ${BACKUP_FILE}..."
@@ -554,7 +569,7 @@ while [ $WAITED -lt $MAX_WAIT ]; do
 
     if [ -n "$HEALTH_RESPONSE" ]; then
         # Check if all services report healthy
-        if echo "$HEALTH_RESPONSE" | grep -q '"status":"healthy"'; then
+        if grep -q '"status":"healthy"' <<< "$HEALTH_RESPONSE"; then
             HEALTH_OK=true
             break
         fi
@@ -627,7 +642,7 @@ echo "  ✓ Container health gate passed"
 # Gate 2: backend logs sanity check
 echo "  Verifying backend log sanity gate..."
 BACKEND_LOG_TAIL=$(docker logs bnk-forge-backend --tail 50 2>&1 || true)
-if echo "$BACKEND_LOG_TAIL" | grep -E 'Traceback \(most recent call last\)|ModuleNotFoundError|ImportError|SyntaxError|ERROR: +Exception in ASGI application' >/dev/null 2>&1; then
+if grep -qE 'Traceback \(most recent call last\)|ModuleNotFoundError|ImportError|SyntaxError|ERROR: +Exception in ASGI application' <<< "$BACKEND_LOG_TAIL"; then
     echo ""
     echo "##PHASE:failed"
     echo "ERROR: Backend logs contain fatal startup patterns."
@@ -639,7 +654,7 @@ echo "  ✓ Backend log sanity gate passed"
 # Gate 3: health endpoint gate
 echo "  Verifying health endpoint gate..."
 HEALTH_RESPONSE=$(docker exec bnk-forge-backend curl -sf http://localhost:8000/api/system/health 2>/dev/null) || true
-if [ -z "$HEALTH_RESPONSE" ] || ! echo "$HEALTH_RESPONSE" | grep -q '"status":"healthy"'; then
+if [ -z "$HEALTH_RESPONSE" ] || ! grep -q '"status":"healthy"' <<< "$HEALTH_RESPONSE"; then
     echo ""
     echo "##PHASE:failed"
     echo "ERROR: Health endpoint check failed after restart."
@@ -651,6 +666,7 @@ echo "  ✓ Health endpoint gate passed"
 # ---------------------------------------------------------------------------
 # Phase 6: Complete
 # ---------------------------------------------------------------------------
+git rev-parse HEAD > "${GIT_META_DIR}/bnk-forge-deployed-commit" 2>/dev/null || true
 echo ""
 echo "##PHASE:complete"
 echo "=================================="
