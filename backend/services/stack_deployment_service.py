@@ -23,7 +23,6 @@ from uuid import uuid4
 from kubernetes import client
 from kubernetes.client import ApiClient
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy.orm.attributes import flag_modified
 
 from models import (
     KubernetesCluster,
@@ -38,6 +37,7 @@ from models.enums import ModuleStatus, StackInstanceStatus
 from services.defaults_service import get_default
 from services.kubernetes_service import KubernetesService
 from services.platform_context_service import PlatformContextService
+from services.secret_containment import collect_sensitive_schema_info, extract_and_persist_secrets
 from services.secrets_service import SecretsService
 from services.stack_service import StackService
 from services.workspace_manager import WorkspaceManager
@@ -206,12 +206,26 @@ class StackDeploymentService:
                 module_path=module_path,
                 module_vars=module_def.get("variables", {}),
             )
+            mod_top, mod_nested = collect_sensitive_schema_info(
+                variables_schema=library_module.variables_schema,
+                inputs_metadata=library_module.inputs_metadata,
+                template_prerequisites=template.prerequisites,
+            )
+            sanitized_final_vars, _ = extract_and_persist_secrets(
+                self.db,
+                project_id=project.id,
+                variables=final_vars,
+                module_scope=self._stack_module_path(stack_instance, module_path),
+                sensitive_top_names=mod_top,
+                sensitive_nested_paths=mod_nested,
+                dedupe_against_project_global=True,
+            )
 
             project_module = ProjectModule(
                 project_id=project.id,
                 module_library_id=library_module.id,
                 path_in_project=self._stack_module_path(stack_instance, module_path),
-                variable_overrides=final_vars,
+                variable_overrides=sanitized_final_vars,
                 deployment_order=idx,
                 enabled=True,
                 status=ModuleStatus.NOT_INITIALIZED,
@@ -1041,23 +1055,30 @@ class StackDeploymentService:
                 # inputs even after stack creation time. Without this, downstream
                 # modules can "forget" shared inputs like user_ip/ecr_registry.
                 if stack_instance.variables:
-                    existing_project_vars = project.project_variables if isinstance(project.project_variables, dict) else {}
-                    project_vars = dict(existing_project_vars)
-                    existing_variable_defaults = project_vars.get("variable_defaults", {})
-                    variable_defaults = dict(existing_variable_defaults) if isinstance(existing_variable_defaults, dict) else {}
-                    for key, value in StackService._extract_stack_variable_defaults(stack_instance.variables).items():
-                        variable_defaults[key] = value
-                    project_vars["variable_defaults"] = variable_defaults
-                    project.project_variables = project_vars
-                    flag_modified(project, "project_variables")
-                    self.db.add(project)
+                    StackService(self.db)._persist_stack_variable_defaults(project, stack_instance.variables)
+
+                mod_top, mod_nested = collect_sensitive_schema_info(
+                    variables_schema=library_module.variables_schema,
+                    inputs_metadata=library_module.inputs_metadata,
+                    template_prerequisites=template.prerequisites,
+                )
+                stack_mod_path = f"stack-{stack_instance.id}/{module_path}"
+                sanitized_final_vars, _ = extract_and_persist_secrets(
+                    self.db,
+                    project_id=project.id,
+                    variables=final_vars,
+                    module_scope=stack_mod_path,
+                    sensitive_top_names=mod_top,
+                    sensitive_nested_paths=mod_nested,
+                    dedupe_against_project_global=True,
+                )
 
                 # Create ProjectModule
                 project_module = ProjectModule(
                     project_id=project.id,
                     module_library_id=library_module.id,
-                    path_in_project=f"stack-{stack_instance.id}/{module_path}",
-                    variable_overrides=final_vars,
+                    path_in_project=stack_mod_path,
+                    variable_overrides=sanitized_final_vars,
                     deployment_order=idx,
                     enabled=True,
                     status=ModuleStatus.NOT_INITIALIZED,

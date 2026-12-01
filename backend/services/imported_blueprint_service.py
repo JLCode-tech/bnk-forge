@@ -7,11 +7,9 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from core.encryption import decrypt_value_or_none
 from core.errors import BadRequestError, NotFoundError
 from models import (
     BlueprintRelease,
-    CloudCredentialTemplate,
     KubernetesCluster,
     ModuleLibrary,
     ProjectModule,
@@ -20,11 +18,16 @@ from models import (
 from models.enums import StackInstanceStatus
 from schemas.projects import ProjectCreate
 from services.blueprint_catalog_common import _resolve_category
+from services.credential_template_service import CredentialTemplateService
 from services.execution.k8s_catalog_payload import _render_template_obj
 from services.module_resolution import warn_on_cross_source_ambiguity
 from services.module_version_query import available_module_versions
 from services.project_module_service import ProjectModuleService
 from services.project_service import ProjectService
+from services.secret_containment import (
+    collect_sensitive_schema_info,
+    extract_and_persist_secrets,
+)
 from services.stack_service import StackService
 from utils.security import is_sensitive_input
 
@@ -387,7 +390,14 @@ class ImportedBlueprintService:
             variables = self._apply_explicit_input_source_mappings(manifest, request, variables)
             self._validate_secret_inputs_preflight(variables)
             project = project_service._get_project(project_id)
-            StackService(self.db)._persist_stack_variable_defaults(project, variables)
+
+            sanitized_variables = self._persist_secret_inputs(
+                project_id=project_id,
+                manifest=manifest,
+                modules=modules,
+                variables=variables,
+            )
+            StackService(self.db)._persist_stack_variable_defaults(project, sanitized_variables)
             self.db.flush()
 
             created_module_ids = self._create_release_modules(release, manifest, modules, project_id, variables)
@@ -400,7 +410,7 @@ class ImportedBlueprintService:
                 blueprint_release_id=release.id,
                 name=request.name,
                 status=StackInstanceStatus.PENDING,
-                variables=variables or {},
+                variables=sanitized_variables,
                 current_step=0,
                 total_steps=len(created_module_ids),
             )
@@ -462,10 +472,9 @@ class ImportedBlueprintService:
         variables = self._apply_explicit_input_source_mappings(manifest, project, variables)
         self._reject_surviving_inherit_sentinels(variables)
         self._validate_secret_inputs_preflight(variables)
-        StackService(self.db)._persist_stack_variable_defaults(project, variables)
-        self.db.flush()
 
-        # CRITICAL-3: Guard against installing the same blueprint release twice.
+        # CRITICAL-3: Guard against installing the same blueprint release twice
+        # BEFORE mutating project secrets or defaults.
         prefix = f"imported-blueprint/{release.id}/"
         already_installed = (
             self.db.query(ProjectModule)
@@ -482,6 +491,15 @@ class ImportedBlueprintService:
                 code="BLUEPRINT_ALREADY_INSTALLED",
             )
 
+        sanitized_variables = self._persist_secret_inputs(
+            project_id=project_id,
+            manifest=manifest,
+            modules=modules,
+            variables=variables,
+        )
+        StackService(self.db)._persist_stack_variable_defaults(project, sanitized_variables)
+        self.db.flush()
+
         created_module_ids = self._create_release_modules(release, manifest, modules, project_id, variables)
 
         stack = StackInstance(
@@ -490,7 +508,7 @@ class ImportedBlueprintService:
             blueprint_release_id=release.id,
             name=f"{release.blueprint_name} ({release.blueprint_version})",
             status=StackInstanceStatus.PENDING,
-            variables=variables or {},
+            variables=sanitized_variables,
             current_step=0,
             total_steps=len(created_module_ids),
         )
@@ -571,6 +589,7 @@ class ImportedBlueprintService:
             for item in ((_manifest_inputs.get("required") or []) + (_manifest_inputs.get("optional") or []))
             if isinstance(item, dict) and item.get("source") in _CONTEXT_RESOLVED_SOURCES and item.get("name")
         }
+        bp_sensitive_top, _bp_sensitive_nested = collect_sensitive_schema_info(blueprint_manifest=manifest)
 
         project_module_service = ProjectModuleService(self.db)
         module_id_by_blueprint_id: dict[str, int] = {}
@@ -595,6 +614,12 @@ class ImportedBlueprintService:
                 continue
 
             module_inputs = module_def.get("inputs") if isinstance(module_def.get("inputs"), dict) else {}
+            module_extra_sensitive = set(bp_sensitive_top)
+            for mk, mv in module_inputs.items():
+                if isinstance(mv, str):
+                    for sname in bp_sensitive_top:
+                        if f"${{{sname}}}" in mv or f"${{inputs.{sname}}}" in mv:
+                            module_extra_sensitive.add(mk)
             resolved_inputs = self._resolve_module_inputs(module_inputs, variables)
             for var_def in library_module.variables_schema or []:
                 if not isinstance(var_def, dict):
@@ -613,6 +638,8 @@ class ImportedBlueprintService:
                 deployment_order=order_offset + idx,
                 enabled=not is_optional,
                 context_resolved_var_names=blueprint_context_resolved_names,
+                extra_sensitive_var_names=module_extra_sensitive,
+                dedupe_secrets_against_project=True,
             )
             module_id = int(result["module_id"])
             created_module_ids.append(module_id)
@@ -774,6 +801,45 @@ class ImportedBlueprintService:
                 code="BLUEPRINT_CREDENTIAL_TEMPLATE_REQUIRED",
             )
 
+    def _persist_secret_inputs(
+        self,
+        *,
+        project_id: int,
+        manifest: dict[str, Any],
+        modules: list[dict[str, Any]],
+        variables: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Route sensitive blueprint/module inputs into encrypted ProjectSecrets and strip plaintext."""
+        top_sensitive, nested_sensitive = collect_sensitive_schema_info(blueprint_manifest=manifest)
+        module_schemas_by_path: dict[str, tuple[set[str], set[tuple[str, ...]]]] = {}
+
+        for module_def in modules or []:
+            if not isinstance(module_def, dict):
+                continue
+            module_ref = str(module_def.get("module") or "").strip()
+            if not module_ref:
+                continue
+            lib_mod = self._resolve_library_module(module_ref, self._pinned_version(module_def))
+            if lib_mod is None:
+                continue
+            m_top, m_nested = collect_sensitive_schema_info(
+                variables_schema=lib_mod.variables_schema,
+                inputs_metadata=lib_mod.inputs_metadata,
+            )
+            top_sensitive |= m_top
+            nested_sensitive |= m_nested
+            module_schemas_by_path[module_ref] = (m_top, m_nested)
+
+        sanitized, _ = extract_and_persist_secrets(
+            self.db,
+            project_id=project_id,
+            variables=variables or {},
+            sensitive_top_names=top_sensitive,
+            sensitive_nested_paths=nested_sensitive,
+            module_schemas_by_path=module_schemas_by_path,
+        )
+        return sanitized
+
     def _apply_credential_template_inheritance(self, request: Any, variables: dict[str, Any]) -> dict[str, Any]:
         resolved = dict(variables)
 
@@ -788,16 +854,16 @@ class ImportedBlueprintService:
         if not credential_template_id:
             return resolved
 
-        template = (
-            self.db.query(CloudCredentialTemplate).filter(CloudCredentialTemplate.id == credential_template_id).first()
-        )
-        if template is None or template.provider != "ibm":
+        cred_svc = CredentialTemplateService(self.db)
+        template = cred_svc.get_template_or_404(credential_template_id)
+        if template.provider != "ibm":
             return resolved
 
         fill("ibmcloud_cluster_region", template.region)
         fill("ibmcloud_resource_group", template.ibmcloud_resource_group)
-        if template.ibmcloud_api_key_encrypted:
-            fill("ibmcloud_api_key", decrypt_value_or_none(template.ibmcloud_api_key_encrypted))
+        api_key_val, _ = cred_svc.resolve_source_field(template, "ibmcloud_api_key")
+        if api_key_val:
+            fill("ibmcloud_api_key", api_key_val)
         return resolved
 
     @staticmethod
@@ -836,14 +902,9 @@ class ImportedBlueprintService:
         inputs = manifest.get("inputs") or {}
         all_inputs = [*(inputs.get("required") or []), *(inputs.get("optional") or [])]
 
+        cred_svc = CredentialTemplateService(self.db)
         credential_template_id = getattr(request, "credential_template_id", None)
-        template = None
-        if credential_template_id:
-            template = (
-                self.db.query(CloudCredentialTemplate)
-                .filter(CloudCredentialTemplate.id == credential_template_id)
-                .first()
-            )
+        template = cred_svc.get_template_or_404(credential_template_id) if credential_template_id else None
 
         project_id = getattr(request, "id", None)
         cluster = None
@@ -901,31 +962,8 @@ class ImportedBlueprintService:
                 continue
 
             if source == "credential_template" and template is not None:
-                if template.provider == "ibm":
-                    if source_field == "ibmcloud_resource_group" and template.ibmcloud_resource_group:
-                        resolved[name] = template.ibmcloud_resource_group
-                    elif source_field == "ibmcloud_api_key" and template.ibmcloud_api_key_encrypted:
-                        decrypted_api_key = decrypt_value_or_none(template.ibmcloud_api_key_encrypted)
-                        if decrypted_api_key:
-                            resolved[name] = decrypted_api_key
-                    elif source_field == "region" and template.region:
-                        resolved[name] = template.region
-                elif template.provider == "aws":
-                    if source_field in ("region", "aws_region") and template.region:
-                        resolved[name] = template.region
-                    elif source_field == "aws_profile" and template.aws_profile:
-                        resolved[name] = template.aws_profile
-                    elif source_field == "aws_access_key_id" and getattr(template, "aws_access_key_encrypted", None):
-                        val = decrypt_value_or_none(template.aws_access_key_encrypted)
-                        if val:
-                            resolved[name] = val
-                    elif source_field == "aws_secret_access_key" and getattr(template, "aws_secret_key_encrypted", None):
-                        val = decrypt_value_or_none(template.aws_secret_key_encrypted)
-                        if val:
-                            resolved[name] = val
-                    elif source_field == "aws_session_token" and getattr(template, "aws_session_token_encrypted", None):
-                        val = decrypt_value_or_none(template.aws_session_token_encrypted)
-                        if val:
-                            resolved[name] = val
+                val, _is_secret = cred_svc.resolve_source_field(template, source_field)
+                if val:
+                    resolved[name] = val
 
         return resolved

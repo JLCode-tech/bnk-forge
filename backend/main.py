@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, Request
 from fastapi import HTTPException as FastAPIHTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -25,6 +26,7 @@ from core.errors import (
     app_error_handler,
     general_exception_handler,
     http_exception_handler,
+    request_validation_exception_handler,
 )
 from core.logging_config import configure_logging
 from core.maintenance import clear_maintenance_mode
@@ -357,6 +359,7 @@ atexit.register(lambda: scheduler.shutdown() if scheduler.running else None)
 
 # Register global error handlers
 app.add_exception_handler(AppError, app_error_handler)
+app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
 app.add_exception_handler(FastAPIHTTPException, http_exception_handler)
 app.add_exception_handler(Exception, general_exception_handler)
 

@@ -47,22 +47,18 @@ def _resolve_inherit_sentinels(module, user_vars: dict[str, Any]) -> dict[str, A
         return user_vars
 
     template = getattr(getattr(module, "project", None), "credential_template", None)
-    if template is None:
+    if template is None or not isinstance(getattr(template, "provider", None), str):
         return user_vars
 
+    from services.credential_template_service import CredentialTemplateService
+
     resolved = dict(user_vars)
-    if template.provider == "ibm":
-        for name, value in list(resolved.items()):
-            if value != INHERIT_FROM_TEMPLATE_SENTINEL:
-                continue
-            if name == "ibmcloud_api_key" and template.ibmcloud_api_key_encrypted:
-                api_key = decrypt_value_or_none(template.ibmcloud_api_key_encrypted)
-                if api_key:
-                    resolved[name] = api_key
-            elif name == "ibmcloud_resource_group" and template.ibmcloud_resource_group:
-                resolved[name] = template.ibmcloud_resource_group
-            elif name in ("region", "ibmcloud_cluster_region", "ibmcloud_region") and template.region:
-                resolved[name] = template.region
+    for name, value in list(resolved.items()):
+        if value != INHERIT_FROM_TEMPLATE_SENTINEL:
+            continue
+        candidate = CredentialTemplateService.resolve_source_field(template, name)
+        if candidate not in (None, ""):
+            resolved[name] = candidate
     return resolved
 
 
@@ -532,6 +528,41 @@ def build_variables(
             if template and template.ibmcloud_resource_group:
                 variables["ibmcloud_resource_group"] = template.ibmcloud_resource_group
 
+    # Layer 1.5: Resolve module-declared credential_template inputs dynamically
+    if isinstance(getattr(project, "credential_template_id", None), int) and lib_module is not None:
+        try:
+            from services.credential_template_service import CredentialTemplateService
+
+            cred_tpl = getattr(project, "credential_template", None)
+            if cred_tpl is None and db is not None:
+                cred_tpl = (
+                    db.query(CloudCredentialTemplate)
+                    .filter(CloudCredentialTemplate.id == project.credential_template_id)
+                    .first()
+                )
+            if cred_tpl is not None and isinstance(getattr(cred_tpl, "provider", None), str):
+                declared_cred_inputs: list[dict[str, Any]] = []
+                in_meta = getattr(lib_module, "inputs_metadata", None)
+                if isinstance(in_meta, dict):
+                    for grp in ("required", "optional"):
+                        for item in in_meta.get(grp) or []:
+                            if isinstance(item, dict) and item.get("source") == "credential_template":
+                                declared_cred_inputs.append(item)
+                v_schema = getattr(lib_module, "variables_schema", None)
+                if isinstance(v_schema, list):
+                    for item in v_schema:
+                        if isinstance(item, dict) and item.get("source") == "credential_template":
+                            declared_cred_inputs.append(item)
+                for item in declared_cred_inputs:
+                    inp_name = item.get("name")
+                    src_field = item.get("source_field") or inp_name
+                    if isinstance(inp_name, str) and isinstance(src_field, str):
+                        val = CredentialTemplateService.resolve_source_field(cred_tpl, src_field)
+                        if val not in (None, ""):
+                            variables.setdefault(inp_name, val)
+        except Exception as cred_exc:
+            logger.debug("Layer 1.5 credential_template resolution skipped: %s", cred_exc)
+
     # Layer 2: Project Variables (user-defined project-wide variables)
     if project.project_variables:
         proj_vars = project.project_variables
@@ -630,15 +661,64 @@ def build_variables(
     if first_cluster is not None:
         _inject_cluster_kubeconfig(variables, lib_module, first_cluster)
 
-    # Layer 6: Project secrets
+    # Layer 6: Project secrets (hydrated from DB + caller-prepared file/value secrets)
+    from services.secret_containment import REDACTED_VALUE, merge_hydrated_secrets
+    from services.secrets_service import SecretsService
+
+    # Strip any accidental REDACTED_VALUE round-trip markers before secret hydration
+    for _rk in [k for k, v in variables.items() if v == REDACTED_VALUE]:
+        variables.pop(_rk, None)
+
     if secret_variables:
-        variables.update(secret_variables)
+        merge_hydrated_secrets(variables, secret_variables)
         logger.debug(f"Injected {len(secret_variables)} secret variables (overrides user vars)")
+
+    if db is not None and isinstance(getattr(project, "id", None), int):
+        try:
+            _pip = (
+                getattr(module, "path_in_project", None)
+                if isinstance(getattr(module, "path_in_project", None), str)
+                else None
+            )
+            _mp = (
+                getattr(lib_module, "path", None)
+                if lib_module is not None and isinstance(getattr(lib_module, "path", None), str)
+                else None
+            )
+            _svc6 = SecretsService(db)
+            if not secret_variables:
+                _db_hydrated = _svc6.get_secrets_for_execution(
+                    project.id,
+                    module_path=_mp,
+                    path_in_project=_pip,
+                )
+                if _db_hydrated:
+                    merge_hydrated_secrets(variables, _db_hydrated)
+            else:
+                # Hydrate any nested secrets or path_in_project-scoped overrides that
+                # a module_path-only prepare_secrets_for_execution call did not see.
+                _db_hydrated = _svc6.get_secrets_for_execution(
+                    project.id,
+                    module_path=_mp,
+                    path_in_project=_pip,
+                )
+                for _hk, _hv in _db_hydrated.items():
+                    if _hk not in secret_variables or isinstance(_hv, dict):
+                        merge_hydrated_secrets(variables, {_hk: _hv})
+                if _pip:
+                    for _spec, _sec in _svc6._select_secrets_for_module(
+                        project.id, module_path=_mp, path_in_project=_pip
+                    ):
+                        if _spec == 3 and _sec.secret_type == "value":
+                            _vk = _sec.target_variable_name or _sec.name
+                            if _vk and "." not in _vk and _vk in _db_hydrated:
+                                variables[_vk] = _db_hydrated[_vk]
+        except Exception as _hydrate_exc:
+            logger.debug("Layer 6 DB secret hydration skipped: %s", _hydrate_exc)
 
     # Layer 6b: Recover & normalize inline BNK secrets (cne_pull_secret, jwt_token)
     # when a module override left them blank or when a sibling module (e.g.
     # bnk-prereqs) holds the user-supplied value.
-    from services.secrets_service import SecretsService
 
     for _sec_key in ("cne_pull_secret", "jwt_token"):
         _cur_val = variables.get(_sec_key)

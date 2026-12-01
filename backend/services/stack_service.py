@@ -19,10 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import or_
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 from core.errors import BadRequestError, ForbiddenError, NotFoundError
 from models import (
+    BlueprintRelease,
     ModuleLibrary,
     ProjectModule,
     StackInstance,
@@ -33,6 +34,13 @@ from modules import get_module_registry
 from services.base_service import BaseService
 from services.module_capabilities import serialize_engine_metadata
 from services.module_resolution import _map_order, resolve_module_row
+from services.secret_containment import (
+    active_secret_presence_for_project,
+    collect_project_module_schemas,
+    collect_sensitive_schema_info,
+    extract_and_persist_secrets,
+    redact_variables_dict,
+)
 from services.workspace_manager import WorkspaceManager
 from utils.security import is_sensitive_input
 
@@ -87,18 +95,35 @@ class StackService(BaseService):
     def _persist_stack_variable_defaults(self, project, variables: dict | None) -> None:
         """Persist stack-derived shared defaults onto project.project_variables.
 
-        Uses explicit JSON dirty-flagging so updates are reliably written even when
-        the JSON payload is semantically similar to previous in-memory state.
+        Routes any sensitive values into encrypted ProjectSecret storage and strips
+        plaintext secrets before writing to project.project_variables.
         """
         if not variables or not isinstance(variables, dict):
             return
 
+        all_top, all_nested, by_path = collect_project_module_schemas(self.db, project.id)
+        sanitized_input, _ = extract_and_persist_secrets(
+            self.db,
+            project_id=project.id,
+            variables=variables,
+            sensitive_top_names=all_top,
+            sensitive_nested_paths=all_nested,
+            module_schemas_by_path=by_path,
+        )
+
         existing_project_vars = project.project_variables if isinstance(project.project_variables, dict) else {}
         project_vars = dict(existing_project_vars)
         existing_variable_defaults = project_vars.get("variable_defaults", {})
-        variable_defaults = dict(existing_variable_defaults) if isinstance(existing_variable_defaults, dict) else {}
+        raw_existing_defaults = dict(existing_variable_defaults) if isinstance(existing_variable_defaults, dict) else {}
+        variable_defaults, _ = extract_and_persist_secrets(
+            self.db,
+            project_id=project.id,
+            variables=raw_existing_defaults,
+            sensitive_top_names=all_top,
+            sensitive_nested_paths=all_nested,
+        )
 
-        for key, value in self._extract_stack_variable_defaults(variables).items():
+        for key, value in self._extract_stack_variable_defaults(sanitized_input).items():
             variable_defaults[key] = value
 
         project_vars["variable_defaults"] = variable_defaults
@@ -463,7 +488,7 @@ class StackService(BaseService):
                     #    e.g. external_selfip (dialog) vs external_self_ips (catalog list))
                     if ctx_val is None:
                         ctx_val = resolve_dialog_field_default(inp_name, module_path or "", project_ctx)
-                    if ctx_val is not None:
+                    if ctx_val is not None and not input_def["sensitive"]:
                         input_def["default"] = ctx_val if isinstance(ctx_val, str) else str(ctx_val)
 
                 module_required.append(input_def)
@@ -608,13 +633,28 @@ class StackService(BaseService):
         template_modules = []
         for module in modules:
             lm = module.library_module
+            mod_top, mod_nested = collect_sensitive_schema_info(
+                variables_schema=lm.variables_schema if lm else None,
+                inputs_metadata=lm.inputs_metadata if lm else None,
+            )
+            safe_mod_vars, _ = extract_and_persist_secrets(
+                self.db,
+                project_id=project_id,
+                variables=module.variables or {},
+                sensitive_top_names=mod_top,
+                sensitive_nested_paths=mod_nested,
+                persist=False,
+            )
+            src_type = getattr(lm, "source_type", None) or getattr(
+                getattr(lm, "source", None), "source_type", None
+            )
             template_modules.append(
                 {
-                    "path": lm.source_path if lm.source_type == "git" else lm.path,
+                    "path": lm.source_path if src_type == "git" and lm.source_path else lm.path,
                     "name": lm.name,
                     "required": True,
                     "description": lm.description,
-                    "variables": module.variables or {},
+                    "variables": safe_mod_vars,
                 }
             )
 
@@ -684,9 +724,22 @@ class StackService(BaseService):
         return duplicate
 
     def export_template(self, template_id: int) -> dict:
-        """Export a stack template as JSON."""
+        """Export a stack template as JSON (with defense-in-depth secret redaction)."""
         template = self._get_template_by_id(template_id)
         logger.info(f"Exported template {template_id}")
+        exported_modules = []
+        for mod_def in template.modules or []:
+            if isinstance(mod_def, dict) and "variables" in mod_def and isinstance(mod_def["variables"], dict):
+                mod_copy = dict(mod_def)
+                mod_copy["variables"] = redact_variables_dict(mod_def["variables"])
+                exported_modules.append(mod_copy)
+            else:
+                exported_modules.append(mod_def)
+        var_templates = (
+            redact_variables_dict(template.variable_templates)
+            if isinstance(template.variable_templates, dict)
+            else template.variable_templates
+        )
         return {
             "name": template.name,
             "description": template.description,
@@ -697,8 +750,8 @@ class StackService(BaseService):
             "estimated_time": template.estimated_time,
             "estimated_cost": template.estimated_cost,
             "difficulty": template.difficulty,
-            "modules": template.modules,
-            "variable_templates": template.variable_templates,
+            "modules": exported_modules if template.modules is not None else None,
+            "variable_templates": var_templates,
             "prerequisites": template.prerequisites,
             "tags": template.tags,
             "version": template.version,
@@ -763,6 +816,63 @@ class StackService(BaseService):
     # Stack Instances
     # ================================================================
 
+    def _collect_template_sensitive_schemas(
+        self, template: StackTemplate | None, blueprint_release_id: int | None = None
+    ) -> tuple[set[str], set[tuple[str, ...]], dict[str, tuple[set[str], set[tuple[str, ...]]]]]:
+        """Collect sensitive schema definitions for a StackTemplate or BlueprintRelease."""
+        top_sensitive: set[str] = set()
+        nested_sensitive: set[tuple[str, ...]] = set()
+        by_path: dict[str, tuple[set[str], set[tuple[str, ...]]]] = {}
+
+        if template is not None:
+            t_top, t_nested = collect_sensitive_schema_info(template_prerequisites=template.prerequisites)
+            top_sensitive |= t_top
+            nested_sensitive |= t_nested
+            for module_def in template.modules or []:
+                if not isinstance(module_def, dict):
+                    continue
+                mod_path = module_def.get("path") or module_def.get("module")
+                if not isinstance(mod_path, str) or not mod_path:
+                    continue
+                lib_mod = resolve_module_row(self.db, mod_path)
+                if lib_mod is not None:
+                    m_top, m_nested = collect_sensitive_schema_info(
+                        variables_schema=lib_mod.variables_schema,
+                        inputs_metadata=lib_mod.inputs_metadata,
+                    )
+                    top_sensitive |= m_top
+                    nested_sensitive |= m_nested
+                    by_path[mod_path] = (m_top, m_nested)
+
+        if blueprint_release_id is not None:
+            release = self.db.query(BlueprintRelease).filter(BlueprintRelease.id == blueprint_release_id).first()
+            if release is not None and isinstance(release.manifest, dict):
+                bp_top, bp_nested = collect_sensitive_schema_info(blueprint_manifest=release.manifest)
+                top_sensitive |= bp_top
+                nested_sensitive |= bp_nested
+
+        return top_sensitive, nested_sensitive, by_path
+
+    def _redact_stack_variables(self, stack: StackInstance) -> dict | None:
+        """Return defense-in-depth redacted stack variables for read responses."""
+        if stack.variables is None:
+            return None
+        proj_top, proj_nested, proj_by_path = collect_project_module_schemas(self.db, stack.project_id)
+        tpl_top, tpl_nested, tpl_by_path = self._collect_template_sensitive_schemas(
+            stack.template, stack.blueprint_release_id
+        )
+        present_top, present_nested = active_secret_presence_for_project(self.db, stack.project_id)
+        merged_by_path = {**tpl_by_path, **proj_by_path}
+        return redact_variables_dict(
+            stack.variables,
+            sensitive_top_names=proj_top | tpl_top,
+            sensitive_nested_paths=proj_nested | tpl_nested,
+            module_schemas_by_path=merged_by_path,
+            present_secret_top_names=present_top,
+            present_secret_nested_paths=present_nested,
+            inject_present_secrets=False,
+        )
+
     def create_instance(
         self, project_id: int, template_id: int, name: str, variables: dict | None = None
     ) -> StackInstance:
@@ -780,12 +890,22 @@ class StackService(BaseService):
         if not template:
             raise NotFoundError("stack_template", template_id)
 
+        top_sensitive, nested_sensitive, by_path = self._collect_template_sensitive_schemas(template)
+        sanitized_variables, _ = extract_and_persist_secrets(
+            self.db,
+            project_id=project_id,
+            variables=variables or {},
+            sensitive_top_names=top_sensitive,
+            sensitive_nested_paths=nested_sensitive,
+            module_schemas_by_path=by_path,
+        )
+
         stack_instance = StackInstance(
             project_id=project_id,
             template_id=template_id,
             name=name,
             status=StackInstanceStatus.PENDING,
-            variables=variables or {},
+            variables=sanitized_variables,
             deployed_modules=[],
             current_step=0,
             total_steps=len(template.modules or []),
@@ -798,8 +918,8 @@ class StackService(BaseService):
         # Mirror stack-wide flat inputs into project variable defaults immediately
         # so all modules in the blueprint can reliably resolve shared inputs such as
         # user_ip across deploy/retry/resume flows.
-        if variables:
-            self._persist_stack_variable_defaults(project, variables)
+        if sanitized_variables:
+            self._persist_stack_variable_defaults(project, sanitized_variables)
             self.db.commit()
             self.db.refresh(project)
 
@@ -807,17 +927,21 @@ class StackService(BaseService):
         return stack_instance
 
     def list_instances(self, project_id: int, status: str | None = None) -> list[StackInstance]:
-        """List all stack instances in a project."""
+        """List all stack instances in a project (with defense-in-depth variable redaction)."""
         self._get_project(project_id)
 
         query = self.db.query(StackInstance).filter(StackInstance.project_id == project_id)
         if status:
             query = query.filter(StackInstance.status == status)
 
-        return query.order_by(StackInstance.created_at.desc()).all()
+        instances = query.order_by(StackInstance.created_at.desc()).all()
+        for inst in instances:
+            if inst.variables:
+                set_committed_value(inst, "variables", self._redact_stack_variables(inst))
+        return instances
 
     def get_instance(self, project_id: int, stack_id: int) -> StackInstance:
-        """Get a stack instance."""
+        """Get a stack instance (with defense-in-depth variable redaction)."""
         stack = self._get_stack(project_id, stack_id)
 
         modules = (
@@ -849,9 +973,10 @@ class StackService(BaseService):
             "id": stack.id,
             "project_id": stack.project_id,
             "template_id": stack.template_id,
+            "blueprint_release_id": stack.blueprint_release_id,
             "name": stack.name,
             "status": stack.status,
-            "variables": stack.variables,
+            "variables": self._redact_stack_variables(stack),
             "deployed_modules": [module.id for module in modules],
             "current_step": stack.current_step,
             "total_steps": stack.total_steps,

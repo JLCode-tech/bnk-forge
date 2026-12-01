@@ -811,13 +811,34 @@ class WorkspaceManager:
         # S15-019: Include secret metadata in hash so secret changes invalidate plans
         secret_hash_input = ""
         try:
-            from services.secrets_service import SecretsService
-            secrets_service = SecretsService(self.db)
-            secrets = secrets_service.list_secrets(module.project_id)
-            if secrets:
-                # Hash secret names + encrypted values (not decrypted - just detect changes)
-                secret_data = [(s.name, s.encrypted_value, s.updated_at.isoformat() if s.updated_at else "") for s in secrets]
-                secret_hash_input = json.dumps(secret_data, sort_keys=True, default=str)
+            from models import ProjectSecret
+
+            proj_id = getattr(module, "project_id", None)
+            if isinstance(proj_id, int) and self.db is not None:
+                secret_rows = (
+                    self.db.query(ProjectSecret)
+                    .filter(
+                        ProjectSecret.project_id == proj_id,
+                        ProjectSecret.is_active.is_(True),
+                    )
+                    .order_by(ProjectSecret.name.asc(), ProjectSecret.id.asc())
+                    .all()
+                )
+                if isinstance(secret_rows, list) and secret_rows:
+                    secret_data = [
+                        (
+                            s.name,
+                            s.target_module_path,
+                            s.target_variable_name,
+                            s.value_encrypted,
+                            s.file_content_encrypted,
+                            s.updated_at.isoformat() if getattr(s, "updated_at", None) else "",
+                        )
+                        for s in secret_rows
+                        if isinstance(s, ProjectSecret)
+                    ]
+                    if secret_data:
+                        secret_hash_input = json.dumps(secret_data, sort_keys=True, default=str)
         except Exception as e:
             logger.warning(f"Could not include secrets in vars_hash: {e}")
 

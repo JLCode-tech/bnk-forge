@@ -783,14 +783,23 @@ class ParallelExecutionService:
                 if isinstance(pv, dict):
                     project_vars = pv.get('variable_defaults', pv) if 'variable_defaults' in pv else pv
 
-            # Merge all available variable sources
-            all_available = {**project_vars, **user_vars}
+            # Merge all available variable sources (including encrypted ProjectSecret presence)
+            from services.secret_containment import active_secret_presence_for_project
+
+            present_secret_vars, _ = active_secret_presence_for_project(
+                self.db,
+                module.project_id,
+                module_path=lib_module.path,
+                path_in_project=module.path_in_project,
+            )
+            secret_markers = dict.fromkeys(present_secret_vars, True)
+            all_available = {**project_vars, **user_vars, **secret_markers}
 
             module_missing = []
             for inp in required_inputs:
                 source = inp.get("source", "user")
-                # Skip auto-wired (from dependency outputs) and project-sourced vars
-                if source in ("module", "project"):
+                # Skip auto-wired and context-resolved variable sources
+                if source in ("module", "project", "credential_template", "cluster", "project_secret", "auto", "host"):
                     continue
                 # Skip if it has a default value
                 if inp.get("default") is not None:

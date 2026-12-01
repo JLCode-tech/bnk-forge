@@ -175,8 +175,23 @@ def _build_engine_and_ctx(
     library_module = module.library_module
     module_path = library_module.path if library_module else module.path_in_project
     # Effective form inputs for {{inputs.*}} templating: base variables overlaid
-    # with variable_overrides (where blueprint-resolved form values are stored).
+    # with variable_overrides (where blueprint-resolved form values are stored),
+    # plus decrypted ProjectSecret values scoped to this module.
     effective_variables = {**(module.variables or {}), **(module.variable_overrides or {})}
+    if isinstance(getattr(project, "id", None), int):
+        try:
+            from services.secret_containment import merge_hydrated_secrets
+            from services.secrets_service import SecretsService
+
+            hydrated_secrets = SecretsService(db).get_secrets_for_execution(
+                project.id,
+                module_path=module_path,
+                path_in_project=getattr(module, "path_in_project", None),
+            )
+            if hydrated_secrets:
+                merge_hydrated_secrets(effective_variables, hydrated_secrets)
+        except Exception as sec_exc:
+            logger.debug("Container task value-secret hydration skipped: %s", sec_exc)
     # Inputs a pack declares `source: "module"` are resolved from the dependency's
     # outputs, the same way every other engine resolves them. Without this the
     # declaration is inert on this path — stored, never applied — and the step runs

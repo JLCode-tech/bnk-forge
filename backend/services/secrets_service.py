@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import UploadFile
 from sqlalchemy.orm import Session
@@ -388,88 +389,196 @@ class SecretsService:
             return stripped
         return raw_value
 
+    def _select_secrets_for_module(
+        self,
+        project_id: int,
+        module_path: str | None = None,
+        path_in_project: str | None = None,
+    ) -> list[tuple[int, ProjectSecret]]:
+        """Return active secrets matching the execution scope ordered low->high specificity."""
+        from services.secret_containment import module_target_specificity
+
+        secrets = (
+            self.db.query(ProjectSecret)
+            .filter(ProjectSecret.project_id == project_id, ProjectSecret.is_active.is_(True))
+            .order_by(ProjectSecret.id.asc())
+            .all()
+        )
+        if not isinstance(secrets, list):
+            return []
+        inline_content_secret_names = {"cne_pull_secret", "jwt_token"}
+        unscoped_call = module_path is None and path_in_project is None
+        matched: list[tuple[int, int, ProjectSecret]] = []
+
+        for idx, secret in enumerate(secrets):
+            if not isinstance(secret, ProjectSecret):
+                continue
+            var_key = secret.target_variable_name or secret.name
+            sec_name = secret.name or ""
+            is_explicit_module_secret = sec_name.startswith("module:")
+            is_global_bnk_secret = (
+                not is_explicit_module_secret
+                and (var_key in inline_content_secret_names or sec_name in inline_content_secret_names)
+            )
+
+            if unscoped_call:
+                # Unscoped callers receive global secrets plus legacy targeted secrets,
+                # with non-module-prefixed secrets preferred if a collision exists.
+                spec = 1 if is_explicit_module_secret else 2
+                matched.append((spec, idx, secret))
+                continue
+
+            spec = module_target_specificity(
+                secret.target_module_path,
+                module_path=module_path,
+                path_in_project=path_in_project,
+            )
+            if spec == 0:
+                if is_global_bnk_secret:
+                    spec = 1
+                else:
+                    logger.debug(
+                        "Skipping secret '%s' - targets %s, not %s/%s",
+                        secret.name,
+                        secret.target_module_path,
+                        module_path,
+                        path_in_project,
+                    )
+                    continue
+
+            matched.append((spec, idx, secret))
+
+        matched.sort(key=lambda item: (item[0], item[1]))
+        return [(spec, sec) for spec, _, sec in matched]
+
+    def get_secrets_for_execution(
+        self,
+        project_id: int,
+        module_path: str | None = None,
+        path_in_project: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve decrypted value secrets (including module-scoped & nested) in memory."""
+        from services.secret_containment import (
+            decode_secret_value,
+            is_nested_secret_record,
+            set_nested_path,
+        )
+
+        matched = self._select_secrets_for_module(
+            project_id,
+            module_path=module_path,
+            path_in_project=path_in_project,
+        )
+        value_secrets: dict[str, Any] = {}
+        explicit_value_keys: set[str] = set()
+        inline_content_secret_names = {"cne_pull_secret", "jwt_token"}
+
+        for _spec, secret in matched:
+            var_key = secret.target_variable_name or secret.name
+            if not var_key:
+                continue
+
+            if secret.secret_type == "file":
+                if var_key in inline_content_secret_names or secret.name in inline_content_secret_names:
+                    target_key = var_key if var_key in inline_content_secret_names else secret.name
+                    if target_key not in explicit_value_keys:
+                        content = self.get_decrypted_file_content(secret)
+                        decoded_text = content.decode("utf-8", errors="replace")
+                        value_secrets[target_key] = self._normalize_inline_secret_value(target_key, decoded_text)
+            elif secret.secret_type == "value":
+                raw_val = decode_secret_value(self.get_decrypted_value(secret))
+                normalized = (
+                    self._normalize_inline_secret_value(var_key, raw_val)
+                    if isinstance(raw_val, str)
+                    else raw_val
+                )
+                if is_nested_secret_record(secret) and "." in var_key:
+                    set_nested_path(value_secrets, var_key, normalized)
+                else:
+                    value_secrets[var_key] = normalized
+                explicit_value_keys.add(var_key)
+
+        return value_secrets
+
     def prepare_secrets_for_execution(
-        self, project_id: int, work_dir: str, module_path: str | None = None
-    ) -> tuple[dict[str, str], list[str]]:
+        self,
+        project_id: int,
+        work_dir: str,
+        module_path: str | None = None,
+        path_in_project: str | None = None,
+    ) -> tuple[dict[str, Any], list[str]]:
         """
         Prepare secrets for module execution.
 
         1. Writes file secrets to work_dir/secrets/
-        2. Returns dict of value secrets for variable injection
+        2. Returns dict of value secrets for variable injection (global < module_path < path_in_project)
         3. Returns list of file paths for file secrets
-
-        Only includes secrets that:
-        - Have no target_module_path (global secrets), OR
-        - Target the specified module_path
-
-        Args:
-            project_id: Project ID
-            work_dir: Workspace directory for execution
-            module_path: Optional module path to filter secrets (e.g., "bnk/far-setup")
-
-        Returns:
-            Tuple of (value_secrets_dict, file_paths_list)
         """
-        secrets = (
-            self.db.query(ProjectSecret).filter(ProjectSecret.project_id == project_id, ProjectSecret.is_active).all()
+        from services.secret_containment import (
+            decode_secret_value,
+            is_nested_secret_record,
+            set_nested_path,
         )
 
-        value_secrets: dict[str, str] = {}
+        matched = self._select_secrets_for_module(
+            project_id,
+            module_path=module_path,
+            path_in_project=path_in_project,
+        )
+
+        value_secrets: dict[str, Any] = {}
         explicit_value_keys: set[str] = set()
-        file_paths = []
+        file_paths: list[str] = []
         inline_content_secret_names = {"cne_pull_secret", "jwt_token"}
 
         # Create secrets directory in workspace
         secrets_dir = os.path.join(work_dir, "secrets")
         os.makedirs(secrets_dir, exist_ok=True)
 
-        for secret in secrets:
+        for _spec, secret in matched:
             var_key = secret.target_variable_name or secret.name
-            is_global_bnk_secret = var_key in inline_content_secret_names or secret.name in inline_content_secret_names
-            # Filter: only include secrets that target this module or have no target
-            # (except project-wide BNK secrets cne_pull_secret / jwt_token, which are
-            # shared across bnk-prereqs, flo, and cneinstance modules).
-            if module_path and secret.target_module_path and not is_global_bnk_secret:
-                if secret.target_module_path != module_path:
-                    logger.debug(
-                        f"Skipping secret '{secret.name}' - targets {secret.target_module_path}, not {module_path}"
-                    )
-                    continue
 
             if secret.secret_type == "file":
-                # Write file to workspace
-                file_path = os.path.join(secrets_dir, secret.filename or secret.name)
+                safe_fname = os.path.basename(secret.filename or secret.name or f"secret_{secret.id}")
+                file_path = os.path.join(secrets_dir, safe_fname)
                 content = self.get_decrypted_file_content(secret)
                 with open(file_path, "wb") as f:
                     f.write(content)
-                os.chmod(file_path, 0o600)  # Secure permissions
+                os.chmod(file_path, 0o600)
 
                 file_paths.append(file_path)
 
-                var_key = secret.target_variable_name or secret.name
                 if var_key in inline_content_secret_names or secret.name in inline_content_secret_names:
                     target_key = var_key if var_key in inline_content_secret_names else secret.name
                     if target_key not in explicit_value_keys:
                         decoded_text = content.decode("utf-8", errors="replace")
                         value_secrets[target_key] = self._normalize_inline_secret_value(target_key, decoded_text)
                 elif secret.target_variable_name:
-                    # If this secret has a target variable, add the path to value_secrets
                     value_secrets[secret.target_variable_name] = file_path
 
-                logger.debug(f"Wrote file secret '{secret.name}' to {file_path}")
+                logger.debug("Wrote file secret '%s' to %s", secret.name, file_path)
 
-            elif secret.secret_type == "value":
-                # Add to value secrets dict
-                var_key = secret.target_variable_name or secret.name
-                raw_val = self.get_decrypted_value(secret)
-                value_secrets[var_key] = self._normalize_inline_secret_value(var_key, raw_val)
+            elif secret.secret_type == "value" and var_key:
+                raw_val = decode_secret_value(self.get_decrypted_value(secret))
+                normalized = (
+                    self._normalize_inline_secret_value(var_key, raw_val)
+                    if isinstance(raw_val, str)
+                    else raw_val
+                )
+                if is_nested_secret_record(secret) and "." in var_key:
+                    set_nested_path(value_secrets, var_key, normalized)
+                else:
+                    value_secrets[var_key] = normalized
                 explicit_value_keys.add(var_key)
 
             # Update last_used_at
             secret.last_used_at = datetime.now(UTC)
 
         logger.info(
-            f"Prepared {len(file_paths)} file secrets and {len(value_secrets)} value secrets for module {module_path}"
+            "Prepared %d file secrets and %d value secrets for module %s",
+            len(file_paths),
+            len(value_secrets),
+            module_path or path_in_project,
         )
         return value_secrets, file_paths
 
