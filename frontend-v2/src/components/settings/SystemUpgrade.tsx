@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { STORAGE_KEYS } from "@/lib/storage-keys";
 import { useSystemVersion } from "@/hooks/useSystem";
 import { queryKeys } from "@/lib/queryKeys";
 import type { VersionInfo, UpgradeResponse } from "@/types/system";
@@ -204,9 +205,12 @@ export default function SystemUpgrade() {
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/api/tasks/ws/tasks`;
+    const token = localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN)?.trim();
 
     try {
-      const ws = new WebSocket(wsUrl);
+      const ws = token
+        ? new WebSocket(wsUrl, [`bearer.${token}`])
+        : new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onmessage = (event) => {

@@ -309,9 +309,31 @@ class SecretsService:
         if secret.secret_type not in ("value", TEMPLATE_REF_SECRET_TYPE):
             raise ValueError("Secret is not a value secret")
 
-        if value is not None and not (isinstance(value, str) and value.strip() == REDACTED_VALUE):
+        has_concrete_value = value is not None and not (
+            isinstance(value, str) and value.strip() == REDACTED_VALUE
+        )
+        if has_concrete_value:
             secret.secret_type = "value"
             secret.value_encrypted = encrypt_value(encode_secret_value(value))
+            secret.is_active = True
+        elif secret.secret_type == TEMPLATE_REF_SECRET_TYPE:
+            cur_mod = (secret.target_module_path or "").strip().strip("/")
+            new_mod = cur_mod if target_module_path is None else target_module_path.strip().strip("/")
+            cur_var = (secret.target_variable_name or secret.name or "").strip()
+            new_var = (
+                cur_var
+                if target_variable_name is None
+                else (target_variable_name.strip() or (secret.name or "").strip())
+            )
+            if (target_module_path is not None and new_mod != cur_mod) or (
+                target_variable_name is not None and new_var != cur_var
+            ):
+                # Metadata-only retargeting of a template_ref row must never redirect an admin
+                # cloud credential into an arbitrary variable — demote and deactivate cleanly.
+                secret.secret_type = "value"
+                secret.value_encrypted = ""
+                secret.is_active = False
+
         if description is not None:
             secret.description = description
         if target_module_path is not None:
@@ -506,6 +528,8 @@ class SecretsService:
                 secret_type=secret.secret_type,
                 project_id=project_id,
                 secret_name=secret.name,
+                target_variable_name=secret.target_variable_name,
+                target_module_path=secret.target_module_path,
                 require_authenticated=True,
             )
             if ref_field is None or not is_authorized_template_ref_target(

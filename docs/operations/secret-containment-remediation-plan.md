@@ -265,6 +265,7 @@ Enabling `state_encryption_enabled = true` alone only encrypts **future** state 
 
 - DB/log scrubbing and state re-encryption contain stored artifacts, **not** credentials that may have been read prior to upgrade or captured in external log forwarders (ELK / CloudWatch / Datadog).
 - Any cloud credential (`CloudCredentialTemplate`), license token (`jwt_token`), pull secret (`cne_pull_secret`), or database/SSH credential that existed in plaintext JSON, unencrypted `.tfstate`, or forwarded logs prior to cutover MUST be rotated via `PUT /api/projects/{id}/secrets/{secret_id}/value` or `CloudCredentialTemplate` rotation (Package A dynamically resolves rotated `CloudCredentialTemplate` fields without requiring blueprint recreation).
+- **`ENCRYPTION_KEY` (`FERNET_KEY`) Rotation & `template_ref` Re-Binding**: Out-of-band `secret_type = 'template_ref'` rows bind `(project_id, secret_name, source_field, target_variable_name, target_module_path)` using an HMAC-SHA256 keyed with `FERNET_KEY`. Rotating `ENCRYPTION_KEY` therefore invalidates existing `template_ref` MACs (causing runtime resolution to fail closed with `SecretResolutionError`) unless every `template_ref` row is re-bound (`upsert_credential_template_ref_secret`) alongside ciphertext re-encryption.
 
 ---
 

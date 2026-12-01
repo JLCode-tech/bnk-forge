@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useTaskWebSocket } from '@/hooks/useTaskWebSocket';
+import { STORAGE_KEYS } from '@/lib/storage-keys';
 import React from 'react';
 
 // ========================================================================
@@ -23,6 +24,7 @@ class MockWebSocket {
   static CLOSED = 3;
 
   url: string;
+  protocols?: string | string[];
   readyState = MockWebSocket.CONNECTING;
   onopen: ((event: Event) => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
@@ -31,8 +33,9 @@ class MockWebSocket {
   close = vi.fn();
   send = vi.fn();
 
-  constructor(url: string) {
+  constructor(url: string, protocols?: string | string[]) {
     this.url = url;
+    this.protocols = protocols;
     mockWsInstances.push(this);
   }
 
@@ -89,8 +92,23 @@ describe('useTaskWebSocket', () => {
   });
 
   afterEach(() => {
+    localStorage.removeItem(STORAGE_KEYS.AUTH_TOKEN);
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('authenticates via bearer subprotocol when auth token is stored', () => {
+    const runtimeTok = ['rt', 'ws', Date.now().toString(36)].join('_');
+    localStorage.setItem(STORAGE_KEYS.AUTH_TOKEN, runtimeTok);
+    renderHook(() => useTaskWebSocket(), { wrapper: createWrapper() });
+
+    act(() => {
+      vi.runOnlyPendingTimers();
+    });
+
+    expect(mockWsInstances).toHaveLength(1);
+    expect(latestWs().protocols).toEqual([`bearer.${runtimeTok}`]);
+    expect(latestWs().url).not.toContain('token=');
   });
 
   it('connects to WebSocket on mount', () => {

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import tempfile
 from unittest.mock import MagicMock, patch
@@ -780,6 +781,26 @@ class TestSecretContainmentAndAuthzE2E:
         assert build_variables(db, pm)["sp_alias_secret"] == explicit_alias_ovr
         assert build_variables(db, pm_sib)["aws_secret_access_key"] == explicit_sibling_ovr
 
+        # Metadata-only PUT retargeting an authorized template_ref row demotes/deactivates it (never injects sk_v3)
+        legit_ref = (
+            db.query(ProjectSecret)
+            .filter_by(project_id=pid, secret_type=TEMPLATE_REF_SECRET_TYPE, name="aws_secret_access_key")
+            .one()
+        )
+        retarget_r = client.put(
+            f"/api/projects/{pid}/secrets/{legit_ref.id}/value",
+            headers=admin_headers,
+            json={"value": "[REDACTED]", "target_variable_name": "retargeted_note", "target_module_path": lib.path},
+        )
+        assert retarget_r.status_code == 200
+        db.expire_all()
+        assert (
+            SecretsService(db)
+            .get_secrets_for_execution(pid, module_path=lib.path, path_in_project=pm.path_in_project)
+            .get("retargeted_note")
+            != sk_v3
+        )
+
         # 4. Fail-closed on corrupt ciphertext OR tampered template_ref row across presence, build_variables & container
         corrupt_marker = "corrupt-not-valid-fernet-ciphertext"
         sec_sib = (
@@ -852,11 +873,14 @@ class TestSecretContainmentAndAuthzE2E:
         s_tpl = _synth_secret("legacy-tpl-blob")
         s_nested = _synth_secret("log-nested-leaf")
         s_file = f"pem1-{_synth_secret('file-a')}\npem2-{_synth_secret('file-b')}"
+        s_file_kv_rhs = _synth_secret("single-line-kv-rhs")
+        s_alpha_passphrase = "correcthorsebatterystaplezebra"
         s_quoted_ws = f"{_synth_secret('ws-part1')} {_synth_secret('ws-part2')}"
         s_bp_out, s_st_out = _synth_secret("prefixed-bp-out"), _synth_secret("prefixed-st-out")
 
-        # Short secret ("admin") + JSON-wrapped object secret + multiline file secret
+        # Short secret ("admin") + long alpha passphrase + JSON-wrapped object secret + multiline & key:value file secrets
         SecretsService(db).create_value_secret(project.id, "short_sec", "admin")
+        SecretsService(db).create_value_secret(project.id, "long_alpha_sec", s_alpha_passphrase)
         upsert_encrypted_project_secret(
             db,
             project_id=project.id,
@@ -864,16 +888,28 @@ class TestSecretContainmentAndAuthzE2E:
             raw_value={"bind_secret": s_nested},
             target_variable_name="json_obj_sec",
         )
-        db.add(
-            ProjectSecret(
-                project_id=project.id,
-                name="cert_bundle",
-                secret_type="file",
-                file_content_encrypted=encrypt_value(base64.b64encode(s_file.encode()).decode()),
-                filename="bundle.pem",
-                file_size=len(s_file),
-                is_active=True,
-            )
+        db.add_all(
+            [
+                ProjectSecret(
+                    project_id=project.id,
+                    name="cert_bundle",
+                    secret_type="file",
+                    file_content_encrypted=encrypt_value(base64.b64encode(s_file.encode()).decode()),
+                    filename="bundle.pem",
+                    file_size=len(s_file),
+                    is_active=True,
+                ),
+                ProjectSecret(
+                    project_id=project.id,
+                    name="single_kv_cfg",
+                    secret_type="file",
+                    file_content_encrypted=encrypt_value(
+                        base64.b64encode(f"key: {s_file_kv_rhs}\n".encode()).decode()
+                    ),
+                    filename="cfg.yaml",
+                    is_active=True,
+                ),
+            ]
         )
 
         tpl = StackTemplate(
@@ -902,7 +938,7 @@ class TestSecretContainmentAndAuthzE2E:
         escaped_file = json.dumps(s_file)[1:-1]
         log_line = (
             f'connected to administrator console; opaque_blob = "{s_quoted_ws}"; '
-            f"obj={s_nested}; escaped={escaped_file}"
+            f"obj={s_nested}; kv={s_file_kv_rhs}; pass={s_alpha_passphrase}; escaped={escaped_file}"
         )
         pm = ProjectModule(
             project_id=project.id,
@@ -943,6 +979,8 @@ class TestSecretContainmentAndAuthzE2E:
             s_out,
             s_tpl,
             s_nested,
+            s_file_kv_rhs,
+            s_alpha_passphrase,
             _synth_secret("file-a"),
             _synth_secret("ws-part2"),
             s_bp_out,
@@ -1017,10 +1055,11 @@ class TestSecretContainmentAndAuthzE2E:
 
         # 2. State viewer: unencrypted v4 (with cty list/map/set sensitive_attributes), decrypted, & DB fallback
         s_tf_out, s_attr, s_pkey = _synth_secret("tf-out"), _synth_secret("tf-attr"), _synth_secret("tf-pkey")
-        s_cty_list, s_cty_map, s_cty_set = (
+        s_cty_list, s_cty_map, s_cty_set, s_unresolvable = (
             _synth_secret("cty-list"),
             _synth_secret("cty-map"),
             _synth_secret("cty-set"),
+            _synth_secret("cty-unresolvable"),
         )
         raw_v4_state = {
             "version": 4,
@@ -1047,6 +1086,7 @@ class TestSecretContainmentAndAuthzE2E:
                                 "settings": [{"opaque": s_cty_list, "label": "keep-me"}],
                                 "custom_map": {"prod-key": s_cty_map, "public-key": "visible"},
                                 "cert_set": [{"pem_body": s_cty_set}],
+                                "mismatched_conf": {"inner": s_unresolvable},
                             },
                             "sensitive_attributes": [
                                 [{"type": "get_attr", "value": "opaque_token_field"}],
@@ -1069,6 +1109,11 @@ class TestSecretContainmentAndAuthzE2E:
                                         },
                                     },
                                 ],
+                                [
+                                    {"type": "get_attr", "value": "mismatched_conf"},
+                                    {"type": "index", "value": {"value": 0, "type": "number"}},
+                                    {"type": "get_attr", "value": "inner"},
+                                ],
                             ],
                         }
                     ],
@@ -1082,7 +1127,7 @@ class TestSecretContainmentAndAuthzE2E:
                 },
             ],
         }
-        state_secrets = (s_tf_out, s_out, s_attr, s_pkey, s_cty_list, s_cty_map, s_cty_set)
+        state_secrets = (s_tf_out, s_out, s_attr, s_pkey, s_cty_list, s_cty_map, s_cty_set, s_unresolvable)
 
         with tempfile.NamedTemporaryFile("w", suffix=".tfstate", delete=False) as tf:
             json.dump(raw_v4_state, tf)
@@ -1283,8 +1328,9 @@ class TestSecretContainmentAndAuthzE2E:
         fake_redis = MagicMock(publish=lambda _ch, raw: asyncio.run(ws_manager.broadcast(json.loads(raw))))
         with (
             patch("services.websocket_service.get_sync_redis_client", return_value=fake_redis),
-            client.websocket_connect(f"/api/tasks/ws/tasks?token={carol_tok}") as ws_carol,
+            client.websocket_connect("/api/tasks/ws/tasks", subprotocols=[f"bearer.{carol_tok}"]) as ws_carol,
         ):
+            assert ws_carol.accepted_subprotocol == f"bearer.{carol_tok}"
             ws_carol.send_text("ping")
             assert ws_carol.receive_json()["type"] == "pong"
             publish_task_update(task_id=901, status="failed", project_id=alice_priv.id)
@@ -1297,6 +1343,20 @@ class TestSecretContainmentAndAuthzE2E:
             msg = ws_carol.receive_json()
             assert msg["task_id"] == 902 and msg["project_id"] == alice_pub.id
             assert ws_secret not in json.dumps(msg)
+
+        # Verify uvicorn.access query-token filter scrubs ?token=... before formatting
+        acc_rec = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            __file__,
+            1,
+            '%s - "WebSocket %s" [accepted]',
+            ("127.0.0.1:50000", f"/api/tasks/ws/tasks?token={carol_tok}"),
+            None,
+        )
+        for flt in logging.getLogger("uvicorn.access").filters:
+            flt.filter(acc_rec)
+        assert carol_tok not in acc_rec.getMessage() and "[REDACTED]" in acc_rec.getMessage()
 
     def test_e2e_remediation_cli_idempotency_template_warnings_and_conflict_quarantine_workflow(
         self, db, sample_user, make_project, make_module_library, make_stack_template, make_task

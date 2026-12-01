@@ -28,7 +28,7 @@ from core.errors import (
     http_exception_handler,
     request_validation_exception_handler,
 )
-from core.logging_config import configure_logging
+from core.logging_config import configure_logging, install_uvicorn_token_scrub_filter
 from core.maintenance import clear_maintenance_mode
 from core.maintenance_middleware import MaintenanceMiddleware
 
@@ -148,6 +148,7 @@ async def lifespan(app: FastAPI):
     )
 
     # Startup
+    install_uvicorn_token_scrub_filter()
     logger.info("=" * 60)
     logger.info("BNK-Forge Startup")
     logger.info("=" * 60)

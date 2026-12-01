@@ -49,9 +49,14 @@ class WebSocketManager:
         self.active_connections: list[WebSocket] = []
         self._connection_auth: dict[WebSocket, dict[str, Any]] = {}
 
-    async def connect(self, websocket: WebSocket, auth_context: dict[str, Any] | None = None):
-        """Accept and register a new WebSocket connection (with optional auth context for read-boundary filtering)."""
-        await websocket.accept()
+    async def connect(
+        self,
+        websocket: WebSocket,
+        auth_context: dict[str, Any] | None = None,
+        subprotocol: str | None = None,
+    ):
+        """Accept and register a new WebSocket connection (with optional auth context and subprotocol echo)."""
+        await websocket.accept(subprotocol=subprotocol)
         self.active_connections.append(websocket)
         if auth_context is not None:
             self._connection_auth[websocket] = dict(auth_context)

@@ -673,22 +673,31 @@ def delete_task(
     return {"success": True, "task_id": task_id, "deleted": True}
 
 
-def _extract_ws_bearer_token(websocket: WebSocket, query_token: str | None) -> str | None:
-    """Extract bearer token from Authorization header, ``?token=`` query param, or WebSocket subprotocol."""
-    auth_header = websocket.headers.get("authorization") or websocket.headers.get("Authorization")
-    if auth_header and auth_header.startswith("Bearer "):
-        candidate = auth_header.split(" ", 1)[1].strip()
-        if candidate:
-            return candidate
-    if query_token and query_token.strip():
-        return query_token.strip()
+def _extract_ws_auth_transport(websocket: WebSocket, query_token: str | None) -> tuple[str | None, str | None]:
+    """Return ``(raw_token, matched_subprotocol)`` from WS subprotocol, Authorization header, or ``?token=``."""
     proto_hdr = websocket.headers.get("sec-websocket-protocol") or ""
     for part in proto_hdr.split(","):
         p = part.strip()
         for prefix in ("bearer.", "bnk-auth."):
             if p.startswith(prefix) and len(p) > len(prefix):
-                return p[len(prefix):]
-    return None
+                return p[len(prefix):], p
+
+    auth_header = websocket.headers.get("authorization") or websocket.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        candidate = auth_header.split(" ", 1)[1].strip()
+        if candidate:
+            return candidate, None
+
+    if query_token and query_token.strip():
+        return query_token.strip(), None
+
+    return None, None
+
+
+def _extract_ws_bearer_token(websocket: WebSocket, query_token: str | None) -> str | None:
+    """Extract bearer token from WebSocket subprotocol, Authorization header, or ``?token=`` query param."""
+    raw_token, _ = _extract_ws_auth_transport(websocket, query_token)
+    return raw_token
 
 
 def _authenticate_ws_token_sync(raw_token: str) -> dict | None:
@@ -765,8 +774,8 @@ async def websocket_task_updates(
     from core.config import settings
 
     auth_ctx: dict | None = None
+    raw_token, matched_subprotocol = _extract_ws_auth_transport(websocket, token)
     if settings.REQUIRE_AUTH:
-        raw_token = _extract_ws_bearer_token(websocket, token)
         if not raw_token:
             await websocket.close(code=4401, reason="Unauthorized — authentication token required")
             return
@@ -775,7 +784,7 @@ async def websocket_task_updates(
             await websocket.close(code=4401, reason="Unauthorized — invalid, expired, or revoked token")
             return
 
-    await ws_manager.connect(websocket, auth_context=auth_ctx)
+    await ws_manager.connect(websocket, auth_context=auth_ctx, subprotocol=matched_subprotocol)
 
     try:
         # Keep connection alive and listen for client messages

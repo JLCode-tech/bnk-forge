@@ -12,9 +12,55 @@ In development, uses human-readable format for easier debugging.
 import json
 import logging
 import os
+import re
 import sys
 from datetime import UTC, datetime
 from typing import Any
+
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r'([?&](?:token|access_token|api_key)=)[^&\s"\']+',
+    flags=re.IGNORECASE,
+)
+
+
+def scrub_query_tokens(value: str) -> str:
+    """Redact bearer/API tokens from logged request paths and query strings."""
+    if "?" not in value and "&" not in value:
+        return value
+    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED]", value)
+
+
+class QueryTokenScrubFilter(logging.Filter):
+    """Ensure ``?token=...`` query parameters never reach access or application logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = scrub_query_tokens(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                scrub_query_tokens(arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                k: (scrub_query_tokens(v) if isinstance(v, str) else v)
+                for k, v in record.args.items()
+            }
+        return True
+
+
+_QUERY_TOKEN_FILTER = QueryTokenScrubFilter()
+
+
+def install_uvicorn_token_scrub_filter() -> None:
+    """Attach ``QueryTokenScrubFilter`` idempotently to root and Uvicorn access/error loggers."""
+    for logger_name in ("", "uvicorn", "uvicorn.access", "uvicorn.error"):
+        target_logger = logging.getLogger(logger_name) if logger_name else logging.getLogger()
+        if _QUERY_TOKEN_FILTER not in target_logger.filters:
+            target_logger.addFilter(_QUERY_TOKEN_FILTER)
+        for handler in target_logger.handlers:
+            if _QUERY_TOKEN_FILTER not in handler.filters:
+                handler.addFilter(_QUERY_TOKEN_FILTER)
 
 
 class JSONFormatter(logging.Formatter):
@@ -141,6 +187,7 @@ def configure_logging(
     # OBS-001: Add correlation ID filter so request_id appears in all logs
     from core.correlation import CorrelationLogFilter
     root_logger.addFilter(CorrelationLogFilter())
+    install_uvicorn_token_scrub_filter()
 
     # Reduce noise from verbose libraries
     logging.getLogger("urllib3").setLevel(logging.WARNING)

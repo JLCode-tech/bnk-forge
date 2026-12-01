@@ -118,13 +118,28 @@ def decode_secret_value(raw: str) -> Any:
     return raw
 
 
+def _normalize_template_ref_target(
+    secret_name: str,
+    target_variable_name: str | None = None,
+    target_module_path: str | None = None,
+) -> tuple[str, str]:
+    eff_var = (target_variable_name or secret_name or "").strip()
+    eff_mod = (target_module_path or "").strip().strip("/")
+    return eff_var, eff_mod
+
+
 def _compute_template_ref_mac(
     source_field: str,
     project_id: int,
     secret_name: str,
+    target_variable_name: str | None = None,
+    target_module_path: str | None = None,
 ) -> str:
+    eff_var, eff_mod = _normalize_template_ref_target(
+        secret_name, target_variable_name=target_variable_name, target_module_path=target_module_path
+    )
     key_bytes = FERNET_KEY if isinstance(FERNET_KEY, bytes) else str(FERNET_KEY).encode("utf-8")
-    msg = f"forge-cred-ref-v2:{project_id}:{secret_name}:{source_field}".encode()
+    msg = f"forge-cred-ref-v3:{project_id}:{secret_name}:{source_field}:{eff_var}:{eff_mod}".encode()
     return hmac.new(key_bytes, msg, hashlib.sha256).hexdigest()
 
 
@@ -133,13 +148,26 @@ def encode_credential_template_ref(
     *,
     project_id: int | None = None,
     secret_name: str | None = None,
+    target_variable_name: str | None = None,
+    target_module_path: str | None = None,
 ) -> str:
     """Encode a dynamic reference to a CloudCredentialTemplate field."""
     payload: dict[str, Any] = {_CRED_TEMPLATE_REF_KEY: True, "source_field": source_field}
     if project_id is not None and secret_name is not None:
+        eff_var, eff_mod = _normalize_template_ref_target(
+            secret_name, target_variable_name=target_variable_name, target_module_path=target_module_path
+        )
         payload["project_id"] = project_id
         payload["secret_name"] = secret_name
-        payload["mac"] = _compute_template_ref_mac(source_field, project_id, secret_name)
+        payload["target_variable_name"] = eff_var
+        payload["target_module_path"] = eff_mod
+        payload["mac"] = _compute_template_ref_mac(
+            source_field,
+            project_id,
+            secret_name,
+            target_variable_name=eff_var,
+            target_module_path=eff_mod,
+        )
     return json.dumps(payload, sort_keys=True)
 
 
@@ -149,12 +177,15 @@ def extract_credential_template_ref(
     secret_type: str | None = None,
     project_id: int | None = None,
     secret_name: str | None = None,
+    target_variable_name: str | None = None,
+    target_module_path: str | None = None,
     require_authenticated: bool = False,
 ) -> str | None:
     """Return ``source_field`` when *raw* is a credential-template reference envelope.
 
     When ``require_authenticated=True`` (runtime resolution), enforces both out-of-band
-    ``secret_type == 'template_ref'`` AND a valid HMAC binding ``(project_id, secret_name, source_field)``.
+    ``secret_type == 'template_ref'`` AND a valid HMAC binding
+    ``(project_id, secret_name, source_field, target_variable_name, target_module_path)``.
     """
     if require_authenticated and secret_type != TEMPLATE_REF_SECRET_TYPE:
         return None
@@ -171,12 +202,26 @@ def extract_credential_template_ref(
         if require_authenticated:
             if project_id is None or not secret_name:
                 return None
-            if parsed.get("project_id") != project_id or parsed.get("secret_name") != secret_name:
+            eff_var, eff_mod = _normalize_template_ref_target(
+                secret_name, target_variable_name=target_variable_name, target_module_path=target_module_path
+            )
+            if (
+                parsed.get("project_id") != project_id
+                or parsed.get("secret_name") != secret_name
+                or parsed.get("target_variable_name") != eff_var
+                or parsed.get("target_module_path") != eff_mod
+            ):
                 return None
             mac = parsed.get("mac")
             if not isinstance(mac, str):
                 return None
-            expected = _compute_template_ref_mac(clean_sf, project_id, secret_name)
+            expected = _compute_template_ref_mac(
+                clean_sf,
+                project_id,
+                secret_name,
+                target_variable_name=eff_var,
+                target_module_path=eff_mod,
+            )
             if not hmac.compare_digest(mac, expected):
                 return None
         return clean_sf
@@ -728,11 +773,25 @@ def upsert_encrypted_project_secret(
     return secret
 
 
+def _inherited_template_binding_key(
+    secret_name: str,
+    target_variable_name: str | None = None,
+    target_module_path: str | None = None,
+) -> str:
+    eff_var, eff_mod = _normalize_template_ref_target(
+        secret_name, target_variable_name=target_variable_name, target_module_path=target_module_path
+    )
+    return f"{secret_name}|{eff_var}|{eff_mod}"
+
+
 def _record_inherited_template_binding(
     db: Session,
     project_id: int,
     secret_name: str,
     source_field: str,
+    *,
+    target_variable_name: str | None = None,
+    target_module_path: str | None = None,
 ) -> None:
     """Persist out-of-band provenance for an authorized credential_template ref on Project.meta_data."""
     project = db.query(Project).filter(Project.id == project_id).first()
@@ -740,9 +799,12 @@ def _record_inherited_template_binding(
         return
     meta = dict(project.meta_data or {}) if isinstance(project.meta_data, dict) else {}
     bindings = dict(meta.get(_INHERITED_TEMPLATE_META_KEY) or {})
-    if bindings.get(secret_name) == source_field:
+    bkey = _inherited_template_binding_key(
+        secret_name, target_variable_name=target_variable_name, target_module_path=target_module_path
+    )
+    if bindings.get(bkey) == source_field:
         return
-    bindings[secret_name] = source_field
+    bindings[bkey] = source_field
     meta[_INHERITED_TEMPLATE_META_KEY] = bindings
     project.meta_data = meta
     flag_modified(project, "meta_data")
@@ -762,10 +824,15 @@ def is_authorized_template_ref_target(
     if secret.secret_type != TEMPLATE_REF_SECRET_TYPE:
         return False
 
+    bkey = _inherited_template_binding_key(
+        secret.name or "",
+        target_variable_name=secret.target_variable_name,
+        target_module_path=secret.target_module_path,
+    )
     project = db.query(Project).filter(Project.id == project_id).first()
     if project is not None and isinstance(project.meta_data, dict):
         bindings = project.meta_data.get(_INHERITED_TEMPLATE_META_KEY)
-        if isinstance(bindings, dict) and bindings.get(secret.name) == source_field:
+        if isinstance(bindings, dict) and bindings.get(bkey) == source_field:
             return True
 
     # Also allow if the target module explicitly declares source == 'credential_template'
@@ -806,14 +873,24 @@ def upsert_credential_template_ref_secret(
     target_variable_name: str | None = None,
 ) -> ProjectSecret:
     """Store an out-of-band, HMAC-bound dynamic reference to a CloudCredentialTemplate field."""
+    eff_var = (target_variable_name or name).strip()
     encrypted = encrypt_value(
         encode_credential_template_ref(
             source_field,
             project_id=project_id,
             secret_name=name,
+            target_variable_name=eff_var,
+            target_module_path=target_module_path,
         )
     )
-    _record_inherited_template_binding(db, project_id, name, source_field)
+    _record_inherited_template_binding(
+        db,
+        project_id,
+        name,
+        source_field,
+        target_variable_name=eff_var,
+        target_module_path=target_module_path,
+    )
     existing = (
         db.query(ProjectSecret)
         .filter(
@@ -980,6 +1057,8 @@ def _project_global_template_ref_matches(db: Session, project_id: int, var_name:
             secret_type=existing.secret_type,
             project_id=project_id,
             secret_name=existing.name,
+            target_variable_name=existing.target_variable_name,
+            target_module_path=existing.target_module_path,
             require_authenticated=True,
         )
         return existing_sf == source_field
@@ -1346,6 +1425,8 @@ def _is_secret_row_resolvable(db: Session, row: ProjectSecret) -> bool:
                 secret_type=row.secret_type,
                 project_id=row.project_id,
                 secret_name=row.name,
+                target_variable_name=row.target_variable_name,
+                target_module_path=row.target_module_path,
                 require_authenticated=True,
             )
             if src_field is None:
@@ -1741,6 +1822,8 @@ def _apply_tf_sensitive_attr_mark(container: Any, path_steps: list[dict[str, Any
             parent_ref, parent_key = cursor, sval
             cursor = cursor[sval]
         else:
+            if top_attr_key is not None:
+                container[top_attr_key] = _redact_tf_marked_subtree(container[top_attr_key])
             return
 
     last = path_steps[-1]
@@ -1763,6 +1846,8 @@ def _apply_tf_sensitive_attr_mark(container: Any, path_steps: list[dict[str, Any
         cursor[lval] = _redact_tf_marked_subtree(cursor[lval])
     elif ltype == "index" and isinstance(cursor, dict) and isinstance(lval, str) and lval in cursor:
         cursor[lval] = _redact_tf_marked_subtree(cursor[lval])
+    elif top_attr_key is not None:
+        container[top_attr_key] = _redact_tf_marked_subtree(container[top_attr_key])
 
 
 _SENSITIVE_TF_RESOURCE_ATTRS: dict[str, set[str]] = {
@@ -1947,13 +2032,13 @@ def _is_safe_secret_literal_for_log_scrub(val: str) -> bool:
         return False
     if s.isdigit():
         return False
-    if s.isalpha() and (len(s) < 16 or s.islower() or s.isupper()):
+    if s.isalpha() and len(s) < 20 and (len(s) < 16 or s.islower() or s.isupper()):
         return False
     return True
 
 
 def _add_secret_candidate_forms(candidates: set[str], value: Any) -> None:
-    """Collect safe string, JSON-leaf, file-line, and JSON-escaped forms of *value*."""
+    """Collect safe string, JSON-leaf, file-line, key/value RHS, and JSON-escaped forms of *value*."""
     if isinstance(value, str):
         s = value.strip()
         if _is_safe_secret_literal_for_log_scrub(s):
@@ -1961,13 +2046,22 @@ def _add_secret_candidate_forms(candidates: set[str], value: Any) -> None:
             escaped = json.dumps(s)[1:-1]
             if escaped != s and _is_safe_secret_literal_for_log_scrub(escaped):
                 candidates.add(escaped)
-        if "\n" in s:
-            for line in s.splitlines():
-                ln = line.strip()
-                if ln.startswith("-----BEGIN") or ln.startswith("-----END"):
-                    continue
-                if len(ln) >= 12 and _is_safe_secret_literal_for_log_scrub(ln):
-                    candidates.add(ln)
+        for raw_line in value.splitlines():
+            ln = raw_line.strip()
+            if not ln or ln.startswith("#") or ln.startswith("-----BEGIN") or ln.startswith("-----END"):
+                continue
+            if len(ln) >= 12 and _is_safe_secret_literal_for_log_scrub(ln):
+                candidates.add(ln)
+            kv_match = re.match(r"^[A-Za-z0-9_.\-\"']+\s*(?::|=)\s*(.+)$", ln)
+            if kv_match:
+                rhs = kv_match.group(1).strip()
+                if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ('"', "'"):
+                    rhs = rhs[1:-1].strip()
+                if _is_safe_secret_literal_for_log_scrub(rhs):
+                    candidates.add(rhs)
+                    escaped_rhs = json.dumps(rhs)[1:-1]
+                    if escaped_rhs != rhs and _is_safe_secret_literal_for_log_scrub(escaped_rhs):
+                        candidates.add(escaped_rhs)
     elif isinstance(value, dict):
         serialized = json.dumps(value, sort_keys=True)
         if _is_safe_secret_literal_for_log_scrub(serialized):
