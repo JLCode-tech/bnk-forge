@@ -422,6 +422,15 @@ def extract_stack_bnk_selector(db: Session, stack: StackInstance) -> str | None:
     return None
 
 
+def _is_module_applied(module: ProjectModule) -> bool:
+    """Return True only when normalized module status equals 'applied'."""
+    raw_status = getattr(module, "status", None)
+    if raw_status == ModuleStatus.APPLIED:
+        return True
+    status_val = raw_status.value if hasattr(raw_status, "value") else raw_status
+    return isinstance(status_val, str) and status_val.strip().lower() == ModuleStatus.APPLIED.value
+
+
 def stamp_linked_cluster_release_on_verified_bnk(
     db: Session,
     stack: StackInstance | None,
@@ -442,7 +451,7 @@ def stamp_linked_cluster_release_on_verified_bnk(
     has_verified_evidence = bool(stack.bnk_ready)
     if not has_verified_evidence and module is not None:
         role = classify_stack_module_role(module)
-        if role == "cne_install" and "failed" not in str(module.status or "").lower():
+        if role == "cne_install" and _is_module_applied(module):
             has_verified_evidence = True
 
     if not has_verified_evidence:

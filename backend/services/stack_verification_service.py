@@ -305,8 +305,15 @@ def _has_valid_cwc_expiry(
         has_any = True
         if days_int < 0:
             return False, True
-        if verified_at is not None and (verified_at + timedelta(days=days_int)) < ref_now:
-            return False, True
+        if verified_at is not None:
+            try:
+                day_deadline = verified_at + timedelta(days=days_int)
+            except OverflowError:
+                # Far-future positive day counts exceed Python datetime/timedelta bounds;
+                # treat the day window as not elapsed while keeping expiry_date checks intact.
+                day_deadline = None
+            if day_deadline is not None and day_deadline < ref_now:
+                return False, True
 
     return has_any, False
 

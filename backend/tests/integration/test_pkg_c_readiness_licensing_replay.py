@@ -48,6 +48,7 @@ from services.bnk_upgrade_service import BnkUpgradeService, get_known_version_in
 from services.execution.variable_assembler import build_variables
 from services.imported_blueprint_service import ImportedBlueprintService
 from services.parallel_execution_service import ParallelExecutionService
+from services.release_lock_service import stamp_linked_cluster_release_on_verified_bnk
 from services.stack_deployment_service import StackDeploymentService
 from tasks import cli_tasks, container_tasks
 from tests.factories import synthetic_jwt
@@ -927,10 +928,14 @@ class TestPackageCReadinessLicensingReplayE2E:
         db.commit()
         StackDeploymentService(db).update_stack_progress(db.get(StackInstance, sid))
         assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is False
+        cluster.meta_data = {**stale_meta, "cwc_license_verification": {**stale_cwc, "license_expiry_days": 2147483647}}
+        db.commit()
+        StackDeploymentService(db).update_stack_progress(db.get(StackInstance, sid))
+        assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is False
 
         with patch(
             "routes.licensing._try_operator_dispatch",
-            return_value={"success": True, "license_state": "Active", "digital_asset_id": "asset-bnk-779", "license_expiry_days": 90},
+            return_value={"success": True, "license_state": "Active", "digital_asset_id": "asset-bnk-779", "license_expiry_days": 2147483647},
         ):
             assert client.get(f"/api/licensing/{cluster.id}/status?force=true", headers=admin_headers).status_code == 200
         assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is True
@@ -1318,6 +1323,9 @@ class TestPackageCReadinessLicensingReplayE2E:
             assert eks_cluster.deployable_release_id is None
 
             cne_mod = mods["bnk/cnt-cneinstall"]
+            for pre_status in (ModuleStatus.INITIALIZED, ModuleStatus.PLANNED):
+                cne_mod.status = pre_status
+                assert stamp_linked_cluster_release_on_verified_bnk(db, db.get(StackInstance, sid), module=cne_mod) is False
             cne_mod.status = "applying"
             cne_task = Task(task_type="apply", status="queued", project_id=pid, module_id=cne_mod.id)
             db.add(cne_task)
