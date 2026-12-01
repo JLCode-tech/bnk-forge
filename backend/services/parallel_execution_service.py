@@ -219,6 +219,16 @@ class ParallelExecutionService:
         if not project:
             raise ValueError(f"Project {project_id} not found")
 
+        from core.errors import BadRequestError
+        from utils.catalog_lifecycle import assert_module_catalog_active, inactive_stack_reason
+
+        for stack in project.stack_instances:
+            reason = inactive_stack_reason(self.db, stack)
+            if reason:
+                raise BadRequestError(reason, code="STACK_CATALOG_INACTIVE")
+        for module in project.project_modules:
+            if module.enabled:
+                assert_module_catalog_active(module)
         # Get execution plan
         plan = self.get_execution_plan(project_id)
 

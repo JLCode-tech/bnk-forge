@@ -236,9 +236,7 @@ def test_null_hash_row_stays_fully_mutable(db):
 
 
 def test_conflict_resync_reactivates_inactive_version(db):
-    """A stale-inactivated version whose path reappears with drifted content is
-    reactivated (its immutable content IS that version) while the conflict is
-    still reported — previously it stayed inactive forever."""
+    """A conflicting reappearance must not reactivate an inactive immutable row."""
     source = _source(db)
     svc = ModuleSyncService(db)
     svc._import_pack_module(source, _info("1.20.0", description="original"), "tools/roksbnkctl")
@@ -249,7 +247,7 @@ def test_conflict_resync_reactivates_inactive_version(db):
     outcome = svc._import_pack_module(source, _info("1.20.0", description="drifted"), "tools/roksbnkctl")
     assert outcome == "conflict"
     db.refresh(row)
-    assert row.is_active is True
+    assert row.is_active is False
     assert row.description == "original"  # content still not overwritten
 
 

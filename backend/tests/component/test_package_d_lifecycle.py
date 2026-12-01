@@ -75,7 +75,7 @@ def test_deleted_default_source_stays_off_after_restart(db):
     db.expire_all()
     active = ensure_default_catalog_blueprint_sources(db)
     assert target.id not in {s.id for s in active}
-    assert db.query(BlueprintSource).filter(BlueprintSource.url == DEFAULT_CATALOG_BLUEPRINT_SOURCES[0]["url"]).count() == 1
+    assert db.query(BlueprintSource).filter(BlueprintSource.url == DEFAULT_CATALOG_BLUEPRINT_SOURCES[0]["url"]).count() == 0
     module_source = ensure_default_catalog_module_sources(db)[0]
     ModuleSourceService(db).delete_source(module_source.id)
     db.commit()
@@ -219,7 +219,7 @@ def test_module_unimport_tombstone_survives_sync_and_provenance_protection(clien
                                  version="1.0.0", is_official=False)
     pinned = make_project_module(project=make_project(), library_module=module)
     response = client.delete(f"/api/module-library/user-modules/{module.id}", headers=admin_headers)
-    assert response.status_code == 200 and not response.json()["success"], response.text
+    assert response.status_code == 409, response.text
     from core.errors import BadRequestError
     with pytest.raises(BadRequestError, match="in use"):
         ModuleSourceService(db).delete_source(source.id)

@@ -10015,7 +10015,7 @@
           "bare-metal"
         ],
         "summary": "Delete Release Source",
-        "description": "Delete a BNK release source. Catalog rows retain source_id \u2192 NULL via FK ON DELETE SET NULL.",
+        "description": "Delete an unused BNK release source; referenced catalog provenance returns 409.",
         "operationId": "delete_release_source_api_bare_metal_release_sources__source_id__delete",
         "parameters": [
           {
@@ -13181,6 +13181,56 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/module-library/{module_id}/activate": {
+      "post": {
+        "tags": [
+          "module-library"
+        ],
+        "summary": "Activate Catalog Module",
+        "operationId": "activate_catalog_module_api_module_library__module_id__activate_post",
+        "parameters": [
+          {
+            "name": "module_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Module Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModuleActivationRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -60731,6 +60781,41 @@
         ],
         "title": "ModuleActionsListResponse",
         "description": "Response for GET /api/project-modules/{id}/actions."
+      },
+      "ModuleActivationRequest": {
+        "properties": {
+          "is_active": {
+            "type": "boolean",
+            "title": "Is Active"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "is_active"
+        ],
+        "title": "ModuleActivationRequest"
       },
       "ModuleDriftStatus": {
         "properties": {

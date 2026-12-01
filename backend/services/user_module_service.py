@@ -576,6 +576,9 @@ class UserModuleService:
             self.db.add(module)
             self.db.flush()
             self.db.refresh(module)
+            from utils.catalog_lifecycle import module_identity, set_operator_removed
+
+            set_operator_removed(self.db, "module", module_identity(module), removed=False)
 
             result['success'] = True
             result['module'] = {

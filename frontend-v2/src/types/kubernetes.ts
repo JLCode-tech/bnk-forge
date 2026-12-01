@@ -887,6 +887,9 @@ export interface ClusterScanRecommendation {
 }
 
 export interface ClusterScanResponse {
+  eks_readiness?: Record<string, unknown> | null;
+  release_currency?: Record<string, unknown> | null;
+  enabled_prerequisites?: string[];
   cluster_id: number;
   cluster_name: string;
   cluster_info: ClusterScanClusterInfo;

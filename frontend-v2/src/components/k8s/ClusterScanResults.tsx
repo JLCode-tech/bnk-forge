@@ -420,7 +420,7 @@ export function ClusterScanResults({
     recommendations?.filter((r) => r.status === "deploy") || [];
   const skipRecs = recommendations?.filter((r) => r.status === "skip") || [];
   const investigateRecs =
-    recommendations?.filter((r) => r.status === "investigate") || [];
+    recommendations?.filter((r) => r.status === "investigate" || r.status === "upgrade") || [];
 
   return (
     <div className="space-y-6">

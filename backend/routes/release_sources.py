@@ -98,7 +98,7 @@ def delete_release_source(
     source_id: int,
     db: Session = Depends(get_db),
 ) -> None:
-    """Delete a BNK release source. Catalog rows retain source_id → NULL via FK ON DELETE SET NULL."""
+    """Delete an unused BNK release source; referenced catalog provenance returns 409."""
     from services.release_source_service import ReleaseSourceService
 
     ReleaseSourceService(db).delete_source(source_id)
@@ -141,7 +141,10 @@ def pull_release_source_tags(
         result = svc.pull_tags(source_id, body.tags)
         db.commit()
     except Exception:
-        db.commit()
+        if db.is_active:
+            db.commit()
+        else:
+            db.rollback()
         raise
     return result
 
@@ -165,8 +168,11 @@ def sync_release_source(
         result = svc.sync_source(source_id, body.manifest_yaml)
         db.commit()
     except Exception:
-        # Persist the error state set by sync_source before re-raising.
-        db.commit()
+        # Persist only when the outer session is still usable.
+        if db.is_active:
+            db.commit()
+        else:
+            db.rollback()
         raise
     source = svc.get_source(source_id)
     return SyncSourceResponse(source=svc.to_response(source), sync_result=result)

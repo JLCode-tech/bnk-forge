@@ -240,7 +240,8 @@ class ReleaseSourceService:
         existing_versions: set[str] = {
             row.bnk_manifest_version
             for row in self.db.query(BnkDeployableRelease.bnk_manifest_version).filter(
-                (BnkDeployableRelease.source_id == source_id) | BnkDeployableRelease.source_id.is_(None)
+                (BnkDeployableRelease.source_id == source_id) | BnkDeployableRelease.source_id.is_(None),
+                BnkDeployableRelease.is_active.is_(True),
             ).all()
             if row.bnk_manifest_version
         }
@@ -252,7 +253,6 @@ class ReleaseSourceService:
                 in_catalog=(
                     t in existing_versions
                     or (t == release_line(t) and any(release_line(v) == t for v in existing_versions))
-                    or release_line(t) in existing_versions
                 ),
                 prerelease=_is_prerelease(t),
             )

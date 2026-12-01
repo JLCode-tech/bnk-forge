@@ -165,6 +165,8 @@ class ProjectModuleService(BaseService):
         ).first()
         if not library_module:
             raise NotFoundError("module", module_library_id)
+        if not library_module.is_active or (library_module.source is not None and not library_module.source.is_active):
+            raise BadRequestError("Module or module source is inactive", code="MODULE_CATALOG_INACTIVE")
 
         # Check for duplicate path
         existing = self.db.query(ProjectModule).filter(

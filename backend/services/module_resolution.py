@@ -25,9 +25,16 @@ from __future__ import annotations
 
 import logging
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from models import ModuleLibrary
+from models import ModuleLibrary, ModuleSource
+
+
+def active_module_source():
+    return ModuleLibrary.module_source_id.is_(None) | ModuleLibrary.module_source_id.in_(
+        select(ModuleSource.id).where(ModuleSource.is_active.is_(True))
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +94,7 @@ def resolve_module_row(
     query = db.query(ModuleLibrary).filter(
         ModuleLibrary.path == module_path,
         ModuleLibrary.is_active,
+        active_module_source(),
     )
     row = query.order_by(*_row_order()).first()
     if row is None:
@@ -122,6 +130,7 @@ def resolve_module_rows_by_path(
         .filter(
             ModuleLibrary.path.in_(module_paths),
             ModuleLibrary.is_active,
+            active_module_source(),
         )
         .order_by(*_map_order())
         .all()

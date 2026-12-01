@@ -292,7 +292,7 @@ class TestImportPackModule:
         created = svc._import_pack_module(source, module_info, "packs/ansible")
         assert created == "created"
         db.add.assert_called_once()
-        db.commit.assert_called_once()
+        db.commit.assert_not_called()
 
     def test_updates_existing_pack_module(self):
         svc, db = _make_service()
@@ -334,7 +334,7 @@ class TestImportPackModule:
         assert existing.execution_engine == "ansible"
         assert existing.deploy_model == "ansible_playbook"
         assert existing.engine_type == "ansible"
-        db.commit.assert_called_once()
+        db.commit.assert_not_called()
 
     def test_updates_existing_pack_module_infers_kubernetes_manifest_deploy_model_from_pack_manifest(self):
         svc, db = _make_service()
@@ -378,7 +378,7 @@ class TestImportPackModule:
         assert created == "updated"
         assert existing.execution_engine == "kubernetes-direct"
         assert existing.deploy_model == "manifests"
-        db.commit.assert_called_once()
+        db.commit.assert_not_called()
 
     def test_creates_new_pack_module_with_partial_metadata_without_wrong_tofu_default(self):
         svc, db = _make_service()
@@ -420,7 +420,7 @@ class TestImportPackModule:
         created_module = db.add.call_args.args[0]
         assert created_module.execution_engine == "kubernetes-direct"
         assert created_module.deploy_model == "manifests"
-        db.commit.assert_called_once()
+        db.commit.assert_not_called()
 
 
 # ── sync_git_source error paths ──────────────────────────────────────────
@@ -502,7 +502,8 @@ class TestSyncGitSource:
         find_tf.assert_not_called()
 
     def test_falls_back_to_terraform_when_no_manifests_found(self):
-        svc, _ = _make_service()
+        svc, db = _make_service()
+        db.query.return_value.filter.return_value.first.return_value = None
         source = MagicMock()
         source.source_type = "git"
         source.name = "legacy-source"

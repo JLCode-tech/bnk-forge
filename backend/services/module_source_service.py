@@ -606,6 +606,7 @@ class ModuleSourceService:
 
         self.db.add(source)
         self.db.flush()
+        set_operator_removed(self.db, "module_source", source_identity(source), removed=False)
         if getattr(source_data, "make_default", False):
             self._set_default_module_source(source)
         self.db.refresh(source)
@@ -1378,7 +1379,7 @@ class ModuleSourceService:
         }
 
     def delete_source(self, source_id: int) -> dict[str, Any]:
-        """Remove unused catalog modules; retain an inactive source tombstone."""
+        """Delete unused modules and credentials; retain only the independent opt-out key."""
         source = self._get_source(source_id)
 
         if source.source_type == "builtin":
@@ -1405,9 +1406,6 @@ class ModuleSourceService:
             )
 
         set_operator_removed(self.db, "module_source", source_identity(source))
-        # Retain an inactive source as a tombstone for linked-source auto discovery.
-        source.is_active = False
-        source.auto_sync = False
         # Delete catalog modules
         modules_to_delete = self.db.query(ModuleLibrary).filter(ModuleLibrary.module_source_id == source_id).all()
         module_count = len(modules_to_delete)
@@ -1415,7 +1413,7 @@ class ModuleSourceService:
             self.db.delete(module)
 
         source_name = source.name
-        source.module_count = 0
+        self.db.delete(source)
         self.db.flush()
 
         invalidate_cache("module_library:*")
@@ -1541,6 +1539,10 @@ class ModuleSourceService:
         if module_source.source_type != "git":
             return None
 
+        from utils.catalog_lifecycle import operator_removed
+
+        if operator_removed(self.db, "blueprint_source", source_identity(module_source)):
+            return {"sync_status": "skipped_inactive", "created": False, "results": None}
         blueprint_source, created = self._get_or_create_linked_blueprint_source(module_source)
         # Mirror of the guard blueprint_sync_service._auto_sync_modules_for_git_source
         # gained in #404, for the symmetric direction (#87). Without it a module
@@ -1580,6 +1582,10 @@ class ModuleSourceService:
         }
 
     def _get_or_create_linked_blueprint_source(self, module_source: ModuleSource) -> tuple[BlueprintSource, bool]:
+        from utils.catalog_lifecycle import operator_removed
+
+        if operator_removed(self.db, "blueprint_source", source_identity(module_source)):
+            raise BadRequestError("Linked blueprint source was removed", code="SOURCE_INACTIVE")
         source_key = self._source_key(module_source.url, module_source.branch, module_source.git_ref)
         existing = (
             self.db.query(BlueprintSource)
@@ -1612,7 +1618,7 @@ class ModuleSourceService:
     @staticmethod
     def _source_key(url: str | None, branch: str | None, git_ref: str | None) -> tuple[str, str]:
         normalized_url = GitAuthService.strip_url_credentials((url or "").strip()).rstrip("/").removesuffix(".git")
-        normalized_ref = (git_ref or branch or "main").strip() or "main"
+        normalized_ref = ((git_ref or branch or "main").strip() or "main").removeprefix("refs/heads/").removeprefix("refs/tags/")
         return normalized_url, normalized_ref
 
     def _linked_blueprint_source_name(self, module_source_name: str) -> str:

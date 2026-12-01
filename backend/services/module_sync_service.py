@@ -168,7 +168,8 @@ class ModuleSyncService:
                         continue
 
                     try:
-                        outcome = self._import_pack_module(source, module_info, module_path)
+                        with self.db.begin_nested():
+                            outcome = self._import_pack_module(source, module_info, module_path)
                         if outcome == 'created':
                             results['modules_created'] += 1
                         elif outcome == 'updated':
@@ -189,7 +190,6 @@ class ModuleSyncService:
                         # version unique constraint from a concurrent sync)
                         # leaves the session aborted — roll back so the
                         # remaining modules and the final status commit succeed.
-                        self.db.rollback()
                         self._append_pack_error(
                             results=results,
                             module_path=module_path,
@@ -208,6 +208,10 @@ class ModuleSyncService:
                 # key, not folded into 'errors': the sync SUCCEEDED; this is a
                 # consequence the operator must see, not a failure.
                 results['pinned_versions_inactivated'] = pinned_warnings
+            elif self.db.query(ModuleLibrary.id).filter(
+                ModuleLibrary.module_source_id == source.id, ModuleLibrary.content_sha256.isnot(None)
+            ).first() is not None:
+                results['errors'].append('Manifest-backed catalog discovery is empty; Terraform fallback blocked')
             else:
                 # Legacy fallback: only when no manifests exist in source.
                 modules = self._find_terraform_modules(temp_dir)
@@ -1103,13 +1107,13 @@ class ModuleSyncService:
 
             content_sha = self._module_content_sha256(module_info)
             if existing.content_sha256 is not None:
+                if existing.content_sha256 != content_sha:
+                    return 'conflict'
                 if not existing.is_active:
-                    # The row's path is present in the repo again — reactivate it
-                    # (its immutable content IS this version) regardless of the
-                    # content comparison below; a conflict is still reported.
+                    # Only byte-identical content may reactivate a rediscovered row.
                     existing.is_active = True
                     recompute_is_latest(self.db, source.id, existing.path or module_path)
-                    self.db.commit()
+                    self.db.flush()
                 if existing.content_sha256 == content_sha:
                     return 'unchanged'
                 logger.warning(
@@ -1154,7 +1158,7 @@ class ModuleSyncService:
             existing.content_sha256 = content_sha
 
             recompute_is_latest(self.db, source.id, existing.path or module_path)
-            self.db.commit()
+            self.db.flush()
             logger.info(f"Updated pack module: {module_info.get('name')}")
             return 'updated'
 
@@ -1207,7 +1211,7 @@ class ModuleSyncService:
         self.db.add(new_module)
         self.db.flush()
         recompute_is_latest(self.db, source.id, new_module.path or module_path)
-        self.db.commit()
+        self.db.flush()
         logger.info(f"Created pack module: {new_module.name}")
         return 'created'
 

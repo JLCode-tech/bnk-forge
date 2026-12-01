@@ -433,8 +433,14 @@ class TestSyncSavepointIsolation:
         svc = ReleaseSourceService(db)
 
         # (a) The original IntegrityError propagates — not a PendingRollbackError.
-        with pytest.raises(IntegrityError):
-            svc.sync_source(source.id, SAMPLE_MANIFEST_YAML)
+        from unittest.mock import patch
+
+        # Name collisions are now disambiguated; inject a genuine mid-flush
+        # failure to keep testing savepoint isolation rather than name policy.
+        with patch('services.bare_metal.deployable_release_refresh.DeployableReleaseRefreshService.refresh_deployable_releases_from_oci',
+                   side_effect=IntegrityError('forced flush', {}, Exception('test failure'))):
+            with pytest.raises(IntegrityError):
+                svc.sync_source(source.id, SAMPLE_MANIFEST_YAML)
 
         # (b) Error state was persisted via the except-block flush on the outer session.
         db.refresh(source)

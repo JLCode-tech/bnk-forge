@@ -106,6 +106,16 @@ export type ApiTriggerDriftCheckRequest = Schemas['TriggerDriftCheckRequest'];
 
 // ── Stacks ──────────────────────────────────────────────────────────────────
 export type ApiStackInstanceCreate = Schemas['StackInstanceCreate'];
+export type ApiClusterScanEnvelope = Schemas['ClusterScanEnvelope'];
+export type ApiStackInstanceResponse = Schemas['StackInstanceResponse'];
+
+type RequireTrue<T extends true> = T;
+export type ClusterScanKeysContract = RequireTrue<AssertKeysMatch<
+  Schemas['ClusterScanEnvelope'], import('./kubernetes').ClusterScanResponse
+>>;
+export type StackInstanceKeysContract = RequireTrue<AssertKeysMatch<
+  Schemas['StackInstanceResponse'], import('./stacks').StackInstance
+>>;
 export type ApiSaveAsTemplateRequest = Schemas['SaveAsTemplateRequest'];
 export type ApiDuplicateTemplateRequest = Schemas['DuplicateTemplateRequest'];
 export type ApiImportTemplateRequest = Schemas['ImportTemplateRequest'];

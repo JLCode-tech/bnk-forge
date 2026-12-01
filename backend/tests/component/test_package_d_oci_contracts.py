@@ -112,7 +112,7 @@ def test_source_scoped_tag_annotation_does_not_merge_distinct_builds(db):
     assert cataloged == set(tags[:2])
     assert not _is_prerelease(tags[3])
     assert _is_prerelease("2.4.3-alpha.1")
-    assert resolve_manifest_tag(tags, "2.4.3") == tags[3]
+    assert resolve_manifest_tag(tags, "2.4.3") == tags[2]
     assert resolve_manifest_tag(tags, "2.4.3-ehf-1") == tags[3]
 
 

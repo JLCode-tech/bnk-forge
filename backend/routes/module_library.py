@@ -567,10 +567,9 @@ def delete_user_module(module_id: int, db: Session = Depends(get_db)):
 
     # Check if module is used in any projects
     if module.project_modules and len(module.project_modules) > 0:
-        return {
-            "success": False,
-            "error": f"Module is used in {len(module.project_modules)} project(s). Remove from projects first.",
-        }
+        from core.errors import ConflictError
+
+        raise ConflictError("module", "Module is used by projects; remove those references first")
 
     deleted_name = module.name
     deleted_source_id = module.module_source_id
@@ -588,6 +587,32 @@ def delete_user_module(module_id: int, db: Session = Depends(get_db)):
     invalidate_cache("module_library:*")
 
     return {"success": True, "message": f'Module "{deleted_name}" deleted successfully'}
+
+
+class ModuleActivationRequest(BaseModel):
+    is_active: bool
+    path: str | None = None
+    version: str | None = None
+
+
+@router.post("/{module_id}/activate", dependencies=[Depends(require_operator)])
+@handle_route_errors("activate catalog module")
+def activate_catalog_module(module_id: int, body: ModuleActivationRequest, db: Session = Depends(get_db)):
+    from utils.catalog_lifecycle import module_identity, set_operator_removed
+
+    module = db.get(ModuleLibrary, module_id)
+    if module is None:
+        raise NotFoundError("module", module_id)
+    # A deleted version's numeric id cannot be restored; an operator may clear
+    # that source/path/version opt-out explicitly using another row of the source.
+    identity = (module.module_source_id, body.path, body.version) if body.path else module_identity(module)
+    set_operator_removed(db, "module", identity, removed=not body.is_active)
+    if not body.path:
+        module.is_active = body.is_active
+        recompute_is_latest(db, module.module_source_id, module.path)
+    db.commit()
+    invalidate_cache("module_library:*")
+    return {"success": True, "is_active": body.is_active}
 
 
 @router.get("/{module_id}", dependencies=[Depends(require_viewer)])

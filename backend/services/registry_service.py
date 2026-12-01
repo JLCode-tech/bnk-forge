@@ -356,6 +356,10 @@ class RegistryService:
             )
             self.db.add(module)
 
+        from utils.catalog_lifecycle import set_operator_removed
+
+        set_operator_removed(self.db, "module", (source.id, module_id_path, normalized["version"] or version), removed=False)
+        module.is_active = True
         module.description = normalized["description"] or description
         module.version = normalized["version"] or version
         module.module_source_kind = "git_catalog"

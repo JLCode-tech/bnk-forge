@@ -151,12 +151,13 @@ def resolve_manifest_tag(tags: list[str], selector: str | None = None) -> str | 
         return None
 
     stable = [t for t in cleaned_tags if _SEMVER_TAG_RE.match(t)]
+    ga_tags = [t for t in stable if "-ehf-" not in t.lower()]
     sel = (selector or "").strip()
 
     if not sel or sel.lower() in {"latest", "auto", "default"}:
-        if not stable:
+        if not ga_tags:
             return None
-        return max(stable, key=_tag_sort_key)
+        return max(ga_tags, key=_tag_sort_key)
 
     # Only build identities get exact precedence; canonical patch selectors
     # resolve to the newest build even if a canonical alias tag is also listed.
@@ -172,7 +173,7 @@ def resolve_manifest_tag(tags: list[str], selector: str | None = None) -> str | 
     minor_match = re.match(r"^v?(\d+\.\d+)(?:\.x)?$", sel)
     if minor_match:
         prefix = f"{minor_match.group(1)}."
-        candidates = [t for t in stable if t.lstrip("v").startswith(prefix)]
+        candidates = [t for t in ga_tags if t.lstrip("v").startswith(prefix)]
         if candidates:
             return max(candidates, key=_tag_sort_key)
         return None
@@ -183,7 +184,7 @@ def resolve_manifest_tag(tags: list[str], selector: str | None = None) -> str | 
         base_ver = patch_match.group(1)
         candidates = [
             t
-            for t in stable
+            for t in ga_tags
             if t.lstrip("v") == base_ver or t.lstrip("v").startswith(f"{base_ver}-")
         ]
         if candidates:

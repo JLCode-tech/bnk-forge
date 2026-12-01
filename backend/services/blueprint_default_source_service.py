@@ -123,16 +123,15 @@ def ensure_default_blueprint_source(db: Session) -> BlueprintSource | None:
         return None
 
     clean_url = str(git_url).strip()
+    git_ref = git_ref.removeprefix('refs/heads/').removeprefix('refs/tags/')
     repo_name = clean_url.rstrip("/").split("/")[-1]
     if repo_name.endswith(".git"):
         repo_name = repo_name[:-4]
 
     if operator_removed(db, "blueprint_source", (clean_url.rstrip("/").removesuffix(".git"), git_ref)):
         return None
-    existing = db.query(BlueprintSource).filter(
-        BlueprintSource.source_type == "git",
-        BlueprintSource.url == clean_url,
-    ).first()
+    existing = next((row for row in db.query(BlueprintSource).filter(BlueprintSource.source_type == "git").all()
+                     if _normalize_git_url(row.url) == _normalize_git_url(clean_url)), None)
     if existing:
         existing.branch = git_ref
         existing.git_ref = git_ref

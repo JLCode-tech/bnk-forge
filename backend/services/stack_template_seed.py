@@ -70,13 +70,6 @@ def seed_stack_templates(db: Session) -> tuple[int, int]:
             # Upsert: update mutable fields from JSON
             changed = False
             for field in UPSERT_FIELDS:
-                if field == "is_active" and (
-                    existing.created_by not in (None, "system")
-                    or existing.forked_from is not None
-                ):
-                    # Preserve explicit activation overrides on user-created/forked templates,
-                    # while allowing stack_templates.json to retire built-in ("system") templates.
-                    continue
                 if field in template_data:
                     new_val = template_data[field]
                     old_val = getattr(existing, field, None)

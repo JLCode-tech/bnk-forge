@@ -3303,7 +3303,7 @@ export interface paths {
         post?: never;
         /**
          * Delete Release Source
-         * @description Delete a BNK release source. Catalog rows retain source_id → NULL via FK ON DELETE SET NULL.
+         * @description Delete an unused BNK release source; referenced catalog provenance returns 409.
          */
         delete: operations["delete_release_source_api_bare_metal_release_sources__source_id__delete"];
         options?: never;
@@ -4667,6 +4667,23 @@ export interface paths {
          *     Only user modules (non-official) can be deleted
          */
         delete: operations["delete_user_module_api_module_library_user_modules__module_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/module-library/{module_id}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Activate Catalog Module */
+        post: operations["activate_catalog_module_api_module_library__module_id__activate_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -22825,6 +22842,15 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** ModuleActivationRequest */
+        ModuleActivationRequest: {
+            /** Is Active */
+            is_active: boolean;
+            /** Path */
+            path?: string | null;
+            /** Version */
+            version?: string | null;
+        };
         /**
          * ModuleDriftStatus
          * @description Per-module drift status entry within a cluster drift status response.
@@ -36356,6 +36382,41 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    activate_catalog_module_api_module_library__module_id__activate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                module_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModuleActivationRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

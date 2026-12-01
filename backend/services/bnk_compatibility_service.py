@@ -228,6 +228,9 @@ class BnkCompatibilityService:
             logger.warning("Ignoring BNK compatibility payload from %s without 'tracks'", source_name)
             return False
 
+        from utils.catalog_lifecycle import lock_catalog_identity
+
+        lock_catalog_identity(db, COMPATIBILITY_SETTING_KEY)
         setting = (
             db.query(ApplicationSetting)
             .filter(ApplicationSetting.key == COMPATIBILITY_SETTING_KEY)
@@ -253,7 +256,17 @@ class BnkCompatibilityService:
                 description="Declarative BNK minor-track K8s & hardware compatibility matrix synced from external catalogs",
                 category="release_management",
             )
-            db.add(setting)
+            from sqlalchemy.exc import IntegrityError
+
+            try:
+                with db.begin_nested():
+                    db.add(setting)
+                    db.flush()
+            except IntegrityError:
+                # A writer not using our advisory lock may have won the insert.
+                if db.query(ApplicationSetting.id).filter(ApplicationSetting.key == COMPATIBILITY_SETTING_KEY).first() is None:
+                    raise
+                return cls.ingest_compatibility_dict(db, payload, source_name=source_name, auto_commit=auto_commit)
         else:
             setting.value = serialized
             setting.value_type = "json"

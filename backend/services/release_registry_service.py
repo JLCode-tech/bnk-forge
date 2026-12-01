@@ -82,6 +82,7 @@ class ReleaseRegistryService:
         active_releases = (
             self.db.query(BnkRelease)
             .filter(BnkRelease.is_active == True)  # noqa: E712
+            .order_by(BnkRelease.id.asc())
             .all()
         )
 
@@ -104,6 +105,12 @@ class ReleaseRegistryService:
                 .all()
             )
             rel_by_id = {rel.id: rel for rel in active_releases}
+            from utils.release_identity import release_line
+
+            matching_lines = {release_line(dep.bnk_manifest_version) for dep in dep_rows
+                              if (dep.flo_version or '').lstrip('v').strip() == fv}
+            if len(matching_lines) > 1:
+                return None  # FLO alone cannot identify GA vs EHF; do not invent a binding.
             for dep in dep_rows:
                 if (dep.flo_version or "").lstrip("v").strip() == fv:
                     if dep.bnk_release_id and dep.bnk_release_id in rel_by_id:
@@ -111,7 +118,7 @@ class ReleaseRegistryService:
                         dep_base = BnkCompatibilityService.strip_build_suffix(dep.bnk_manifest_version)
                         compat = BnkCompatibilityService.get_track_compatibility(self.db, dep_base)
                         return GaInfo(
-                            label=f"BNK {dep_base} GA" if dep_base else rel.ga_label,
+                            label=rel.ga_label,
                             manifest_version=dep.bnk_manifest_version or rel.manifest_version,
                             min_k8s=compat.get("k8s_min") or rel.min_k8s,
                             max_k8s=compat.get("k8s_max") or rel.max_k8s,
@@ -154,7 +161,7 @@ class ReleaseRegistryService:
         candidates: set[str] = {base_ver}
         for ver_key in (matrix.get("release_notes") or {}):
             stripped = BnkCompatibilityService.strip_build_suffix(ver_key)
-            if stripped and BnkCompatibilityService.extract_minor_track(stripped) == track:
+            if stripped and '-ehf-' not in ver_key.lower() and BnkCompatibilityService.extract_minor_track(stripped) == track:
                 candidates.add(stripped)
         for dep in (
             self.db.query(BnkDeployableRelease)
@@ -162,7 +169,7 @@ class ReleaseRegistryService:
             .all()
         ):
             stripped = BnkCompatibilityService.strip_build_suffix(dep.bnk_manifest_version)
-            if stripped and BnkCompatibilityService.extract_minor_track(stripped) == track:
+            if stripped and '-ehf-' not in dep.bnk_manifest_version.lower() and BnkCompatibilityService.extract_minor_track(stripped) == track:
                 candidates.add(stripped)
         for rel in (
             self.db.query(BnkRelease)
@@ -170,7 +177,7 @@ class ReleaseRegistryService:
             .all()
         ):
             stripped = BnkCompatibilityService.strip_build_suffix(rel.manifest_version)
-            if stripped and BnkCompatibilityService.extract_minor_track(stripped) == track:
+            if stripped and '-ehf-' not in (rel.manifest_version or '').lower() and BnkCompatibilityService.extract_minor_track(stripped) == track:
                 candidates.add(stripped)
 
         latest_in_track = max(candidates, key=parse_version)
@@ -208,9 +215,13 @@ class ReleaseRegistryService:
                 # e.g. 2.30.0-0.11.8 -> exact patch prefix 2.30.0-0.11.8 (or preserve existing)
                 flo_prefix = flo
 
+            from utils.catalog_lifecycle import lock_catalog_identity
+
+            lock_catalog_identity(self.db, f"bnk-registry:{ga_label}")
             existing = (
                 self.db.query(BnkRelease)
                 .filter(BnkRelease.ga_label == ga_label)
+                .order_by(BnkRelease.id.asc())
                 .first()
             )
             if existing is None:
@@ -242,6 +253,10 @@ class ReleaseRegistryService:
                     or _tag_sort_key(effective_mv) > _tag_sort_key(existing.manifest_version)
                 ):
                     existing.manifest_version = effective_mv
+                    existing.flo_version_prefix = flo_prefix
+                    existing.flo_version_min = flo
+                    if not existing.notes or existing.notes.startswith("Synced from FAR OCI manifest"):
+                        existing.notes = f"Synced from FAR OCI manifest {effective_mv} (FLO {flo})"
                     changed = True
                 if not existing.flo_version_prefix:
                     existing.flo_version_prefix = flo_prefix
@@ -271,12 +286,16 @@ class ReleaseRegistryService:
         Call this only after resolve_ga() returned None — i.e. the version is not
         covered by any known active release line.  Source type = OBSERVED (not OCI).
         """
+        from utils.catalog_lifecycle import lock_catalog_identity
+
+        lock_catalog_identity(self.db, f"observed:{flo_version}")
         existing = (
             self.db.query(BnkRelease)
             .filter(
                 BnkRelease.source_type == ReleaseSourceType.OBSERVED,
                 BnkRelease.flo_version_min == flo_version,
             )
+            .order_by(BnkRelease.id.asc())
             .first()
         )
         if existing:

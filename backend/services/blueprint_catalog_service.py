@@ -87,6 +87,7 @@ class BlueprintCatalogService:
 
         self.db.add(source)
         self.db.flush()
+        set_operator_removed(self.db, "blueprint_source", source_identity(source), removed=False)
         if getattr(source_data, "make_default", False):
             set_default_blueprint_source(source, self.db)
         self.db.refresh(source)
@@ -157,10 +158,7 @@ class BlueprintCatalogService:
             self._assert_release_unused(release)
         set_operator_removed(self.db, "blueprint_source", source_identity(source))
         source_name = source.name
-        source.is_active = False
-        for release in list(source.releases):
-            self.db.delete(release)
-        source.release_count = 0
+        self.db.delete(source)
         self.db.flush()
         return {
             "success": True,

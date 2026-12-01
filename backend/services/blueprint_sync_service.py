@@ -164,6 +164,12 @@ class BlueprintSyncService:
             ).first() is not None:
                 results["errors"].append("Empty discovery for a non-empty blueprint catalog; retirement skipped")
             if results["errors"]:
+                original_ids = {row.id for row, _ in originally_active}
+                for row in self.db.query(BlueprintRelease).filter(
+                    BlueprintRelease.blueprint_source_id == source.id, BlueprintRelease.is_active
+                ).all():
+                    if row.id not in original_ids:
+                        row.is_active = False
                 for prior, reason in originally_active:
                     prior.is_active = True
                     prior.state_reason = reason
@@ -283,6 +289,8 @@ class BlueprintSyncService:
         # stays usable. The module sync below must stay OUTSIDE the SAVEPOINT:
         # it commits internally, and a commit() inside begin_nested() closes
         # the nested transaction and wedges the session (#428).
+        if operator_removed(self.db, "module_source", source_identity(source)):
+            return {"sync_status": "skipped_inactive", "created": False, "results": None}
         with self.db.begin_nested():
             module_source, created = self._get_or_create_linked_module_source(source)
         if not module_source.is_active:
@@ -312,6 +320,10 @@ class BlueprintSyncService:
         }
 
     def _get_or_create_linked_module_source(self, source: BlueprintSource) -> tuple[ModuleSource, bool]:
+        if operator_removed(self.db, "module_source", source_identity(source)):
+            from core.errors import BadRequestError
+
+            raise BadRequestError("Linked module source was removed", code="SOURCE_INACTIVE")
         source_key = self._source_key(source.url, source.branch, source.git_ref)
         existing = (
             self.db.query(ModuleSource).filter(ModuleSource.source_type == "git").order_by(ModuleSource.id.asc()).all()
@@ -338,7 +350,7 @@ class BlueprintSyncService:
     @staticmethod
     def _source_key(url: str | None, branch: str | None, git_ref: str | None) -> tuple[str, str]:
         normalized_url = GitAuthService.strip_url_credentials((url or "").strip()).rstrip("/").removesuffix(".git")
-        normalized_ref = (git_ref or branch or "main").strip() or "main"
+        normalized_ref = ((git_ref or branch or "main").strip() or "main").removeprefix("refs/heads/").removeprefix("refs/tags/")
         return normalized_url, normalized_ref
 
     def _linked_module_source_name(self, blueprint_source_name: str) -> str:
@@ -374,7 +386,11 @@ class BlueprintSyncService:
         discovered: list[tuple[str, dict[str, Any]]] = []
 
         for manifest_path in self._find_blueprint_manifests(repo_path):
-            discovered.append((manifest_path, self._load_manifest(repo_path, manifest_path)))
+            try:
+                discovered.append((manifest_path, self._load_manifest(repo_path, manifest_path)))
+            except (ValueError, OSError) as exc:
+                logger.warning("Failed to parse blueprint %s: %s", manifest_path, exc)
+                discovered.append((manifest_path, {}))  # Per-manifest loop reports the error, preserving valid discoveries.
 
         if discovered:
             return discovered

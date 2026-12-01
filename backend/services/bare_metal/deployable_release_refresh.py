@@ -231,6 +231,11 @@ class DeployableReleaseRefreshService:
             )
             return "skipped"
 
+        from utils.catalog_lifecycle import lock_catalog_identity
+
+        lock_catalog_identity(self.db, f"oci:{release_line(manifest_version)}")
+        def comparable(values):
+            return {k: v.lstrip('v') for k, v in (values or {}).items() if k != "oci_manifest_digest"}
         query = self.db.query(BnkDeployableRelease).filter(
             BnkDeployableRelease.bnk_manifest_version == manifest_version
         )
@@ -239,6 +244,9 @@ class DeployableReleaseRefreshService:
                 (BnkDeployableRelease.source_id == source_id) | BnkDeployableRelease.source_id.is_(None)
             )
         existing = query.order_by(BnkDeployableRelease.id).first()
+        if existing is not None and manifest_version == release_line(manifest_version) and existing.full_manifest:
+            if comparable(existing.full_manifest) != comparable(component_versions):
+                existing = None  # A floating canonical YAML is not an immutable build identity.
         # Only a canonical placeholder may acquire a build identity. Never
         # overwrite a different exact build (including another EHF build).
         if existing is None and manifest_version != release_line(manifest_version):
@@ -251,16 +259,18 @@ class DeployableReleaseRefreshService:
             candidates = [row for row in self.db.query(BnkDeployableRelease).all()
                           if release_line(row.bnk_manifest_version) == manifest_version
                           and row.source_id in (None, source_id)
-                          and (row.full_manifest == component_versions or (
-                              row.full_manifest is None and row.flo_version == flo_version
+                          and (comparable(row.full_manifest) == comparable(component_versions) or (
+                              row.full_manifest is None and row.flo_version.lstrip('v') == flo_version.lstrip('v')
                           ))]
             if len(candidates) == 1:
                 existing = candidates[0]
-        if existing is None and source_id is not None and self.db.query(BnkDeployableRelease.id).filter(
-            BnkDeployableRelease.name == candidate_name,
-            BnkDeployableRelease.bnk_manifest_version == manifest_version,
-        ).first() is not None:
-            candidate_name = f"{candidate_name}-source-{source_id}"
+        if existing is None:
+            base_name = candidate_name
+            suffix = f"source-{source_id}" if source_id is not None else "oci"
+            counter = 1
+            while self.db.query(BnkDeployableRelease.id).filter(BnkDeployableRelease.name == candidate_name).first():
+                candidate_name = f"{base_name}-{suffix}" + (f"-{counter}" if counter > 1 else "")
+                counter += 1
 
         if existing:
             prior_manifest = dict(existing.full_manifest or {})
@@ -269,7 +279,7 @@ class DeployableReleaseRefreshService:
             if existing.bnk_manifest_version == manifest_version:
                 if prior_digest and oci_digest and prior_digest != oci_digest:
                     raise ValueError("Exact OCI build digest changed; refusing to overwrite provenance")
-                if prior_manifest and prior_manifest != incoming_components:
+                if prior_manifest and comparable(prior_manifest) != comparable(incoming_components):
                     raise ValueError("Exact OCI build already cataloged with different component content")
             if prior_digest and not oci_digest:
                 component_versions["oci_manifest_digest"] = prior_digest
@@ -287,10 +297,11 @@ class DeployableReleaseRefreshService:
             )
             if resolved_rel_id is not None:
                 existing.bnk_release_id = resolved_rel_id
+            newly_linked = source_id is not None and existing.source_id is None
             if source_id is not None:
                 existing.source_id = source_id
                 existing.last_synced = datetime.now(UTC)
-            return "updated"
+            return "inserted" if newly_linked else "updated"
 
         # INSERT — resolve FK and build a complete row.
         bnk_release_id = self._resolve_bnk_release_id(

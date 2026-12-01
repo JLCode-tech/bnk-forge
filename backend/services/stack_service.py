@@ -849,6 +849,8 @@ class StackService(BaseService):
             "id": stack.id,
             "project_id": stack.project_id,
             "template_id": stack.template_id,
+            "blueprint_release_id": stack.blueprint_release_id,
+            "template_slug": stack.template_slug,
             "name": stack.name,
             "status": stack.status,
             "variables": stack.variables,

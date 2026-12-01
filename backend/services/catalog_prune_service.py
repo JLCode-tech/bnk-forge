@@ -151,6 +151,12 @@ def _assert_no_project_modules(db: Session, row: ModuleLibrary) -> None:
         )
 
 
+def _blueprint_reference_count(db: Session, release_id: int) -> int:
+    return (db.query(StackInstance).filter(StackInstance.blueprint_release_id == release_id).count()
+            + db.query(ProjectModule).filter(ProjectModule.path_in_project.like(f"imported-blueprint/{release_id}/%"))
+            .count())
+
+
 def _assert_no_stack_instances(db: Session, row: BlueprintRelease) -> None:
     """Refuse to delete a release any stack instance was built from.
 
@@ -159,7 +165,7 @@ def _assert_no_stack_instances(db: Session, row: BlueprintRelease) -> None:
     of the record of what it was deployed from. Nothing raises either way, so
     the check has to.
     """
-    refs = db.query(StackInstance).filter(StackInstance.blueprint_release_id == row.id).count()
+    refs = _blueprint_reference_count(db, row.id)
     if refs:
         raise InternalError(
             f"Refusing to delete blueprint release {row.blueprint_id}@{row.blueprint_version}: "
@@ -272,6 +278,11 @@ def prune_module_source(
         db.flush()
         for path in touched_paths:
             recompute_is_latest(db, source_id, path)
+        source = db.query(ModuleSource).filter(ModuleSource.id == source_id).first()
+        source.module_count = db.query(ModuleLibrary.path).filter(ModuleLibrary.module_source_id == source_id, ModuleLibrary.is_active).distinct().count()
+        from core.cache import invalidate_cache
+
+        invalidate_cache("module_library:*")
         db.flush()
     return result
 
@@ -310,9 +321,7 @@ def prune_blueprint_source(
         ordered = _ordered(releases, lambda r: r.blueprint_version)
         kept, candidates = ordered[:keep], ordered[keep:]
         refs_by_id = {
-            r.id: db.query(StackInstance)
-            .filter(StackInstance.blueprint_release_id == r.id)
-            .count()
+            r.id: _blueprint_reference_count(db, r.id)
             for r in candidates
         }
         # Same invariant as the module path: a blueprint whose newest release is
@@ -362,6 +371,9 @@ def prune_blueprint_source(
                     )
 
     if not dry_run:
+        db.flush()
+        source = db.query(BlueprintSource).filter(BlueprintSource.id == source_id).first()
+        source.release_count = db.query(BlueprintRelease).filter(BlueprintRelease.blueprint_source_id == source_id, BlueprintRelease.is_active).count()
         db.flush()
     # No is_latest recompute here, unlike the module path: BlueprintRelease has
     # no is_latest column — only is_active — so there is nothing to recompute.

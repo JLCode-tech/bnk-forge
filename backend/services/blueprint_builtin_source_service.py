@@ -16,7 +16,7 @@ from models import BlueprintRelease, BlueprintSource
 from models.enums import BlueprintReleaseState
 from schemas.blueprints import BlueprintManifest
 from services.blueprint_catalog_service import BlueprintCatalogService
-from utils.catalog_lifecycle import operator_removed, source_identity
+from utils.catalog_lifecycle import blueprint_identity, operator_removed, source_identity
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +84,7 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
     results["blueprints_found"] = len(manifests)
 
     catalog_service = BlueprintCatalogService(db)
+    present_ids: set[str] = set()
 
     for manifest_path, manifest_dict in manifests:
         try:
@@ -99,6 +100,7 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
             validated = BlueprintManifest.model_validate(manifest_dict)
             normalized_dict = validated.model_dump(mode="json")
             content_sha = _content_sha256(normalized_dict)
+            present_ids.add(blueprint_id)
 
             manifest_is_active = bool(manifest_dict.get("is_active", True)) and not operator_removed(
                 db, "blueprint_release", (*source_identity(source), blueprint_id, blueprint_version)
@@ -131,6 +133,9 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
                     existing.state_reason = "Retired in-tree duplicate superseded by external catalog"
                     db.flush()
                 if existing.content_sha256 == content_sha:
+                    if manifest_is_active and existing.state_reason == "Retired in-tree duplicate superseded by external catalog":
+                        existing.is_active = True
+                        existing.state_reason = "bundled builtin"
                     results["releases_existing"] += 1
                     continue
 
@@ -148,10 +153,14 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
                 .order_by(BlueprintRelease.id.desc())
                 .first()
             )
+            prior_operator_removed = prior_release is not None and operator_removed(
+                db, "blueprint_release", blueprint_identity(prior_release)
+            )
             inherited_is_active = (
-                False
-                if not manifest_is_active
-                else (prior_release.is_active if prior_release is not None else True)
+                manifest_is_active and not prior_operator_removed and (
+                    prior_release is None or prior_release.is_active
+                    or prior_release.state_reason == "Retired in-tree duplicate superseded by external catalog"
+                )
             )
 
             catalog_service.create_release(
@@ -161,7 +170,7 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
                     source_path=manifest_path,
                     source_ref=None,
                     release_state=BlueprintReleaseState.IMPORTED.value,
-                    state_reason="bundled builtin",
+                    state_reason="bundled builtin" if manifest_is_active else "Retired in-tree duplicate superseded by external catalog",
                     is_active=inherited_is_active,
                 )
             )
@@ -172,7 +181,11 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
             results["errors"].append(f"{manifest_path}: {exc}")
             results["releases_invalid"] += 1
 
-    source.sync_status = "success"
+    if present_ids and not results["errors"]:
+        from utils.catalog_versioning import deactivate_orphaned_blueprint_releases
+
+        deactivate_orphaned_blueprint_releases(db, blueprint_source_id=source.id, present_blueprint_ids=present_ids)
+    source.sync_status = "failed" if results["errors"] else "success"
     source.sync_error = None if results["blueprints_found"] > 0 else "No forge-blueprint.json manifests found"
     source.last_synced_at = func.now()
     source.release_count = (
@@ -209,6 +222,7 @@ def _discover_builtin_manifests() -> list[tuple[str, dict[str, Any]]]:
             discovered.append((rel_path, manifest_dict))
         except Exception as exc:
             logger.warning("Failed to load builtin manifest %s: %s", rel_path, exc)
+            discovered.append((rel_path, {}))  # Preserve parse failure so retirement is suppressed.
 
     return discovered
 

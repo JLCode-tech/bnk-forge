@@ -142,11 +142,17 @@ def sync_module_catalog_step():
         # ── FIX 1: off-switch — respect ModuleSource.is_active ────────────────
         # Normalize the URL the same way _ensure_official_module_source does
         # so the lookup matches the row that would be used during sync.
-        clean_url = GitAuthService.strip_url_credentials(git_url_setting.value)
-        existing_source = db.query(ModuleSource).filter(
-            ModuleSource.source_type == "git",
-            ModuleSource.url == clean_url,
-        ).first()
+        clean_url = GitAuthService.strip_url_credentials(git_url_setting.value).rstrip('/').removesuffix('.git')
+        from types import SimpleNamespace
+
+        from services.defaults_service import get_default
+        from utils.catalog_lifecycle import operator_removed, source_identity
+
+        identity = source_identity(SimpleNamespace(url=clean_url, git_ref=get_default(db, 'module_library.git_ref'), branch=None))
+        if operator_removed(db, "module_source", identity):
+            return
+        existing_source = next((row for row in db.query(ModuleSource).filter(ModuleSource.source_type == "git").all()
+                                if source_identity(row)[0] == clean_url), None)
         if existing_source is not None and not existing_source.is_active:
             logger.info(
                 "  Module catalog sync skipped — official module source '%s' is deactivated",

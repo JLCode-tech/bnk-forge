@@ -758,6 +758,18 @@ describe('ClusterScanResults', () => {
     expect(screen.queryByText('Prerequisites Missing')).not.toBeInTheDocument();
   });
 
+  it('renders status upgrade release-currency recommendations', async () => {
+    server.use(http.post('*/api/k8s/clusters/:clusterId/scan', () => HttpResponse.json({
+      ...mockScanResult,
+      recommendations: [{ id: 'bnk-release-currency', status: 'upgrade', severity: 'info', category: 'bnk',
+        title: 'Upgrade BNK maintenance release', description: 'A newer maintenance build is available', module: null }],
+    })));
+    const user = userEvent.setup();
+    render(<ClusterScanResults clusterId={1} clusterName="upgrade-contract" />);
+    await user.click(screen.getByRole('button', { name: /Scan Cluster/ }));
+    expect(await screen.findByText('Upgrade BNK maintenance release')).toBeInTheDocument();
+  });
+
   it.each([
     ['supported', true, 'Supported (1.32–1.35)'],
     ['unsupported_old', false, 'Below min (1.32)'],
