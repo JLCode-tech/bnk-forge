@@ -289,6 +289,7 @@ export interface ImportedBlueprintProjectCreateResponse {
   project_id: number;
   project_name: string;
   blueprint_release_id: number;
+  stack_instance_id?: number | null;
   module_count: number;
   created_module_ids: number[];
   message: string;

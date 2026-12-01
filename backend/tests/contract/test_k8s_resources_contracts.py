@@ -209,6 +209,17 @@ class TestResourceTypesAndScanContracts:
             "cluster_info": {"distribution": "on-prem", "node_count": 2},
             "prerequisites": {"cert_manager": {"status": "detected"}},
             "bnk_install": {"status": "not_installed", "health": None},
+            "eks_readiness": {
+                "applicable": True,
+                "ready_workers": 3,
+                "dssm_quorum_met": True,
+            },
+            "release_currency": {
+                "installed_version": "2.4.1",
+                "latest_in_track": "2.4.3",
+                "track": "2.4",
+                "upgrade_recommended": True,
+            },
             "recommendations": [{"id": "rec-1", "severity": "required"}],
             "scan_metadata": {
                 "scanned_at": "2026-03-27T12:00:00+00:00",
@@ -239,3 +250,14 @@ class TestResourceTypesAndScanContracts:
         assert isinstance(parsed.platform_context, dict)
         assert parsed.platform_context["detected_platform_profile"] == "generic_onprem"
         assert parsed.platform_context["detected_platform_provider"] == "baremetal"
+        assert parsed.eks_readiness == {
+            "applicable": True,
+            "ready_workers": 3,
+            "dssm_quorum_met": True,
+        }
+        assert parsed.release_currency == {
+            "installed_version": "2.4.1",
+            "latest_in_track": "2.4.3",
+            "track": "2.4",
+            "upgrade_recommended": True,
+        }

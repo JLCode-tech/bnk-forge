@@ -349,3 +349,74 @@ class TestPullTags:
         assert "2.2.1-3.2226.0-0.0.511" in summary.added
         assert summary.skipped == []
         assert summary.failed == []
+
+    @pytest.mark.component
+    def test_pull_canonical_243_and_241_updates_seeded_build_suffixed_rows(self, db):
+        """Canonical YAML versions ('2.4.3', '2.4.1') must update pre-seeded
+        build-suffixed rows ('bnk-2.4.3', 'bnk-2.4.1') instead of colliding on
+        ix_bnk_deployable_release_name, link BNK 2.4.3 GA, and clear stale
+        v2_163 release notes on seed_profiles()."""
+        from models.bnk_deployable_release import BnkDeployableRelease
+        from models.bnk_release import BnkRelease
+        from services.bare_metal.version_profiles import BnkDeployableReleaseService
+
+        stale_rel = BnkRelease(
+            ga_label="BNK 2.4.1 GA",
+            product_line="BNK",
+            manifest_version="2.4.1-3.2850.1-0.0.9",
+            flo_version_prefix="2.30",
+            flo_version_min="2.30.1",
+            flo_version_max="3.0.0",
+            min_k8s="1.32",
+            max_k8s="1.35",
+            source_type="clouddocs",
+            notes="CloudDocs BNK 2.4.1 GA release notes + verified manifest 2.4.1-3.2850.1-0.0.9 and FLO v2.30.1-0.0.8.",
+            is_active=True,
+        )
+        db.add(stale_rel)
+        db.flush()
+
+        BnkDeployableReleaseService(db).seed_profiles()
+        db.commit()
+        db.refresh(stale_rel)
+        assert "2.4.1-3.2850.1-0.0.9" not in (stale_rel.notes or "")
+        assert "v2.30.1-0.0.8" not in (stale_rel.notes or "")
+
+        manifest_243 = """
+releases:
+  - version: "2.4.3"
+    helm_charts:
+      - name: "charts/f5-lifecycle-operator"
+        version: "v2.30.0-0.11.8"
+    docker_images: []
+"""
+        manifest_241 = """
+releases:
+  - version: "2.4.1"
+    helm_charts:
+      - name: "charts/f5-lifecycle-operator"
+        version: "v2.30.0-0.11.4"
+    docker_images: []
+"""
+        source = _make_source(db, name="pull-canonical-24x")
+        tags = ["2.4.3-3.3175.0-0.0.671", "2.4.1-3.3175.0-0.0.527"]
+        with patch(
+            "services.release_source_service.registry_session",
+            _fake_session(
+                tags=tags,
+                manifest_map={
+                    "2.4.3-3.3175.0-0.0.671": manifest_243,
+                    "2.4.1-3.3175.0-0.0.527": manifest_241,
+                },
+            ),
+        ):
+            summary = ReleaseSourceService(db).pull_tags(source.id, tags)
+
+        assert summary.failed == []
+        assert summary.added == []
+        assert set(summary.skipped) == set(tags)
+
+        rel_243 = db.query(BnkRelease).filter(BnkRelease.ga_label == "BNK 2.4.3 GA").one()
+        dep_243 = db.query(BnkDeployableRelease).filter(BnkDeployableRelease.name == "bnk-2.4.3").one()
+        assert dep_243.bnk_manifest_version == "2.4.3-3.3175.0-0.0.671"
+        assert dep_243.bnk_release_id == rel_243.id
