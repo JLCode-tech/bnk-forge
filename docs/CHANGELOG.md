@@ -4,6 +4,12 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.5.3 (2026-12-01) — patch bump
+
+- Merge pull request #29 from JLCode-tech/staging
+- Merge pull request #28 from JLCode-tech/fix/v453-catalog-oci-and-scan-fixes
+- fix(catalog,k8s): retire system stack templates, fix FAR OCI upsert, prune orphan blueprints, and expose scan readiness
+
 ## v4.5.2 (2026-11-30) — patch bump
 
 - Merge pull request #27 from JLCode-tech/staging
