@@ -18,7 +18,15 @@ from core.cache import cache
 from core.errors import BadRequestError, NotFoundError, handle_route_errors
 from database import get_db
 from models import User
-from routes.auth import require_project_owner, require_viewer
+from routes.auth import (
+    require_project_owner,
+    require_project_read_access,
+)
+from services.secret_containment import (
+    build_scoped_secret_identity,
+    collect_project_module_schemas,
+    upsert_encrypted_project_secret,
+)
 from services.secrets_service import SecretsService
 from services.stack_deployment_service import StackDeploymentService
 
@@ -32,8 +40,9 @@ SPECIAL_SECRET_NAME_MAP = {
 
 
 def _invalidate_secrets_cache(project_id: int):
-    """PERF-013: Invalidate required secrets cache when secrets change."""
+    """PERF-013: Invalidate required secrets and project variable caches when secrets change."""
     cache.delete_pattern(f"project:secrets:required:{project_id}:*")
+    cache.delete(f"project:variables:{project_id}")
 
 
 # Pydantic models for request/response
@@ -335,7 +344,7 @@ def _normalize_special_secret_upload(secret_name: str, filename: str | None, con
 
 
 # --- List Secrets ---
-@router.get("/api/projects/{project_id}/secrets", dependencies=[Depends(require_viewer)])
+@router.get("/api/projects/{project_id}/secrets", dependencies=[Depends(require_project_read_access)])
 @handle_route_errors("list project secrets")
 def list_project_secrets(project_id: int, db: Session = Depends(get_db)):
     """
@@ -607,7 +616,9 @@ def update_stack_variable_secret(
     Finds the active stack instance for this project and updates the
     named variable wherever it appears (flat or nested under a module path).
     """
-    from models import StackInstance
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from models import ProjectSecret, StackInstance
 
     stack = (
         db.query(StackInstance)
@@ -618,29 +629,62 @@ def update_stack_variable_secret(
         .order_by(StackInstance.created_at.desc())
         .first()
     )
-    if not stack or not stack.variables:
+    if not stack:
         raise NotFoundError("stack_instance", "active")
 
-    variables = dict(stack.variables)
-    updated = False
+    variables = dict(stack.variables or {})
+    matched_scopes: list[str | None] = []
+    scrubbed = False
 
-    # Update flat variable
     if data.name in variables and not isinstance(variables[data.name], dict):
-        variables[data.name] = data.value
-        updated = True
+        variables.pop(data.name, None)
+        matched_scopes.append(None)
+        scrubbed = True
 
-    # Update nested module-path variables
-    for module_path, module_vars in variables.items():
+    for module_path, module_vars in list(variables.items()):
         if isinstance(module_vars, dict) and data.name in module_vars:
             module_vars_copy = dict(module_vars)
-            module_vars_copy[data.name] = data.value
+            module_vars_copy.pop(data.name, None)
             variables[module_path] = module_vars_copy
-            updated = True
+            matched_scopes.append(module_path)
+            scrubbed = True
 
-    if not updated:
+    if not matched_scopes:
+        existing_secrets = (
+            db.query(ProjectSecret)
+            .filter(
+                ProjectSecret.project_id == project_id,
+                ProjectSecret.is_active.is_(True),
+            )
+            .all()
+        )
+        for sec in existing_secrets:
+            if sec.name == data.name or sec.target_variable_name == data.name:
+                matched_scopes.append(sec.target_module_path)
+
+    if not matched_scopes:
+        proj_top, _, _ = collect_project_module_schemas(db, project_id)
+        if data.name in proj_top:
+            matched_scopes.append(None)
+
+    if not matched_scopes:
         raise NotFoundError("stack_variable", data.name)
 
-    stack.variables = variables
+    for scope in dict.fromkeys(matched_scopes):
+        sec_name, target_mod, target_var = build_scoped_secret_identity((data.name,), module_scope=scope)
+        upsert_encrypted_project_secret(
+            db,
+            project_id=project_id,
+            name=sec_name,
+            raw_value=data.value,
+            target_module_path=target_mod,
+            target_variable_name=target_var,
+        )
+
+    if scrubbed:
+        stack.variables = variables
+        flag_modified(stack, "variables")
+
     db.commit()
     _invalidate_secrets_cache(project_id)
     return {"success": True, "name": data.name}
@@ -660,7 +704,9 @@ def delete_stack_variable_secret(
     Sets the value to empty string rather than deleting the key,
     so the module input structure is preserved.
     """
-    from models import StackInstance
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from models import ProjectSecret, StackInstance
 
     stack = (
         db.query(StackInstance)
@@ -671,36 +717,48 @@ def delete_stack_variable_secret(
         .order_by(StackInstance.created_at.desc())
         .first()
     )
-    if not stack or not stack.variables:
+    if not stack:
         raise NotFoundError("stack_instance", "active")
 
-    variables = dict(stack.variables)
+    variables = dict(stack.variables or {})
     cleared = False
 
-    # Clear flat variable
     if name in variables and not isinstance(variables[name], dict):
-        variables[name] = ""
+        variables.pop(name, None)
         cleared = True
 
-    # Clear nested module-path variables
-    for module_path, module_vars in variables.items():
+    for module_path, module_vars in list(variables.items()):
         if isinstance(module_vars, dict) and name in module_vars:
             module_vars_copy = dict(module_vars)
-            module_vars_copy[name] = ""
+            module_vars_copy.pop(name, None)
             variables[module_path] = module_vars_copy
+            cleared = True
+
+    matching_secrets = (
+        db.query(ProjectSecret)
+        .filter(
+            ProjectSecret.project_id == project_id,
+            ProjectSecret.is_active.is_(True),
+        )
+        .all()
+    )
+    for sec in matching_secrets:
+        if sec.name == name or sec.target_variable_name == name:
+            sec.is_active = False
             cleared = True
 
     if not cleared:
         raise NotFoundError("stack_variable", name)
 
     stack.variables = variables
+    flag_modified(stack, "variables")
     db.commit()
     _invalidate_secrets_cache(project_id)
     return {"success": True}
 
 
 # --- Get Required Secrets for Stack ---
-@router.get("/api/projects/{project_id}/secrets/required", dependencies=[Depends(require_viewer)])
+@router.get("/api/projects/{project_id}/secrets/required", dependencies=[Depends(require_project_read_access)])
 @handle_route_errors("get required secrets")
 def get_required_secrets(project_id: int, stack_slug: str | None = None, db: Session = Depends(get_db)):
     """

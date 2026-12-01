@@ -15,7 +15,11 @@ from sqlalchemy.orm import Session
 from core.errors import handle_route_errors
 from database import get_db
 from models import User
-from routes.auth import get_username_from_request, require_module_owner, require_viewer
+from routes.auth import (
+    get_username_from_request,
+    require_module_owner,
+    require_module_read_access,
+)
 from schemas.projects import (
     ModuleActionsListResponse,
     ModuleActionSubmitResponse,
@@ -58,14 +62,14 @@ def opentofu_init(module_id: int, request: Request, user: User = Depends(require
     return result
 
 
-@router.get("/{module_id}/plan-status", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/plan-status", dependencies=[Depends(require_module_read_access)])
 def get_plan_status(module_id: int, db: Session = Depends(get_db)):
     """Get plan status for a module"""
     svc = ProjectModuleService(db)
     return svc.get_plan_status(module_id)
 
 
-@router.get("/{module_id}/validate", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/validate", dependencies=[Depends(require_module_read_access)])
 def validate_module(module_id: int, operation: str = "plan", db: Session = Depends(get_db)):
     """Validate a module before running plan or apply"""
     svc = ProjectModuleService(db)
@@ -134,7 +138,7 @@ def opentofu_destroy(
 @router.get(
     "/{module_id}/actions",
     response_model=ModuleActionsListResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_module_read_access)],
 )
 @handle_route_errors("list module actions")
 def list_module_actions(module_id: int, db: Session = Depends(get_db)):

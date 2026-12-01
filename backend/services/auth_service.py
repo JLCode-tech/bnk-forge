@@ -203,6 +203,55 @@ def enforce_password_change(path: str, user: User) -> None:
     )
 
 
+def _extract_scoped_project_ids(payload: dict) -> frozenset[int] | None:
+    """Extract optional project scope restrictions from a token payload.
+
+    Supports ``project_id`` (int), ``project_ids`` (iterable of ints), and
+    ``scopes`` (list/space-separated strings containing ``project:<id>`` or
+    ``projects:<id>``). Returns ``None`` when the token is not project-scoped.
+    """
+    scoped: set[int] = set()
+    has_scope_claim = False
+
+    if "project_id" in payload and payload["project_id"] is not None:
+        has_scope_claim = True
+        try:
+            scoped.add(int(payload["project_id"]))
+        except (TypeError, ValueError):
+            pass
+
+    if "project_ids" in payload and payload["project_ids"] is not None:
+        has_scope_claim = True
+        raw_ids = payload["project_ids"]
+        if isinstance(raw_ids, (list, tuple, set)):
+            for item in raw_ids:
+                try:
+                    scoped.add(int(item))
+                except (TypeError, ValueError):
+                    pass
+
+    raw_scopes = payload.get("scopes")
+    if raw_scopes is not None:
+        scope_tokens: list[str] = []
+        if isinstance(raw_scopes, str):
+            scope_tokens = raw_scopes.split()
+        elif isinstance(raw_scopes, (list, tuple, set)):
+            scope_tokens = [s for s in raw_scopes if isinstance(s, str)]
+        for tok in scope_tokens:
+            for prefix in ("project:", "projects:"):
+                if tok.startswith(prefix):
+                    has_scope_claim = True
+                    suffix = tok[len(prefix):].split(":", 1)[0]
+                    if suffix == "*":
+                        continue
+                    try:
+                        scoped.add(int(suffix))
+                    except (TypeError, ValueError):
+                        pass
+
+    return frozenset(scoped) if has_scope_claim else None
+
+
 def get_user_from_token(db: Session, token: str) -> User:
     """Get the user associated with a JWT token. Raises UnauthorizedError on failure."""
     payload = decode_token(token)
@@ -217,6 +266,16 @@ def get_user_from_token(db: Session, token: str) -> User:
         raise UnauthorizedError("User not found")
     if not user.is_active:
         raise UnauthorizedError("Account is disabled")
+
+    token_role = payload.get("role")
+    if isinstance(token_role, str) and token_role in {"admin", "operator", "viewer"}:
+        from services.api_token_service import clamp_role
+
+        user.request_role = clamp_role(token_role, user.role)
+
+    scoped_projects = _extract_scoped_project_ids(payload)
+    if scoped_projects is not None:
+        user.request_project_ids = scoped_projects
 
     return user
 

@@ -17,10 +17,60 @@ from sqlalchemy.orm import Session
 from core.errors import BadRequestError, NotFoundError, handle_route_errors
 from database import get_db
 from models import User
-from routes.auth import require_module_owner, require_project_owner, require_viewer
+from routes.auth import (
+    require_module_owner,
+    require_module_read_access,
+    require_project_owner,
+    require_project_read_access,
+    require_viewer,
+)
 from services.project_module_service import ProjectModuleService
+from utils.security import is_sensitive_key
 
 router = APIRouter(prefix="/api/project-modules", tags=["project-modules"])
+
+_DANGEROUS_SHELL_CHARS = (";", "|", "&", "`", "$", "(", ")")
+_VAR_KEY_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+
+def _validate_module_variable_overrides(v: dict | None) -> dict | None:
+    """Validate module variable override keys and enforce consistent shell-injection checks.
+
+    - Variable keys must match ``^[a-z_][a-z0-9_]*$``.
+    - Non-sensitive string values (including nested dicts/lists) are checked for
+      shell metacharacters ``[;|&`$()]``.
+    - Sensitive/secret keys (passwords, API keys, tokens, etc.) are exempt from
+      the shell-metacharacter ban so legitimate credentials are never broken, and
+      error messages NEVER echo raw values.
+    """
+    if not v:
+        return v
+
+    def _check_value(key_name: str, val: object, parent_sensitive: bool = False) -> None:
+        key_sensitive = parent_sensitive or is_sensitive_key(key_name)
+        if isinstance(val, dict):
+            for nk, nv in val.items():
+                if not isinstance(nk, str) or not _VAR_KEY_RE.match(nk):
+                    raise ValueError(
+                        f'Invalid nested variable name "{nk}". Must be lowercase, start with letter/underscore'
+                    )
+                _check_value(nk, nv, parent_sensitive=key_sensitive)
+            return
+        if isinstance(val, list):
+            for item in val:
+                _check_value(key_name, item, parent_sensitive=key_sensitive)
+            return
+        if key_sensitive or val is None or isinstance(val, (bool, int, float)):
+            return
+        value_str = str(val)
+        if any(char in value_str for char in _DANGEROUS_SHELL_CHARS):
+            raise ValueError(f"Variable '{key_name}' contains potentially dangerous shell characters")
+
+    for key, value in v.items():
+        if not isinstance(key, str) or not _VAR_KEY_RE.match(key):
+            raise ValueError(f'Invalid variable name "{key}". Must be lowercase, start with letter/underscore')
+        _check_value(key, value)
+    return v
 
 
 # ============================================================================
@@ -51,16 +101,8 @@ class AddModuleRequest(BaseModel):
     @field_validator("variable_overrides")
     @classmethod
     def validate_variables(cls, v):
-        """Validate variable names and values"""
-        if v:
-            for key, value in v.items():
-                if not re.match(r"^[a-z_][a-z0-9_]*$", key):
-                    raise ValueError(f'Invalid variable name "{key}". Must be lowercase, start with letter/underscore')
-                value_str = str(value)
-                dangerous_chars = [";", "|", "&", "`", "$", "(", ")"]
-                if any(char in value_str for char in dangerous_chars):
-                    raise ValueError(f"Variable value contains potentially dangerous characters: {value_str[:50]}")
-        return v
+        """Validate variable names and non-secret values."""
+        return _validate_module_variable_overrides(v)
 
 
 class UpdateModuleRequest(BaseModel):
@@ -69,6 +111,12 @@ class UpdateModuleRequest(BaseModel):
     variable_overrides: dict | None = None
     deployment_order: int | None = None
     enabled: bool | None = None
+
+    @field_validator("variable_overrides")
+    @classmethod
+    def validate_variables(cls, v):
+        """Validate variable names and non-secret values consistently with AddModuleRequest."""
+        return _validate_module_variable_overrides(v)
 
 
 class ValidateVariablesRequest(BaseModel):
@@ -138,7 +186,7 @@ def validate_variables(request: ValidateVariablesRequest, db: Session = Depends(
 # ============================================================================
 
 
-@router.get("/project/{project_id}", dependencies=[Depends(require_viewer)])
+@router.get("/project/{project_id}", dependencies=[Depends(require_project_read_access)])
 def list_project_modules(project_id: int, db: Session = Depends(get_db)):
     """List all modules added to a project"""
     svc = ProjectModuleService(db)
@@ -228,7 +276,7 @@ def remove_module_from_project(
 # ============================================================================
 
 
-@router.get("/{module_id}/status", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/status", dependencies=[Depends(require_module_read_access)])
 def get_module_status(module_id: int, db: Session = Depends(get_db)):
     """Get current status of a module"""
     svc = ProjectModuleService(db)
@@ -237,7 +285,7 @@ def get_module_status(module_id: int, db: Session = Depends(get_db)):
 
 @router.get(
     "/{module_id}/state-history",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_module_read_access)],
     response_model=ModuleStateHistoryResponse,
 )
 @handle_route_errors("get module state history")
@@ -285,7 +333,7 @@ def get_module_state_history(
     )
 
 
-@router.get("/{module_id}/variables", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/variables", dependencies=[Depends(require_module_read_access)])
 def get_module_variables(module_id: int, db: Session = Depends(get_db)):
     """Get variables for a project module"""
     svc = ProjectModuleService(db)
@@ -312,14 +360,14 @@ def set_module_dependencies(
     return result
 
 
-@router.get("/{module_id}/dependencies", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/dependencies", dependencies=[Depends(require_module_read_access)])
 def get_module_dependencies(module_id: int, db: Session = Depends(get_db)):
     """Get dependencies for a module and their current status"""
     svc = ProjectModuleService(db)
     return svc.get_dependencies(module_id)
 
 
-@router.get("/{module_id}/dependents", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/dependents", dependencies=[Depends(require_module_read_access)])
 def get_module_dependents(module_id: int, db: Session = Depends(get_db)):
     """Get all modules that depend on this module"""
     svc = ProjectModuleService(db)
@@ -338,7 +386,7 @@ def calculate_module_deployment_order(
     return result
 
 
-@router.get("/project/{project_id}/dependency-graph", dependencies=[Depends(require_viewer)])
+@router.get("/project/{project_id}/dependency-graph", dependencies=[Depends(require_project_read_access)])
 def get_project_dependency_graph(project_id: int, db: Session = Depends(get_db)):
     """Get dependency graph structure for visualization"""
     svc = ProjectModuleService(db)

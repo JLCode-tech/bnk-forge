@@ -22,7 +22,12 @@ from core.errors import BadRequestError, NotFoundError, handle_route_errors
 from database import get_db
 from models import ModuleLibrary, Project, ProjectModule, User
 from models.enums import ModuleStatus, TaskStatus
-from routes.auth import get_username_from_request, require_module_owner, require_viewer
+from routes.auth import (
+    get_username_from_request,
+    require_module_owner,
+    require_module_read_access,
+    require_project_read_access,
+)
 from schemas.projects import DeploymentOutputResponse
 from services.infrastructure_access_service import normalize_module_outputs_in_place
 
@@ -38,7 +43,7 @@ router = APIRouter(prefix="/api/project-modules", tags=["project-deployments"])
 # Deployment Logs
 # ============================================================================
 
-@router.get("/{module_id}/logs", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/logs", dependencies=[Depends(require_module_read_access)])
 def get_deployment_logs(
     module_id: int,
     limit: int = 1000,
@@ -177,7 +182,7 @@ def get_deployment_logs(
 # Deployment History
 # ============================================================================
 
-@router.get("/{module_id}/deployments", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/deployments", dependencies=[Depends(require_module_read_access)])
 def get_deployment_history(
     module_id: int,
     action: str | None = Query(None, description="Filter by action: plan, apply, destroy"),
@@ -251,7 +256,7 @@ def get_deployment_history(
 @router.get(
     "/{module_id}/deployments/{deployment_id}/output",
     response_model=DeploymentOutputResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_module_read_access)],
 )
 @handle_route_errors("get deployment output")
 def get_deployment_output(
@@ -325,7 +330,7 @@ def get_deployment_output(
     )
 
 
-@router.get("/project/{project_id}/deployments", dependencies=[Depends(require_viewer)])
+@router.get("/project/{project_id}/deployments", dependencies=[Depends(require_project_read_access)])
 def get_project_deployment_history(
     project_id: int,
     action: str | None = Query(None, description="Filter by action"),
@@ -401,7 +406,7 @@ def get_project_deployment_history(
 # State Management
 # ============================================================================
 
-@router.get("/{module_id}/state-info", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/state-info", dependencies=[Depends(require_module_read_access)])
 def get_module_state_info(module_id: int, db: Session = Depends(get_db)):
     """
     Get state file metadata for a module (existence, lineage, serial number).
@@ -475,7 +480,7 @@ def get_module_state_info(module_id: int, db: Session = Depends(get_db)):
     return result
 
 
-@router.get("/{module_id}/state-resources", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/state-resources", dependencies=[Depends(require_module_read_access)])
 def get_module_state_resources(module_id: int, db: Session = Depends(get_db)):
     """
     Get list of resources managed by a module's state.

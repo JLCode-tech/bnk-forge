@@ -10,10 +10,16 @@ from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from core.errors import handle_route_errors
+from core.errors import NotFoundError, handle_route_errors
 from database import get_db
-from models import User
-from routes.auth import require_operator, require_project_owner, require_viewer
+from models import Project, User
+from routes.auth import (
+    check_project_read_access,
+    require_operator,
+    require_project_owner,
+    require_project_read_access,
+    require_viewer,
+)
 from schemas.stacks import (
     DuplicateTemplateRequest,
     ImportedBlueprintAddToProjectRequest,
@@ -79,14 +85,20 @@ def preview_stack_template(slug: str, db: Session = Depends(get_db)):
     return svc.preview_template(slug)
 
 
-@router.get("/templates/{slug}/required-inputs", dependencies=[Depends(require_viewer)])
+@router.get("/templates/{slug}/required-inputs")
 def get_stack_required_inputs(
     slug: str,
     project_id: int | None = Query(None, description="Project ID for pre-populating defaults from project context"),
     bare_metal_host_id: int | None = Query(None, description="Bare-metal host ID for version profile and DPU context"),
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """Get all required user inputs for a stack template."""
+    if project_id is not None:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        if not project:
+            raise NotFoundError("project", project_id)
+        check_project_read_access(user, project)
     if slug.startswith("release-"):
         release_id = int(slug.removeprefix("release-"))
         return ImportedBlueprintService(db).get_required_inputs(release_id)
@@ -145,10 +157,11 @@ def add_imported_blueprint_to_project(
     return result
 
 
-@router.get("/templates/{slug}/check-prerequisites", dependencies=[Depends(require_viewer)])
+@router.get("/templates/{slug}/check-prerequisites")
 def check_stack_prerequisites(
     slug: str,
     project_id: int = Query(..., description="Project ID to check secrets against"),
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """
@@ -156,6 +169,10 @@ def check_stack_prerequisites(
 
     Returns which required project secrets are present vs missing.
     """
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise NotFoundError("project", project_id)
+    check_project_read_access(user, project)
     svc = StackService(db)
     return svc.check_prerequisites(slug, project_id)
 
@@ -174,14 +191,14 @@ def create_stack_instance(project_id: int, stack_data: StackInstanceCreate, user
     return result
 
 
-@router.get("/projects/{project_id}/stacks", response_model=list[StackInstanceResponse], dependencies=[Depends(require_viewer)])
+@router.get("/projects/{project_id}/stacks", response_model=list[StackInstanceResponse], dependencies=[Depends(require_project_read_access)])
 def list_stack_instances(project_id: int, status: str | None = None, db: Session = Depends(get_db)):
     """List all stack instances in a project."""
     svc = StackService(db)
     return svc.list_instances(project_id, status=status)
 
 
-@router.get("/projects/{project_id}/stacks/{stack_id}", response_model=StackInstanceDetailResponse, dependencies=[Depends(require_viewer)])
+@router.get("/projects/{project_id}/stacks/{stack_id}", response_model=StackInstanceDetailResponse, dependencies=[Depends(require_project_read_access)])
 def get_stack_instance(project_id: int, stack_id: int, db: Session = Depends(get_db)):
     """Get stack instance details."""
     svc = StackService(db)
@@ -218,7 +235,7 @@ def run_stack_deployment(
     return result
 
 
-@router.get("/projects/{project_id}/stacks/{stack_id}/status", response_model=StackStatusResponse, dependencies=[Depends(require_viewer)])
+@router.get("/projects/{project_id}/stacks/{stack_id}/status", response_model=StackStatusResponse, dependencies=[Depends(require_project_read_access)])
 def get_stack_status(project_id: int, stack_id: int, db: Session = Depends(get_db)):
     """Get deployment progress and status."""
     svc = StackService(db)

@@ -25,7 +25,11 @@ from core.errors import BadRequestError, InternalError, NotFoundError, handle_ro
 from database import get_db
 from models import Project, ProjectModule, User
 from models.enums import ModuleStatus
-from routes.auth import require_module_owner, require_viewer
+from routes.auth import (
+    require_module_owner,
+    require_module_read_access,
+    require_project_read_access,
+)
 from services.infrastructure_access_service import (
     cleanup_durable_infra_private_key,
     normalize_module_outputs_in_place,
@@ -79,7 +83,7 @@ def check_state_file_exists(state_path: str) -> bool:
 # ============================================================
 
 
-@router.get("/module/{module_id}", dependencies=[Depends(require_viewer)])
+@router.get("/module/{module_id}", dependencies=[Depends(require_module_read_access)])
 @handle_route_errors("get module state")
 async def get_module_state(module_id: int, db: Session = Depends(get_db)):
     """
@@ -181,7 +185,7 @@ async def get_module_state(module_id: int, db: Session = Depends(get_db)):
         raise BadRequestError(f"Invalid state file: {str(e)}")
 
 
-@router.get("/module/{module_id}/resources", dependencies=[Depends(require_viewer)])
+@router.get("/module/{module_id}/resources", dependencies=[Depends(require_module_read_access)])
 @handle_route_errors("get module resources")
 async def get_module_resources(module_id: int, db: Session = Depends(get_db)):
     """
@@ -263,7 +267,7 @@ async def get_module_resources(module_id: int, db: Session = Depends(get_db)):
     return await asyncio.to_thread(_parse_unencrypted)
 
 
-@router.get("/module/{module_id}/resource/{resource_address:path}", dependencies=[Depends(require_viewer)])
+@router.get("/module/{module_id}/resource/{resource_address:path}", dependencies=[Depends(require_module_read_access)])
 @handle_route_errors("get resource details")
 def get_resource_details(module_id: int, resource_address: str, db: Session = Depends(get_db)):
     """
@@ -307,7 +311,7 @@ def get_resource_details(module_id: int, resource_address: str, db: Session = De
     return {"resource": resource, "dependencies": resource_dependencies, "dependents": resource_dependents}
 
 
-@router.get("/module/{module_id}/graph", dependencies=[Depends(require_viewer)])
+@router.get("/module/{module_id}/graph", dependencies=[Depends(require_module_read_access)])
 @handle_route_errors("get dependency graph")
 def get_dependency_graph(module_id: int, db: Session = Depends(get_db)):
     """
@@ -340,7 +344,7 @@ def get_dependency_graph(module_id: int, db: Session = Depends(get_db)):
     return {"exists": True, **graph}
 
 
-@router.get("/module/{module_id}/outputs", dependencies=[Depends(require_viewer)])
+@router.get("/module/{module_id}/outputs", dependencies=[Depends(require_module_read_access)])
 @handle_route_errors("get module outputs")
 def get_module_outputs(module_id: int, db: Session = Depends(get_db)):
     """
@@ -416,7 +420,7 @@ def refresh_module_state(module_id: int, user: User = Depends(require_module_own
     }
 
 
-@router.get("/module/{module_id}/raw", dependencies=[Depends(require_viewer)])
+@router.get("/module/{module_id}/raw", dependencies=[Depends(require_module_owner)])
 @handle_route_errors("get raw state")
 def get_raw_state(module_id: int, db: Session = Depends(get_db)):
     """
@@ -533,7 +537,7 @@ def reset_module_state(module_id: int, user: User = Depends(require_module_owner
     return result
 
 
-@router.get("/project/{project_id}/modules", dependencies=[Depends(require_viewer)])
+@router.get("/project/{project_id}/modules", dependencies=[Depends(require_project_read_access)])
 @handle_route_errors("get project modules with state")
 def get_project_modules_with_state(project_id: int, skip_cache: bool = False, db: Session = Depends(get_db)):
     """
