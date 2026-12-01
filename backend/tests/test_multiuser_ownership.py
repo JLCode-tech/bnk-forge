@@ -152,14 +152,18 @@ class TestOwnershipEnforcement:
         )
         assert response.status_code == 403, f"Expected 403, got {response.status_code}: {response.text}"
 
-    def test_all_users_can_view_projects(self, client, bob_headers, operator_a, operator_b, alice_project):
-        """All authenticated users can GET projects (view-only)."""
-        response = client.get("/api/projects", headers=bob_headers)
-        assert response.status_code == 200
-        data = response.json()
-        # Bob should be able to see alice's project in the list
-        project_names = [p["name"] for p in data["projects"]]
-        assert alice_project.name in project_names
+    def test_all_users_can_view_projects(
+        self, client, alice_headers, bob_headers, admin_headers, admin_user, operator_a, operator_b,
+        alice_project, legacy_project,
+    ):
+        """Package A read boundary: owners/admins see private projects; others see only unowned ones."""
+        def names(headers):
+            response = client.get("/api/projects", headers=headers)
+            assert response.status_code == 200
+            return {p["name"] for p in response.json()["projects"]}
+        assert alice_project.name in names(alice_headers) & names(admin_headers)
+        bob_sees = names(bob_headers)
+        assert legacy_project.name in bob_sees and alice_project.name not in bob_sees
 
     def test_project_creation_sets_owner(self, client, alice_headers, operator_a):
         """POST /api/projects sets user_id to the creating user."""

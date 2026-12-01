@@ -45,6 +45,10 @@ def _sa_json(**overrides) -> str:
     return json.dumps({**sa, **overrides})
 
 
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
 def _stored(db, pid: int, name: str) -> str:
     row = db.query(ProjectSecret).filter_by(project_id=pid, name=name, is_active=True).one()
     if row.secret_type == "file":
@@ -55,6 +59,7 @@ def _stored(db, pid: int, name: str) -> str:
 def _assert_canonical_far(value: str, sa: str | None = None) -> dict:
     doc = json.loads(base64.b64decode(value))  # decodes exactly once -> JSON (no double-encoding)
     assert doc["auths"] and normalize_cne_pull_secret(value) == value  # idempotent
+    assert all(entry["auth"] for entry in doc["auths"].values())  # helm login reads auths[host]["auth"]
     if sa is not None:
         entry = doc["auths"]["repo.f5.com"]
         assert json.loads(base64.b64decode(entry["password"])) == json.loads(sa)
@@ -115,14 +120,18 @@ class TestPackageECatalogCredentialIntegrityE2E:
         assert created.status_code == 200, created.text
         sid = created.json()["secret"]["id"]
         _assert_canonical_far(_stored(db, pid, "cne_pull_secret"), sa)
-        for raw, expect_sa in ((_b64(sa), sa), (dcfg, None), (_b64(dcfg), None), (synthetic_pull_secret(), None)):
+        url_b64 = base64.urlsafe_b64encode(dcfg.encode()).decode().rstrip("=")
+        for raw, expect_sa in ((_b64(sa), sa), (dcfg, None), (_b64(dcfg), None), (synthetic_pull_secret(), None),
+                               (url_b64, None)):
             assert client.put(f"{api}/{sid}/value", headers=admin_headers, json={"value": raw}).status_code == 200
             _assert_canonical_far(_stored(db, pid, "cne_pull_secret"), expect_sa)
         before = _stored(db, pid, "cne_pull_secret")
         assert client.put(f"{api}/{sid}/value", headers=admin_headers, json={"value": "[REDACTED]"}).status_code == 200
         assert _stored(db, pid, "cne_pull_secret") == before  # Package A redaction no-op preserved
         bad_far = ["bad", "todo", "{not json", _b64('{"auths": {}}'), _sa_json(client_email=""),
-                   json.dumps({"auths": {"repo.f5.com": {"auth": _b64("no-colon")}}})]
+                   json.dumps({"auths": {"repo.f5.com": {"auth": _b64("no-colon")}}}),
+                   json.dumps({"auths": {" ": {"username": "u", "password": "p"}}}),
+                   json.dumps({"auths": {"repo.f5.com": {"auth": _b64("robot:a"), "username": "robot", "password": "b"}}})]
         for bad in bad_far:
             resp = client.put(f"{api}/{sid}/value", headers=admin_headers, json={"value": bad})
             assert resp.status_code == 400 and resp.json()["error"]["code"] == "INVALID_CNE_PULL_SECRET", resp.text
@@ -136,11 +145,18 @@ class TestPackageECatalogCredentialIntegrityE2E:
         jid = ok.json()["secret"]["id"]
         for bad, reason in ((synthetic_jwt(exp=int(time.time()) - 60), "expired"), (synthetic_jwt(exp="soon"), "numeric"),
                             ("bad", "placeholder"), (token.rsplit(".", 1)[0] + ".", "non-empty"),
-                            ("e30." + token.split(".", 1)[1], "alg")):
+                            ("e30." + token.split(".", 1)[1], "alg"),
+                            (_b64url(b'{"alg":"NONE"}') + "." + token.split(".", 1)[1], "none"),
+                            (token.split(".")[0] + "." + _b64url(b'{"exp":NaN}') + ".c2ln", "JSON")):
             resp = client.put(f"{api}/{jid}/value", headers=admin_headers, json={"value": bad})
             assert resp.status_code == 400 and reason in resp.json()["error"]["message"], resp.text
             assert all(seg not in resp.text for seg in bad.split(".") if len(seg) > 8)
         assert _stored(db, pid, "jwt_token") == token
+        slot = client.post(f"{api}/value", headers=admin_headers, json={"name": "slot", "value": "not-a-jwt"})
+        retarget = client.put(f"{api}/{slot.json()['secret']['id']}/value", headers=admin_headers,
+                              json={"target_variable_name": "jwt_token"})  # metadata-only retarget re-validates
+        pvars = client.put(f"/api/projects/{pid}/variables", headers=admin_headers, json={"variables": {"jwt_token": "bad"}})
+        assert retarget.status_code == pvars.status_code == 400, (retarget.text, pvars.text)
 
         # 3. /file and /import feed uploads (JSON wrappers, YAML snippets, archives) through the same normalizer.
         pid2 = make_project().id
@@ -185,10 +201,16 @@ class TestPackageECatalogCredentialIntegrityE2E:
         jwt_row = db.query(ProjectSecret).filter_by(project_id=bp_pid, name="jwt_token", is_active=True).one()
         jwt_row.value_encrypted = encrypt_value(synthetic_jwt(exp=int(time.time()) - 5))
         db.commit()
-        dep = client.post(f"/api/stacks/projects/{bp_pid}/stacks/{stack_id}/run-deploy", headers=admin_headers)
-        assert dep.status_code == 400 and dep.json()["error"]["code"] == "INVALID_SECRETS", dep.text
         module_ids = [m.id for m in db.query(ProjectModule).filter_by(project_id=bp_pid)]
+        run_deploy = f"/api/stacks/projects/{bp_pid}/stacks/{stack_id}/run-deploy"
+        for dep_url in (run_deploy, f"/api/project-modules/{module_ids[0]}/deploy"):  # stack + single module
+            dep = client.post(dep_url, headers=admin_headers)
+            assert dep.status_code == 400 and dep.json()["error"]["code"] == "INVALID_SECRETS", dep.text
+        jwt_row.is_active = False  # a deleted required blueprint input also fails closed
+        db.commit()
+        assert "missing" in client.post(run_deploy, headers=admin_headers).json()["error"]["message"]
         assert db.query(Task).filter(Task.module_id.in_(module_ids)).count() == 0
+        jwt_row.is_active = True
         jwt_row.value_encrypted = encrypt_value(token)
         db.commit()
         with patch("requests.post", side_effect=AssertionError("no CWC/FAR")), \
@@ -212,8 +234,10 @@ class TestPackageECatalogCredentialIntegrityE2E:
 
     def test_multi_source_sync_resolution_and_scoped_supply_chain(self, client, admin_headers, db, tmp_path):
         root = str(tmp_path)
-        linked = _source(db, "flo-src modules", "https://example.invalid/flo-src")
-        shared = _source(db, "shared modules", "https://github.com/example/bnk-forge-catalog-shared.git")
+        linked = _source(db, "flo-src modules", "https://EXAMPLE.invalid/Flo-Src/")  # case/URL-normalized link
+        shared = _source(db, "shared modules", "https://example.invalid/bnk-forge-catalog-shared.git")
+        foreign = _source(db, "foreign shared", "git@evil.invalid:x/bnk-forge-catalog-shared.git")
+        _sync(client, admin_headers, foreign, _repo(root, "foreign", {"shared/lib": "hijack"}))
         fork = _source(db, "fork modules", "https://example.invalid/fork")
         _sync(client, admin_headers, linked, _repo(root, "linked", {"bnk/flo": "a", "common/util": "same"}))
         _sync(client, admin_headers, shared, _repo(root, "shared", {"shared/lib": "s"}))
@@ -231,7 +255,9 @@ class TestPackageECatalogCredentialIntegrityE2E:
         svc = ImportedBlueprintService(db)
         release = svc.get_release(rel["id"])
         assert svc._resolve_library_module("bnk/flo", "1.0.0", release).module_source_id == linked.id  # linked wins
-        assert svc._resolve_library_module("shared/lib", "1.0.0", release).module_source_id == shared.id  # shared next
+        assert svc._resolve_library_module("shared/lib", "1.0.0", release).module_source_id == shared.id  # same-owner shared
+        with pytest.raises(ConflictError):
+            svc._resolve_library_module("shared/lib", "1.0.0")  # two shared sources at one tier, divergent
         assert svc._resolve_library_module("common/util", "1.0.0").module_source_id in (linked.id, fork.id)  # same digest
         with pytest.raises(ConflictError) as divergent:
             svc._resolve_library_module("bnk/flo", "1.0.0")
@@ -259,16 +285,21 @@ class TestPackageECatalogCredentialIntegrityE2E:
             for bad_root in (art(None, "root2", "ghcr.io", version="1.0.0", artifact_references=refs),
                              art(linked, "root3", "ghcr.io", version="1.0.0",
                                  artifact_references={**refs, "nodes": ["root3@1.0.0", "ghost@2.0.0"]}),
-                             art(linked, "root4", "ghcr.io", digest="latest", version="1.0.0")):
+                             art(linked, "root4", "ghcr.io", digest="latest", version="1.0.0"),
+                             art(linked, "root5", "ghcr.io", version="1.0.0", artifact_references={**refs, "nodes": ["side"]}),
+                             ModuleLibraryFactory(db, name="root6", version="1.0.0", module_source_kind="artifact",
+                                                  pack_manifest={"kind": "container_image"})):
                 with pytest.raises(sc.SupplyChainPolicyError):
                     sc.resolve_graph_pull_authfile(db, bad_root)
 
     def test_execution_time_tree_digest_verification(self, client, admin_headers, db, tmp_path):
         src = _source(db, "exec modules", "https://example.invalid/exec")
-        repo = _repo(str(tmp_path), "exec", {"bnk/flo": 'resource "null_resource" "x" {}'})
+        body = 'module "c" {\n  source = "../common"\n}\n'
+        repo = _repo(str(tmp_path), "exec", {"bnk/flo": body, "bnk/common": "# shared helper"})
         _sync(client, admin_headers, src, repo)
-        row = db.query(ModuleLibrary).filter_by(module_source_id=src.id).one()
+        row = db.query(ModuleLibrary).filter_by(module_source_id=src.id, path="bnk/flo").one()
         assert row.tree_sha256 and row.content_sha256 and row.git_source.endswith("//bnk/flo")
+        assert list(row.sibling_tree_digests) == ["bnk/common"]
 
         def fake_clone(argv, **_kw):
             shutil.copytree(repo, argv[-1], dirs_exist_ok=True)
@@ -290,10 +321,24 @@ class TestPackageECatalogCredentialIntegrityE2E:
                     materialize(bad)
                 assert os.listdir(bad) == []  # nothing tampered reaches the workspace
                 with open(os.path.join(repo, "bnk/flo/main.tf"), "w") as fh:
-                    fh.write('resource "null_resource" "x" {}')
-
-        hashed_without_tree = ModuleLibraryFactory(db, content_sha256="c" * 64, module_source_id=src.id,
-                                                   module_source_kind="git_catalog")
+                    fh.write(body)
+        assert os.path.exists(os.path.join(good, ".forge_siblings", "common", "main.tf"))  # verified sibling
+        with open(os.path.join(repo, "bnk/common/main.tf"), "a") as fh:
+            fh.write("# TAMPERED_SIBLING\n")
+        with patch("services.execution.opentofu_runtime.subprocess.run", side_effect=fake_clone), \
+             pytest.raises(ModuleTreeDigestError):
+            runtime._clone_module_source(row.git_source, tempfile.mkdtemp(dir=tmp_path), src, lib_module=row)
+        os.symlink(str(tmp_path), os.path.join(repo, "bnk/flo/leak"))  # symlink escaping the module tree
         with pytest.raises(ModuleTreeDigestError):
-            verify_module_tree(hashed_without_tree, repo)
-        verify_module_tree(ModuleLibraryFactory(db, module_source_kind="git_catalog"), repo)  # legacy row tolerated
+            runtime._copy_source_from_shared_repo(row.git_source, repo, tempfile.mkdtemp(dir=tmp_path), lib_module=row)
+        os.remove(os.path.join(repo, "bnk/flo/leak"))
+
+        # PKG-E-01: v2_164-migrated hashed rows (no tree digest) are never wedged; the latest backfills once.
+        grandfathered = ModuleLibraryFactory(db, content_sha256="c" * 64, module_source_id=src.id,
+                                             module_source_kind="git_catalog", is_latest=True)
+        verify_module_tree(grandfathered, os.path.join(repo, "bnk/flo"))
+        assert grandfathered.tree_sha256 == row.tree_sha256
+        db.flush()
+        grandfathered.tree_sha256 = "f" * 64  # PKG-E-11: frozen once recorded
+        with pytest.raises(ValueError, match="immutable"):
+            db.flush()
