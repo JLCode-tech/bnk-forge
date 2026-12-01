@@ -456,6 +456,14 @@ class ProjectModuleService(BaseService):
         self.db.flush()
         self.db.refresh(module)
 
+        if module.stack_instance_id and (variable_overrides is not None or enabled is not None):
+            from services.stack_verification_service import invalidate_stack_verification_for_config_change
+
+            if module.stack_instance is not None:
+                invalidate_stack_verification_for_config_change(
+                    self.db, module.stack_instance, changed_module=module
+                )
+
         # When a disabled module is being re-enabled, recompute dependencies and
         # deployment order for the whole project so the dispatch sequencer has an
         # up-to-date view before any apply is dispatched.
@@ -475,6 +483,10 @@ class ProjectModuleService(BaseService):
         if warnings:
             response["warnings"] = warnings
         return response
+
+    def update_module_variables(self, module_id: int, variables: dict) -> dict:
+        """Update module variable overrides and invalidate superseded stack verification."""
+        return self.update_module(module_id=module_id, variable_overrides=variables)
 
     def change_module_version(self, module_id: int, target_version: str) -> dict:
         """Re-pin a project module to a different catalog version of its path.
@@ -537,6 +549,13 @@ class ProjectModuleService(BaseService):
         module.module_library_id = target.id
         self.db.flush()
         self.db.refresh(module)
+
+        if module.stack_instance is not None:
+            from services.stack_verification_service import invalidate_stack_verification_for_config_change
+
+            invalidate_stack_verification_for_config_change(
+                self.db, module.stack_instance, changed_module=module
+            )
 
         logger.info(
             "Project module %s re-pinned: %s %s -> %s",
@@ -1090,6 +1109,10 @@ class ProjectModuleService(BaseService):
 
         assert_module_catalog_active(module)
         assert_module_credentials(module)
+        if module.stack_instance is not None:
+            from services.release_lock_service import ensure_stack_release_lock
+
+            ensure_stack_release_lock(self.db, module.stack_instance)
         project = module.project
 
         # Validate
@@ -1141,6 +1164,10 @@ class ProjectModuleService(BaseService):
 
         assert_module_catalog_active(module)
         assert_module_credentials(module)
+        if module.stack_instance is not None:
+            from services.release_lock_service import ensure_stack_release_lock
+
+            ensure_stack_release_lock(self.db, module.stack_instance)
         project = module.project
 
         # Validate
@@ -1177,6 +1204,10 @@ class ProjectModuleService(BaseService):
             self.db, module, to_status="applying",
             task_id=task.id, reason=f"submit_apply by {triggered_by}",
         )
+        if module.stack_instance is not None:
+            from services.stack_verification_service import reconcile_stack_verification
+
+            reconcile_stack_verification(self.db, module.stack_instance)
 
         logger.info(f"Submitted apply task {task.id} (celery: {celery_result.id}) for module {module_id}")
 
@@ -1634,6 +1665,10 @@ class ProjectModuleService(BaseService):
 
         assert_module_catalog_active(module)
         assert_module_credentials(module)
+        if module.stack_instance is not None:
+            from services.release_lock_service import ensure_stack_release_lock
+
+            ensure_stack_release_lock(self.db, module.stack_instance)
         # A disabled module is not runnable by ANY path (issue #527). This one
         # does not go through _validate_for_operation the way submit_plan and
         # submit_apply do, so without this check the endpoint the UI's Deploy
@@ -1677,6 +1712,11 @@ class ProjectModuleService(BaseService):
             logger.info(f"Deployment task {task.id} queued for module {module_id}")
             message = "Deployment queued successfully"
 
+        if module.stack_instance is not None:
+            from services.stack_verification_service import reconcile_stack_verification
+
+            reconcile_stack_verification(self.db, module.stack_instance)
+
         return {
             "task_id": task.id,
             "celery_task_id": celery_result.id,
@@ -1694,6 +1734,10 @@ class ProjectModuleService(BaseService):
         module = self.get_module(module_id)
         assert_module_catalog_active(module)
         assert_module_credentials(module)
+        if module.stack_instance is not None:
+            from services.release_lock_service import ensure_stack_release_lock
+
+            ensure_stack_release_lock(self.db, module.stack_instance)
 
         if not module.enabled:
             raise BadRequestError("Module is disabled — enable it before retrying")
@@ -1758,6 +1802,10 @@ class ProjectModuleService(BaseService):
             task_id=task.id,
             reason=f"retry_deployment ({retry_task_type}) by {triggered_by}",
         )
+        if module.stack_instance is not None:
+            from services.stack_verification_service import reconcile_stack_verification
+
+            reconcile_stack_verification(self.db, module.stack_instance)
 
         logger.info(f"Deployment retry task {task.id} queued for module {module_id}")
 
@@ -2046,9 +2094,15 @@ class ProjectModuleService(BaseService):
                 project_secret). These are excluded from the strict required-present
                 check so create/update does not reject them when omitted or empty.
         """
+        from services.release_lock_service import LOCK_INPUT_KEYS
+
         warnings = []
         schema_var_names: set[str] = set()
-        skip_names: set[str] = (context_resolved_var_names or set()) | self._non_user_var_names(library_module)
+        skip_names: set[str] = (
+            (context_resolved_var_names or set())
+            | self._non_user_var_names(library_module)
+            | set(LOCK_INPUT_KEYS)
+        )
 
         has_inputs_metadata = bool(
             isinstance(library_module.inputs_metadata, dict)

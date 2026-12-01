@@ -968,6 +968,12 @@ class StackService(BaseService):
         self.db.flush()
         self.db.refresh(stack_instance)
 
+        from services.release_lock_service import ensure_stack_release_lock
+        from services.stack_verification_service import reconcile_stack_verification
+
+        ensure_stack_release_lock(self.db, stack_instance)
+        reconcile_stack_verification(self.db, stack_instance)
+
         # Mirror stack-wide flat inputs into project variable defaults immediately
         # so all modules in the blueprint can reliably resolve shared inputs such as
         # user_ip across deploy/retry/resume flows.
@@ -1037,10 +1043,112 @@ class StackService(BaseService):
             "started_at": stack.started_at,
             "completed_at": stack.completed_at,
             "error_message": redact_log_text_for_project(self.db, stack.project_id, stack.error_message),
+            "infrastructure_created": bool(stack.infrastructure_created),
+            "bnk_ready": bool(stack.bnk_ready),
+            "licensed": bool(stack.licensed),
+            "traffic_verified": bool(stack.traffic_verified),
+            "verification_stage": stack.verification_stage or "unverified",
+            "verification_summary": stack.verification_summary,
+            "deployable_release_id": stack.deployable_release_id,
+            "release_selector": stack.release_selector,
+            "locked_resolved_tag": stack.locked_resolved_tag,
+            "locked_manifest_digest": stack.locked_manifest_digest,
+            "locked_archive_sha256": stack.locked_archive_sha256,
+            "locked_bom_sha256": stack.locked_bom_sha256,
+            "release_lock_revision": stack.release_lock_revision,
+            "release_locked_at": stack.release_locked_at,
             "created_at": stack.created_at,
             "updated_at": stack.updated_at,
             "modules": serialized_modules,
         }
+
+    def update_instance(
+        self,
+        project_id: int,
+        stack_id: int,
+        *,
+        name: str | None = None,
+        variables: dict | None = None,
+        deployable_release_id: int | None = None,
+    ) -> dict:
+        """Update stack instance configuration or release selector, invalidating superseded verification."""
+        from services.release_lock_service import extract_stack_bnk_selector, refresh_stack_release_lock
+        from services.stack_verification_service import invalidate_stack_verification_for_config_change
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        stack = self._get_stack(project_id, stack_id)
+        if name is not None:
+            stack.name = name
+
+        prior_selector = stack.release_selector or extract_stack_bnk_selector(self.db, stack)
+        selector_changed_to: str | None = None
+        config_changed = False
+
+        if variables is not None:
+            proj_top, proj_nested, proj_by_path = collect_project_module_schemas(self.db, project_id)
+            tpl_top, tpl_nested, tpl_by_path = self._collect_template_sensitive_schemas(
+                stack.template, stack.blueprint_release_id
+            )
+            sanitized_vars, _ = extract_and_persist_secrets(
+                self.db,
+                project_id=project_id,
+                variables=variables,
+                sensitive_top_names=proj_top | tpl_top,
+                sensitive_nested_paths=proj_nested | tpl_nested,
+                module_schemas_by_path={**tpl_by_path, **proj_by_path},
+                validate_redacted_placeholders=True,
+            )
+            merged_vars = dict(stack.variables or {})
+            merged_vars.update(sanitized_vars)
+            stack.variables = merged_vars
+            flag_modified(stack, "variables")
+            self._persist_stack_variable_defaults(stack.project, sanitized_vars)
+            config_changed = True
+
+            new_selector = extract_stack_bnk_selector(self.db, stack)
+            if new_selector and new_selector != prior_selector:
+                selector_changed_to = new_selector
+
+        if deployable_release_id is not None or selector_changed_to is not None:
+            inactive_reason = inactive_stack_reason(self.db, stack, deployable_release_id)
+            if inactive_reason:
+                raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
+            if deployable_release_id is not None:
+                self._stamp_host_release(stack, deployable_release_id)
+            refresh_stack_release_lock(
+                self.db,
+                stack,
+                bnk_manifest_version=selector_changed_to,
+                deployable_release_id=deployable_release_id,
+            )
+        elif config_changed:
+            invalidate_stack_verification_for_config_change(self.db, stack)
+
+        self.db.flush()
+        return self.get_instance(project_id, stack_id)
+
+    def refresh_release_lock(
+        self,
+        project_id: int,
+        stack_id: int,
+        *,
+        bnk_manifest_version: str | None = None,
+        deployable_release_id: int | None = None,
+    ) -> dict:
+        """Explicitly refresh/upgrade a stack's release lock and reset downstream gates."""
+        from services.release_lock_service import refresh_stack_release_lock
+
+        stack = self._get_stack(project_id, stack_id)
+        if deployable_release_id is not None:
+            self._stamp_host_release(stack, deployable_release_id)
+        refresh_stack_release_lock(
+            self.db,
+            stack,
+            bnk_manifest_version=bnk_manifest_version,
+            deployable_release_id=deployable_release_id,
+        )
+        self.db.flush()
+        return self.get_instance(project_id, stack_id)
 
     def _stamp_host_release(self, stack: StackInstance, deployable_release_id: int) -> None:
         """Stamp the chosen BNK release onto the bare-metal host's version_profile_id.
@@ -1101,6 +1209,10 @@ class StackService(BaseService):
         # ADR-478 P1b: stamp the chosen BNK release onto the host carrier before module creation.
         if deployable_release_id is not None:
             self._stamp_host_release(stack, deployable_release_id)
+
+        from services.release_lock_service import ensure_stack_release_lock
+
+        ensure_stack_release_lock(self.db, stack, deployable_release_id=deployable_release_id)
 
         try:
             deployment_service = StackDeploymentService(self.db)
@@ -1168,6 +1280,10 @@ class StackService(BaseService):
         # ADR-478 P1b: re-stamp host release on run-deploy (idempotent; supports retry with a different release).
         if deployable_release_id is not None:
             self._stamp_host_release(stack, deployable_release_id)
+
+        from services.release_lock_service import ensure_stack_release_lock
+
+        ensure_stack_release_lock(self.db, stack, deployable_release_id=deployable_release_id)
 
         # Re-sync stack-supplied shared defaults before every run to keep retry/resume
         # flows truthful when stack variables are module-scoped (e.g., user_ip).
@@ -1319,9 +1435,12 @@ class StackService(BaseService):
         stack.current_step = len(already_applied)
         stack.total_steps = len(modules)
 
+        from services.stack_verification_service import reconcile_stack_verification
+
         if not pending_modules:
             stack.status = StackInstanceStatus.DEPLOYED
             stack.completed_at = datetime.now(UTC)
+            reconcile_stack_verification(self.db, stack, modules=modules)
             return {
                 "status": "deployed",
                 "message": f"All {len(already_applied)} modules already deployed, no variable changes detected.",
@@ -1465,6 +1584,9 @@ class StackService(BaseService):
                 "total_modules": len(modules),
             }
 
+        reconcile_stack_verification(self.db, stack, modules=modules)
+        self.db.commit()
+
         return {
             "status": "deploying",
             "message": f"Deploying {queued_count} modules ({skipped_count} already applied).",
@@ -1472,6 +1594,8 @@ class StackService(BaseService):
             "skipped_modules": skipped_count,
             "total_modules": len(modules),
         }
+
+    deploy_instance = deploy_stack
 
     def get_stack_status(self, project_id: int, stack_id: int) -> dict:
         """Get deployment progress and status."""

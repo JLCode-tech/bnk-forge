@@ -661,6 +661,13 @@ def build_variables(
     if first_cluster is not None:
         _inject_cluster_kubeconfig(variables, lib_module, first_cluster)
 
+    # Layer 5d: Hydrate frozen StackInstance BNK release-lock inputs strictly for
+    # keys declared in lib_module.variables_schema (GAP C2).
+    if db is not None and lib_module is not None:
+        from services.release_lock_service import inject_release_lock_variables
+
+        inject_release_lock_variables(db, module, lib_module, variables)
+
     # Layer 6: Project secrets (hydrated from DB + caller-prepared file/value secrets)
     from services.secret_containment import (
         REDACTED_VALUE,

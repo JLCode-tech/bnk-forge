@@ -193,7 +193,12 @@ def _publish_task_completion(task: TaskModel):
 
 
 # Import CallbackTask from shared helpers (shared base class)
-from tasks._tofu_helpers import CallbackTask, _trigger_next_destroy_module, _update_stack_status_if_needed
+from tasks._tofu_helpers import (
+    CallbackTask,
+    _duration_secs,
+    _trigger_next_destroy_module,
+    _update_stack_status_if_needed,
+)
 
 
 @celery_app.task(
@@ -278,7 +283,7 @@ def run_k8s_init(self, task_db_id: int, module_id: int, auto_apply: bool = False
                     module_fields = {"status": "init_failed", "deployment_error": result.error_message}
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **module_fields)
 
                 from services.project_service import update_project_counts
@@ -432,7 +437,7 @@ def run_k8s_plan(self, task_db_id: int, module_id: int, **kwargs):
 
                 task.status = "completed"
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, status="planned", deployment_error=None)
 
                 from services.project_service import update_project_counts
@@ -622,12 +627,39 @@ def run_k8s_apply(self, task_db_id: int, module_id: int, **kwargs):
                     }
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **module_fields)
 
                 from services.project_service import update_project_counts
                 update_project_counts(db, project.id)
                 db.commit()
+
+                apply_succeeded = bool(result.success)
+                if apply_succeeded:
+                    from services.release_lock_service import ReleaseLockConflictError
+                    from tasks._tofu_helpers import run_post_apply_cluster_and_lock_hooks
+
+                    try:
+                        run_post_apply_cluster_and_lock_hooks(
+                            db,
+                            module,
+                            result.outputs or {},
+                            task=task,
+                        )
+                    except ReleaseLockConflictError as lock_exc:
+                        apply_succeeded = False
+                        task.exit_code = 1
+                        task.status = "failed"
+                        task.error = str(lock_exc)
+                        set_locked_module_fields(
+                            db,
+                            module,
+                            lock,
+                            status="apply_failed",
+                            deployment_error=str(lock_exc)[:2000],
+                        )
+                        update_project_counts(db, project.id)
+                        db.commit()
 
                 _create_deployment_record(db, task, module, "apply", result)
 
@@ -635,7 +667,7 @@ def run_k8s_apply(self, task_db_id: int, module_id: int, **kwargs):
                 _update_stack_status_if_needed(module, db)
 
             return {
-                "success": result.success,
+                "success": apply_succeeded,
                 "exit_code": task.exit_code,
                 "outputs": result.outputs,
                 "engine": engine_label,
@@ -792,7 +824,7 @@ def run_k8s_destroy(self, task_db_id: int, module_id: int, **kwargs):
                     }
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **module_fields)
 
                 from services.project_service import update_project_counts

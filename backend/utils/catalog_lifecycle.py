@@ -77,6 +77,8 @@ def inactive_deployable_reason(release) -> str | None:
 def inactive_stack_reason(db: Session, stack, deployable_release_id: int | None = None) -> str | None:
     from models import BlueprintRelease, BnkDeployableRelease
 
+    if deployable_release_id is None and getattr(stack, "deployable_release_id", None) is not None:
+        deployable_release_id = stack.deployable_release_id
     if deployable_release_id is None:
         from models.bare_metal import BareMetalHost
 

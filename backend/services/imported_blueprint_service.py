@@ -453,6 +453,13 @@ class ImportedBlueprintService:
             self.db.query(ProjectModule).filter(ProjectModule.id.in_(created_module_ids)).update(
                 {ProjectModule.stack_instance_id: stack.id}, synchronize_session=False
             )
+            self.db.expire(stack, ["modules"])
+
+            from services.release_lock_service import ensure_stack_release_lock
+            from services.stack_verification_service import reconcile_stack_verification
+
+            ensure_stack_release_lock(self.db, stack)
+            reconcile_stack_verification(self.db, stack)
 
             self.db.commit()
         except Exception:
@@ -563,6 +570,13 @@ class ImportedBlueprintService:
             self.db.query(ProjectModule).filter(ProjectModule.id.in_(created_module_ids)).update(
                 {ProjectModule.stack_instance_id: stack.id}, synchronize_session=False
             )
+            self.db.expire(stack, ["modules"])
+
+        from services.release_lock_service import ensure_stack_release_lock
+        from services.stack_verification_service import reconcile_stack_verification
+
+        ensure_stack_release_lock(self.db, stack)
+        reconcile_stack_verification(self.db, stack)
         self.db.commit()
 
         return {

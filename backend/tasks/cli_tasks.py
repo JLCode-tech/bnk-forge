@@ -35,6 +35,7 @@ from services.secrets_service import SecretsService
 from tasks._task_lookup import fetch_task_or_raise
 from tasks._tofu_helpers import (
     CallbackTask,
+    _duration_secs,
     _mark_task_failed,
     _notify_task_started,
     _publish_task_completion,
@@ -468,7 +469,7 @@ def run_cli_init(self, task_db_id: int, module_id: int, auto_apply: bool = False
                     module_fields = {"status": "init_failed", "deployment_error": task.error}
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **module_fields)
 
                 update_project_counts(db, module.project_id)
@@ -612,47 +613,46 @@ def run_cli_apply(self, task_db_id: int, module_id: int, **kwargs):
                     }
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **module_fields)
 
                 update_project_counts(db, module.project_id)
                 db.commit()
 
-                # Auto-register EKS cluster when the apply produced the full contract
-                if result.success:
-                    from services.eks_service import (
-                        matches_eks_output_contract,
-                        register_eks_cluster,
-                    )
-                    from tasks.cluster_scan_task import enqueue_cluster_scan
+                # Shared post-apply lock capture, cluster auto-registration, and release stamping
+                apply_succeeded = bool(result.success)
+                if apply_succeeded:
+                    from services.release_lock_service import ReleaseLockConflictError
+                    from tasks._tofu_helpers import run_post_apply_cluster_and_lock_hooks
 
-                    if matches_eks_output_contract(module.outputs or {}):
-                        try:
-                            cluster = register_eks_cluster(db, module)
-                            db.commit()
-                            enqueue_cluster_scan(int(cluster.id))
-                            task.meta_data = task.meta_data or {}
-                            task.meta_data["cluster_auto_registered"] = {
-                                "cluster_id": cluster.id,
-                                "cluster_name": cluster.name,
-                            }
-                            db.commit()
-                            logger.info(
-                                "Auto-registered EKS cluster %s (id=%s) from CLI apply",
-                                cluster.name,
-                                cluster.id,
-                            )
-                        except Exception as _reg_exc:
-                            logger.warning(
-                                "CLI apply: EKS auto-registration failed (non-fatal): %s",
-                                _reg_exc,
-                            )
+                    try:
+                        run_post_apply_cluster_and_lock_hooks(
+                            db,
+                            module,
+                            module.outputs or {},
+                            task=task,
+                            workspace_path=getattr(ctx, "workspace_path", None),
+                        )
+                    except ReleaseLockConflictError as lock_exc:
+                        apply_succeeded = False
+                        task.exit_code = 1
+                        task.status = "failed"
+                        task.error = str(lock_exc)
+                        set_locked_module_fields(
+                            db,
+                            module,
+                            lock,
+                            status="apply_failed",
+                            deployment_error=str(lock_exc)[:2000],
+                        )
+                        update_project_counts(db, module.project_id)
+                        db.commit()
 
                 create_deployment_record(db, task, module, "apply", task.logs)
                 _update_stack_status_if_needed(module, db)
 
             return {
-                "success": result.success,
+                "success": apply_succeeded,
                 "exit_code": task.exit_code,
                 "outputs": module_fields.get("outputs", {}),
             }
@@ -750,7 +750,7 @@ def run_cli_plan(self, task_db_id: int, module_id: int, **kwargs):
                     task.error = plan_result.details[:500]
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 # Store plan output for reference and transition module status
                 plan_fields = {
                     "status": "planned" if success else "plan_failed",
@@ -854,7 +854,7 @@ def run_cli_destroy(self, task_db_id: int, module_id: int, **kwargs):
                     }
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **module_fields)
 
                 update_project_counts(db, module.project_id)

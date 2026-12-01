@@ -521,6 +521,12 @@ def delete_stack_variable_secret(
 
     stack.variables = variables
     flag_modified(stack, "variables")
+    from services.credential_normalization import special_credential_name
+
+    if special_credential_name(name, name) == "jwt_token":
+        from services.stack_verification_service import invalidate_project_license_verification
+
+        invalidate_project_license_verification(db, project_id)
     db.commit()
     _invalidate_secrets_cache(project_id)
     return {"success": True}

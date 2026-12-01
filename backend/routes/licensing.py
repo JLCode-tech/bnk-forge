@@ -249,6 +249,8 @@ async def get_license_status_endpoint(
             return cached
 
     # Try operator path
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
+
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -262,18 +264,24 @@ async def get_license_status_endpoint(
             )
         response = {**result, "operator_dispatch": True}
         cache.set(cache_key, response, ttl_seconds=120)
+        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=response)
+        db.commit()
         return response
 
     # Legacy fallback
     try:
         k8s_service = KubernetesService(db)
-        return await asyncio.to_thread(
+        response = await asyncio.to_thread(
             legacy_get_license_status,
             k8s_service,
             cluster_id,
             force=force,
             allow_create_pod=create_client_pod or force,
         )
+        if response.get("success") or response.get("installed") is False:
+            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=response)
+            db.commit()
+        return response
     except QKViewError as e:
         raise HTTPException(
             status_code=e.status_code or 502,
@@ -351,6 +359,7 @@ async def activate_license_endpoint(
     or update an existing license.
     """
     from core.cache import cache
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
 
     # Try operator path
     result = await _try_operator_dispatch(
@@ -360,6 +369,8 @@ async def activate_license_endpoint(
         payload={"jwt": request.jwt},
     )
     if result is not None:
+        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result)
+        db.commit()
         if not result.get("success"):
             raise HTTPException(
                 status_code=502,
@@ -378,6 +389,7 @@ async def activate_license_endpoint(
             status_code=e.status_code or 502,
             detail=str(e),
         )
+    db.commit()
     if not result.get("success"):
         raise HTTPException(
             status_code=502,
@@ -418,6 +430,7 @@ async def renew_license_endpoint(
     """
     # Try operator path
     from core.cache import cache
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
 
     action = "cwc_license_force_renew" if request.force else "cwc_license_renew"
     timeout = 180.0 if request.force else 60.0
@@ -429,6 +442,8 @@ async def renew_license_endpoint(
         timeout=timeout,
     )
     if result is not None:
+        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result)
+        db.commit()
         if not result.get("success"):
             raise HTTPException(
                 status_code=502,
@@ -453,6 +468,7 @@ async def renew_license_endpoint(
             status_code=e.status_code or 502,
             detail=str(e),
         )
+    db.commit()
     if not result.get("success"):
         raise HTTPException(
             status_code=502,
@@ -481,6 +497,7 @@ async def post_license_receipt_endpoint(
     use this endpoint to deliver the manifest to CWC.
     """
     from core.cache import cache
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
 
     # Try operator path
     result = await _try_operator_dispatch(
@@ -490,6 +507,8 @@ async def post_license_receipt_endpoint(
         payload={"manifest": request.manifest},
     )
     if result is not None:
+        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, is_receipt=True)
+        db.commit()
         if not result.get("success"):
             raise HTTPException(
                 status_code=502,
@@ -512,6 +531,7 @@ async def post_license_receipt_endpoint(
             status_code=e.status_code or 502,
             detail=str(e),
         )
+    db.commit()
     if not result.get("success"):
         raise HTTPException(
             status_code=502,

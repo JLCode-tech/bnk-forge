@@ -1,6 +1,6 @@
 """StackTemplate and StackInstance models."""
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, false
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -80,12 +80,33 @@ class StackInstance(Base):
     completed_at = Column(DateTime(timezone=True))
     error_message = Column(Text)
 
+    # Honest non-collapsed verification lifecycle (GAP C1 / D-017 / D-029 / D-031)
+    infrastructure_created = Column(Boolean, nullable=False, default=False, server_default=false())
+    bnk_ready = Column(Boolean, nullable=False, default=False, server_default=false())
+    licensed = Column(Boolean, nullable=False, default=False, server_default=false())
+    traffic_verified = Column(Boolean, nullable=False, default=False, server_default=false())
+    verification_stage = Column(String(50), nullable=False, default="unverified", server_default="unverified")
+    verification_summary = Column(JSON, nullable=True)
+
+    # Resolve-once BNK release lock (GAP C2 / ADR-478 / ADR-494)
+    deployable_release_id = Column(
+        Integer, ForeignKey("bnk_deployable_release.id", ondelete="SET NULL"), nullable=True
+    )
+    release_selector = Column(String(100), nullable=True)
+    locked_resolved_tag = Column(String(255), nullable=True)
+    locked_manifest_digest = Column(String(128), nullable=True)
+    locked_archive_sha256 = Column(String(64), nullable=True)
+    locked_bom_sha256 = Column(String(64), nullable=True)
+    release_lock_revision = Column(String(64), nullable=True)
+    release_locked_at = Column(DateTime(timezone=True), nullable=True)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     # Relationships
     project = relationship("Project", back_populates="stack_instances")
     template = relationship("StackTemplate", back_populates="stack_instances")
+    deployable_release = relationship("BnkDeployableRelease", foreign_keys=[deployable_release_id])
     modules = relationship("ProjectModule", back_populates="stack_instance", lazy="selectin")
 
     @property

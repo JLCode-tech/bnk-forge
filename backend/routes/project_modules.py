@@ -411,6 +411,36 @@ def get_module_variables(module_id: int, db: Session = Depends(get_db)):
     return svc.get_module_variables(module_id)
 
 
+class UpdateModuleVariablesRequest(BaseModel):
+    variables: dict | None = None
+    variable_overrides: dict | None = None
+
+
+@router.put("/{module_id}/variables")
+@handle_route_errors("update module variables")
+def update_module_variables(
+    module_id: int,
+    request: UpdateModuleVariablesRequest,
+    user: User = Depends(require_module_owner),
+    db: Session = Depends(get_db),
+):
+    """Update variables for a project module"""
+    from services.secret_containment import collect_module_effective_sensitivity
+
+    svc = ProjectModuleService(db)
+    payload = request.variables if request.variables is not None else (request.variable_overrides or {})
+    mod_obj = svc.get_module(module_id)
+    eff_top, eff_nested = collect_module_effective_sensitivity(db, mod_obj)
+    validate_module_override_shell_safety(
+        payload,
+        sensitive_top_names=eff_top,
+        sensitive_nested_paths=eff_nested,
+    )
+    result = svc.update_module_variables(module_id, payload)
+    db.commit()
+    return result
+
+
 # ============================================================================
 # Dependency Management
 # ============================================================================
@@ -504,6 +534,10 @@ def rerun_module(module_id: int, user: User = Depends(require_module_owner), db:
     from services.credential_preflight import assert_module_credentials
 
     assert_module_credentials(module)  # PKG-E-R2-04: before outputs are cleared or tasks dispatched
+    if module.stack_instance is not None:
+        from services.release_lock_service import ensure_stack_release_lock
+
+        ensure_stack_release_lock(db, module.stack_instance)
     # Reset module state
     module.status = "not_initialized"
     module.deployment_error = None
@@ -518,10 +552,14 @@ def rerun_module(module_id: int, user: User = Depends(require_module_owner), db:
         from models import StackInstance, StackInstanceStatus
 
         stack = db.query(StackInstance).filter(StackInstance.id == module.stack_instance_id).first()
-        if stack and stack.status == StackInstanceStatus.FAILED:
-            stack.status = StackInstanceStatus.DEPLOYING
-            stack.error_message = None
-            stack.completed_at = None
+        if stack:
+            if stack.status == StackInstanceStatus.FAILED:
+                stack.status = StackInstanceStatus.DEPLOYING
+                stack.error_message = None
+                stack.completed_at = None
+            from services.stack_verification_service import reconcile_stack_verification
+
+            reconcile_stack_verification(db, stack)
 
     db.commit()
 

@@ -220,28 +220,171 @@ BNK_241_KNOWN_ISSUES: dict[str, dict[str, str]] = {
 }
 
 
-def is_bnk_241_target(target_version: str | None) -> bool:
-    """Return True when target_version maps to BNK 2.4.1+ GA (2.4.1, 2.4.2, 2.4.3, FLO 2.30.0-0.11+)."""
+_UNPINNED_TRACK_RE = re.compile(r"^v?\d+\.\d+(?:\.x)?$", re.IGNORECASE)
+
+
+def is_unpinned_track_selector(version: str | None) -> bool:
+    """Return True when *version* is a dynamic track selector ('2.4', '2.4.x', 'latest') rather than a concrete chart version."""
+    if not version or not isinstance(version, str):
+        return False
+    cleaned = version.strip()
+    if not cleaned:
+        return False
+    return cleaned.lower() == "latest" or bool(_UNPINNED_TRACK_RE.match(cleaned))
+
+
+def _normalize_chart_key(chart_ref: str | None) -> str | None:
+    if not chart_ref or not isinstance(chart_ref, str):
+        return None
+    base = chart_ref.strip().rstrip("/").rsplit("/", 1)[-1]
+    if ":" in base:
+        base = base.split(":", 1)[0]
+    m = re.match(r"^([A-Za-z0-9_.-]+?)-\d+\.\d+\.\d+(?:-[\w.]+)?$", base)
+    if m:
+        base = m.group(1)
+    if base == "flo":
+        return "f5-lifecycle-operator"
+    return base or None
+
+
+def extract_bom_chart_versions(rel: object) -> dict[str, str]:
+    """Extract normalized {chart_name: chart_version} BOM map from a BnkDeployableRelease."""
+    if rel is None:
+        return {}
+    raw = getattr(rel, "components_json", None)
+    if not isinstance(raw, dict):
+        raw = getattr(rel, "full_manifest", None)
+    charts: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if k == "oci_manifest_digest":
+                continue
+            if k == "charts" and isinstance(v, dict):
+                for ck, cv in v.items():
+                    norm = _normalize_chart_key(str(ck))
+                    if norm and isinstance(cv, str) and cv.strip():
+                        charts[norm] = cv.strip()
+            elif k == "helm_charts" and isinstance(v, list):
+                for entry in v:
+                    if isinstance(entry, dict):
+                        norm = _normalize_chart_key(str(entry.get("name") or ""))
+                        ver = str(entry.get("version") or "").strip()
+                        if norm and ver:
+                            charts[norm] = ver
+            elif isinstance(v, str) and v.strip():
+                k_str = str(k).strip()
+                if k_str.startswith("charts/"):
+                    norm = _normalize_chart_key(k_str[len("charts/") :])
+                    if norm:
+                        charts[norm] = v.strip()
+                elif not k_str.startswith("images/"):
+                    norm = _normalize_chart_key(k_str)
+                    if norm:
+                        charts[norm] = v.strip()
+    flo_ver = getattr(rel, "flo_version", None)
+    if (
+        "f5-lifecycle-operator" not in charts
+        and isinstance(flo_ver, str)
+        and flo_ver.strip()
+        and not is_unpinned_track_selector(flo_ver)
+    ):
+        charts["f5-lifecycle-operator"] = flo_ver.strip()
+    return charts
+
+
+def extract_chart_version_for_step(
+    rel: object,
+    *,
+    chart_ref: str | None = None,
+    release_name: str | None = None,
+    install_shape: str = "flo",
+) -> str | None:
+    """Resolve exact chart version from BnkDeployableRelease.components_json BOM."""
+    charts = extract_bom_chart_versions(rel)
+    if not charts:
+        return None
+    for candidate in (_normalize_chart_key(chart_ref), _normalize_chart_key(release_name)):
+        if candidate and candidate in charts:
+            return charts[candidate]
+    if install_shape == "flo" and "f5-lifecycle-operator" in charts:
+        return charts["f5-lifecycle-operator"]
+    return None
+
+
+def resolve_upgrade_target_release(db: Session | None, target_version: str | None) -> object | None:
+    """Resolve a target_version selector ('2.4', 'latest', '2.4.3', or chart version) once against BnkDeployableRelease."""
+    if not target_version or not isinstance(target_version, str) or not target_version.strip():
+        return None
+    sel = target_version.strip()
+    if isinstance(db, Session):
+        from services.release_lock_service import resolve_deployable_release
+
+        rel = resolve_deployable_release(db, selector=sel, strict=False)
+        if rel is None:
+            from models.bnk_deployable_release import BnkDeployableRelease
+
+            # Also match against non-FLO chart versions inside components_json
+            active_rows = (
+                db.query(BnkDeployableRelease)
+                .filter(BnkDeployableRelease.is_active.is_(True))
+                .order_by(BnkDeployableRelease.id.desc())
+                .all()
+            )
+            sel_clean = sel.lstrip("v")
+            for cand in active_rows:
+                c_map = extract_bom_chart_versions(cand)
+                if any(v.lstrip("v") == sel_clean for v in c_map.values()):
+                    rel = cand
+                    break
+        if rel is None and is_unpinned_track_selector(sel):
+            raise ValueError(
+                f"Cannot resolve unpinned BNK release selector '{sel}' — no matching active BnkDeployableRelease found"
+            )
+        return rel
+
+    if is_unpinned_track_selector(sel):
+        raise ValueError(f"Cannot resolve unpinned BNK release selector '{sel}' without catalog database")
+    return None
+
+
+def is_bnk_241_target(target_version: str | None, db: Session | None = None) -> bool:
+    """Return True when target_version maps to BNK 2.4.1+ GA (dynamic BOM/release-aware)."""
     if not target_version:
         return False
     cleaned = target_version.lstrip("v").strip()
-    if cleaned in {"2.4", "latest"} or cleaned.startswith(("2.4.1", "2.4.2", "2.4.3")):
+    if cleaned.lower() == "latest" or cleaned in {"2.4", "2.4.x"}:
         return True
-    info = get_known_version_info(target_version)
-    return bool(info and info.get("label") in {"BNK 2.4.1 GA", "BNK 2.4.3 GA"})
+    if isinstance(db, Session):
+        try:
+            rel = resolve_upgrade_target_release(db, target_version)
+            if rel is not None and getattr(rel, "bnk_manifest_version", None):
+                if parse_version(str(rel.bnk_manifest_version)) >= (2, 4, 1):
+                    return True
+        except Exception:
+            pass
+    m_bnk = re.match(r"^(?:bnk-)?(\d+\.\d+\.\d+)", cleaned)
+    if m_bnk and parse_version(m_bnk.group(1)) >= (2, 4, 1) and parse_version(m_bnk.group(1))[0] == 2 and parse_version(m_bnk.group(1))[1] >= 4:
+        return True
+    info = get_known_version_info(target_version, db=db)
+    if info and isinstance(info.get("label"), str):
+        lbl_match = re.search(r"BNK\s+(\d+\.\d+(?:\.\d+)?)", info["label"])
+        if lbl_match and parse_version(lbl_match.group(1)) >= (2, 4, 1):
+            return True
+    return False
 
 
 def evaluate_bnk_241_pre_upgrade_checks(
     bnk_install: dict,
     target_version: str | None,
+    db: Session | None = None,
 ) -> list[dict]:
     """
-    Evaluate BNK 2.4.1 Release Note Known Issue pre-upgrade checks:
+    Evaluate BNK 2.4.1+ Release Note Known Issue pre-upgrade checks:
       - 2455985-2: metrics.f5.net -> metrics.f5.com CRD migration
       - 2471977-2: f5-big-gslb-instances v1alpha1 -> v1 CRD conflict
       - 2569605-1: connected License.spec.jwksConfigMapRef requirement
     """
-    if not is_bnk_241_target(target_version):
+    if not is_bnk_241_target(target_version, db=db):
         return []
 
     checks: list[dict] = []
@@ -345,16 +488,53 @@ def detect_current_bnk_version(bnk_install: dict) -> str | None:
     return None
 
 
-def get_known_version_info(version: str) -> dict | None:
+def get_known_version_info(version: str, db: Session | None = None) -> dict | None:
     """
-    Lookup BNK GA metadata for a FLO chart version using range-based matching.
+    Lookup BNK GA metadata for a BNK release selector or FLO/component chart version.
 
-    Examples:
-        v1.198.4-0.1.36  → {"label": "BNK 2.1 GA", ...}
-        v1.199.0-0.1.0   → {"label": "BNK 2.2 GA", ...}
-        v1.197.2-0.0.1   → {"label": "BNK 2.0", ...}
-        v99.0.0           → None  (unknown)
+    Queries BnkDeployableRelease / BnkRelease dynamically when a SQLAlchemy Session
+    is provided, falling back to _VERSION_RANGES when the DB is absent or unseeded.
     """
+    if not version:
+        return None
+
+    if isinstance(db, Session):
+        try:
+            from models.bnk_release import BnkRelease
+            from services.bnk_compatibility_service import BnkCompatibilityService
+            from services.release_registry_service import ReleaseRegistryService
+
+            reg = ReleaseRegistryService(db)
+            ga_info = reg.resolve_ga(flo_version=version, manifest_version=version)
+            if ga_info is not None:
+                return {
+                    "label": ga_info.label,
+                    "min_k8s": ga_info.min_k8s or "1.30",
+                    "max_k8s": ga_info.max_k8s or "1.35",
+                }
+
+            rel = resolve_upgrade_target_release(db, version)
+            if rel is not None:
+                dep_base = BnkCompatibilityService.strip_build_suffix(getattr(rel, "bnk_manifest_version", "") or "")
+                compat = BnkCompatibilityService.get_track_compatibility(db, dep_base) if dep_base else {}
+                linked_rel = (
+                    db.get(BnkRelease, rel.bnk_release_id)
+                    if getattr(rel, "bnk_release_id", None) is not None
+                    else None
+                )
+                label = (
+                    linked_rel.ga_label
+                    if linked_rel is not None and linked_rel.ga_label
+                    else f"BNK {dep_base or rel.bnk_manifest_version} GA"
+                )
+                return {
+                    "label": label,
+                    "min_k8s": compat.get("k8s_min") or (linked_rel.min_k8s if linked_rel else None) or "1.32",
+                    "max_k8s": compat.get("k8s_max") or (linked_rel.max_k8s if linked_rel else None) or "1.35",
+                }
+        except Exception as exc:
+            logger.debug("Dynamic release metadata lookup skipped for %r: %s", version, exc)
+
     parsed = parse_version(version)
     for vr in _VERSION_RANGES:
         if vr.min_version <= parsed < vr.max_version:
@@ -461,6 +641,10 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
         current_version = detect_current_bnk_version(bnk_install)
         cluster_info = scan_data.get("cluster_info", {})
 
+        # Resolve selector once against BnkDeployableRelease when catalog rows exist.
+        # Do NOT stamp cluster.deployable_release_id here — only upon verified upgrade completion.
+        resolved_release = resolve_upgrade_target_release(self.db, target_version)
+
         # Create upgrade record
         upgrade = BnkUpgrade(
             cluster_id=cluster_id,
@@ -474,28 +658,32 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
         self.db.add(upgrade)
         self.db.flush()  # Get ID
 
-        # Run pre-upgrade checks
-        checks = self._run_pre_checks(
-            bnk_install=bnk_install,
-            cluster_info=cluster_info,
-            current_version=current_version,
-            target_version=target_version,
-        )
-        upgrade.pre_checks = checks
+        self._active_resolved_release = resolved_release
+        try:
+            # Run pre-upgrade checks
+            checks = self._run_pre_checks(
+                bnk_install=bnk_install,
+                cluster_info=cluster_info,
+                current_version=current_version,
+                target_version=target_version,
+            )
+            upgrade.pre_checks = checks
 
-        # Determine if all critical checks passed
-        critical_failures = [c for c in checks if c["status"] == "fail" and c.get("critical", True)]
-        upgrade.pre_check_passed = len(critical_failures) == 0
+            # Determine if all critical checks passed
+            critical_failures = [c for c in checks if c["status"] == "fail" and c.get("critical", True)]
+            upgrade.pre_check_passed = len(critical_failures) == 0
 
-        if upgrade.pre_check_passed:
-            # Generate upgrade plan
-            plan = self._build_plan(bnk_install, target_version)
-            upgrade.plan = plan
-            upgrade.total_steps = len(plan)
-            upgrade.status = BnkUpgradeStatus.READY
-        else:
-            upgrade.status = BnkUpgradeStatus.FAILED
-            upgrade.error_message = "; ".join(c["detail"] for c in critical_failures)
+            if upgrade.pre_check_passed:
+                # Generate upgrade plan
+                plan = self._build_plan(bnk_install, target_version)
+                upgrade.plan = plan
+                upgrade.total_steps = len(plan)
+                upgrade.status = BnkUpgradeStatus.READY
+            else:
+                upgrade.status = BnkUpgradeStatus.FAILED
+                upgrade.error_message = "; ".join(c["detail"] for c in critical_failures)
+        finally:
+            self._active_resolved_release = None
 
         self.db.commit()
         self.db.refresh(upgrade)
@@ -563,7 +751,14 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
         except Exception as e:
             logger.warning(f"Failed to fetch versions from OCI registry: {e}")
 
-        # Registry unavailable or returned nothing — fall back to known versions
+        # Prefer synced BnkDeployableRelease / BnkRelease catalog rows before static _VERSION_RANGES fallback
+        db_obj = getattr(self, "db", None)
+        if isinstance(db_obj, Session):
+            db_versions = self._get_fallback_versions(db=db_obj)
+            if db_versions and any(v.get("source") == "catalog" for v in db_versions):
+                return db_versions, None
+
+        # Registry unavailable and no catalog rows — fall back to known versions
         fallback = self._get_fallback_versions()
         if fallback:
             logger.info(f"Using {len(fallback)} known BNK versions as fallback (OCI registry unavailable)")
@@ -574,16 +769,68 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
         return [], "No versions available — OCI registry unreachable and no known versions defined"
 
     @staticmethod
-    def _get_fallback_versions() -> list[dict]:
+    def _get_fallback_versions(db: Session | None = None) -> list[dict]:
         """
-        Generate fallback version entries from the known _VERSION_RANGES.
-
-        Each range's min_version is used as a representative GA version tag.
-        These are marked with source="known" so the UI can distinguish them
-        from registry-verified versions.
-
-        Returns versions sorted newest-first.
+        Return available BNK release versions from BnkDeployableRelease / BnkRelease when
+        seeded in DB, falling back to _VERSION_RANGES only when DB is absent or has 0 rows.
         """
+        if isinstance(db, Session):
+            try:
+                from models.bnk_deployable_release import BnkDeployableRelease
+                from models.bnk_release import BnkRelease
+                from services.bnk_compatibility_service import BnkCompatibilityService
+
+                dep_rows = (
+                    db.query(BnkDeployableRelease)
+                    .filter(BnkDeployableRelease.is_active.is_(True))
+                    .all()
+                )
+                if dep_rows:
+                    rel_by_id = {
+                        r.id: r
+                        for r in db.query(BnkRelease).filter(BnkRelease.is_active.is_(True)).all()
+                    }
+                    sorted_deps = sorted(
+                        dep_rows,
+                        key=lambda r: parse_version(r.bnk_manifest_version or r.flo_version or ""),
+                        reverse=True,
+                    )
+                    catalog_entries: list[dict] = []
+                    for dep in sorted_deps:
+                        charts = extract_bom_chart_versions(dep)
+                        flo_ver = charts.get("f5-lifecycle-operator") or dep.flo_version
+                        if not flo_ver:
+                            continue
+                        dep_base = BnkCompatibilityService.strip_build_suffix(dep.bnk_manifest_version or "")
+                        compat = BnkCompatibilityService.get_track_compatibility(db, dep_base) if dep_base else {}
+                        linked = rel_by_id.get(dep.bnk_release_id) if dep.bnk_release_id else None
+                        label = (
+                            linked.ga_label
+                            if linked and linked.ga_label
+                            else f"BNK {dep_base or dep.bnk_manifest_version} GA"
+                        )
+                        rel_date = getattr(linked, "release_date", None) if linked else None
+                        catalog_entries.append(
+                            {
+                                "version": flo_ver,
+                                "bnk_manifest_version": dep.bnk_manifest_version,
+                                "deployable_release_id": dep.id,
+                                "components_json": charts,
+                                "label": label,
+                                "release_date": (
+                                    rel_date.isoformat() if hasattr(rel_date, "isoformat") else rel_date
+                                ),
+                                "notes": getattr(dep, "description", None) or (linked.notes if linked else None),
+                                "min_k8s": compat.get("k8s_min") or (linked.min_k8s if linked else None),
+                                "max_k8s": compat.get("k8s_max") or (linked.max_k8s if linked else None),
+                                "source": "catalog",
+                            }
+                        )
+                    if catalog_entries:
+                        return catalog_entries
+            except Exception as exc:
+                logger.debug("Catalog fallback versions query skipped: %s", exc)
+
         fallback = []
         for vr in _VERSION_RANGES:
             # Reconstruct the version tag from the parsed min_version tuple
@@ -753,7 +1000,7 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
                         pass
 
                 if ga_label is None:
-                    known = get_known_version_info(tag)
+                    known = get_known_version_info(tag, db=self.db if isinstance(getattr(self, "db", None), Session) else None)
                     if known:
                         ga_label = known["label"]
                         min_k8s = known.get("min_k8s")
@@ -810,7 +1057,7 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
                 logger.debug(f"Registry GA lookup failed, falling back to in-code ranges: {e}")
 
             if ga_label is None:
-                known = get_known_version_info(flo_version)
+                known = get_known_version_info(flo_version, db=self.db if isinstance(getattr(self, "db", None), Session) else None)
                 if known:
                     ga_label = known["label"]
                     min_k8s = known.get("min_k8s")

@@ -4946,7 +4946,11 @@ export interface paths {
          * @description Get variables for a project module
          */
         get: operations["get_module_variables_api_project_modules__module_id__variables_get"];
-        put?: never;
+        /**
+         * Update Module Variables
+         * @description Update variables for a project module
+         */
+        put: operations["update_module_variables_api_project_modules__module_id__variables_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -9094,6 +9098,30 @@ export interface paths {
          * @description Delete a stack instance.
          */
         delete: operations["delete_stack_instance_api_stacks_projects__project_id__stacks__stack_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update Stack Instance
+         * @description Update stack instance configuration or release selector.
+         */
+        patch: operations["update_stack_instance_api_stacks_projects__project_id__stacks__stack_id__patch"];
+        trace?: never;
+    };
+    "/api/stacks/projects/{project_id}/stacks/{stack_id}/refresh-release-lock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Stack Release Lock Endpoint
+         * @description Explicitly upgrade/re-resolve a stack's BNK release lock and reset downstream verification gates.
+         */
+        post: operations["refresh_stack_release_lock_endpoint_api_stacks_projects__project_id__stacks__stack_id__refresh_release_lock_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -25062,6 +25090,16 @@ export interface components {
             platform_healthy: boolean;
         };
         /**
+         * RefreshReleaseLockRequest
+         * @description Schema for explicitly refreshing/upgrading a stack's BNK release lock.
+         */
+        RefreshReleaseLockRequest: {
+            /** Bnk Manifest Version */
+            bnk_manifest_version?: string | null;
+            /** Deployable Release Id */
+            deployable_release_id?: number | null;
+        };
+        /**
          * RegisterAllHostsResponse
          * @description Bulk register-all-hosts result. Counts let the UI render a useful toast.
          */
@@ -25887,6 +25925,35 @@ export interface components {
             progress_percent: number;
             /** Error Message */
             error_message: string | null;
+            /**
+             * Infrastructure Created
+             * @default false
+             */
+            infrastructure_created: boolean;
+            /**
+             * Bnk Ready
+             * @default false
+             */
+            bnk_ready: boolean;
+            /**
+             * Licensed
+             * @default false
+             */
+            licensed: boolean;
+            /**
+             * Traffic Verified
+             * @default false
+             */
+            traffic_verified: boolean;
+            /**
+             * Verification Stage
+             * @default unverified
+             */
+            verification_stage: string;
+            /** Verification Summary */
+            verification_summary?: {
+                [key: string]: unknown;
+            } | null;
         };
         /**
          * RunSelectionRequest
@@ -26409,6 +26476,51 @@ export interface components {
             /** Error Message */
             error_message: string | null;
             /**
+             * Infrastructure Created
+             * @default false
+             */
+            infrastructure_created: boolean;
+            /**
+             * Bnk Ready
+             * @default false
+             */
+            bnk_ready: boolean;
+            /**
+             * Licensed
+             * @default false
+             */
+            licensed: boolean;
+            /**
+             * Traffic Verified
+             * @default false
+             */
+            traffic_verified: boolean;
+            /**
+             * Verification Stage
+             * @default unverified
+             */
+            verification_stage: string;
+            /** Verification Summary */
+            verification_summary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Deployable Release Id */
+            deployable_release_id?: number | null;
+            /** Release Selector */
+            release_selector?: string | null;
+            /** Locked Resolved Tag */
+            locked_resolved_tag?: string | null;
+            /** Locked Manifest Digest */
+            locked_manifest_digest?: string | null;
+            /** Locked Archive Sha256 */
+            locked_archive_sha256?: string | null;
+            /** Locked Bom Sha256 */
+            locked_bom_sha256?: string | null;
+            /** Release Lock Revision */
+            release_lock_revision?: string | null;
+            /** Release Locked At */
+            release_locked_at?: string | null;
+            /**
              * Created At
              * Format: date-time
              */
@@ -26483,6 +26595,51 @@ export interface components {
             /** Error Message */
             error_message: string | null;
             /**
+             * Infrastructure Created
+             * @default false
+             */
+            infrastructure_created: boolean;
+            /**
+             * Bnk Ready
+             * @default false
+             */
+            bnk_ready: boolean;
+            /**
+             * Licensed
+             * @default false
+             */
+            licensed: boolean;
+            /**
+             * Traffic Verified
+             * @default false
+             */
+            traffic_verified: boolean;
+            /**
+             * Verification Stage
+             * @default unverified
+             */
+            verification_stage: string;
+            /** Verification Summary */
+            verification_summary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Deployable Release Id */
+            deployable_release_id?: number | null;
+            /** Release Selector */
+            release_selector?: string | null;
+            /** Locked Resolved Tag */
+            locked_resolved_tag?: string | null;
+            /** Locked Manifest Digest */
+            locked_manifest_digest?: string | null;
+            /** Locked Archive Sha256 */
+            locked_archive_sha256?: string | null;
+            /** Locked Bom Sha256 */
+            locked_bom_sha256?: string | null;
+            /** Release Lock Revision */
+            release_lock_revision?: string | null;
+            /** Release Locked At */
+            release_locked_at?: string | null;
+            /**
              * Created At
              * Format: date-time
              */
@@ -26492,6 +26649,20 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+        };
+        /**
+         * StackInstanceUpdate
+         * @description Schema for updating a stack instance configuration or release selector.
+         */
+        StackInstanceUpdate: {
+            /** Name */
+            name?: string | null;
+            /** Variables */
+            variables?: {
+                [key: string]: unknown;
+            } | null;
+            /** Deployable Release Id */
+            deployable_release_id?: number | null;
         };
         /**
          * StackPreviewResponse
@@ -26524,6 +26695,39 @@ export interface components {
             modules: {
                 [key: string]: unknown;
             }[];
+            /**
+             * Infrastructure Created
+             * @default false
+             */
+            infrastructure_created: boolean;
+            /**
+             * Bnk Ready
+             * @default false
+             */
+            bnk_ready: boolean;
+            /**
+             * Licensed
+             * @default false
+             */
+            licensed: boolean;
+            /**
+             * Traffic Verified
+             * @default false
+             */
+            traffic_verified: boolean;
+            /**
+             * Verification Stage
+             * @default unverified
+             */
+            verification_stage: string;
+            /** Verification Summary */
+            verification_summary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Locked Resolved Tag */
+            locked_resolved_tag?: string | null;
+            /** Release Lock Revision */
+            release_lock_revision?: string | null;
         };
         /**
          * StackTemplateListResponse
@@ -27860,6 +28064,17 @@ export interface components {
             deployment_order?: number | null;
             /** Enabled */
             enabled?: boolean | null;
+        };
+        /** UpdateModuleVariablesRequest */
+        UpdateModuleVariablesRequest: {
+            /** Variables */
+            variables?: {
+                [key: string]: unknown;
+            } | null;
+            /** Variable Overrides */
+            variable_overrides?: {
+                [key: string]: unknown;
+            } | null;
         };
         /**
          * UpdatePolicyRequest
@@ -36855,6 +37070,41 @@ export interface operations {
             };
         };
     };
+    update_module_variables_api_project_modules__module_id__variables_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                module_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateModuleVariablesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_module_dependencies_api_project_modules__module_id__dependencies_get: {
         parameters: {
             query?: never;
@@ -43737,6 +43987,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_stack_instance_api_stacks_projects__project_id__stacks__stack_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                stack_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StackInstanceUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StackInstanceDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_stack_release_lock_endpoint_api_stacks_projects__project_id__stacks__stack_id__refresh_release_lock_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+                stack_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RefreshReleaseLockRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StackInstanceDetailResponse"];
                 };
             };
             /** @description Validation Error */

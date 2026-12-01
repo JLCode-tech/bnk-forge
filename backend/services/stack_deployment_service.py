@@ -1271,10 +1271,17 @@ class StackDeploymentService:
         if stack_instance.status == StackInstanceStatus.DESTROYING:
             return False, "Stack is currently being destroyed. Wait for destroy to complete."
 
+        from services.release_lock_service import ensure_stack_release_lock
+        from services.stack_verification_service import reconcile_stack_verification
+
+        ensure_stack_release_lock(self.db, stack_instance)
+
         # S18-001: Allow redeploy of deployed stacks — modules already exist,
         # just let run_deploy() handle the incremental apply via vars_changed()
         if stack_instance.status == StackInstanceStatus.DEPLOYED:
             module_count = len(stack_instance.modules)
+            reconcile_stack_verification(self.db, stack_instance)
+            self.db.commit()
             logger.info(
                 f"Stack '{stack_instance.name}' is deployed with {module_count} modules, "
                 f"allowing redeploy (S18-001)"
@@ -1364,6 +1371,10 @@ class StackDeploymentService:
             self.db.commit()
             return False, "No modules created from template"
 
+        ensure_stack_release_lock(self.db, stack_instance)
+        reconcile_stack_verification(self.db, stack_instance, modules=modules)
+        self.db.commit()
+
         logger.info(
             f"Stack '{stack_instance.name}' ready for deployment with {len(modules)} modules. "
             f"Deploy modules individually via API or use Celery task for automated deployment."
@@ -1393,12 +1404,19 @@ class StackDeploymentService:
             ProjectModule.stack_instance_id == stack_instance.id
         ).all()
 
+        from services.release_lock_service import ReleaseLockConflictError, capture_post_apply_lock_outputs
+        from services.stack_verification_service import (
+            reconcile_stack_verification,
+            reset_stack_verification_on_destroy,
+        )
+
         if not modules:
             # All modules deleted - stack is fully destroyed
             if stack_instance.status == StackInstanceStatus.DESTROYING:
                 stack_instance.status = StackInstanceStatus.DESTROYED
                 stack_instance.completed_at = datetime.now(UTC)
                 stack_instance.deployed_modules = []
+                reset_stack_verification_on_destroy(self.db, stack_instance)
                 logger.info(f"Stack '{stack_instance.name}' destroyed successfully!")
             self.db.commit()
             return
@@ -1459,8 +1477,22 @@ class StackDeploymentService:
                             old_status,
                         )
 
+        # Post-apply prereq lock backfill (fails closed on contradicted resolved_tag / manifest_digest)
+        for m in modules:
+            if m.status == ModuleStatus.APPLIED and m.last_deployed_at is None:
+                m.last_deployed_at = datetime.now(UTC)
+            if m.status == ModuleStatus.APPLIED and isinstance(m.outputs, dict) and m.outputs:
+                try:
+                    capture_post_apply_lock_outputs(self.db, m, m.outputs)
+                except ReleaseLockConflictError as lock_exc:
+                    m.status = ModuleStatus.APPLY_FAILED
+                    m.deployment_error = str(lock_exc)
+
+        enabled_modules = [m for m in modules if m.enabled]
+        effective_total = len(enabled_modules) if enabled_modules else total
+
         # Count statuses for deployment
-        applied = sum(1 for m in modules if m.status == ModuleStatus.APPLIED)
+        applied = sum(1 for m in enabled_modules if m.status == ModuleStatus.APPLIED) if enabled_modules else sum(1 for m in modules if m.status == ModuleStatus.APPLIED)
         failed = sum(1 for m in modules if "failed" in str(m.status).lower())
 
         # Count statuses for destruction
@@ -1481,6 +1513,7 @@ class StackDeploymentService:
             # else: still destroying, no change needed
 
             stack_instance.current_step = destroyed
+            reset_stack_verification_on_destroy(self.db, stack_instance)
             self.db.commit()
             return
 
@@ -1492,6 +1525,7 @@ class StackDeploymentService:
             stack_instance.current_step = destroyed
             stack_instance.completed_at = datetime.now(UTC)
             stack_instance.deployed_modules = []
+            reset_stack_verification_on_destroy(self.db, stack_instance)
             self.db.commit()
             return
 
@@ -1503,7 +1537,7 @@ class StackDeploymentService:
             failed_modules = [m for m in modules if "failed" in str(m.status).lower()]
             stack_instance.error_message = f"Module deployment failed: {failed_modules[0].deployment_error}"
             stack_instance.completed_at = datetime.now(UTC)
-        elif applied == total:
+        elif applied == effective_total:
             stack_instance.status = StackInstanceStatus.DEPLOYED
             stack_instance.completed_at = datetime.now(UTC)
             logger.info(f"Stack '{stack_instance.name}' deployed successfully!")
@@ -1532,6 +1566,7 @@ class StackDeploymentService:
                 stack_instance.status = StackInstanceStatus.PENDING
             # else: all not_initialized or unknown terminal states — leave status as-is
 
+        reconcile_stack_verification(self.db, stack_instance, modules=modules)
         self.db.commit()
 
     def destroy_stack(self, stack_instance: StackInstance) -> tuple[bool, str]:
@@ -1704,11 +1739,14 @@ class StackDeploymentService:
         if modules_to_delete:
             self.db.commit()
 
+        from services.stack_verification_service import reset_stack_verification_on_destroy
+
         if not modules_to_destroy:
             # No modules need actual destruction, stack is done
             logger.info(f"No destroy tasks needed for stack '{stack_instance.name}', deleting stack record")
             stack_instance.deployed_modules = []
             stack_instance.status = StackInstanceStatus.DESTROYED
+            reset_stack_verification_on_destroy(self.db, stack_instance)
             self.db.commit()
             _cleanup_blueprint_workspace_best_effort()
             self.db.delete(stack_instance)
@@ -1720,6 +1758,7 @@ class StackDeploymentService:
         stack_instance.total_steps = len(modules_to_destroy)
         stack_instance.current_step = 0
         stack_instance.deployed_modules = [m.id for m in modules_to_destroy]
+        reset_stack_verification_on_destroy(self.db, stack_instance)
         self.db.commit()
 
         logger.info(f"Starting destruction of stack '{stack_instance.name}' (ID: {stack_instance.id}) with {len(modules_to_destroy)} modules")
@@ -1863,7 +1902,15 @@ class StackDeploymentService:
                 "current_step": 0,
                 "total_steps": 0,
                 "modules": [],
-                "progress_percentage": 0
+                "progress_percentage": 0,
+                "infrastructure_created": bool(stack_instance.infrastructure_created),
+                "bnk_ready": bool(stack_instance.bnk_ready),
+                "licensed": bool(stack_instance.licensed),
+                "traffic_verified": bool(stack_instance.traffic_verified),
+                "verification_stage": stack_instance.verification_stage or "unverified",
+                "verification_summary": stack_instance.verification_summary,
+                "locked_resolved_tag": stack_instance.locked_resolved_tag,
+                "release_lock_revision": stack_instance.release_lock_revision,
             }
 
         # B3: load_only() — status display only needs library_module.name
@@ -1896,7 +1943,15 @@ class StackDeploymentService:
             "progress_percentage": progress_percentage,
             "started_at": stack_instance.started_at.isoformat() if stack_instance.started_at else None,
             "completed_at": stack_instance.completed_at.isoformat() if stack_instance.completed_at else None,
-            "error_message": stack_instance.error_message
+            "error_message": stack_instance.error_message,
+            "infrastructure_created": bool(stack_instance.infrastructure_created),
+            "bnk_ready": bool(stack_instance.bnk_ready),
+            "licensed": bool(stack_instance.licensed),
+            "traffic_verified": bool(stack_instance.traffic_verified),
+            "verification_stage": stack_instance.verification_stage or "unverified",
+            "verification_summary": stack_instance.verification_summary,
+            "locked_resolved_tag": stack_instance.locked_resolved_tag,
+            "release_lock_revision": stack_instance.release_lock_revision,
         }
 
 

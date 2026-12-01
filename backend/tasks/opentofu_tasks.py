@@ -1015,85 +1015,23 @@ def run_opentofu_apply(
 
                     invalidate_state_cache(module_id, project.id)
 
-                    # Auto-register managed cluster (EKS or ROKS) to Kubernetes page
-                    from services.cluster_management_service import ClusterManagementService
-                    from services.eks_service import matches_eks_output_contract
-                    from tasks.cluster_scan_task import enqueue_cluster_scan
+                    from services.release_lock_service import ReleaseLockConflictError
+                    from tasks._tofu_helpers import run_post_apply_cluster_and_lock_hooks
 
-                    managed_type = ClusterManagementService._classify_managed_cluster_module(module.library_module)
-                    if managed_type == "eks" or matches_eks_output_contract(final_outputs):
-                        try:
-                            from services.eks_service import register_eks_cluster
-
-                            cluster = register_eks_cluster(db, module)
-                            logger.info(f"Auto-registered EKS cluster {cluster.name} to Kubernetes page")
-
-                            # Add metadata for frontend notification
-                            task.meta_data = task.meta_data or {}
-                            task.meta_data["eks_cluster_registered"] = {
-                                "cluster_id": cluster.id,
-                                "cluster_name": cluster.name,
-                                "message": f"EKS cluster '{cluster.name}' registered to Kubernetes page",
-                            }
-                            db.commit()
-                            enqueue_cluster_scan(int(cluster.id))
-                        except Exception as e:
-                            logger.warning(f"Failed to auto-register EKS cluster: {e}")
-                            # Don't fail the apply if registration fails - it's a convenience feature
-                    elif managed_type == "roks":
-                        try:
-                            from services.roks_service import register_roks_cluster
-
-                            cluster = register_roks_cluster(db, module)
-                            logger.info(f"Auto-registered ROKS cluster {cluster.name} to Kubernetes page")
-
-                            task.meta_data = task.meta_data or {}
-                            task.meta_data["roks_cluster_registered"] = {
-                                "cluster_id": cluster.id,
-                                "cluster_name": cluster.name,
-                                "message": f"ROKS cluster '{cluster.name}' registered to Kubernetes page",
-                            }
-                            db.commit()
-                            enqueue_cluster_scan(int(cluster.id))
-                        except ValueError as e:
-                            logger.warning(f"ROKS auto-registration skipped (missing outputs): {e}")
-                        except Exception as e:
-                            logger.warning(f"Failed to auto-register ROKS cluster: {e}")
-                            # Don't fail the apply if registration fails - it's a convenience feature
-
-                    # Output-contract-driven cluster auto-registration
-                    # Any module outputting cluster_name + remote_kubeconfig_path + remote_host
-                    # gets its cluster auto-registered with proper SSH tunnel settings
                     try:
-                        from services.cluster_auto_registration_service import (
-                            maybe_auto_register_cluster,
+                        run_post_apply_cluster_and_lock_hooks(db, module, final_outputs, task=task)
+                    except ReleaseLockConflictError as lock_exc:
+                        apply_code = 1
+                        task.exit_code = 1
+                        task.status = "failed"
+                        task.error = str(lock_exc)
+                        set_locked_module_fields(
+                            db,
+                            module,
+                            lock,
+                            status="apply_failed",
+                            deployment_error=str(lock_exc)[:2000],
                         )
-
-                        reg_result = maybe_auto_register_cluster(db, module, outputs)
-                        if reg_result and reg_result.get("success"):
-                            logger.info(
-                                "Auto-registered cluster '%s' (id=%s) from module %s outputs",
-                                reg_result.get("cluster_name"),
-                                reg_result.get("cluster_id"),
-                                module.id,
-                            )
-                            task.meta_data = task.meta_data or {}
-                            task.meta_data["cluster_auto_registered"] = {
-                                "cluster_id": reg_result.get("cluster_id"),
-                                "cluster_name": reg_result.get("cluster_name"),
-                                "action": reg_result.get("action"),
-                                "message": f"Cluster '{reg_result.get('cluster_name')}' auto-registered",
-                            }
-                            db.commit()
-                        elif reg_result and not reg_result.get("success"):
-                            logger.warning(
-                                "Cluster auto-registration failed for module %s: %s",
-                                module.id,
-                                reg_result.get("error"),
-                            )
-                    except Exception as e:
-                        logger.warning(f"Failed to auto-register cluster from module outputs: {e}")
-                        # Don't fail the apply if registration fails - it's a convenience feature
                 else:
                     task.status = "failed"
                     task.error = "Apply failed"

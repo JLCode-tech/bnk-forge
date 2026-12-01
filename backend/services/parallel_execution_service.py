@@ -234,8 +234,10 @@ class ParallelExecutionService:
             if reason:
                 raise BadRequestError(reason, code="STACK_CATALOG_INACTIVE")
             from services.credential_preflight import raise_for_problems
+            from services.release_lock_service import ensure_stack_release_lock
             from services.stack_deployment_service import StackDeploymentService
 
+            ensure_stack_release_lock(self.db, stack)
             raise_for_problems(StackDeploymentService(self.db).special_secret_preflight(stack))
         from services.credential_preflight import assert_module_credentials
 
@@ -272,6 +274,12 @@ class ParallelExecutionService:
             # downstream modules — so we don't need a separate orchestrator task
             # walking layers.
             first_task_id = self._dispatch_first_wave(project_id, run_handle=run_handle)
+
+            from services.stack_verification_service import reconcile_stack_verification
+
+            for stack in project.stack_instances:
+                if stack.status != StackInstanceStatus.DESTROYED:
+                    reconcile_stack_verification(self.db, stack)
 
             logger.info(
                 f"Started chain-based deployment for project {project_id}: "

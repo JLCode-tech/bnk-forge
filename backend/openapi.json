@@ -13793,6 +13793,55 @@
             }
           }
         }
+      },
+      "put": {
+        "tags": [
+          "project-modules"
+        ],
+        "summary": "Update Module Variables",
+        "description": "Update variables for a project module",
+        "operationId": "update_module_variables_api_project_modules__module_id__variables_put",
+        "parameters": [
+          {
+            "name": "module_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Module Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateModuleVariablesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/project-modules/{module_id}/dependencies": {
@@ -23981,6 +24030,66 @@
           }
         }
       },
+      "patch": {
+        "tags": [
+          "stacks"
+        ],
+        "summary": "Update Stack Instance",
+        "description": "Update stack instance configuration or release selector.",
+        "operationId": "update_stack_instance_api_stacks_projects__project_id__stacks__stack_id__patch",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "stack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Stack Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StackInstanceUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StackInstanceDetailResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "stacks"
@@ -24026,6 +24135,68 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/stacks/projects/{project_id}/stacks/{stack_id}/refresh-release-lock": {
+      "post": {
+        "tags": [
+          "stacks"
+        ],
+        "summary": "Refresh Stack Release Lock Endpoint",
+        "description": "Explicitly upgrade/re-resolve a stack's BNK release lock and reset downstream verification gates.",
+        "operationId": "refresh_stack_release_lock_endpoint_api_stacks_projects__project_id__stacks__stack_id__refresh_release_lock_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "stack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Stack Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshReleaseLockRequest",
+                "default": {}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StackInstanceDetailResponse"
+                }
               }
             }
           },
@@ -67237,6 +67408,35 @@
         "title": "RecoveryStatusResponse",
         "description": "Pre-flight check \u2014 what needs recovery?"
       },
+      "RefreshReleaseLockRequest": {
+        "properties": {
+          "bnk_manifest_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Manifest Version"
+          },
+          "deployable_release_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deployable Release Id"
+          }
+        },
+        "type": "object",
+        "title": "RefreshReleaseLockRequest",
+        "description": "Schema for explicitly refreshing/upgrading a stack's BNK release lock."
+      },
       "RegisterAllHostsResponse": {
         "properties": {
           "created": {
@@ -69491,6 +69691,43 @@
               }
             ],
             "title": "Error Message"
+          },
+          "infrastructure_created": {
+            "type": "boolean",
+            "title": "Infrastructure Created",
+            "default": false
+          },
+          "bnk_ready": {
+            "type": "boolean",
+            "title": "Bnk Ready",
+            "default": false
+          },
+          "licensed": {
+            "type": "boolean",
+            "title": "Licensed",
+            "default": false
+          },
+          "traffic_verified": {
+            "type": "boolean",
+            "title": "Traffic Verified",
+            "default": false
+          },
+          "verification_stage": {
+            "type": "string",
+            "title": "Verification Stage",
+            "default": "unverified"
+          },
+          "verification_summary": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verification Summary"
           }
         },
         "type": "object",
@@ -70962,6 +71199,132 @@
             ],
             "title": "Error Message"
           },
+          "infrastructure_created": {
+            "type": "boolean",
+            "title": "Infrastructure Created",
+            "default": false
+          },
+          "bnk_ready": {
+            "type": "boolean",
+            "title": "Bnk Ready",
+            "default": false
+          },
+          "licensed": {
+            "type": "boolean",
+            "title": "Licensed",
+            "default": false
+          },
+          "traffic_verified": {
+            "type": "boolean",
+            "title": "Traffic Verified",
+            "default": false
+          },
+          "verification_stage": {
+            "type": "string",
+            "title": "Verification Stage",
+            "default": "unverified"
+          },
+          "verification_summary": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verification Summary"
+          },
+          "deployable_release_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deployable Release Id"
+          },
+          "release_selector": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Selector"
+          },
+          "locked_resolved_tag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Resolved Tag"
+          },
+          "locked_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Manifest Digest"
+          },
+          "locked_archive_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Archive Sha256"
+          },
+          "locked_bom_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Bom Sha256"
+          },
+          "release_lock_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Lock Revision"
+          },
+          "release_locked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Locked At"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -71192,6 +71555,132 @@
             ],
             "title": "Error Message"
           },
+          "infrastructure_created": {
+            "type": "boolean",
+            "title": "Infrastructure Created",
+            "default": false
+          },
+          "bnk_ready": {
+            "type": "boolean",
+            "title": "Bnk Ready",
+            "default": false
+          },
+          "licensed": {
+            "type": "boolean",
+            "title": "Licensed",
+            "default": false
+          },
+          "traffic_verified": {
+            "type": "boolean",
+            "title": "Traffic Verified",
+            "default": false
+          },
+          "verification_stage": {
+            "type": "string",
+            "title": "Verification Stage",
+            "default": "unverified"
+          },
+          "verification_summary": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verification Summary"
+          },
+          "deployable_release_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deployable Release Id"
+          },
+          "release_selector": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Selector"
+          },
+          "locked_resolved_tag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Resolved Tag"
+          },
+          "locked_manifest_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Manifest Digest"
+          },
+          "locked_archive_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Archive Sha256"
+          },
+          "locked_bom_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Bom Sha256"
+          },
+          "release_lock_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Lock Revision"
+          },
+          "release_locked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Locked At"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -71222,6 +71711,49 @@
         ],
         "title": "StackInstanceResponse",
         "description": "Schema for stack instance response"
+      },
+      "StackInstanceUpdate": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "variables": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variables"
+          },
+          "deployable_release_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deployable Release Id"
+          }
+        },
+        "type": "object",
+        "title": "StackInstanceUpdate",
+        "description": "Schema for updating a stack instance configuration or release selector."
       },
       "StackPreviewResponse": {
         "properties": {
@@ -71303,6 +71835,65 @@
             },
             "type": "array",
             "title": "Modules"
+          },
+          "infrastructure_created": {
+            "type": "boolean",
+            "title": "Infrastructure Created",
+            "default": false
+          },
+          "bnk_ready": {
+            "type": "boolean",
+            "title": "Bnk Ready",
+            "default": false
+          },
+          "licensed": {
+            "type": "boolean",
+            "title": "Licensed",
+            "default": false
+          },
+          "traffic_verified": {
+            "type": "boolean",
+            "title": "Traffic Verified",
+            "default": false
+          },
+          "verification_stage": {
+            "type": "string",
+            "title": "Verification Stage",
+            "default": "unverified"
+          },
+          "verification_summary": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verification Summary"
+          },
+          "locked_resolved_tag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locked Resolved Tag"
+          },
+          "release_lock_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Lock Revision"
           }
         },
         "type": "object",
@@ -75162,6 +75753,36 @@
         "type": "object",
         "title": "UpdateModuleRequest",
         "description": "Schema for updating module configuration"
+      },
+      "UpdateModuleVariablesRequest": {
+        "properties": {
+          "variables": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variables"
+          },
+          "variable_overrides": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variable Overrides"
+          }
+        },
+        "type": "object",
+        "title": "UpdateModuleVariablesRequest"
       },
       "UpdatePolicyRequest": {
         "properties": {

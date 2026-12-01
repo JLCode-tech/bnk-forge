@@ -761,6 +761,12 @@ def upsert_encrypted_project_secret(
     )
 
     if existing is not None:
+        was_same_active = False
+        if existing.is_active and existing.secret_type == "value" and existing.value_encrypted:
+            try:
+                was_same_active = decrypt_value(existing.value_encrypted) == encoded
+            except Exception:
+                was_same_active = False
         existing.is_active = True
         existing.secret_type = "value"
         existing.value_encrypted = encrypted
@@ -775,6 +781,10 @@ def upsert_encrypted_project_secret(
         elif not existing.description or existing.description == TEMPLATE_REF_SECRET_DESCRIPTION:
             existing.description = MANAGED_SECRET_DESCRIPTION
         db.flush()
+        if validate_special_credentials and special == "jwt_token" and not was_same_active:
+            from services.stack_verification_service import invalidate_project_license_verification
+
+            invalidate_project_license_verification(db, project_id)
         return existing
 
     secret = ProjectSecret(
@@ -789,6 +799,10 @@ def upsert_encrypted_project_secret(
     )
     db.add(secret)
     db.flush()
+    if validate_special_credentials and special == "jwt_token":
+        from services.stack_verification_service import invalidate_project_license_verification
+
+        invalidate_project_license_verification(db, project_id)
     return secret
 
 
@@ -988,6 +1002,12 @@ def deactivate_scoped_secret(
 
     if deactivated:
         db.flush()
+        from services.credential_normalization import special_credential_name
+
+        if special_credential_name(sec_name, target_var) == "jwt_token":
+            from services.stack_verification_service import invalidate_project_license_verification
+
+            invalidate_project_license_verification(db, project_id)
     return deactivated
 
 

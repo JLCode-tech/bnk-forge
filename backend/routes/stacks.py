@@ -27,10 +27,12 @@ from schemas.stacks import (
     ImportedBlueprintProjectCreateResponse,
     ImportTemplateRequest,
     PublishTemplateRequest,
+    RefreshReleaseLockRequest,
     SaveAsTemplateRequest,
     StackInstanceCreate,
     StackInstanceDetailResponse,
     StackInstanceResponse,
+    StackInstanceUpdate,
     StackPreviewResponse,
     StackStatusResponse,
     StackTemplateListResponse,
@@ -203,6 +205,50 @@ def get_stack_instance(project_id: int, stack_id: int, db: Session = Depends(get
     """Get stack instance details."""
     svc = StackService(db)
     return svc.get_instance(project_id, stack_id)
+
+
+@router.patch("/projects/{project_id}/stacks/{stack_id}", response_model=StackInstanceDetailResponse)
+@router.put("/projects/{project_id}/stacks/{stack_id}", response_model=StackInstanceDetailResponse, include_in_schema=False)
+@handle_route_errors("update stack instance")
+def update_stack_instance(
+    project_id: int,
+    stack_id: int,
+    body: StackInstanceUpdate,
+    user: User = Depends(require_project_owner),
+    db: Session = Depends(get_db),
+):
+    """Update stack instance configuration or release selector."""
+    svc = StackService(db)
+    result = svc.update_instance(
+        project_id,
+        stack_id,
+        name=body.name,
+        variables=body.variables,
+        deployable_release_id=body.deployable_release_id,
+    )
+    db.commit()
+    return result
+
+
+@router.post("/projects/{project_id}/stacks/{stack_id}/refresh-release-lock", response_model=StackInstanceDetailResponse)
+@handle_route_errors("refresh stack release lock")
+def refresh_stack_release_lock_endpoint(
+    project_id: int,
+    stack_id: int,
+    body: RefreshReleaseLockRequest = Body(default=RefreshReleaseLockRequest()),
+    user: User = Depends(require_project_owner),
+    db: Session = Depends(get_db),
+):
+    """Explicitly upgrade/re-resolve a stack's BNK release lock and reset downstream verification gates."""
+    svc = StackService(db)
+    result = svc.refresh_release_lock(
+        project_id,
+        stack_id,
+        bnk_manifest_version=body.bnk_manifest_version,
+        deployable_release_id=body.deployable_release_id,
+    )
+    db.commit()
+    return result
 
 
 @router.post("/projects/{project_id}/stacks/{stack_id}/deploy")

@@ -53,6 +53,12 @@ class RunProgress(BaseModel):
     duration_seconds: float | None
     progress_percent: float
     error_message: str | None
+    infrastructure_created: bool = False
+    bnk_ready: bool = False
+    licensed: bool = False
+    traffic_verified: bool = False
+    verification_stage: str = "unverified"
+    verification_summary: dict | None = None
 
 # ============================================================
 # FastAPI Router Setup
@@ -221,9 +227,12 @@ def destroy_all_modules(
         StackInstance.project_id == project_id,
         StackInstance.status.in_([StackInstanceStatus.DEPLOYED, StackInstanceStatus.FAILED, StackInstanceStatus.PENDING])
     ).all()
+    from services.stack_verification_service import reset_stack_verification_on_destroy
+
     for stack in project_stacks:
         stack.status = StackInstanceStatus.DESTROYING
         stack.error_message = None
+        reset_stack_verification_on_destroy(db, stack)
     if project_stacks:
         db.commit()
 
@@ -473,6 +482,52 @@ def get_run_progress(
     else:
         current_layer = total_layers - 1 if total_layers > 0 else 0
 
+    from services.stack_verification_service import (
+        compute_modules_verification_state,
+        reconcile_stack_verification,
+        reset_stack_verification_on_destroy,
+    )
+
+    stack_ids = sorted({m.stack_instance_id for m in modules if m.stack_instance_id is not None})
+    target_stack: StackInstance | None = None
+    if stack_ids:
+        target_stack = db.get(StackInstance, stack_ids[0])
+    else:
+        target_stack = (
+            db.query(StackInstance)
+            .filter(StackInstance.project_id == project_id)
+            .order_by(StackInstance.id.desc())
+            .first()
+        )
+
+    if action == "destroy":
+        if target_stack is not None and overall_status == "completed":
+            reset_stack_verification_on_destroy(db, target_stack)
+            db.commit()
+        ver_state = compute_modules_verification_state(
+            db,
+            project_id=project_id,
+            modules=modules,
+            prior_summary=target_stack.verification_summary if target_stack and isinstance(target_stack.verification_summary, dict) else None,
+            release_lock_revision=target_stack.release_lock_revision if target_stack else None,
+            is_destroying_or_destroyed=True,
+        )
+    elif target_stack is not None:
+        ver_state = reconcile_stack_verification(db, target_stack)
+        db.commit()
+    else:
+        all_proj_modules = (
+            db.query(ProjectModule)
+            .options(joinedload(ProjectModule.library_module))
+            .filter(ProjectModule.project_id == project_id)
+            .all()
+        )
+        ver_state = compute_modules_verification_state(
+            db,
+            project_id=project_id,
+            modules=all_proj_modules or modules,
+        )
+
     return RunProgress(
         run_handle=run_handle,
         project_id=project_id,
@@ -489,6 +544,12 @@ def get_run_progress(
         duration_seconds=duration_seconds,
         progress_percent=progress_percent,
         error_message=error_message,
+        infrastructure_created=ver_state["infrastructure_created"],
+        bnk_ready=ver_state["bnk_ready"],
+        licensed=ver_state["licensed"],
+        traffic_verified=ver_state["traffic_verified"],
+        verification_stage=ver_state["verification_stage"],
+        verification_summary=ver_state["verification_summary"],
     )
 
 

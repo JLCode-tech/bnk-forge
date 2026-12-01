@@ -548,6 +548,10 @@ def update_project_variables(
     project.project_variables = sanitized_vars
     flag_modified(project, "project_variables")
 
+    from services.stack_verification_service import invalidate_project_stacks_for_config_change
+
+    invalidate_project_stacks_for_config_change(db, project_id)
+
     db.commit()
     db.refresh(project)
 

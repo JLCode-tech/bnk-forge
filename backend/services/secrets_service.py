@@ -209,7 +209,7 @@ class SecretsService:
         content_b64 = base64.b64encode(content).decode("utf-8")
         encrypted_content = encrypt_value(content_b64)
 
-        return self._upsert_secret(
+        secret = self._upsert_secret(
             project_id,
             name,
             {
@@ -224,6 +224,11 @@ class SecretsService:
                 "value_encrypted": None,
             },
         )
+        if _special_credential_name(name, target_variable_name) == "jwt_token":
+            from services.stack_verification_service import invalidate_project_license_verification
+
+            invalidate_project_license_verification(self.db, project_id)
+        return secret
 
     def create_value_secret(
         self,
@@ -250,8 +255,9 @@ class SecretsService:
                 return existing_active
             raise BadRequestError("Cannot store redaction marker '[REDACTED]' as a secret value")
 
-        value = normalize_special_credential(_special_credential_name(name, target_variable_name), value)
-        return self._upsert_secret(
+        special = _special_credential_name(name, target_variable_name)
+        value = normalize_special_credential(special, value)
+        secret = self._upsert_secret(
             project_id,
             name,
             {
@@ -266,6 +272,11 @@ class SecretsService:
                 "mime_type": None,
             },
         )
+        if special == "jwt_token":
+            from services.stack_verification_service import invalidate_project_license_verification
+
+            invalidate_project_license_verification(self.db, project_id)
+        return secret
 
     async def update_file_secret(
         self,
@@ -283,6 +294,8 @@ class SecretsService:
         if secret.secret_type != "file":
             raise ValueError("Secret is not a file secret")
 
+        old_special = _special_credential_name(secret.name, secret.target_variable_name)
+        mutated_payload = False
         if file:
             effective_target = secret.target_variable_name if target_variable_name is None else target_variable_name
             content = _normalize_special_file_content(secret.name, effective_target, file.filename, await file.read())
@@ -291,6 +304,7 @@ class SecretsService:
             secret.filename = file.filename
             secret.file_size = len(content)
             secret.mime_type = file.content_type or "application/octet-stream"
+            mutated_payload = True
         elif target_variable_name is not None and _special_credential_name(secret.name, target_variable_name):
             # PKG-E-04: a metadata-only retarget onto a special credential re-validates the stored payload.
             content = _normalize_special_file_content(
@@ -298,16 +312,23 @@ class SecretsService:
             )
             secret.file_content_encrypted = encrypt_value(base64.b64encode(content).decode("utf-8"))
             secret.file_size = len(content)
+            mutated_payload = True
 
         if description is not None:
             secret.description = description
         if target_module_path is not None:
             secret.target_module_path = target_module_path
-        if target_variable_name is not None:
+        if target_variable_name is not None and target_variable_name != secret.target_variable_name:
             secret.target_variable_name = target_variable_name
+            mutated_payload = True
 
         self.db.flush()
         self.db.refresh(secret)
+        new_special = _special_credential_name(secret.name, secret.target_variable_name)
+        if mutated_payload and ("jwt_token" in (old_special, new_special)):
+            from services.stack_verification_service import invalidate_project_license_verification
+
+            invalidate_project_license_verification(self.db, project_id)
         return secret
 
     def update_value_secret(
@@ -333,6 +354,8 @@ class SecretsService:
         if secret.secret_type not in ("value", TEMPLATE_REF_SECRET_TYPE):
             raise ValueError("Secret is not a value secret")
 
+        old_special = _special_credential_name(secret.name, secret.target_variable_name)
+        mutated_payload = False
         has_concrete_value = value is not None and not (
             isinstance(value, str) and value.strip() == REDACTED_VALUE
         )
@@ -343,6 +366,7 @@ class SecretsService:
             secret.secret_type = "value"
             secret.value_encrypted = encrypt_value(encode_secret_value(value))
             secret.is_active = True
+            mutated_payload = True
         elif secret.secret_type == TEMPLATE_REF_SECRET_TYPE:
             cur_mod = (secret.target_module_path or "").strip().strip("/")
             new_mod = cur_mod if target_module_path is None else target_module_path.strip().strip("/")
@@ -360,20 +384,28 @@ class SecretsService:
                 secret.secret_type = "value"
                 secret.value_encrypted = ""
                 secret.is_active = False
+                mutated_payload = True
         elif retarget_special and secret.value_encrypted:
             # PKG-E-04: metadata-only / [REDACTED] retarget onto jwt_token / cne_pull_secret.
             current = decode_secret_value(decrypt_value(secret.value_encrypted))
             secret.value_encrypted = encrypt_value(encode_secret_value(normalize_special_credential(retarget_special, current)))
+            mutated_payload = True
 
         if description is not None:
             secret.description = description
         if target_module_path is not None:
             secret.target_module_path = target_module_path
-        if target_variable_name is not None:
+        if target_variable_name is not None and target_variable_name != secret.target_variable_name:
             secret.target_variable_name = target_variable_name
+            mutated_payload = True
 
         self.db.flush()
         self.db.refresh(secret)
+        new_special = _special_credential_name(secret.name, secret.target_variable_name)
+        if mutated_payload and ("jwt_token" in (old_special, new_special)):
+            from services.stack_verification_service import invalidate_project_license_verification
+
+            invalidate_project_license_verification(self.db, project_id)
         return secret
 
     def delete_secret(self, project_id: int, secret_id: int) -> bool:
@@ -382,7 +414,13 @@ class SecretsService:
         if not secret:
             return False
 
+        was_jwt = _special_credential_name(secret.name, secret.target_variable_name) == "jwt_token"
         secret.is_active = False
+        self.db.flush()
+        if was_jwt:
+            from services.stack_verification_service import invalidate_project_license_verification
+
+            invalidate_project_license_verification(self.db, project_id)
         logger.info(f"Deleted secret '{secret.name}' (ID: {secret_id}) from project {project_id}")
         return True
 

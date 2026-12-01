@@ -177,6 +177,26 @@ class StackInstanceCreate(BaseModel):
         return self
 
 
+class StackInstanceUpdate(BaseModel):
+    """Schema for updating a stack instance configuration or release selector."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    variables: dict | None = Field(default=None)
+    deployable_release_id: int | None = None
+
+    @model_validator(mode="after")
+    def _validate_cidr_variables(self) -> Self:
+        validate_cidr_fields(self.variables)
+        return self
+
+
+class RefreshReleaseLockRequest(BaseModel):
+    """Schema for explicitly refreshing/upgrading a stack's BNK release lock."""
+
+    bnk_manifest_version: str | None = None
+    deployable_release_id: int | None = None
+
+
 class StackInstanceResponse(BaseModel):
     """Schema for stack instance response"""
 
@@ -194,6 +214,20 @@ class StackInstanceResponse(BaseModel):
     started_at: datetime | None
     completed_at: datetime | None
     error_message: str | None
+    infrastructure_created: bool = False
+    bnk_ready: bool = False
+    licensed: bool = False
+    traffic_verified: bool = False
+    verification_stage: str = "unverified"
+    verification_summary: dict | None = None
+    deployable_release_id: int | None = None
+    release_selector: str | None = None
+    locked_resolved_tag: str | None = None
+    locked_manifest_digest: str | None = None
+    locked_archive_sha256: str | None = None
+    locked_bom_sha256: str | None = None
+    release_lock_revision: str | None = None
+    release_locked_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -207,6 +241,14 @@ class StackStatusResponse(BaseModel):
     total_steps: int
     status: str
     modules: list[dict]
+    infrastructure_created: bool = False
+    bnk_ready: bool = False
+    licensed: bool = False
+    traffic_verified: bool = False
+    verification_stage: str = "unverified"
+    verification_summary: dict | None = None
+    locked_resolved_tag: str | None = None
+    release_lock_revision: str | None = None
 
 
 class StackInstanceModuleResponse(BaseModel):

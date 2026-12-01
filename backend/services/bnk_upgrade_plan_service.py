@@ -9,6 +9,10 @@ import re
 
 logger = logging.getLogger(__name__)
 
+from typing import Any
+
+from sqlalchemy.orm import Session
+
 # Import version helpers and constants from the main module
 from services.bnk_upgrade_service import (
     STEP_CRD_WAIT,
@@ -16,8 +20,12 @@ from services.bnk_upgrade_service import (
     STEP_HELM_UPGRADE,
     STEP_MANIFEST_APPLY,
     evaluate_bnk_241_pre_upgrade_checks,
+    extract_bom_chart_versions,
+    extract_chart_version_for_step,
     get_known_version_info,
+    is_unpinned_track_selector,
     parse_version,
+    resolve_upgrade_target_release,
     version_eq,
     version_gt,
 )
@@ -37,15 +45,35 @@ class BnkUpgradePlanMixin:
         cluster_info: dict,
         current_version: str | None,
         target_version: str,
+        resolved_release: Any = None,
     ) -> list[dict]:
         """Run pre-upgrade validation checks."""
         checks = []
+        raw_db = getattr(self, "db", None)
+        db: Session | None = raw_db if isinstance(raw_db, Session) else None
 
-        # Install shape is computed by the scanner (scanner/bnk_install.py) and
-        # already drives graceful FLO-absence handling elsewhere (bnk/health.py,
-        # routes/k8s/recovery.py). "flo" is the default so fixtures/callers that
-        # don't set it explicitly keep the original FLO-centric behavior (#389).
         install_shape = bnk_install.get("install_shape", "flo")
+        flo_info_init = bnk_install.get("flo") or {}
+        helm_rel_init = flo_info_init.get("helm_release") or {}
+
+        rel = resolved_release if resolved_release is not None else getattr(self, "_active_resolved_release", None)
+        if rel is None and (db is not None or is_unpinned_track_selector(target_version)):
+            rel = resolve_upgrade_target_release(db, target_version)
+
+        effective_target_version = target_version
+        if rel is not None:
+            bom_ver = extract_chart_version_for_step(
+                rel,
+                chart_ref=helm_rel_init.get("chart"),
+                release_name=helm_rel_init.get("name"),
+                install_shape=install_shape,
+            )
+            if bom_ver:
+                effective_target_version = bom_ver
+            elif is_unpinned_track_selector(target_version):
+                raise ValueError(
+                    f"Resolved BnkDeployableRelease '{getattr(rel, 'name', rel)}' has no BOM chart version for '{target_version}'"
+                )
 
         # 1. BNK must be installed
         bnk_status = bnk_install.get("status", "not_installed")
@@ -83,16 +111,16 @@ class BnkUpgradePlanMixin:
         )
 
         # 3. Target version must be different from current
-        if current_version and target_version:
-            is_upgrade = version_gt(target_version, current_version)
-            is_same = version_eq(target_version, current_version)
+        if current_version and effective_target_version:
+            is_upgrade = version_gt(effective_target_version, current_version)
+            is_same = version_eq(effective_target_version, current_version)
             if is_same:
                 checks.append(
                     {
                         "name": "version_change",
                         "label": "Version Change",
                         "status": "fail",
-                        "detail": f"Target version ({target_version}) is the same as current ({current_version})",
+                        "detail": f"Target version ({effective_target_version}) is the same as current ({current_version})",
                         "critical": True,
                     }
                 )
@@ -102,7 +130,7 @@ class BnkUpgradePlanMixin:
                         "name": "version_change",
                         "label": "Version Change (Downgrade)",
                         "status": "warn",
-                        "detail": f"Target version ({target_version}) is older than current ({current_version}). This is a downgrade.",
+                        "detail": f"Target version ({effective_target_version}) is older than current ({current_version}). This is a downgrade.",
                         "critical": False,
                     }
                 )
@@ -112,7 +140,7 @@ class BnkUpgradePlanMixin:
                         "name": "version_change",
                         "label": "Version Change",
                         "status": "pass",
-                        "detail": f"Upgrade: {current_version} → {target_version}",
+                        "detail": f"Upgrade: {current_version} → {effective_target_version}",
                         "critical": True,
                     }
                 )
@@ -180,7 +208,8 @@ class BnkUpgradePlanMixin:
 
         # 6. Kubernetes version compatibility
         k8s_version_str = cluster_info.get("version", "")
-        target_info = get_known_version_info(target_version)
+        lookup_ver = getattr(rel, "bnk_manifest_version", None) or effective_target_version
+        target_info = get_known_version_info(lookup_ver, db=db)
         if target_info and k8s_version_str:
             # Extract major.minor from k8s version
             k8s_match = re.match(r"v?(\d+\.\d+)", k8s_version_str)
@@ -242,15 +271,37 @@ class BnkUpgradePlanMixin:
             }
         )
 
-        # 8. BNK 2.4.1 Release Note Known Issue pre-upgrade checks (2455985-2, 2471977-2, 2569605-1)
-        checks.extend(evaluate_bnk_241_pre_upgrade_checks(bnk_install, target_version))
+        # 8. BNK 2.4.1+ Release Note Known Issue pre-upgrade checks (2455985-2, 2471977-2, 2569605-1)
+        checks.extend(
+            evaluate_bnk_241_pre_upgrade_checks(
+                bnk_install,
+                getattr(rel, "bnk_manifest_version", None) or target_version,
+                db=db,
+            )
+        )
 
         return checks
+
+    def generate_plan(self, upgrade_id: int) -> list[dict]:
+        """Return (or rebuild if missing) the upgrade plan for an existing BnkUpgrade."""
+        from models import BnkUpgrade
+
+        upgrade = self.db.query(BnkUpgrade).filter(BnkUpgrade.id == upgrade_id).first()
+        if not upgrade:
+            raise ValueError(f"Upgrade {upgrade_id} not found")
+        if upgrade.plan:
+            return list(upgrade.plan)
+        plan = self._build_plan(upgrade.from_bnk_info or {}, upgrade.to_version)
+        upgrade.plan = plan
+        upgrade.total_steps = len(plan)
+        self.db.commit()
+        return plan
 
     def _build_plan(
         self,
         bnk_install: dict,
         target_version: str,
+        resolved_release: Any = None,
     ) -> list[dict]:
         """
         Generate an ordered upgrade plan.
@@ -375,21 +426,89 @@ class BnkUpgradePlanMixin:
                 }
             )
 
+        raw_db = getattr(self, "db", None)
+        db: Session | None = raw_db if isinstance(raw_db, Session) else None
+        rel = resolved_release if resolved_release is not None else getattr(self, "_active_resolved_release", None)
+        if rel is None and (db is not None or is_unpinned_track_selector(target_version)):
+            rel = resolve_upgrade_target_release(db, target_version)
+
+        resolved_chart_version = target_version
+        bom_charts: dict[str, str] = {}
+        if rel is not None:
+            bom_charts = extract_bom_chart_versions(rel)
+            exact_ver = extract_chart_version_for_step(
+                rel,
+                chart_ref=flo_chart,
+                release_name=release_name,
+                install_shape=install_shape,
+            )
+            if not exact_ver:
+                raise ValueError(
+                    f"BnkDeployableRelease '{getattr(rel, 'name', rel)}' has no BOM version for chart '{flo_chart or release_name or 'f5-lifecycle-operator'}'"
+                )
+            resolved_chart_version = exact_ver
+
+        if is_unpinned_track_selector(resolved_chart_version):
+            raise ValueError(
+                f"Refusing to build Helm upgrade step with unpinned version selector '{resolved_chart_version}'"
+            )
+
         step += 1
-        plan.append(
-            {
-                "step": step,
-                "action": STEP_HELM_UPGRADE,
-                "label": f"Upgrade {'FLO' if install_shape == 'flo' else (release_name or 'BNK release')} to {target_version}",
-                "module": "bnk/flo",
-                "release_name": release_name or "flo",
-                "namespace": flo_namespace,
-                "chart": flo_chart,
-                "version": target_version,
-                "phase": "flo_upgrade",
-                "timeout": 600,
-            }
-        )
+        helm_step_dict: dict[str, Any] = {
+            "step": step,
+            "action": STEP_HELM_UPGRADE,
+            "label": f"Upgrade {'FLO' if install_shape == 'flo' else (release_name or 'BNK release')} to {resolved_chart_version}",
+            "module": "bnk/flo",
+            "release_name": release_name or "flo",
+            "namespace": flo_namespace,
+            "chart": flo_chart,
+            "version": resolved_chart_version,
+            "phase": "flo_upgrade",
+            "timeout": 600,
+        }
+        if rel is not None:
+            helm_step_dict["resolved_deployable_release_id"] = getattr(rel, "id", None)
+            helm_step_dict["resolved_bnk_version"] = getattr(rel, "bnk_manifest_version", None)
+            helm_step_dict["chart_versions"] = bom_charts
+        plan.append(helm_step_dict)
+
+        # Optional additional per-chart Helm releases declared in bnk_install["helm_releases"]
+        extra_releases = bnk_install.get("helm_releases")
+        if rel is not None and isinstance(extra_releases, list) and bom_charts:
+            primary_name = release_name or "flo"
+            for extra_rel in extra_releases:
+                if not isinstance(extra_rel, dict):
+                    continue
+                ex_name = extra_rel.get("name")
+                ex_ns = extra_rel.get("namespace") or flo_namespace
+                ex_chart = extra_rel.get("chart")
+                if not ex_name or ex_name == primary_name or not ex_chart:
+                    continue
+                ex_ver = extract_chart_version_for_step(
+                    rel,
+                    chart_ref=ex_chart,
+                    release_name=ex_name,
+                    install_shape="helm",
+                )
+                if not ex_ver:
+                    continue
+                step += 1
+                plan.append(
+                    {
+                        "step": step,
+                        "action": STEP_HELM_UPGRADE,
+                        "label": f"Upgrade {ex_name} to {ex_ver}",
+                        "module": f"bnk/{ex_name}",
+                        "release_name": ex_name,
+                        "namespace": ex_ns,
+                        "chart": ex_chart,
+                        "version": ex_ver,
+                        "resolved_deployable_release_id": getattr(rel, "id", None),
+                        "resolved_bnk_version": getattr(rel, "bnk_manifest_version", None),
+                        "phase": "chart_upgrade",
+                        "timeout": 300,
+                    }
+                )
 
         # Step 3: Wait for CRD migration
         step += 1
