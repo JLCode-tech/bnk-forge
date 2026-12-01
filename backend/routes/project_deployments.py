@@ -30,6 +30,7 @@ from routes.auth import (
 )
 from schemas.projects import DeploymentOutputResponse
 from services.infrastructure_access_service import normalize_module_outputs_in_place
+from services.secret_containment import redact_log_text_for_project
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ def get_deployment_logs(
                 {
                     "timestamp": log.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
                     "level": log.level,
-                    "message": log.message
+                    "message": redact_log_text_for_project(db, module.project_id, log.message) or "",
                 }
                 for log in logs
             ]
@@ -145,7 +146,8 @@ def get_deployment_logs(
             ),
         }
 
-    lines = task.logs.splitlines()
+    redacted_task_logs = redact_log_text_for_project(db, module.project_id, task.logs) or ""
+    lines = redacted_task_logs.splitlines()
     if level and level != "all":
         # Task logs are free text; apply a best-effort level filter on the
         # engine's own markers so the parameter keeps meaning on this path.
@@ -297,8 +299,8 @@ def get_deployment_output(
         # to another module must not be readable through this module's path.
         raise NotFoundError("deployment", deployment_id)
 
-    stdout = deployment.stdout or ""
-    stderr = deployment.stderr or ""
+    stdout = redact_log_text_for_project(db, module.project_id, deployment.stdout or "") or ""
+    stderr = redact_log_text_for_project(db, module.project_id, deployment.stderr or "") or ""
 
     # Truncate on BYTES, not characters. len() on a str counts characters, and
     # artifact logs are full of non-ASCII (✓/✗/box-drawing), so a character cap

@@ -133,17 +133,16 @@ class SnapshotService:
         ).all()
 
         from services.secret_containment import (
-            collect_sensitive_schema_info,
+            collect_module_effective_sensitivity,
+            collect_sensitive_output_names,
             redact_variables_dict,
         )
 
         module_config = {}
         for mod in modules:
             lib = mod.library_module
-            mod_top, mod_nested = collect_sensitive_schema_info(
-                variables_schema=lib.variables_schema if lib else None,
-                inputs_metadata=lib.inputs_metadata if lib else None,
-            )
+            mod_top, mod_nested = collect_module_effective_sensitivity(self.db, mod)
+            sens_outputs = collect_sensitive_output_names(lib)
             merged_vars = {**(mod.variables or {}), **(mod.variable_overrides or {})}
             module_config[mod.path_in_project] = {
                 "variables": redact_variables_dict(
@@ -152,7 +151,10 @@ class SnapshotService:
                     sensitive_nested_paths=mod_nested,
                 ),
                 "status": mod.status,
-                "outputs": redact_variables_dict(mod.outputs or {}),
+                "outputs": redact_variables_dict(
+                    mod.outputs or {},
+                    sensitive_top_names=sens_outputs,
+                ),
             }
 
         return {
@@ -373,8 +375,11 @@ class SnapshotService:
             raise ValueError(f"Snapshot {snapshot_b_id} not found")
 
         from services.config_export_service import diff_configs
+        from services.secret_containment import redact_snapshot_config_data
 
-        diff_result = diff_configs(snapshot_a.config_data, snapshot_b.config_data)
+        safe_a = redact_snapshot_config_data(self.db, snapshot_a.project_id, snapshot_a.config_data)
+        safe_b = redact_snapshot_config_data(self.db, snapshot_b.project_id, snapshot_b.config_data)
+        diff_result = diff_configs(safe_a, safe_b)
 
         # Enhance with snapshot metadata
         diff_result["snapshot_a"] = {

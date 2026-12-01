@@ -207,6 +207,8 @@ class TerraformStateParser:
                         'schema_version': instance.get('schema_version'),
                         'private': instance.get('private'),
                     }
+                    if 'sensitive_attributes' in instance:
+                        instance_data['sensitive_attributes'] = instance.get('sensitive_attributes') or []
 
                     # Extract key attributes
                     attrs = instance.get('attributes', {})

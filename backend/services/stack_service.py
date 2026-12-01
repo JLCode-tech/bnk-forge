@@ -36,9 +36,12 @@ from services.module_capabilities import serialize_engine_metadata
 from services.module_resolution import _map_order, resolve_module_row
 from services.secret_containment import (
     active_secret_presence_for_project,
+    collect_catalog_module_sensitivity,
+    collect_module_effective_sensitivity,
     collect_project_module_schemas,
     collect_sensitive_schema_info,
     extract_and_persist_secrets,
+    redact_log_text_for_project,
     redact_variables_dict,
 )
 from services.workspace_manager import WorkspaceManager
@@ -222,6 +225,15 @@ class StackService(BaseService):
 
             serialized = dict(module)
             module_path = module.get("path")
+            if isinstance(serialized.get("variables"), dict):
+                cat_top, cat_nested, _ = collect_catalog_module_sensitivity(
+                    self.db, module_path if isinstance(module_path, str) else None
+                )
+                serialized["variables"] = redact_variables_dict(
+                    serialized["variables"],
+                    sensitive_top_names=cat_top,
+                    sensitive_nested_paths=cat_nested,
+                )
             library_module = modules_by_path.get(module_path) if isinstance(module_path, str) else None
             if library_module is not None:
                 serialized.update(serialize_engine_metadata(library_module))
@@ -312,6 +324,28 @@ class StackService(BaseService):
             category=template.category,
             raw_bnk_version=getattr(template, "bnk_version", None),
         )
+        prereq_top, prereq_nested = collect_sensitive_schema_info(
+            template_prerequisites=template.prerequisites
+        )
+        all_mod_top = set(prereq_top)
+        all_mod_nested = set(prereq_nested)
+        for mod_def in template.modules or []:
+            if isinstance(mod_def, dict):
+                mp = mod_def.get("path") or mod_def.get("module")
+                ct, cn, _ = collect_catalog_module_sensitivity(
+                    self.db, mp if isinstance(mp, str) else None
+                )
+                all_mod_top |= ct
+                all_mod_nested |= cn
+        safe_var_templates = (
+            redact_variables_dict(
+                template.variable_templates,
+                sensitive_top_names=all_mod_top,
+                sensitive_nested_paths=all_mod_nested,
+            )
+            if isinstance(template.variable_templates, dict)
+            else template.variable_templates
+        )
         return {
             "id": template.id,
             "name": template.name,
@@ -326,7 +360,7 @@ class StackService(BaseService):
             "estimated_cost": template.estimated_cost,
             "difficulty": template.difficulty,
             "modules": self._serialize_template_modules_with_capabilities(template.modules),
-            "variable_templates": template.variable_templates,
+            "variable_templates": safe_var_templates,
             "prerequisites": template.prerequisites,
             "tags": template.tags,
             "maturity": template.maturity,
@@ -633,10 +667,7 @@ class StackService(BaseService):
         template_modules = []
         for module in modules:
             lm = module.library_module
-            mod_top, mod_nested = collect_sensitive_schema_info(
-                variables_schema=lm.variables_schema if lm else None,
-                inputs_metadata=lm.inputs_metadata if lm else None,
-            )
+            mod_top, mod_nested = collect_module_effective_sensitivity(self.db, module)
             safe_mod_vars, _ = extract_and_persist_secrets(
                 self.db,
                 project_id=project_id,
@@ -727,16 +758,35 @@ class StackService(BaseService):
         """Export a stack template as JSON (with defense-in-depth secret redaction)."""
         template = self._get_template_by_id(template_id)
         logger.info(f"Exported template {template_id}")
+        prereq_top, prereq_nested = collect_sensitive_schema_info(
+            template_prerequisites=template.prerequisites
+        )
+        all_mod_top = set(prereq_top)
+        all_mod_nested = set(prereq_nested)
         exported_modules = []
         for mod_def in template.modules or []:
             if isinstance(mod_def, dict) and "variables" in mod_def and isinstance(mod_def["variables"], dict):
                 mod_copy = dict(mod_def)
-                mod_copy["variables"] = redact_variables_dict(mod_def["variables"])
+                mod_path = mod_def.get("path") or mod_def.get("module")
+                cat_top, cat_nested, _ = collect_catalog_module_sensitivity(
+                    self.db, mod_path if isinstance(mod_path, str) else None
+                )
+                all_mod_top |= cat_top
+                all_mod_nested |= cat_nested
+                mod_copy["variables"] = redact_variables_dict(
+                    mod_def["variables"],
+                    sensitive_top_names=prereq_top | cat_top,
+                    sensitive_nested_paths=prereq_nested | cat_nested,
+                )
                 exported_modules.append(mod_copy)
             else:
                 exported_modules.append(mod_def)
         var_templates = (
-            redact_variables_dict(template.variable_templates)
+            redact_variables_dict(
+                template.variable_templates,
+                sensitive_top_names=all_mod_top,
+                sensitive_nested_paths=all_mod_nested,
+            )
             if isinstance(template.variable_templates, dict)
             else template.variable_templates
         )
@@ -959,7 +1009,7 @@ class StackService(BaseService):
                 "path": module.path_in_project,
                 "status": module.status,
                 "deployment_order": module.deployment_order,
-                "error": module.deployment_error,
+                "error": redact_log_text_for_project(self.db, stack.project_id, module.deployment_error),
             }
 
             if module.library_module:
@@ -982,7 +1032,7 @@ class StackService(BaseService):
             "total_steps": stack.total_steps,
             "started_at": stack.started_at,
             "completed_at": stack.completed_at,
-            "error_message": stack.error_message,
+            "error_message": redact_log_text_for_project(self.db, stack.project_id, stack.error_message),
             "created_at": stack.created_at,
             "updated_at": stack.updated_at,
             "modules": serialized_modules,

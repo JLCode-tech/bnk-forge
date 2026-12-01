@@ -34,6 +34,14 @@ from services.infrastructure_access_service import (
     cleanup_durable_infra_private_key,
     normalize_module_outputs_in_place,
 )
+from services.secret_containment import (
+    collect_module_effective_sensitivity,
+    collect_sensitive_output_names,
+    redact_log_text_for_project,
+    redact_parsed_state_data,
+    redact_parsed_state_outputs,
+    redact_parsed_state_resource,
+)
 
 # Import state decryption service
 from services.state_decryption_service import (
@@ -54,6 +62,13 @@ router = APIRouter(prefix="/api/state", tags=["state-viewer"])
 # ============================================================
 # Helper Functions
 # ============================================================
+
+
+def _module_state_sensitivity(db: Session, module: ProjectModule) -> tuple[set[str], set[str]]:
+    """Collect schema/provenance-sensitive variable and output names for *module*."""
+    sens_vars, _ = collect_module_effective_sensitivity(db, module)
+    sens_outputs = collect_sensitive_output_names(module.library_module)
+    return sens_vars, sens_outputs
 
 
 def get_module_state_path(module: ProjectModule, project: Project) -> str:
@@ -129,6 +144,8 @@ async def get_module_state(module_id: int, db: Session = Depends(get_db)):
             },
         )
 
+    sens_vars, sens_outputs = _module_state_sensitivity(db, module)
+
     # Check if state is encrypted
     if is_state_encrypted(state_path):
         # PERF-012: Use async decryption to avoid blocking event loop
@@ -138,28 +155,40 @@ async def get_module_state(module_id: int, db: Session = Depends(get_db)):
             # Parse decrypted state off the event loop
             parser = TerraformStateParser(state_path, decrypted_state=decrypted_state)
             state_data = await asyncio.to_thread(parser.parse)
+            safe_state = redact_parsed_state_data(
+                state_data,
+                sensitive_output_names=sens_outputs,
+                sensitive_var_names=sens_vars,
+            )
 
             return {
                 "exists": True,
                 "state_path": state_path,
                 "is_encrypted": True,
                 "decryption_successful": True,
-                "resources": state_data["resources"],
-                "outputs": state_data["outputs"],
-                "dependencies": state_data["dependencies"],
-                "metadata": state_data["metadata"],
+                "resources": safe_state["resources"],
+                "outputs": safe_state["outputs"],
+                "dependencies": safe_state.get("dependencies", []),
+                "metadata": safe_state.get("metadata", {}),
             }
         else:
-            # Decryption failed - return metadata and outputs from DB
+            # Decryption failed - return metadata and redacted outputs from DB
             metadata = await asyncio.to_thread(get_state_metadata, state_path)
+            normalized_outputs = normalize_module_outputs_in_place(module).outputs
+            safe_fallback_outputs = redact_parsed_state_outputs(
+                normalized_outputs,
+                sensitive_output_names=sens_outputs | sens_vars,
+            )
             return {
                 "exists": True,
                 "state_path": state_path,
                 "is_encrypted": True,
                 "decryption_successful": False,
-                "decryption_error": decrypted_state.get("error", "Unknown error"),
+                "decryption_error": redact_log_text_for_project(
+                    db, project.id, decrypted_state.get("error", "Unknown error")
+                ),
                 "resources": [],
-                "outputs": normalize_module_outputs_in_place(module).outputs,  # Fallback to normalized DB outputs
+                "outputs": safe_fallback_outputs,
                 "dependencies": [],
                 "metadata": metadata,
                 "message": "State is encrypted. Showing outputs from database.",
@@ -169,15 +198,20 @@ async def get_module_state(module_id: int, db: Session = Depends(get_db)):
     try:
         parser = TerraformStateParser(state_path)
         state_data = await asyncio.to_thread(parser.parse)
+        safe_state = redact_parsed_state_data(
+            state_data,
+            sensitive_output_names=sens_outputs,
+            sensitive_var_names=sens_vars,
+        )
 
         return {
             "exists": True,
             "state_path": state_path,
             "is_encrypted": False,
-            "resources": state_data["resources"],
-            "outputs": state_data["outputs"],
-            "dependencies": state_data["dependencies"],
-            "metadata": state_data["metadata"],
+            "resources": safe_state["resources"],
+            "outputs": safe_state["outputs"],
+            "dependencies": safe_state.get("dependencies", []),
+            "metadata": safe_state.get("metadata", {}),
         }
 
     except StateFileInvalidError as e:
@@ -216,6 +250,8 @@ async def get_module_resources(module_id: int, db: Session = Depends(get_db)):
     if not check_state_file_exists(state_path):
         return {"exists": False, "is_encrypted": False, "resources": [], "counts_by_type": {}, "counts_by_provider": {}}
 
+    sens_vars, _ = _module_state_sensitivity(db, module)
+
     # Check if encrypted
     if is_state_encrypted(state_path):
         # PERF-012: Use async to avoid blocking event loop
@@ -246,7 +282,11 @@ async def get_module_resources(module_id: int, db: Session = Depends(get_db)):
             return {
                 "exists": True,
                 "is_encrypted": True,
-                "error": resource_list[0] if resource_list else "Failed to list resources",
+                "error": redact_log_text_for_project(
+                    db,
+                    project.id,
+                    resource_list[0] if resource_list else "Failed to list resources",
+                ),
                 "resources": [],
                 "counts_by_type": {},
                 "counts_by_provider": {},
@@ -256,10 +296,16 @@ async def get_module_resources(module_id: int, db: Session = Depends(get_db)):
     def _parse_unencrypted():
         parser = TerraformStateParser(state_path)
         state_data = parser.parse()
+        safe_resources = [
+            redact_parsed_state_resource(r, sensitive_var_names=sens_vars)
+            if isinstance(r, dict)
+            else r
+            for r in state_data.get("resources", [])
+        ]
         return {
             "exists": True,
             "is_encrypted": False,
-            "resources": state_data["resources"],
+            "resources": safe_resources,
             "counts_by_type": parser.get_resource_count_by_type(),
             "counts_by_provider": parser.get_provider_summary(),
         }
@@ -295,6 +341,8 @@ def get_resource_details(module_id: int, resource_address: str, db: Session = De
     if not check_state_file_exists(state_path):
         raise NotFoundError("state", state_path)
 
+    sens_vars, _ = _module_state_sensitivity(db, module)
+
     # Parse state and find resource
     parser = TerraformStateParser(state_path)
     parser.parse()  # Must parse first
@@ -303,12 +351,14 @@ def get_resource_details(module_id: int, resource_address: str, db: Session = De
     if not resource:
         raise NotFoundError("resource", resource_address)
 
+    safe_resource = redact_parsed_state_resource(resource, sensitive_var_names=sens_vars)
+
     # Find dependencies and dependents
     dependencies = parser.extract_dependencies()
     resource_dependencies = [d for d in dependencies if d["source"] == resource["full_address"]]
     resource_dependents = [d for d in dependencies if d["target"] == resource["full_address"]]
 
-    return {"resource": resource, "dependencies": resource_dependencies, "dependents": resource_dependents}
+    return {"resource": safe_resource, "dependencies": resource_dependencies, "dependents": resource_dependents}
 
 
 @router.get("/module/{module_id}/graph", dependencies=[Depends(require_module_read_access)])
@@ -368,15 +418,17 @@ def get_module_outputs(module_id: int, db: Session = Depends(get_db)):
     if not check_state_file_exists(state_path):
         return {"exists": False, "outputs": {}}
 
+    sens_vars, sens_outputs = _module_state_sensitivity(db, module)
+
     # Parse state
     parser = TerraformStateParser(state_path)
     state_data = parser.parse()
 
-    # Mask sensitive outputs
-    outputs = state_data["outputs"]
-    for output_name, output_data in outputs.items():
-        if output_data.get("sensitive"):
-            output_data["value"] = "***SENSITIVE***"
+    # Mask sensitive outputs across state markers, outputs_metadata, and heuristics
+    outputs = redact_parsed_state_outputs(
+        state_data.get("outputs", {}),
+        sensitive_output_names=sens_outputs | sens_vars,
+    )
 
     return {"exists": True, "outputs": outputs}
 
