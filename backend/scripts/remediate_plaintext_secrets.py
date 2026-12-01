@@ -44,7 +44,9 @@ from models import (
 )
 from services.secret_containment import (
     REDACTED_VALUE,
+    TEMPLATE_REF_SECRET_TYPE,
     _is_ignorable_secret_placeholder,
+    _is_secret_row_resolvable,
     _looks_like_module_scoped_map,
     _project_global_secret_matches,
     build_scoped_secret_identity,
@@ -54,7 +56,6 @@ from services.secret_containment import (
     collect_sensitive_schema_info,
     decode_secret_value,
     extract_and_persist_secrets,
-    extract_credential_template_ref,
     path_matches_sensitive_nested,
     redact_log_text_for_project,
     redact_snapshot_config_data,
@@ -67,21 +68,29 @@ logger = logging.getLogger(__name__)
 VALID_CONFLICT_POLICIES = ("keep-encrypted", "quarantine", "prefer-json")
 
 
-def _classify_existing_secret_conflict(existing: ProjectSecret, candidate_val: Any) -> str | None:
+def _classify_existing_secret_conflict(
+    db: Session,
+    existing: ProjectSecret,
+    candidate_val: Any,
+) -> str | None:
     """Return ``None`` if *existing* is a proven copy of *candidate_val*, else a safe conflict code."""
     if not existing.is_active:
         return "inactive_secret"
+    if existing.secret_type == TEMPLATE_REF_SECRET_TYPE:
+        if _is_secret_row_resolvable(db, existing):
+            return "credential_template_ref"
+        return "undecryptable_existing_secret"
     if existing.secret_type != "value":
         return "secret_type_mismatch"
     if not existing.value_encrypted:
         return "empty_existing_ciphertext"
     try:
         raw_dec = decrypt_value(existing.value_encrypted)
-        if extract_credential_template_ref(raw_dec) is not None:
-            return "credential_template_ref"
         current_val = decode_secret_value(raw_dec)
         if current_val == candidate_val:
             return None
+        if current_val is None or (isinstance(current_val, str) and not current_val.strip()):
+            return "empty_existing_ciphertext"
         return "value_mismatch"
     except Exception:
         return "undecryptable_existing_secret"
@@ -165,7 +174,7 @@ def _remediate_json_mapping(
                 )
             return False, None
 
-        conflict_code = _classify_existing_secret_conflict(existing, val)
+        conflict_code = _classify_existing_secret_conflict(db, existing, val)
         if conflict_code is None:
             # Proven identical copy of active encrypted secret: safe to scrub JSON without touching row
             touched_names.add(sec_name)
@@ -174,7 +183,6 @@ def _remediate_json_mapping(
         # Conflict detected — record metadata without exposing either value
         touched_names.add(sec_name)
         if resolve_conflicts == "quarantine":
-            effective_action = "quarantined"
             conflicts_out.append(
                 {
                     "table": table_name,
@@ -183,13 +191,17 @@ def _remediate_json_mapping(
                     "column": column_name,
                     "secret_name": sec_name,
                     "conflict_type": conflict_code,
-                    "resolution": effective_action,
+                    "resolution": "quarantined",
                 }
             )
             return True, val
 
-        if resolve_conflicts == "prefer-json" and conflict_code == "value_mismatch":
-            effective_action = "overwritten_from_json"
+        if (
+            resolve_conflicts == "prefer-json"
+            and conflict_code in ("value_mismatch", "empty_existing_ciphertext", "undecryptable_existing_secret")
+            and existing.is_active
+            and existing.secret_type == "value"
+        ):
             conflicts_out.append(
                 {
                     "table": table_name,
@@ -198,7 +210,7 @@ def _remediate_json_mapping(
                     "column": column_name,
                     "secret_name": sec_name,
                     "conflict_type": conflict_code,
-                    "resolution": effective_action,
+                    "resolution": "overwritten_from_json",
                 }
             )
             migrated_count += 1
@@ -213,7 +225,24 @@ def _remediate_json_mapping(
                 )
             return False, None
 
-        # Default safe policy ("keep-encrypted") and non-overwritable types (inactive / file / ref)
+        # Under default "keep-encrypted", scrub JSON ONLY when the existing row is an
+        # active, decryptable/resolvable value or template_ref secret. For inactive,
+        # undecryptable, empty-ciphertext, or file-type conflicts, quarantine so the
+        # effective or only readable copy is NEVER destroyed.
+        if conflict_code in ("value_mismatch", "credential_template_ref"):
+            conflicts_out.append(
+                {
+                    "table": table_name,
+                    "record_id": record_id,
+                    "project_id": project_id,
+                    "column": column_name,
+                    "secret_name": sec_name,
+                    "conflict_type": conflict_code,
+                    "resolution": "kept_existing_encrypted_scrubbed_json",
+                }
+            )
+            return False, None
+
         conflicts_out.append(
             {
                 "table": table_name,
@@ -222,10 +251,10 @@ def _remediate_json_mapping(
                 "column": column_name,
                 "secret_name": sec_name,
                 "conflict_type": conflict_code,
-                "resolution": "kept_existing_encrypted_scrubbed_json",
+                "resolution": "quarantined",
             }
         )
-        return False, None
+        return True, val
 
     def _walk_list(
         items_list: list[Any],
@@ -319,6 +348,7 @@ def remediate_plaintext_secrets(
     project_id: int | None = None,
     resolve_conflicts: str = "keep-encrypted",
     scrub_logs: bool = True,
+    scrub_known_values: bool = False,
 ) -> dict[str, Any]:
     """Audit (``dry_run=True``) or remediate (``dry_run=False``) plaintext secrets in *db*.
 
@@ -336,6 +366,8 @@ def remediate_plaintext_secrets(
 
     findings: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
+    template_warnings: list[dict[str, Any]] = []
+    log_redaction_cache: dict[int, tuple[set[str], list[str]]] = {}
     projects_with_findings: set[int] = set()
     secrets_migrated_count = 0
     columns_scrubbed_count = 0
@@ -555,11 +587,18 @@ def remediate_plaintext_secrets(
                     snap.config_data = redacted_exp
                     flag_modified(snap, "config_data")
 
-        # 5. Historical logs & error columns per project
+        # 5. Historical logs & error columns per project (structured/assignment scrubs by default;
+        # raw known-value substitution is opt-in via scrub_known_values=True to prevent oracle/prose mutation)
         if scrub_logs:
             for st in stacks:
                 if st.error_message:
-                    red_err = redact_log_text_for_project(db, pid, st.error_message)
+                    red_err = redact_log_text_for_project(
+                        db,
+                        pid,
+                        st.error_message,
+                        include_known_values=scrub_known_values,
+                        _project_cache=log_redaction_cache,
+                    )
                     if red_err != st.error_message:
                         projects_with_findings.add(pid)
                         columns_scrubbed_count += 1
@@ -578,7 +617,13 @@ def remediate_plaintext_secrets(
             mod_ids = [pm.id for pm in modules]
             for pm in modules:
                 if pm.deployment_error:
-                    red_merr = redact_log_text_for_project(db, pid, pm.deployment_error)
+                    red_merr = redact_log_text_for_project(
+                        db,
+                        pid,
+                        pm.deployment_error,
+                        include_known_values=scrub_known_values,
+                        _project_cache=log_redaction_cache,
+                    )
                     if red_merr != pm.deployment_error:
                         projects_with_findings.add(pid)
                         columns_scrubbed_count += 1
@@ -606,7 +651,13 @@ def remediate_plaintext_secrets(
                         raw_txt = getattr(dep, col, None)
                         if not raw_txt:
                             continue
-                        red_txt = redact_log_text_for_project(db, pid, raw_txt)
+                        red_txt = redact_log_text_for_project(
+                            db,
+                            pid,
+                            raw_txt,
+                            include_known_values=scrub_known_values,
+                            _project_cache=log_redaction_cache,
+                        )
                         if red_txt != raw_txt:
                             projects_with_findings.add(pid)
                             columns_scrubbed_count += 1
@@ -631,7 +682,13 @@ def remediate_plaintext_secrets(
                 for dlog in dep_logs:
                     if not dlog.message:
                         continue
-                    red_msg = redact_log_text_for_project(db, pid, dlog.message)
+                    red_msg = redact_log_text_for_project(
+                        db,
+                        pid,
+                        dlog.message,
+                        include_known_values=scrub_known_values,
+                        _project_cache=log_redaction_cache,
+                    )
                     if red_msg != dlog.message:
                         projects_with_findings.add(pid)
                         columns_scrubbed_count += 1
@@ -658,7 +715,13 @@ def remediate_plaintext_secrets(
                     raw_txt = getattr(t, col, None)
                     if not raw_txt:
                         continue
-                    red_txt = redact_log_text_for_project(db, pid, raw_txt)
+                    red_txt = redact_log_text_for_project(
+                        db,
+                        pid,
+                        raw_txt,
+                        include_known_values=scrub_known_values,
+                        _project_cache=log_redaction_cache,
+                    )
                     if red_txt != raw_txt:
                         projects_with_findings.add(pid)
                         columns_scrubbed_count += 1
@@ -731,13 +794,26 @@ def remediate_plaintext_secrets(
                 if project_id is not None:
                     projects_with_findings.add(project_id)
                 columns_scrubbed_count += 1
+                stripped_list = sorted(tpl_mod_refs) or ["[REDACTED_TEMPLATE_FIELDS]"]
                 findings.append(
                     {
                         "table": "stack_templates",
                         "record_id": tpl.id,
                         "project_id": project_id,
                         "column": "modules",
-                        "secret_names": sorted(tpl_mod_refs) or ["[REDACTED_TEMPLATE_FIELDS]"],
+                        "secret_names": stripped_list,
+                    }
+                )
+                template_warnings.append(
+                    {
+                        "template_id": tpl.id,
+                        "template_slug": getattr(tpl, "slug", None),
+                        "column": "modules",
+                        "stripped_variable_names": stripped_list,
+                        "action_required": (
+                            "StackTemplate rows are project-agnostic and cannot store encrypted secrets; "
+                            "configure these variables as ProjectSecret or CloudCredentialTemplate on target projects."
+                        ),
                     }
                 )
                 if persist:
@@ -757,13 +833,26 @@ def remediate_plaintext_secrets(
                 if project_id is not None:
                     projects_with_findings.add(project_id)
                 columns_scrubbed_count += 1
+                vt_stripped = sorted({r[2] for r in vt_refs}) or ["[REDACTED_TEMPLATE_FIELDS]"]
                 findings.append(
                     {
                         "table": "stack_templates",
                         "record_id": tpl.id,
                         "project_id": project_id,
                         "column": "variable_templates",
-                        "secret_names": sorted({r[2] for r in vt_refs}) or ["[REDACTED_TEMPLATE_FIELDS]"],
+                        "secret_names": vt_stripped,
+                    }
+                )
+                template_warnings.append(
+                    {
+                        "template_id": tpl.id,
+                        "template_slug": getattr(tpl, "slug", None),
+                        "column": "variable_templates",
+                        "stripped_variable_names": vt_stripped,
+                        "action_required": (
+                            "StackTemplate rows are project-agnostic and cannot store encrypted secrets; "
+                            "configure these variables as ProjectSecret or CloudCredentialTemplate on target projects."
+                        ),
                     }
                 )
                 if persist:
@@ -773,6 +862,7 @@ def remediate_plaintext_secrets(
     if persist:
         db.commit()
 
+    quarantined_count = sum(1 for c in conflicts if c.get("resolution") == "quarantined")
     return {
         "dry_run": dry_run,
         "projects_scanned": len(projects),
@@ -781,7 +871,9 @@ def remediate_plaintext_secrets(
         "secrets_to_migrate" if dry_run else "secrets_migrated": secrets_migrated_count,
         "columns_to_scrub" if dry_run else "columns_scrubbed": columns_scrubbed_count,
         "conflicts_detected": len(conflicts),
+        "quarantined_conflicts": quarantined_count,
         "conflicts": conflicts,
+        "template_defaults_stripped_warnings": template_warnings,
         "findings": findings,
     }
 
@@ -815,8 +907,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="keep-encrypted",
         help=(
             "Policy when an existing ProjectSecret conflicts with a legacy JSON value: "
-            "'keep-encrypted' (default, preserves existing ProjectSecret and scrubs JSON), "
-            "'quarantine' (leaves both untouched for manual review), or "
+            "'keep-encrypted' (default: preserves active decryptable ProjectSecret and scrubs JSON, "
+            "while quarantining inactive/undecryptable/file conflicts without data loss), "
+            "'quarantine' (leaves all conflicts untouched for manual review), or "
             "'prefer-json' (overwrites active value secrets with JSON candidate)."
         ),
     )
@@ -825,6 +918,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Skip scrubbing historical deployment/task log and error columns.",
+    )
+    parser.add_argument(
+        "--scrub-known-values",
+        action="store_true",
+        default=False,
+        help="Opt-in to persist boundary-checked known ProjectSecret value substitutions in historical logs.",
+    )
+    parser.add_argument(
+        "--fail-on-quarantine",
+        action="store_true",
+        default=False,
+        help="Exit non-zero (code 2) if any quarantined conflicts or residual findings remain.",
     )
     parser.add_argument(
         "--database-url",
@@ -855,10 +960,15 @@ def main(argv: list[str] | None = None) -> int:
             project_id=args.project_id,
             resolve_conflicts=args.resolve_conflicts,
             scrub_logs=not args.no_scrub_logs,
+            scrub_known_values=args.scrub_known_values,
         )
         if dry_run:
             session.rollback()
         print(json.dumps(summary, indent=2, sort_keys=True))
+        if args.fail_on_quarantine and (
+            summary.get("quarantined_conflicts", 0) > 0 or len(summary.get("findings", [])) > 0
+        ):
+            return 2
         return 0
     finally:
         session.close()

@@ -1367,9 +1367,13 @@ class TestConvergeRound1Regressions:
         assert reloaded_file.secret_type == "file"
         assert reloaded_file.value_encrypted is None
 
-        # Second run is clean
+        # Second run: value_mismatch conflicts are gone; inactive & file conflicts remain safely quarantined
         rerun = remediate_plaintext_secrets(db, dry_run=True, project_id=proj.id)
-        assert rerun["conflicts_detected"] == 0
+        assert rerun["quarantined_conflicts"] == 2
+        assert {c["conflict_type"] for c in rerun["conflicts"]} == {
+            "inactive_secret",
+            "secret_type_mismatch",
+        }
         assert rerun["columns_to_scrub"] == 0
 
     def test_a07_a08_snapshot_task_and_cluster_export_enforce_project_boundary_and_redact_legacy_snapshots(
@@ -2080,4 +2084,587 @@ class TestConvergeRound1Regressions:
         assert post_dry["columns_to_scrub"] == 0
         assert post_dry["conflicts_detected"] == 0
         assert post_dry["findings"] == []
+
+
+class TestConvergeRound2Regressions:
+    """Negative regression tests covering Round 2 cold-review findings R2-01 through R2-11."""
+
+    @pytest.fixture(autouse=True)
+    def _seed_auth_users(self, sample_user, sample_operator_user, sample_viewer_user):
+        return None
+
+    def test_r2_01_module_and_stack_explicit_overrides_survive_global_template_ref_across_deploy_and_remediation(
+        self, db, make_project, make_module_library
+    ):
+        from services.project_module_service import ProjectModuleService
+        from services.secret_containment import (
+            extract_and_persist_secrets,
+            upsert_credential_template_ref_secret,
+        )
+
+        tpl_cred = _synth_secret("r2-01-tpl-aws")
+        explicit_stack_cred = _synth_secret("r2-01-explicit-stack")
+        explicit_legacy_cred = _synth_secret("r2-01-explicit-legacy")
+
+        tpl = CloudCredentialTemplate(
+            name="r2-01-aws",
+            provider="aws",
+            region="us-east-1",
+            aws_auth_method="static",
+            aws_secret_access_key_encrypted=encrypt_value(tpl_cred),
+        )
+        db.add(tpl)
+        db.flush()
+
+        proj = make_project(name="R2-01 Override vs Ref", credential_template_id=tpl.id)
+        lib = make_module_library(
+            name="r2-01-mod",
+            path="infra/r2-01",
+            variables_schema=[
+                {
+                    "name": "aws_secret_access_key",
+                    "type": "string",
+                    "sensitive": True,
+                    "source": "credential_template",
+                }
+            ],
+        )
+        upsert_credential_template_ref_secret(
+            db,
+            project_id=proj.id,
+            name="aws_secret_access_key",
+            source_field="aws_secret_access_key",
+        )
+        db.commit()
+
+        # 1. Stack/module extraction with dedupe_against_project_global=True keeps explicit override
+        stack_scope = "stack-1/infra/r2-01"
+        extract_and_persist_secrets(
+            db,
+            project_id=proj.id,
+            variables={"aws_secret_access_key": explicit_stack_cred},
+            module_scope=stack_scope,
+            sensitive_top_names={"aws_secret_access_key"},
+            dedupe_against_project_global=True,
+        )
+        # 2. Sibling module with NO explicit override still inherits live template credential
+        pm_inherited = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="stack-1/infra/r2-01-inherited",
+        )
+        # 3. Legacy module override remediated via remediate_plaintext_secrets also survives global ref
+        pm_legacy = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="stack-1/infra/r2-01-legacy",
+            variable_overrides={"aws_secret_access_key": explicit_legacy_cred},
+        )
+        db.add_all([pm_inherited, pm_legacy])
+        db.commit()
+
+        # 4. Direct add_module with dedupe_secrets_against_project=True also preserves explicit override
+        explicit_add_cred = _synth_secret("r2-01-explicit-add")
+        add_res = ProjectModuleService(db).add_module(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="stack-1/infra/r2-01-added",
+            variable_overrides={"aws_secret_access_key": explicit_add_cred},
+            dedupe_secrets_against_project=True,
+        )
+        remediate_plaintext_secrets(db, dry_run=False, project_id=proj.id)
+        db.commit()
+        db.expire_all()
+
+        assert (
+            SecretsService(db)
+            .get_secrets_for_execution(proj.id, module_path=stack_scope, path_in_project=stack_scope)
+            .get("aws_secret_access_key")
+            == explicit_stack_cred
+        )
+        assert (
+            SecretsService(db)
+            .get_secrets_for_execution(
+                proj.id,
+                module_path=lib.path,
+                path_in_project="stack-1/infra/r2-01-inherited",
+            )
+            .get("aws_secret_access_key")
+            == tpl_cred
+        )
+        assert (
+            SecretsService(db)
+            .get_secrets_for_execution(
+                proj.id,
+                module_path=lib.path,
+                path_in_project="stack-1/infra/r2-01-legacy",
+            )
+            .get("aws_secret_access_key")
+            == explicit_legacy_cred
+        )
+        pm_added = db.query(ProjectModule).filter_by(id=add_res["module_id"]).one()
+        assert build_variables(db, pm_added)["aws_secret_access_key"] == explicit_add_cred
+
+    def test_r2_02_user_secrets_and_module_overrides_cannot_forge_template_ref_envelope(
+        self, client, admin_headers, db, make_project, make_module_library
+    ):
+        from services.secret_containment import (
+            TEMPLATE_REF_SECRET_TYPE,
+            SecretResolutionError,
+            encode_credential_template_ref,
+        )
+
+        tpl_val = _synth_secret("r2-02-admin-tpl")
+        tpl = CloudCredentialTemplate(
+            name="r2-02-aws",
+            provider="aws",
+            region="us-west-2",
+            aws_auth_method="static",
+            aws_secret_access_key_encrypted=encrypt_value(tpl_val),
+        )
+        db.add(tpl)
+        db.flush()
+
+        proj = make_project(name="R2-02 Anti-Forgery", credential_template_id=tpl.id)
+        lib = make_module_library(
+            name="r2-02-mod",
+            path="infra/r2-02",
+            variables_schema=[
+                {"name": "description", "type": "string", "sensitive": True, "required": False}
+            ],
+        )
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/r2-02",
+        )
+        db.add(pm)
+        db.commit()
+
+        forged = encode_credential_template_ref("aws_secret_access_key")
+
+        # 1. Ordinary POST /secrets/value stores literal string, never dereferencing template secret
+        r_sec = client.post(
+            f"/api/projects/{proj.id}/secrets/value",
+            headers=admin_headers,
+            json={"name": "description", "value": forged, "target_variable_name": "description"},
+        )
+        assert r_sec.status_code in (200, 201)
+        got = SecretsService(db).get_secrets_for_execution(proj.id)
+        assert got["description"] == forged
+        assert got["description"] != tpl_val
+
+        # 2. Sensitive module variable override carrying forged JSON also returns literal string
+        r_mod = client.put(
+            f"/api/project-modules/{pm.id}",
+            headers=admin_headers,
+            json={"variable_overrides": {"description": forged}},
+        )
+        assert r_mod.status_code == 200
+        db.expire_all()
+        pm = db.query(ProjectModule).filter_by(id=pm.id).one()
+        built = build_variables(db, pm)
+        assert built["description"] == forged
+        assert built["description"] != tpl_val
+
+        # 3. Direct DB tamper changing secret_type='template_ref' without valid HMAC/authorized target fails closed
+        tampered = ProjectSecret(
+            project_id=proj.id,
+            name="tampered_ref",
+            secret_type=TEMPLATE_REF_SECRET_TYPE,
+            value_encrypted=encrypt_value(forged),
+            target_variable_name="tampered_ref",
+            is_active=True,
+        )
+        db.add(tampered)
+        db.commit()
+        with pytest.raises(SecretResolutionError):
+            SecretsService(db).get_secrets_for_execution(proj.id)
+
+    def test_r2_03_remediation_quarantines_inactive_undecryptable_empty_and_file_conflicts_and_gate_fails_until_resolved(
+        self, db, make_project, make_module_library
+    ):
+        from scripts.remediate_plaintext_secrets import main as remediate_cli_main
+        from services.secret_containment import build_scoped_secret_identity
+
+        eff_inactive = _synth_secret("r2-03-inactive-json")
+        eff_corrupt = _synth_secret("r2-03-corrupt-json")
+        stale_inactive = _synth_secret("r2-03-inactive-old")
+
+        proj = make_project(name="R2-03 Quarantine")
+        lib = make_module_library(
+            name="r2-03-mod",
+            path="infra/r2-03",
+            variables_schema=[
+                {"name": "db_password", "type": "string", "sensitive": True},
+                {"name": "api_token", "type": "string", "sensitive": True},
+            ],
+        )
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/r2-03",
+            variable_overrides={"db_password": eff_inactive, "api_token": eff_corrupt},
+        )
+        db.add(pm)
+        db.flush()
+
+        n1, tm1, tv1 = build_scoped_secret_identity(("db_password",), module_scope=pm.path_in_project)
+        n2, tm2, tv2 = build_scoped_secret_identity(("api_token",), module_scope=pm.path_in_project)
+        sec_inactive = ProjectSecret(
+            project_id=proj.id,
+            name=n1,
+            secret_type="value",
+            value_encrypted=encrypt_value(stale_inactive),
+            target_module_path=tm1,
+            target_variable_name=tv1,
+            is_active=False,
+        )
+        sec_corrupt = ProjectSecret(
+            project_id=proj.id,
+            name=n2,
+            secret_type="value",
+            value_encrypted="corrupt-ciphertext",
+            target_module_path=tm2,
+            target_variable_name=tv2,
+            is_active=True,
+        )
+        db.add_all([sec_inactive, sec_corrupt])
+        db.commit()
+
+        summary = remediate_plaintext_secrets(db, dry_run=False, project_id=proj.id)
+        assert summary["quarantined_conflicts"] == 2
+        db.expire_all()
+        pm = db.query(ProjectModule).filter_by(id=pm.id).one()
+
+        # Neither JSON value was destroyed
+        assert pm.variable_overrides["db_password"] == eff_inactive
+        assert pm.variable_overrides["api_token"] == eff_corrupt
+
+        # Gate check (--fail-on-quarantine) returns exit code 2 while quarantined conflicts exist
+        exit_code = remediate_cli_main(["--dry-run", "--fail-on-quarantine", "--project-id", str(proj.id)])
+        assert exit_code == 2
+
+    def test_r2_04_state_viewer_redacts_cty_list_map_and_set_sensitive_attribute_marks_without_type_error(
+        self, client, viewer_headers, db, make_project, make_module_library
+    ):
+        from unittest.mock import patch
+
+        proj = make_project(name="R2-04 State Cty", visibility="public")
+        lib = make_module_library(name="r2-04-mod", path="infra/r2-04")
+        pm = ProjectModule(project_id=proj.id, module_library_id=lib.id, path_in_project="infra/r2-04")
+        db.add(pm)
+        db.commit()
+
+        s_list = _synth_secret("r2-04-list")
+        s_map = _synth_secret("r2-04-map")
+        s_set = _synth_secret("r2-04-set")
+        res = {
+            "address": "r",
+            "full_address": "vendor_cfg.r",
+            "type": "vendor_cfg",
+            "name": "r",
+            "provider": "vendor",
+            "mode": "managed",
+            "instances": [
+                {
+                    "index": 0,
+                    "attributes": {
+                        "settings": [{"opaque": s_list, "label": "keep-me"}],
+                        "custom_map": {"prod-key": s_map, "public-key": "visible"},
+                        "cert_set": [{"pem_body": s_set}],
+                    },
+                    "sensitive_attributes": [
+                        [
+                            {"type": "get_attr", "value": "settings"},
+                            {"type": "index", "value": {"value": 0, "type": "number"}},
+                            {"type": "get_attr", "value": "opaque"},
+                        ],
+                        [
+                            {"type": "get_attr", "value": "custom_map"},
+                            {"type": "index", "value": {"value": "prod-key", "type": "string"}},
+                        ],
+                        [
+                            {"type": "get_attr", "value": "cert_set"},
+                            {
+                                "type": "index",
+                                "value": {"value": {"pem_body": s_set}, "type": ["object", {"pem_body": "string"}]},
+                            },
+                        ],
+                    ],
+                    "key_attributes": {},
+                }
+            ],
+        }
+        state = {"resources": [res], "outputs": {}, "dependencies": [], "metadata": {}}
+        with (
+            patch("routes.state_viewer.check_state_file_exists", return_value=True),
+            patch("routes.state_viewer.is_state_encrypted", return_value=False),
+            patch("routes.state_viewer.TerraformStateParser") as parser,
+        ):
+            parser.return_value.parse.return_value = state
+            r = client.get(f"/api/state/module/{pm.id}", headers=viewer_headers)
+        assert r.status_code == 200
+        for secret_val in (s_list, s_map, s_set):
+            assert secret_val not in r.text
+        attrs = r.json()["resources"][0]["instances"][0]["attributes"]
+        assert attrs["settings"][0]["label"] == "keep-me"
+        assert attrs["custom_map"]["public-key"] == "visible"
+
+    def test_r2_05_prefixed_blueprint_and_stack_snapshot_outputs_redacted_on_read_diff_and_remediation(
+        self, client, admin_headers, db, make_project, make_module_library
+    ):
+        bp_pip = "imported-blueprint/9/infra/r2-05"
+        st_pip = "stack-4/infra/r2-05"
+        proj = make_project(name="R2-05 Prefixed Snapshot Outputs")
+        lib = make_module_library(
+            name="r2-05-mod",
+            path="infra/r2-05",
+            outputs_metadata=[{"name": "opaque_out", "type": "string", "sensitive": True}],
+        )
+        pm = ProjectModule(project_id=proj.id, module_library_id=lib.id, path_in_project=bp_pip)
+        db.add(pm)
+        s_bp = _synth_secret("r2-05-bp-out")
+        s_st = _synth_secret("r2-05-st-out")
+        snap1 = ConfigSnapshot(
+            project_id=proj.id,
+            trigger="manual",
+            config_data={
+                "module_config": {
+                    bp_pip: {"variables": {}, "outputs": {"opaque_out": s_bp}},
+                    st_pip: {"variables": {}, "outputs": {"opaque_out": s_st}},
+                }
+            },
+        )
+        snap2 = ConfigSnapshot(project_id=proj.id, trigger="manual", config_data={"module_config": {}})
+        db.add_all([snap1, snap2])
+        db.commit()
+
+        r_get = client.get(f"/api/snapshots/{snap1.id}", headers=admin_headers)
+        assert r_get.status_code == 200 and s_bp not in r_get.text and s_st not in r_get.text
+
+        r_diff = client.post(
+            "/api/snapshots/diff",
+            headers=admin_headers,
+            json={"snapshot_a_id": snap1.id, "snapshot_b_id": snap2.id},
+        )
+        assert r_diff.status_code == 200 and s_bp not in r_diff.text and s_st not in r_diff.text
+
+        remediate_plaintext_secrets(db, dry_run=False, project_id=proj.id)
+        db.expire_all()
+        stored = json.dumps(db.query(ConfigSnapshot).filter_by(id=snap1.id).one().config_data)
+        assert s_bp not in stored and s_st not in stored
+
+    def test_r2_06_r2_11_log_redaction_preserves_prose_handles_file_and_json_escaped_secrets_and_quoted_whitespace(
+        self, db, make_project, make_module_library
+    ):
+        from services.secret_containment import redact_log_text_for_project, upsert_encrypted_project_secret
+
+        proj = make_project(name="R2-06 R2-11 Logs")
+        lib = make_module_library(
+            name="r2-06-mod",
+            path="infra/r2-06",
+            variables_schema=[{"name": "opaque_blob", "type": "string", "sensitive": True}],
+        )
+        db.add(ProjectModule(project_id=proj.id, module_library_id=lib.id, path_in_project="infra/r2-06"))
+
+        # Short/common secret must never corrupt prose on read or --apply
+        SecretsService(db).create_value_secret(proj.id, "short_sec", "admin")
+        # JSON-wrapped object secret + file secret
+        nested_secret = _synth_secret("r2-06-nested-leaf")
+        upsert_encrypted_project_secret(
+            db,
+            project_id=proj.id,
+            name="json_obj_sec",
+            raw_value={"bind_secret": nested_secret},
+            target_variable_name="json_obj_sec",
+        )
+        multiline_file_sec = f"line1-{_synth_secret('r2-06-file-a')}\nline2-{_synth_secret('r2-06-file-b')}"
+        db.add(
+            ProjectSecret(
+                project_id=proj.id,
+                name="cert_bundle",
+                secret_type="file",
+                file_content_encrypted=encrypt_value(
+                    base64.b64encode(multiline_file_sec.encode()).decode()
+                ),
+                filename="bundle.pem",
+                file_size=len(multiline_file_sec),
+                is_active=True,
+            )
+        )
+        quoted_ws_secret = f"{_synth_secret('r2-11-part1')} {_synth_secret('r2-11-part2')}"
+        t = Task(
+            project_id=proj.id,
+            task_type="apply",
+            status="completed",
+            logs=f'connected to administrator console; opaque_blob = "{quoted_ws_secret}"',
+        )
+        db.add(t)
+        db.commit()
+
+        # Read-time redaction: preserves 'administrator', scrubs quoted whitespace, JSON-escaped & file secrets
+        escaped_file = json.dumps(multiline_file_sec)[1:-1]
+        sample_log = (
+            f'administrator ok; opaque_blob = "{quoted_ws_secret}"; '
+            f"obj={nested_secret}; escaped={escaped_file}"
+        )
+        red = redact_log_text_for_project(db, proj.id, sample_log) or ""
+        assert "administrator ok" in red
+        assert quoted_ws_secret not in red
+        assert _synth_secret("r2-11-part2") not in red
+        assert nested_secret not in red
+        assert _synth_secret("r2-06-file-a") not in red
+
+        # Remediation --apply scrubs structured quoted assignment while keeping 'administrator' intact
+        remediate_plaintext_secrets(db, dry_run=False, project_id=proj.id)
+        db.expire_all()
+        reloaded_logs = db.query(Task).filter_by(id=t.id).one().logs or ""
+        assert "administrator console" in reloaded_logs
+        assert _synth_secret("r2-11-part2") not in reloaded_logs
+
+    def test_r2_07_task_websocket_enforces_auth_project_scope_and_redacted_broadcasts(
+        self, client, db, make_project, sample_user, sample_viewer_user
+    ):
+        import asyncio
+
+        from services.websocket_service import ws_manager
+
+        priv_proj = make_project(name="R2-07 Private", user_id=sample_user.id, visibility="private")
+        pub_proj = make_project(name="R2-07 Public", user_id=sample_user.id, visibility="public")
+        db.commit()
+
+        # 1. Unauthenticated connection is rejected before accept
+        unauth_ok = False
+        try:
+            with client.websocket_connect("/api/tasks/ws/tasks") as ws:
+                ws.send_text("ping")
+                unauth_ok = ws.receive_json().get("type") == "pong"
+        except Exception:
+            unauth_ok = False
+        assert not unauth_ok
+
+        # 2. Deactivated user token is rejected
+        deact_u = create_user(
+            db, "r207_deact", "r207@example.invalid", "ValidPass123!", role="viewer", must_change_password=False
+        )
+        deact_u.is_active = False
+        db.commit()
+        deact_tok = create_access_token(data={"sub": deact_u.username, "role": "viewer"})
+        deact_ok = False
+        try:
+            with client.websocket_connect(f"/api/tasks/ws/tasks?token={deact_tok}") as ws:
+                ws.send_text("ping")
+                deact_ok = ws.receive_json().get("type") == "pong"
+        except Exception:
+            deact_ok = False
+        assert not deact_ok
+
+        # 3. Viewer receives public project broadcasts, never another user's private project broadcasts
+        viewer_tok = create_access_token(data={"sub": sample_viewer_user.username, "role": "viewer"})
+        with client.websocket_connect(f"/api/tasks/ws/tasks?token={viewer_tok}") as ws_viewer:
+            ws_viewer.send_text("ping")
+            assert ws_viewer.receive_json()["type"] == "pong"
+
+            asyncio.run(
+                ws_manager.broadcast(
+                    {
+                        "type": "task_update",
+                        "task_id": 101,
+                        "status": "failed",
+                        "project_id": priv_proj.id,
+                    }
+                )
+            )
+            asyncio.run(
+                ws_manager.broadcast(
+                    {
+                        "type": "task_update",
+                        "task_id": 102,
+                        "status": "completed",
+                        "project_id": pub_proj.id,
+                    }
+                )
+            )
+            received = ws_viewer.receive_json()
+            assert received["task_id"] == 102
+            assert received["project_id"] == pub_proj.id
+
+    def test_r2_08_add_module_shell_validation_not_exempted_by_unrelated_project_secrets(
+        self, client, admin_headers, db, make_project, make_module_library
+    ):
+        proj = make_project(name="R2-08 Shell Bypass Guard")
+        # Create an unrelated project-level secret with name 'plain_cmd_arg'
+        SecretsService(db).create_value_secret(
+            proj.id, "plain_cmd_arg", _synth_secret("r2-08-unrelated")
+        )
+        lib = make_module_library(
+            name="r2-08-mod",
+            path="infra/r2-08",
+            variables_schema=[{"name": "plain_cmd_arg", "type": "string", "required": False}],
+        )
+        db.commit()
+
+        resp = client.post(
+            f"/api/project-modules/project/{proj.id}/add",
+            headers=admin_headers,
+            json={
+                "module_library_id": lib.id,
+                "path_in_project": "infra/r2-08",
+                "variable_overrides": {"plain_cmd_arg": "safe; uname -a"},
+            },
+        )
+        assert resp.status_code == 422
+
+    def test_r2_09_task_list_uses_sql_subqueries_and_per_request_redaction_cache(
+        self, client, viewer_headers, db, make_project, make_task, sample_user
+    ):
+        from unittest.mock import patch
+
+        import routes.tasks as tasks_route_mod
+        import services.secret_containment as sc_mod
+
+        pub_proj = make_project(name="R2-09 Public", user_id=sample_user.id, visibility="public")
+        s_err = _synth_secret("r2-09-err")
+        for idx in range(5):
+            make_task(project=pub_proj, status="failed", error=f"run {idx} password={s_err}")
+        db.commit()
+
+        with patch.object(
+            sc_mod,
+            "_collect_known_project_secret_values",
+            wraps=sc_mod._collect_known_project_secret_values,
+        ) as spy_collect:
+            resp = client.get(f"/api/tasks?project_id={pub_proj.id}", headers=viewer_headers)
+            assert resp.status_code == 200
+            assert len(resp.json()["tasks"]) == 5
+            assert s_err not in resp.text
+            # 5 rows for the same project must trigger at most 1 known-secret collection pass
+            assert spy_collect.call_count == 1
+            assert hasattr(tasks_route_mod, "_apply_readable_task_scope")
+
+    def test_r2_10_remediation_emits_template_defaults_stripped_warnings(
+        self, db, make_module_library, make_stack_template
+    ):
+        lib = make_module_library(
+            name="r2-10-mod",
+            path="infra/r2-10",
+            variables_schema=[{"name": "opaque_blob", "type": "string", "sensitive": True}],
+        )
+        s_val = _synth_secret("r2-10-tpl-val")
+        tpl = make_stack_template(
+            name="R2-10 Tpl",
+            slug="r2-10-tpl",
+            modules=[{"path": lib.path, "variables": {"opaque_blob": s_val}}],
+        )
+        db.commit()
+
+        dry = remediate_plaintext_secrets(db, dry_run=True)
+        warnings = [
+            w for w in dry["template_defaults_stripped_warnings"] if w["template_id"] == tpl.id
+        ]
+        assert len(warnings) == 1
+        assert "opaque_blob" in warnings[0]["stripped_variable_names"]
+        assert s_val not in json.dumps(dry)
+
 
