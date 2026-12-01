@@ -1374,6 +1374,7 @@ def active_secret_presence_for_project(
     module_path: str | None = None,
     path_in_project: str | None = None,
     allowed_global_top_names: set[str] | None = None,
+    project_global_only: bool = False,
 ) -> tuple[set[str], set[tuple[str, ...]]]:
     """Return ``(top_var_names, nested_var_paths)`` satisfied by active, resolvable ``ProjectSecret`` rows."""
     rows = (
@@ -1389,10 +1390,12 @@ def active_secret_presence_for_project(
 
     top_vars: set[str] = set()
     nested_vars: set[tuple[str, ...]] = set()
-    include_all_scopes = module_path is None and path_in_project is None
+    include_all_scopes = module_path is None and path_in_project is None and not project_global_only
 
     for row in rows:
         if not isinstance(row, ProjectSecret):
+            continue
+        if project_global_only and row.target_module_path is not None:
             continue
         if not _is_secret_row_resolvable(db, row):
             continue

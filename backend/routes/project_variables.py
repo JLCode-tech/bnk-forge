@@ -104,7 +104,9 @@ def get_variable_defaults(project_id: int, db: Session = Depends(get_db)):
         raw_custom = project.project_variables.get("variable_defaults", {}) or {}
 
     proj_top, proj_nested, mod_schemas = collect_project_module_schemas(db, project_id)
-    present_top, present_nested = active_secret_presence_for_project(db, project_id)
+    present_top, present_nested = active_secret_presence_for_project(
+        db, project_id, project_global_only=True
+    )
     redacted_custom = redact_variables_dict(
         raw_custom,
         sensitive_top_names=proj_top,
@@ -279,14 +281,17 @@ def get_project_variables(project_id: int, db: Session = Depends(get_db)):
             raw_stored_vars = project.project_variables
 
     proj_top, proj_nested, mod_schemas = collect_project_module_schemas(db, project_id)
+    global_present_top, global_present_nested = active_secret_presence_for_project(
+        db, project_id, project_global_only=True
+    )
     present_top, present_nested = active_secret_presence_for_project(db, project_id)
     stored_vars = redact_variables_dict(
         raw_stored_vars,
         sensitive_top_names=proj_top,
         sensitive_nested_paths=proj_nested,
         module_schemas_by_path=mod_schemas,
-        present_secret_top_names=present_top,
-        present_secret_nested_paths=present_nested,
+        present_secret_top_names=global_present_top,
+        present_secret_nested_paths=global_present_nested,
         inject_present_secrets=True,
     )
 
@@ -547,7 +552,9 @@ def update_project_variables(
     cache.delete(f"project:variables:{project_id}")
     invalidate_cache("projects:*")
 
-    present_top, present_nested = active_secret_presence_for_project(db, project_id)
+    present_top, present_nested = active_secret_presence_for_project(
+        db, project_id, project_global_only=True
+    )
     redacted_response_vars = redact_variables_dict(
         sanitized_vars,
         sensitive_top_names=proj_top,
