@@ -103,9 +103,10 @@ def collect_container_image_hosts(db: Session, library_module: ModuleLibrary) ->
         if manifest.get("kind") and manifest.get("kind") != "container_image":
             return
         block = manifest.get("container_image")
-        if not isinstance(block, dict):
+        if manifest.get("kind") != "container_image" and not isinstance(block, dict):
             return
-        verify_artifact_digest(manifest, label)
+        verify_artifact_digest(manifest, label)  # PKG-E-08: kind=container_image without a block fails closed
+        assert isinstance(block, dict)
         host = (block.get("registry_host") or "").strip().lower()
         if host and host not in seen:
             seen.add(host)
@@ -149,11 +150,14 @@ def _resolve_referenced_manifest(db: Session, node_id: str, root_module: ModuleL
     from services.module_resolution import _row_order, active_module_source, select_source_aware, source_priority_ids
 
     name, _, version = node_id.partition("@")
+    if not name.strip() or not version.strip():
+        raise SupplyChainPolicyError(f"Referenced artifact '{node_id}' must be pinned as name@version.")
     query = db.query(ModuleLibrary).filter(
-        ModuleLibrary.name == name.strip(), ModuleLibrary.is_active.is_(True), active_module_source()
+        ModuleLibrary.name == name.strip(),
+        ModuleLibrary.version == version.strip(),
+        ModuleLibrary.is_active.is_(True),
+        active_module_source(),
     )
-    if version.strip():
-        query = query.filter(ModuleLibrary.version == version.strip())
     preferred = source_priority_ids(db, module_source_id=getattr(root_module, "module_source_id", None))
     try:
         lib = select_source_aware(query.order_by(*_row_order()).all(), node_id, preferred)

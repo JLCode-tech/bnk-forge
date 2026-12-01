@@ -30,7 +30,16 @@ from services.module_metadata import (
     infer_deploy_model_from_pack_manifest,
     normalize_pack_manifest_for_catalog,
 )
-from services.module_tree_digest import compute_tree_sha256
+from services.module_tree_digest import compute_sibling_digests, compute_tree_sha256
+
+
+def _tree_digests(repo_root: str, module_path: str) -> dict:
+    """GAP E3: module tree digest + digests of the ../sibling trees it co-fetches."""
+    module_dir = os.path.join(repo_root, module_path) if module_path else repo_root
+    return {
+        "tree_sha256": compute_tree_sha256(module_dir),
+        "sibling_tree_digests": compute_sibling_digests(repo_root, module_dir) or None,
+    }
 from services.module_version_query import recompute_is_latest
 from utils.catalog_lifecycle import operator_removed
 from utils.catalog_versioning import canonical_json_sha256, version_sort_key
@@ -1014,7 +1023,8 @@ class ModuleSyncService:
             existing.source_path = module_path
             existing.source_version = source.git_ref or source.branch
             existing.git_source = git_source
-            existing.tree_sha256 = compute_tree_sha256(os.path.join(repo_path, module_path) if module_path else repo_path)
+            for key, digest in _tree_digests(repo_path, module_path).items():
+                setattr(existing, key, digest)
             self.db.commit()
             logger.info(f"Updated module: {module_info['name']}")
             return False
@@ -1048,7 +1058,7 @@ class ModuleSyncService:
                 source_version=source.git_ref or source.branch,
                 is_official=False,
                 is_active=True,
-                tree_sha256=compute_tree_sha256(os.path.join(repo_path, module_path) if module_path else repo_path),
+                **_tree_digests(repo_path, module_path),
             )
             self.db.add(new_module)
             self.db.commit()
@@ -1076,7 +1086,8 @@ class ModuleSyncService:
         source_version = source.git_ref or source.branch
         incoming_version = module_info.get('version')
         repo_root = getattr(self, '_sync_repo_root', None)
-        tree_sha256 = compute_tree_sha256(os.path.join(repo_root, module_path)) if repo_root else None
+        digests = _tree_digests(repo_root, module_path) if repo_root else {}
+        tree_sha256 = digests.get("tree_sha256")
         if operator_removed(self.db, "module", (source.id, module_path, incoming_version)):
             return 'skipped'
 
@@ -1121,7 +1132,8 @@ class ModuleSyncService:
                     logger.warning("Module %s@%s source tree changed without a version bump", module_path, incoming_version)
                     return 'conflict'
                 if tree_sha256 and not existing.tree_sha256:
-                    existing.tree_sha256 = tree_sha256
+                    for key, digest in digests.items():
+                        setattr(existing, key, digest)
                 if not existing.is_active:
                     # Only byte-identical content may reactivate a rediscovered row.
                     existing.is_active = True
@@ -1169,7 +1181,8 @@ class ModuleSyncService:
             existing.is_active = True
             # Grandfather transition: setting the hash freezes this row (D-033).
             existing.content_sha256 = content_sha
-            existing.tree_sha256 = tree_sha256 or existing.tree_sha256
+            for key, digest in digests.items():
+                setattr(existing, key, digest)
 
             recompute_is_latest(self.db, source.id, existing.path or module_path)
             self.db.flush()
@@ -1221,7 +1234,7 @@ class ModuleSyncService:
             is_official=False,
             is_active=True,
             content_sha256=content_sha,
-            tree_sha256=tree_sha256,
+            **digests,
         )
         self.db.add(new_module)
         self.db.flush()

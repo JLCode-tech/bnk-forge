@@ -233,9 +233,12 @@ class ParallelExecutionService:
             reason = inactive_stack_reason(self.db, stack)
             if reason:
                 raise BadRequestError(reason, code="STACK_CATALOG_INACTIVE")
+        from services.credential_preflight import assert_module_credentials
+
         for module in project.project_modules:
             if module.enabled and (module.status != ModuleStatus.APPLIED or preflight_workspace.vars_changed(module)):
                 assert_module_catalog_active(module)
+                assert_module_credentials(module)
         # Get execution plan
         plan = self.get_execution_plan(project_id)
 

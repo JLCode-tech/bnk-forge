@@ -23,7 +23,6 @@ from services.blueprint_manifest_service import (
     validate_blueprint_manifest,
 )
 from services.bnk_compatibility_service import BnkCompatibilityService
-from services.git_auth_service import GitAuthService
 from services.module_sync_service import ModuleSyncService
 from utils.catalog_lifecycle import operator_removed, source_identity
 from utils.catalog_versioning import (
@@ -352,9 +351,9 @@ class BlueprintSyncService:
 
     @staticmethod
     def _source_key(url: str | None, branch: str | None, git_ref: str | None) -> tuple[str, str]:
-        normalized_url = GitAuthService.strip_url_credentials((url or "").strip()).rstrip("/").removesuffix(".git")
-        normalized_ref = ((git_ref or branch or "main").strip() or "main").removeprefix("refs/heads/").removeprefix("refs/tags/")
-        return normalized_url, normalized_ref
+        from services.module_resolution import source_key
+
+        return source_key(url, branch, git_ref)
 
     def _linked_module_source_name(self, blueprint_source_name: str) -> str:
         base_name = f"{blueprint_source_name} modules"

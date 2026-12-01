@@ -99,17 +99,26 @@ class ImportedBlueprintService:
             has_hashed = query.filter(ModuleLibrary.content_sha256.isnot(None)).first() is not None
             if has_hashed:
                 return None
-            return (
+            legacy = (
                 query.filter(ModuleLibrary.content_sha256.is_(None))
                 .order_by(ModuleLibrary.is_latest.desc(), ModuleLibrary.id.desc())
-                .first()
+                .all()
             )
+            for group in getattr(self._source_priority(release), "groups", []):  # PKG-E-12: linked/shared first
+                hit = next((row for row in legacy if row.module_source_id in group), None)
+                if hit is not None:
+                    return hit
+            return legacy[0] if legacy else None
         return resolve_module_by_path_and_version(
             self.db, module_ref, None, preferred_source_ids=self._source_priority(release)
         )
 
-    def _available_versions(self, module_ref: str) -> list[str]:
-        """Active catalog versions for a module path, latest first."""
+    def _available_versions(self, module_ref: str, release: BlueprintRelease | None = None) -> list[str]:
+        """Active catalog versions for a module path (linked/shared source first), latest first."""
+        for source_id in self._source_priority(release):
+            scoped = available_module_versions(self.db, module_ref, module_source_id=source_id)
+            if scoped:
+                return scoped
         return available_module_versions(self.db, module_ref)
 
     @staticmethod
@@ -372,6 +381,8 @@ class ImportedBlueprintService:
         manifest = release.manifest or {}
         modules = manifest.get("modules") or []
 
+        # PKG-E-13: fail closed on malformed credentials before any Project row is flushed.
+        self._validate_secret_inputs_preflight(self._apply_blueprint_input_defaults(manifest, dict(request.variables or {})))
         project_service = ProjectService(self.db)
         create_payload = ProjectCreate(
             name=request.name,
@@ -782,7 +793,7 @@ class ImportedBlueprintService:
                     continue
                 # D-033: distinguish "the pinned version is absent" (other
                 # versions of the path exist) from "the path is absent".
-                available = self._available_versions(module_ref) if pinned else []
+                available = self._available_versions(module_ref, release) if pinned else []
                 missing.append(
                     {
                         "path": module_ref,

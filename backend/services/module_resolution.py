@@ -24,6 +24,7 @@ last-wins map build cannot diverge again. `_MAP_ORDER` is the exact reverse of
 from __future__ import annotations
 
 import logging
+import re
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -155,26 +156,83 @@ def resolve_module_rows_by_path(
 SHARED_CATALOG_REPO = "bnk-forge-catalog-shared"
 
 
-def _normalized_url(url: str | None) -> str:
-    return (url or "").strip().rstrip("/").removesuffix(".git").lower()
+def normalize_repo_url(url: str | None) -> str:
+    """Credential-free, scheme-free, lowercase ``host/org/repo`` (SSH scp-style included)."""
+    u = (url or "").strip().removeprefix("git::")
+    u = re.sub(r"^[a-z][a-z0-9+.-]*://", "", u, flags=re.IGNORECASE)
+    u = re.sub(r"^[^@/]+@", "", u)  # credentials or ssh user
+    u = re.sub(r"^([^/:]+):(?!\d+/)", r"\1/", u)  # scp-style host:org/repo
+    return u.rstrip("/").removesuffix(".git").rstrip("/").lower()
 
 
-def source_priority_ids(db: Session, blueprint_source=None, module_source_id: int | None = None) -> list[int]:
-    """Active ModuleSource ids in resolution priority order.
+def source_key(url: str | None, branch: str | None, git_ref: str | None) -> tuple[str, str]:
+    ref = ((git_ref or branch or "main").strip() or "main").removeprefix("refs/heads/").removeprefix("refs/tags/")
+    return normalize_repo_url(url), ref
 
-    1. the explicit module_source_id and/or the ModuleSource linked to
-       blueprint_source (same normalized (url, ref)),
-    2. the canonical shared catalog source(s) (bnk-forge-catalog-shared).
+
+class SourcePriority(list):
+    """Flat priority-ordered ModuleSource ids, plus ``groups`` of equal-priority tiers."""
+
+    groups: list[list[int]]
+
+
+def source_priority_ids(db: Session, blueprint_source=None, module_source_id: int | None = None) -> SourcePriority:
+    """Active ModuleSource ids in resolution priority tiers.
+
+    1. the explicit ``module_source_id``;
+    2. the ModuleSource(s) linked to ``blueprint_source`` (same normalized url + ref);
+    3. canonical shared catalog sources (``bnk-forge-catalog-shared``) tiered by how
+       closely they match the blueprint source: same owner+ref, same owner, other.
+    Several sources in one tier must agree on verified digests (see select_source_aware).
     """
-    from services.blueprint_sync_service import BlueprintSyncService
-
     sources = db.query(ModuleSource).filter(ModuleSource.is_active.is_(True)).order_by(ModuleSource.id.asc()).all()
-    ordered: list[int] = [module_source_id] if module_source_id is not None else []
+    groups: list[list[int]] = [[module_source_id]] if module_source_id is not None else []
+    owner = ref = None
     if blueprint_source is not None:
-        key = BlueprintSyncService._source_key(blueprint_source.url, blueprint_source.branch, blueprint_source.git_ref)
-        ordered += [s.id for s in sources if BlueprintSyncService._source_key(s.url, s.branch, s.git_ref) == key]
-    ordered += [s.id for s in sources if _normalized_url(s.url).endswith("/" + SHARED_CATALOG_REPO)]
-    return list(dict.fromkeys(ordered))
+        key = source_key(blueprint_source.url, blueprint_source.branch, blueprint_source.git_ref)
+        owner, ref = key[0].rsplit("/", 1)[0], key[1]
+        groups.append([s.id for s in sources if source_key(s.url, s.branch, s.git_ref) == key])
+    tiers: dict[int, list[int]] = {0: [], 1: [], 2: []}
+    for src in sources:
+        url, src_ref = source_key(src.url, src.branch, src.git_ref)
+        if url.endswith("/" + SHARED_CATALOG_REPO):
+            same_owner = owner is not None and url.rsplit("/", 1)[0] == owner
+            tiers[0 if same_owner and src_ref == ref else 1 if same_owner else 2].append(src.id)
+    groups += [tiers[0], tiers[1], tiers[2]]
+    result = SourcePriority(dict.fromkeys(i for g in groups for i in g))
+    result.groups = [g for g in groups if g]
+    return result
+
+
+def _verified_digest(row: ModuleLibrary) -> tuple | None:
+    """Immutable content identity, or None when the row's content is not verifiable."""
+    if row.module_source_kind in ("artifact", "registry"):
+        key = (row.content_sha256, row.tarball_sha256)
+        return key if any(key) else None
+    # git_catalog: content_sha256 covers only the pack manifest; the source tree must be hashed too.
+    return (row.content_sha256, row.tree_sha256) if row.content_sha256 and row.tree_sha256 else None
+
+
+def _single_verified(rows: list[ModuleLibrary], label: str) -> ModuleLibrary:
+    per_source: dict[int | None, ModuleLibrary] = {}
+    for row in rows:
+        per_source.setdefault(row.module_source_id, row)
+    digests = {_verified_digest(row) for row in per_source.values()}
+    if len(per_source) <= 1 or (len(digests) == 1 and None not in digests):
+        return rows[0]
+    labels = sorted(
+        f"{getattr(row.source, 'name', None) or 'unsourced'} (id={row.module_source_id})" for row in per_source.values()
+    )
+    raise ConflictError(
+        "module",
+        f"Module {label} is published with divergent or unverified content by multiple active module sources: "
+        f"{', '.join(labels)}. Bind an explicit module source or deactivate the duplicate source.",
+        details={
+            "identity": label,
+            "module_source_ids": sorted(sid for sid in per_source if sid is not None),
+            "code": "MODULE_SOURCE_AMBIGUOUS",
+        },
+    )
 
 
 def select_source_aware(
@@ -182,35 +240,19 @@ def select_source_aware(
 ) -> ModuleLibrary | None:
     """Pick one row from winner-first ordered candidates for a single (path|name, version).
 
-    Linked/explicit then shared sources win outright. Otherwise several active
-    sources publishing the same identity are tolerated only when every source's
-    candidate carries an identical verified content digest; divergent content
-    fails closed instead of being tie-broken by id.
+    Priority tiers are tried in order; within a tier (and among non-preferred
+    sources) several sources are tolerated only when every source's winner has
+    an identical *verified* digest, otherwise resolution fails closed instead of
+    tie-breaking by id.
     """
     if not candidates:
         return None
-    for source_id in preferred_source_ids:
-        match = next((c for c in candidates if c.module_source_id == source_id), None)
-        if match is not None:
-            return match
-    per_source: dict[int | None, ModuleLibrary] = {}
-    for row in candidates:
-        per_source.setdefault(row.module_source_id, row)
-    if len(per_source) <= 1:
-        return candidates[0]
-    digests = {(row.content_sha256, row.tree_sha256) for row in per_source.values()}
-    if len(digests) == 1 and next(iter(digests))[0]:
-        return candidates[0]
-    source_ids = sorted(sid for sid in per_source if sid is not None)
-    labels = sorted(
-        f"{getattr(row.source, 'name', None) or 'unsourced'} (id={row.module_source_id})" for row in per_source.values()
-    )
-    raise ConflictError(
-        "module",
-        f"Module {label} is published with divergent content by multiple active module sources: "
-        f"{', '.join(labels)}. Bind an explicit module source or deactivate the duplicate source.",
-        details={"identity": label, "module_source_ids": source_ids, "code": "MODULE_SOURCE_AMBIGUOUS"},
-    )
+    groups = getattr(preferred_source_ids, "groups", None) or [[sid] for sid in preferred_source_ids]
+    for group in groups:
+        hits = [c for c in candidates if c.module_source_id in group]
+        if hits:
+            return _single_verified(hits, label)
+    return _single_verified(candidates, label)
 
 
 def resolve_module_by_path_and_version(
@@ -220,20 +262,14 @@ def resolve_module_by_path_and_version(
     *,
     preferred_source_ids: list[int] | tuple[int, ...] = (),
 ) -> ModuleLibrary | None:
-    """Resolve an active ModuleLibrary row for (path, version) source-aware, fail-closed on divergence."""
+    """Resolve an active ModuleLibrary row for (path, version) source-aware, fail-closed on divergence.
+
+    Unpinned refs compare each source's latest row the same way.
+    """
     query = db.query(ModuleLibrary).filter(
         ModuleLibrary.path == path, ModuleLibrary.is_active, active_module_source()
     )
     if version:
         query = query.filter(ModuleLibrary.version == version)
     candidates = query.order_by(*_row_order()).all()
-    if not version:
-        # Unpinned legacy refs carry no version identity: prefer linked/shared sources,
-        # else the canonical winner (warned, as before).
-        for source_id in preferred_source_ids:
-            match = next((c for c in candidates if c.module_source_id == source_id), None)
-            if match is not None:
-                return match
-        warn_on_cross_source_ambiguity(candidates, path)
-        return candidates[0] if candidates else None
-    return select_source_aware(candidates, f"{path}@{version}", preferred_source_ids)
+    return select_source_aware(candidates, f"{path}@{version}" if version else path, preferred_source_ids)

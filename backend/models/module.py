@@ -86,6 +86,8 @@ class ModuleLibrary(Base):
     # GAP E3: SHA-256 over the synced module directory (sorted relative paths + bytes);
     # verified against the materialized workspace source before every run. NULL = legacy.
     tree_sha256 = Column(String(64), nullable=True)
+    # Recorded digests of in-repo ../sibling trees the module co-fetches ({repo_path: sha256}).
+    sibling_tree_digests = deferred(Column(JSON, nullable=True))
     is_latest = Column(Boolean, nullable=False, default=True, server_default="true")
 
     # Metadata — readme deferred (can be 1-100KB)
@@ -153,6 +155,7 @@ _IMMUTABLE_MODULE_VERSION_FIELDS = {
     "readme",
     "tags",
     "content_sha256",
+    "tree_sha256",  # PKG-E-11: frozen once recorded; only the one-time NULL -> digest backfill is allowed
 }
 
 
@@ -192,13 +195,15 @@ def _enforce_module_version_structural_immutability(_mapper, connection, target:
             # flag_modified() discards the old value from history — fetch the
             # persisted value to distinguish a no-op re-assert from real drift.
             table = ModuleLibrary.__table__
-            persisted = connection.execute(
+            deleted = connection.execute(
                 table.select()
                 .with_only_columns(table.c[field_name])
                 .where(table.c.id == target.id)
             ).scalar()
-            if persisted == added:
+            if deleted == added:
                 continue
+        if field_name == "tree_sha256" and deleted is None:
+            continue
         changed_immutable_fields.append(field_name)
     if changed_immutable_fields:
         raise ValueError(

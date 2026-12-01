@@ -1216,16 +1216,6 @@ class StackService(BaseService):
 
         # S19-001: Pre-flight secrets validation before deploying (SEC-001: includes stack variables)
         template = stack.template
-        if template is None:
-            # GAP E1: imported blueprint-release stacks still get structural credential preflight.
-            preflight_service = StackDeploymentService(self.db)
-            problems = preflight_service.special_secret_preflight(stack)
-            if problems:
-                raise BadRequestError(
-                    preflight_service.special_secret_preflight_message(problems),
-                    code="INVALID_SECRETS",
-                    details={"invalid_secrets": problems},
-                )
         if template:
             deployment_service = StackDeploymentService(self.db)
             prereq_report = deployment_service.check_prerequisites(
@@ -1272,6 +1262,10 @@ class StackService(BaseService):
                             "selected_cluster": prereq_report.get("selected_cluster"),
                         },
                     )
+        # GAP E1: structural credential preflight for every stack (template or blueprint release).
+        from services.credential_preflight import raise_for_problems
+
+        raise_for_problems(StackDeploymentService(self.db).special_secret_preflight(stack))
 
         modules = (
             self.db.query(ProjectModule)

@@ -27,6 +27,7 @@ import binascii
 import io
 import json
 import logging
+import math
 import re
 import tarfile
 import time
@@ -47,6 +48,8 @@ _PLACEHOLDERS = frozenset(
      "dummy", "fixme", "replace_me", "secret", "token", "n/a", "[redacted]"}
 )
 _B64URL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+_B64_STD_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_URLSAFE_TO_STD = str.maketrans("-_", "+/")
 _ERROR_CODES = {CNE_PULL_SECRET: "INVALID_CNE_PULL_SECRET", JWT_TOKEN: "INVALID_JWT_TOKEN"}
 
 
@@ -68,20 +71,26 @@ def _reject_placeholder(name: str, text: str) -> None:
         raise CredentialFormatError(name, "value is a placeholder, not a real credential")
 
 
-def _b64decode_strict(text: str, *, urlsafe: bool = False) -> bytes | None:
+def _b64decode_strict(text: str) -> bytes | None:
+    """Strictly decode standard OR URL-safe base64 (never a mix); ``None`` when invalid."""
     compact = "".join(text.split())
-    padded = compact + "=" * (-len(compact) % 4)
+    if not _B64_STD_RE.match(compact):
+        if not _B64URL_SEGMENT_RE.match(compact):
+            return None
+        compact = compact.translate(_URLSAFE_TO_STD)
     try:
-        if urlsafe:
-            return base64.urlsafe_b64decode(padded)
-        return base64.b64decode(padded, validate=True)
+        return base64.b64decode(compact + "=" * (-len(compact) % 4), validate=True)
     except (binascii.Error, ValueError):
         return None
 
 
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token}")
+
+
 def _json_object(text: str) -> dict | None:
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, parse_constant=_reject_constant)
     except (ValueError, TypeError):
         return None
     return parsed if isinstance(parsed, dict) else None
@@ -101,7 +110,10 @@ def _validate_service_account(name: str, sa: dict) -> None:
         raise CredentialFormatError(name, "GCP service account private_key is not a PEM private key")
 
 
-def _validate_registry_entry(name: str, host: str, entry: Any) -> None:
+def _canonical_registry_entry(name: str, host: Any, entry: Any) -> dict:
+    """Validate one ``auths`` entry and return it with consistent username/password/auth."""
+    if not isinstance(host, str) or not host.strip():
+        raise CredentialFormatError(name, "auths contains an empty registry host")
     if not isinstance(entry, dict):
         raise CredentialFormatError(name, f"auths entry for '{host}' must be an object")
     username, password = entry.get("username"), entry.get("password")
@@ -113,7 +125,10 @@ def _validate_registry_entry(name: str, host: str, entry: Any) -> None:
             pair = ""
         if ":" not in pair:
             raise CredentialFormatError(name, f"auths entry for '{host}' has an undecodable 'auth' value")
-        username, password = pair.split(":", 1)
+        auth_user, auth_pass = pair.split(":", 1)
+        if username not in (None, auth_user) or password not in (None, auth_pass):
+            raise CredentialFormatError(name, f"auths entry for '{host}' has 'auth' conflicting with username/password")
+        username, password = auth_user, auth_pass
     if not (isinstance(username, str) and username and isinstance(password, str) and password):
         raise CredentialFormatError(name, f"auths entry for '{host}' needs 'auth' or 'username'+'password'")
     if username in ("_json_key", "_json_key_base64"):
@@ -125,6 +140,9 @@ def _validate_registry_entry(name: str, host: str, entry: Any) -> None:
         if sa is None:
             raise CredentialFormatError(name, f"auths entry for '{host}' embeds an invalid service account JSON key")
         _validate_service_account(name, sa)
+    # PKG-E-06: always carry "auth" so consumers reading only auths[host]["auth"] (helm login) work.
+    auth = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+    return {**entry, "username": username, "password": password, "auth": auth}
 
 
 def _normalize_pull_secret_document(name: str, document: dict) -> str:
@@ -138,9 +156,10 @@ def _normalize_pull_secret_document(name: str, document: dict) -> str:
     auths = document.get("auths")
     if not isinstance(auths, dict) or not auths:
         raise CredentialFormatError(name, "JSON must be a dockerconfigjson with a non-empty 'auths' object or a GCP service_account key")
-    for host, entry in auths.items():
-        _validate_registry_entry(name, str(host), entry)
-    return _canonical_b64(document)
+    canonical = {host.strip(): _canonical_registry_entry(name, host, entry) for host, entry in auths.items()}
+    if len(canonical) != len(auths):
+        raise CredentialFormatError(name, "auths contains duplicate registry hosts")
+    return _canonical_b64({**document, "auths": canonical})
 
 
 def normalize_cne_pull_secret(value: Any) -> str:
@@ -169,7 +188,7 @@ def normalize_cne_pull_secret(value: Any) -> str:
 
 
 def _decode_jws_json(segment: str, label: str) -> dict:
-    raw = _b64decode_strict(segment, urlsafe=True) if _B64URL_SEGMENT_RE.match(segment) else None
+    raw = _b64decode_strict(segment) if _B64URL_SEGMENT_RE.match(segment) else None
     try:
         parsed = _json_object(raw.decode("utf-8")) if raw is not None else None
     except UnicodeDecodeError:
@@ -198,14 +217,24 @@ def normalize_jwt_token(value: Any, *, now: float | None = None) -> str:
     header = _decode_jws_json(parts[0], "header")
     if not (isinstance(header.get("alg"), str) and header["alg"].strip()):
         raise CredentialFormatError(JWT_TOKEN, "JWT header must declare a non-empty 'alg'")
+    if header["alg"].strip().lower() == "none":
+        raise CredentialFormatError(JWT_TOKEN, "JWT header 'alg' must not be 'none' (unsecured JWS)")
     payload = _decode_jws_json(parts[1], "payload")
     if "exp" in payload:
         exp = payload["exp"]
-        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
             raise CredentialFormatError(JWT_TOKEN, "JWT 'exp' claim must be numeric")
         if float(exp) <= (time.time() if now is None else now):
             raise CredentialFormatError(JWT_TOKEN, "JWT license token is expired (exp claim is in the past)")
     return token
+
+
+def special_credential_name(name: str | None, target_variable_name: str | None = None) -> str | None:
+    """The special BNK credential a secret feeds (its target variable wins over its name)."""
+    for candidate in (target_variable_name, name):
+        if isinstance(candidate, str) and candidate.strip() in SPECIAL_CREDENTIAL_NAMES:
+            return candidate.strip()
+    return None
 
 
 def normalize_special_credential(name: str | None, value: Any) -> Any:

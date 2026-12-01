@@ -380,6 +380,12 @@ def run_k8s_plan(self, task_db_id: int, module_id: int, **kwargs):
             project = module.project
             variables = _build_variables(db, module)
             workspace_path = _prepare_catalog_workspace_if_needed(db, module, operation="plan")
+            lib = module.library_module
+            if lib is not None and (lib.module_source_kind or "").strip().lower() == "artifact":
+                # PKG-E-08: plan verifies the artifact graph (digest pins + host allowlist) like apply does.
+                from services.execution.supply_chain import collect_container_image_hosts, enforce_host_allowlist
+
+                enforce_host_allowlist(db, collect_container_image_hosts(db, lib))
             engine, engine_label = _get_engine(project, db)
             module_path = module.library_module.path if module.library_module else module.path_in_project
 

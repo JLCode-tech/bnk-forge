@@ -17,11 +17,11 @@ from sqlalchemy.orm import Session
 from core.encryption import decrypt_value, encrypt_value
 from models import ProjectSecret
 from services.credential_normalization import (
-    SPECIAL_CREDENTIAL_NAMES,
     normalize_runtime_credential,
     normalize_special_credential,
     normalize_special_credential_upload,
 )
+from services.credential_normalization import special_credential_name as _special_credential_name
 
 logger = logging.getLogger(__name__)
 
@@ -55,14 +55,6 @@ CLOUD_CREDENTIAL_TEMPLATE_VARS: frozenset[str] = frozenset(
         "aws_session_token",
     }
 )
-
-
-def _special_credential_name(name: str | None, target_variable_name: str | None) -> str | None:
-    """The special BNK credential a secret feeds (its target variable wins over its name)."""
-    for candidate in (target_variable_name, name):
-        if candidate in SPECIAL_CREDENTIAL_NAMES:
-            return candidate
-    return None
 
 
 def _normalize_special_file_content(
@@ -299,6 +291,13 @@ class SecretsService:
             secret.filename = file.filename
             secret.file_size = len(content)
             secret.mime_type = file.content_type or "application/octet-stream"
+        elif target_variable_name is not None and _special_credential_name(secret.name, target_variable_name):
+            # PKG-E-04: a metadata-only retarget onto a special credential re-validates the stored payload.
+            content = _normalize_special_file_content(
+                secret.name, target_variable_name, secret.filename, self.get_decrypted_file_content(secret)
+            )
+            secret.file_content_encrypted = encrypt_value(base64.b64encode(content).decode("utf-8"))
+            secret.file_size = len(content)
 
         if description is not None:
             secret.description = description
@@ -324,6 +323,7 @@ class SecretsService:
         from services.secret_containment import (
             REDACTED_VALUE,
             TEMPLATE_REF_SECRET_TYPE,
+            decode_secret_value,
             encode_secret_value,
         )
 
@@ -336,8 +336,9 @@ class SecretsService:
         has_concrete_value = value is not None and not (
             isinstance(value, str) and value.strip() == REDACTED_VALUE
         )
+        effective_target = secret.target_variable_name if target_variable_name is None else target_variable_name
+        retarget_special = target_variable_name is not None and _special_credential_name(secret.name, target_variable_name)
         if has_concrete_value:
-            effective_target = secret.target_variable_name if target_variable_name is None else target_variable_name
             value = normalize_special_credential(_special_credential_name(secret.name, effective_target), value)
             secret.secret_type = "value"
             secret.value_encrypted = encrypt_value(encode_secret_value(value))
@@ -359,6 +360,10 @@ class SecretsService:
                 secret.secret_type = "value"
                 secret.value_encrypted = ""
                 secret.is_active = False
+        elif retarget_special and secret.value_encrypted:
+            # PKG-E-04: metadata-only / [REDACTED] retarget onto jwt_token / cne_pull_secret.
+            current = decode_secret_value(decrypt_value(secret.value_encrypted))
+            secret.value_encrypted = encrypt_value(encode_secret_value(normalize_special_credential(retarget_special, current)))
 
         if description is not None:
             secret.description = description

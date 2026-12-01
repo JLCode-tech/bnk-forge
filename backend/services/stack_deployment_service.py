@@ -38,7 +38,6 @@ from services.defaults_service import get_default
 from services.kubernetes_service import KubernetesService
 from services.platform_context_service import PlatformContextService
 from services.secret_containment import collect_sensitive_schema_info, decode_secret_value, extract_and_persist_secrets
-from services.secrets_service import SecretsService
 from services.stack_service import StackService
 from services.workspace_manager import WorkspaceManager
 
@@ -353,33 +352,10 @@ class StackDeploymentService:
         project_id: int,
         stack_variables: dict | None,
     ) -> tuple[str | None, str | None]:
-        """Get secret value with source: project -> stack_variable -> system_default."""
-        secrets_service = SecretsService(self.db)
-        project_secret = secrets_service.get_secret_by_name(project_id, secret_name)
-        if project_secret and project_secret.secret_type == "value":
-            try:
-                value = secrets_service.get_decrypted_value(project_secret)
-            except Exception:
-                value = None
-            if value:
-                return value, "project"
+        """Value + source: value/file/targeted ProjectSecret -> stack variable -> system default."""
+        from services.credential_preflight import resolve_special_secret
 
-        if stack_variables:
-            direct_value = stack_variables.get(secret_name)
-            if isinstance(direct_value, str) and direct_value.strip():
-                return direct_value, "stack_variable"
-            for _module_path, nested in stack_variables.items():
-                if isinstance(nested, dict):
-                    nested_value = nested.get(secret_name)
-                    if isinstance(nested_value, str) and nested_value.strip():
-                        return nested_value, "stack_variable"
-
-        if secret_name == "cne_pull_secret":
-            fallback = get_default(self.db, "bnk.far_pull_secret_default")
-            if isinstance(fallback, str) and fallback.strip():
-                return fallback, "system_default"
-
-        return None, None
+        return resolve_special_secret(self.db, project_id, secret_name, stack_variables=stack_variables)
 
     def _validate_secret_content(
         self,
@@ -402,13 +378,15 @@ class StackDeploymentService:
     def special_secret_preflight(self, stack_instance: StackInstance) -> list[dict]:
         """Structural preflight of required/declared BNK credentials for ANY stack.
 
-        Runs for template-less (imported blueprint-release) stacks too: the
-        required set comes from the template or release-manifest
-        project_secret prerequisites, plus any special credential a stack
-        module declares. Resolved values are decrypted and validated before any
-        task is dispatched. Structural only -- never contacts CWC/FAR and never
-        records a licensed state.
+        Required names come from template / release-manifest ``project_secret``
+        prerequisites, release ``inputs.required`` and module-required inputs;
+        every stack module is resolved in its own scope (value, file, targeted
+        and module-scoped secrets). Structural only -- never contacts CWC/FAR and
+        never records a licensed state.
         """
+        from services.credential_preflight import special_credential_problems
+
+        manifest: dict = {}
         if stack_instance.template is not None:
             prerequisites = stack_instance.template.prerequisites or []
         else:
@@ -417,29 +395,18 @@ class StackDeploymentService:
                 if stack_instance.blueprint_release_id
                 else None
             )
-            prerequisites = ((release.manifest or {}).get("prerequisites") if release else None) or []
-        required = {
-            p["name"]
-            for p in prerequisites
-            if isinstance(p, dict) and p.get("type") == "project_secret" and p.get("name") in SPECIAL_CREDENTIAL_NAMES
-        }
-        declared = {
-            var.get("name")
-            for module in stack_instance.modules or []
-            if module.library_module is not None
-            for var in (module.library_module.variables_schema or [])
-            if isinstance(var, dict) and var.get("name") in SPECIAL_CREDENTIAL_NAMES
-        }
-        problems: list[dict] = []
-        for name in sorted(required | declared):
-            ok, error, source = self._validate_secret_content(
-                secret_name=name, project_id=stack_instance.project_id, stack_variables=stack_instance.variables
-            )
-            if source is None and name not in required:
-                continue
-            if not ok:
-                problems.append({"name": name, "source": source, "validation_error": error})
-        return problems
+            manifest = (release.manifest or {}) if release else {}
+            prerequisites = manifest.get("prerequisites") or []
+        declared_required = [p for p in prerequisites if isinstance(p, dict) and p.get("type") == "project_secret"]
+        declared_required += [i for i in ((manifest.get("inputs") or {}).get("required") or []) if isinstance(i, dict)]
+        required = {i.get("name") for i in declared_required} & SPECIAL_CREDENTIAL_NAMES
+        return special_credential_problems(
+            self.db,
+            stack_instance.project_id,
+            list(stack_instance.modules or []),
+            required=required,
+            stack_variables=stack_instance.variables,
+        )
 
     @staticmethod
     def special_secret_preflight_message(problems: list[dict]) -> str:
@@ -1346,10 +1313,9 @@ class StackDeploymentService:
                     )
                     parts.append(f"Cluster preflight blockers: {blocker_messages}")
                 return False, " ".join(parts)
-        else:
-            problems = self.special_secret_preflight(stack_instance)
-            if problems:
-                return False, self.special_secret_preflight_message(problems)
+        problems = self.special_secret_preflight(stack_instance)
+        if problems:
+            return False, self.special_secret_preflight_message(problems)
 
         # Reload with relationships
         self.db.refresh(stack_instance)

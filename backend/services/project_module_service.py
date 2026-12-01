@@ -22,6 +22,7 @@ from core.errors import BadRequestError, ConflictError, InternalError, NotFoundE
 from models import Deployment, ModuleLibrary, Project, ProjectModule
 from models.enums import ModuleStatus
 from services.base_service import BaseService
+from services.credential_preflight import assert_module_credentials
 from services.infrastructure_access_service import normalize_module_outputs_in_place
 from services.module_capabilities import serialize_engine_metadata
 from services.module_version_query import available_module_versions
@@ -1041,6 +1042,7 @@ class ProjectModuleService(BaseService):
         from utils.catalog_lifecycle import assert_module_catalog_active
 
         assert_module_catalog_active(module)
+        assert_module_credentials(module)
         if not module.library_module:
             raise BadRequestError("Module has no library module associated")
         if not module.library_module.git_source:
@@ -1085,6 +1087,7 @@ class ProjectModuleService(BaseService):
         from utils.catalog_lifecycle import assert_module_catalog_active
 
         assert_module_catalog_active(module)
+        assert_module_credentials(module)
         project = module.project
 
         # Validate
@@ -1135,6 +1138,7 @@ class ProjectModuleService(BaseService):
         from utils.catalog_lifecycle import assert_module_catalog_active
 
         assert_module_catalog_active(module)
+        assert_module_credentials(module)
         project = module.project
 
         # Validate
@@ -1627,6 +1631,7 @@ class ProjectModuleService(BaseService):
         from utils.catalog_lifecycle import assert_module_catalog_active
 
         assert_module_catalog_active(module)
+        assert_module_credentials(module)
         # A disabled module is not runnable by ANY path (issue #527). This one
         # does not go through _validate_for_operation the way submit_plan and
         # submit_apply do, so without this check the endpoint the UI's Deploy
@@ -1686,6 +1691,7 @@ class ProjectModuleService(BaseService):
 
         module = self.get_module(module_id)
         assert_module_catalog_active(module)
+        assert_module_credentials(module)
 
         if not module.enabled:
             raise BadRequestError("Module is disabled — enable it before retrying")

@@ -729,6 +729,10 @@ def upsert_encrypted_project_secret(
     if isinstance(raw_value, str) and raw_value.strip() == REDACTED_VALUE:
         raise BadRequestError("Cannot store redaction marker '[REDACTED]' as a secret value")
 
+    from services.credential_normalization import normalize_special_credential, special_credential_name
+
+    # PKG-E-04: every variable/module/stack secret write shares the fail-closed normalizer.
+    raw_value = normalize_special_credential(special_credential_name(name, target_variable_name), raw_value)
     encoded = encode_secret_value(raw_value)
     encrypted = encrypt_value(encoded)
 

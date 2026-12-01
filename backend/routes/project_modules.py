@@ -239,6 +239,7 @@ def list_project_modules(project_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/project/{project_id}/add")
+@router.post("/{project_id}/add", include_in_schema=False)  # alias for /api/project-modules/{id}/add callers
 @handle_route_errors("add module to project")
 def add_module_to_project(
     project_id: int,

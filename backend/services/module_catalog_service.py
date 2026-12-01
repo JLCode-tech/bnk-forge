@@ -15,6 +15,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from models import ApplicationSetting, ModuleLibrary, ModuleSource
 from services.git_auth_service import GitAuthService
+from services.module_tree_digest import compute_tree_sha256
 from utils.catalog_lifecycle import operator_removed, source_identity
 
 # Module catalog cache directory
@@ -376,6 +377,9 @@ def sync_module_catalog(db: Session, force: bool = False):
                 module_def["module_source_id"] = official_source.id
                 module_def["source_path"] = module_def["path"]
                 module_def["source_version"] = repo_config["ref"]
+                module_dir = os.path.join(repo_path, module_def["path"])
+                if os.path.isdir(module_dir):
+                    module_def["tree_sha256"] = compute_tree_sha256(module_dir)
 
                 # Pass cached object to upsert_module.
                 # Primary lookup: by git_source (URL+ref).
@@ -790,6 +794,9 @@ def upsert_module(db: Session, module_def: dict, existing_module: ModuleLibrary 
                 "Skipping official-catalog upsert of immutable hashed module row %s",
                 existing_module.path or existing_module.name,
             )
+            if existing_module.tree_sha256 is None and module_def.get("tree_sha256"):
+                # PKG-E-01: one-time backfill for rows migrated by v2_164 without a tree digest.
+                existing_module.tree_sha256 = module_def["tree_sha256"]
             existing_module.last_synced = datetime.now(UTC)
             return "skipped"
         # Update existing module
