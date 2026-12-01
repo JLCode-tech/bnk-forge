@@ -179,10 +179,10 @@ def _build_engine_and_ctx(
     # plus decrypted ProjectSecret values scoped to this module.
     effective_variables = {**(module.variables or {}), **(module.variable_overrides or {})}
     if isinstance(getattr(project, "id", None), int):
-        try:
-            from services.secret_containment import merge_hydrated_secrets
-            from services.secrets_service import SecretsService
+        from services.secret_containment import SecretResolutionError, merge_hydrated_secrets
+        from services.secrets_service import SecretsService
 
+        try:
             hydrated_secrets = SecretsService(db).get_secrets_for_execution(
                 project.id,
                 module_path=module_path,
@@ -190,6 +190,8 @@ def _build_engine_and_ctx(
             )
             if hydrated_secrets:
                 merge_hydrated_secrets(effective_variables, hydrated_secrets)
+        except SecretResolutionError:
+            raise
         except Exception as sec_exc:
             logger.debug("Container task value-secret hydration skipped: %s", sec_exc)
     # Inputs a pack declares `source: "module"` are resolved from the dependency's

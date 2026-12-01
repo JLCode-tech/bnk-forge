@@ -56,7 +56,7 @@ def _resolve_inherit_sentinels(module, user_vars: dict[str, Any]) -> dict[str, A
     for name, value in list(resolved.items()):
         if value != INHERIT_FROM_TEMPLATE_SENTINEL:
             continue
-        candidate = CredentialTemplateService.resolve_source_field(template, name)
+        candidate, _is_sec = CredentialTemplateService.resolve_source_field(template, name)
         if candidate not in (None, ""):
             resolved[name] = candidate
     return resolved
@@ -557,7 +557,7 @@ def build_variables(
                     inp_name = item.get("name")
                     src_field = item.get("source_field") or inp_name
                     if isinstance(inp_name, str) and isinstance(src_field, str):
-                        val = CredentialTemplateService.resolve_source_field(cred_tpl, src_field)
+                        val, _is_sec = CredentialTemplateService.resolve_source_field(cred_tpl, src_field)
                         if val not in (None, ""):
                             variables.setdefault(inp_name, val)
         except Exception as cred_exc:
@@ -662,7 +662,11 @@ def build_variables(
         _inject_cluster_kubeconfig(variables, lib_module, first_cluster)
 
     # Layer 6: Project secrets (hydrated from DB + caller-prepared file/value secrets)
-    from services.secret_containment import REDACTED_VALUE, merge_hydrated_secrets
+    from services.secret_containment import (
+        REDACTED_VALUE,
+        SecretResolutionError,
+        merge_hydrated_secrets,
+    )
     from services.secrets_service import SecretsService
 
     # Strip any accidental REDACTED_VALUE round-trip markers before secret hydration
@@ -695,15 +699,13 @@ def build_variables(
                 if _db_hydrated:
                     merge_hydrated_secrets(variables, _db_hydrated)
             else:
-                # Hydrate any nested secrets or path_in_project-scoped overrides that
-                # a module_path-only prepare_secrets_for_execution call did not see.
                 _db_hydrated = _svc6.get_secrets_for_execution(
                     project.id,
                     module_path=_mp,
                     path_in_project=_pip,
                 )
                 for _hk, _hv in _db_hydrated.items():
-                    if _hk not in secret_variables or isinstance(_hv, dict):
+                    if _hk not in secret_variables or isinstance(_hv, (dict, list)):
                         merge_hydrated_secrets(variables, {_hk: _hv})
                 if _pip:
                     for _spec, _sec in _svc6._select_secrets_for_module(
@@ -713,6 +715,8 @@ def build_variables(
                             _vk = _sec.target_variable_name or _sec.name
                             if _vk and "." not in _vk and _vk in _db_hydrated:
                                 variables[_vk] = _db_hydrated[_vk]
+        except SecretResolutionError:
+            raise
         except Exception as _hydrate_exc:
             logger.debug("Layer 6 DB secret hydration skipped: %s", _hydrate_exc)
 

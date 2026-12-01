@@ -25,6 +25,7 @@ from schemas.projects import (
 )
 from services.project_module_service import _module_variables_from_library
 from services.secret_containment import (
+    MANAGED_SECRET_DESCRIPTION,
     REDACTED_VALUE,
     active_secret_presence_for_project,
     collect_project_module_schemas,
@@ -139,6 +140,20 @@ def update_variable_defaults(
     project = get_or_404(db, Project, id=project_id)
 
     proj_top, proj_nested, mod_schemas = collect_project_module_schemas(db, project_id)
+    current_pv = dict(project.project_variables) if isinstance(project.project_variables, dict) else {}
+
+    # Migrate any legacy plaintext defaults FIRST before processing '[REDACTED]' round-trips
+    existing_defs = current_pv.get("variable_defaults")
+    if isinstance(existing_defs, dict) and existing_defs:
+        extract_and_persist_secrets(
+            db,
+            project_id=project_id,
+            variables=existing_defs,
+            sensitive_top_names=proj_top,
+            sensitive_nested_paths=proj_nested,
+            module_schemas_by_path=mod_schemas,
+        )
+
     sanitized_defaults, persisted_refs = extract_and_persist_secrets(
         db,
         project_id=project_id,
@@ -146,9 +161,11 @@ def update_variable_defaults(
         sensitive_top_names=proj_top,
         sensitive_nested_paths=proj_nested,
         module_schemas_by_path=mod_schemas,
+        clear_empty_secrets=True,
+        validate_redacted_placeholders=True,
+        sync_omitted_managed_secrets=True,
     )
 
-    current_pv = dict(project.project_variables) if isinstance(project.project_variables, dict) else {}
     current_pv["variable_defaults"] = sanitized_defaults
     project.project_variables = current_pv
     flag_modified(project, "project_variables")
@@ -185,13 +202,32 @@ def reset_variable_defaults(
     Reset variable defaults to common defaults (remove all project-specific overrides).
     """
     project = get_or_404(db, Project, id=project_id)
+    from models import ProjectSecret
 
+    deactivated_any = False
+    managed_globals = (
+        db.query(ProjectSecret)
+        .filter(
+            ProjectSecret.project_id == project_id,
+            ProjectSecret.target_module_path.is_(None),
+            ProjectSecret.is_active.is_(True),
+            ProjectSecret.description == MANAGED_SECRET_DESCRIPTION,
+        )
+        .all()
+    )
+    for sec in managed_globals:
+        sec.is_active = False
+        deactivated_any = True
+
+    pv_changed = False
     if isinstance(project.project_variables, dict) and "variable_defaults" in project.project_variables:
         updated_pv = dict(project.project_variables)
         del updated_pv["variable_defaults"]
         project.project_variables = updated_pv
         flag_modified(project, "project_variables")
+        pv_changed = True
 
+    if pv_changed or deactivated_any:
         db.commit()
         db.refresh(project)
 
@@ -473,6 +509,23 @@ def update_project_variables(
     project = get_or_404(db, Project, id=project_id)
 
     proj_top, proj_nested, mod_schemas = collect_project_module_schemas(db, project_id)
+
+    # Migrate any legacy plaintext variables FIRST before processing '[REDACTED]' round-trips
+    if isinstance(project.project_variables, dict) and project.project_variables:
+        legacy_source = (
+            project.project_variables.get("variable_defaults")
+            if isinstance(project.project_variables.get("variable_defaults"), dict)
+            else project.project_variables
+        )
+        extract_and_persist_secrets(
+            db,
+            project_id=project_id,
+            variables=legacy_source,
+            sensitive_top_names=proj_top,
+            sensitive_nested_paths=proj_nested,
+            module_schemas_by_path=mod_schemas,
+        )
+
     sanitized_vars, _ = extract_and_persist_secrets(
         db,
         project_id=project_id,
@@ -480,6 +533,9 @@ def update_project_variables(
         sensitive_top_names=proj_top,
         sensitive_nested_paths=proj_nested,
         module_schemas_by_path=mod_schemas,
+        clear_empty_secrets=True,
+        validate_redacted_placeholders=True,
+        sync_omitted_managed_secrets=True,
     )
 
     project.project_variables = sanitized_vars

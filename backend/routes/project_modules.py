@@ -9,12 +9,13 @@ Variable mappings & templates       -> routes/project_variable_mappings.py
 """
 
 import re
+from contextvars import ContextVar
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
-from core.errors import BadRequestError, NotFoundError, handle_route_errors
+from core.errors import BadRequestError, NotFoundError, ValidationError, handle_route_errors
 from database import get_db
 from models import User
 from routes.auth import (
@@ -25,51 +26,95 @@ from routes.auth import (
     require_viewer,
 )
 from services.project_module_service import ProjectModuleService
+from services.secret_containment import path_matches_sensitive_nested
 from utils.security import is_sensitive_key
 
 router = APIRouter(prefix="/api/project-modules", tags=["project-modules"])
 
 _DANGEROUS_SHELL_CHARS = (";", "|", "&", "`", "$", "(", ")")
 _VAR_KEY_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+_HTTP_SCHEMA_AWARE_VALIDATION: ContextVar[bool] = ContextVar(
+    "_HTTP_SCHEMA_AWARE_VALIDATION", default=False
+)
 
 
-def _validate_module_variable_overrides(v: dict | None) -> dict | None:
-    """Validate module variable override keys and enforce consistent shell-injection checks.
+def validate_module_override_shell_safety(
+    v: dict | None,
+    *,
+    sensitive_top_names: set[str] | None = None,
+    sensitive_nested_paths: set[tuple[str, ...]] | None = None,
+    raise_app_validation_error: bool = True,
+) -> None:
+    """Validate non-sensitive module override values against shell metacharacters.
 
-    - Variable keys must match ``^[a-z_][a-z0-9_]*$``.
-    - Non-sensitive string values (including nested dicts/lists) are checked for
-      shell metacharacters ``[;|&`$()]``.
-    - Sensitive/secret keys (passwords, API keys, tokens, etc.) are exempt from
-      the shell-metacharacter ban so legitimate credentials are never broken, and
-      error messages NEVER echo raw values.
+    - Top-level keys are validated as Terraform identifiers (``^[a-z_][a-z0-9_]*$``).
+    - Nested object properties and map keys may use arbitrary non-empty strings
+      (e.g. ``BindUser``, ``repo.f5.com``).
+    - Sensitive fields (identified by schema, blueprint provenance, scoped secret
+      history, or key heuristics) are exempt from shell-metacharacter checks so
+      valid passwords/tokens are never rejected.
     """
     if not v:
-        return v
+        return
+    top_sens = set(sensitive_top_names or set())
+    nested_sens = set(sensitive_nested_paths or set())
 
-    def _check_value(key_name: str, val: object, parent_sensitive: bool = False) -> None:
-        key_sensitive = parent_sensitive or is_sensitive_key(key_name)
+    def _fail(field: str, msg: str) -> None:
+        if raise_app_validation_error:
+            raise ValidationError(field, msg)
+        raise ValueError(msg)
+
+    def _walk(cur_path: tuple[str, ...], val: object, parent_sensitive: bool) -> None:
+        key_name = cur_path[-1]
+        is_top = len(cur_path) == 1
+        field_sens = (
+            parent_sensitive
+            or (is_top and key_name in top_sens)
+            or path_matches_sensitive_nested(cur_path, nested_sens)
+            or is_sensitive_key(key_name)
+        )
         if isinstance(val, dict):
             for nk, nv in val.items():
-                if not isinstance(nk, str) or not _VAR_KEY_RE.match(nk):
-                    raise ValueError(
-                        f'Invalid nested variable name "{nk}". Must be lowercase, start with letter/underscore'
-                    )
-                _check_value(nk, nv, parent_sensitive=key_sensitive)
+                if not isinstance(nk, str) or not nk or "\x00" in nk or len(nk) > 512:
+                    _fail(key_name, "Invalid nested object/map key")
+                _walk((*cur_path, nk), nv, field_sens)
             return
         if isinstance(val, list):
-            for item in val:
-                _check_value(key_name, item, parent_sensitive=key_sensitive)
+            for idx, item in enumerate(val):
+                _walk((*cur_path, str(idx)), item, field_sens)
             return
-        if key_sensitive or val is None or isinstance(val, (bool, int, float)):
+        if field_sens or val is None or isinstance(val, (bool, int, float)):
             return
         value_str = str(val)
         if any(char in value_str for char in _DANGEROUS_SHELL_CHARS):
-            raise ValueError(f"Variable '{key_name}' contains potentially dangerous shell characters")
+            _fail(key_name, f"Variable '{key_name}' contains potentially dangerous shell characters")
 
-    for key, value in v.items():
+    for top_key, top_val in v.items():
+        if not isinstance(top_key, str) or not _VAR_KEY_RE.match(top_key):
+            _fail(
+                str(top_key),
+                f'Invalid variable name "{top_key}". Must be lowercase, start with letter/underscore',
+            )
+        _walk((top_key,), top_val, False)
+
+
+def _validate_module_variable_overrides(v: dict | None) -> dict | None:
+    """Pydantic validator: validate top-level variable names and standalone fallback checks."""
+    if not v:
+        return v
+    for key, val in v.items():
         if not isinstance(key, str) or not _VAR_KEY_RE.match(key):
             raise ValueError(f'Invalid variable name "{key}". Must be lowercase, start with letter/underscore')
-        _check_value(key, value)
+        if isinstance(val, dict):
+            for nk in val.keys():
+                if not isinstance(nk, str) or not nk or "\x00" in nk:
+                    raise ValueError("Invalid nested object/map key")
+
+    # Standalone schema instantiation (outside HTTP request lifecycle) lacks DB/schema
+    # context, so run heuristic-only shell checks; HTTP requests defer to the
+    # schema/provenance-aware check in the route handler.
+    if not _HTTP_SCHEMA_AWARE_VALIDATION.get():
+        validate_module_override_shell_safety(v, raise_app_validation_error=False)
     return v
 
 
@@ -202,7 +247,21 @@ def add_module_to_project(
     db: Session = Depends(get_db),
 ):
     """Add a module from the library to a project"""
+    from models import ModuleLibrary
+    from services.secret_containment import collect_project_module_schemas, collect_sensitive_schema_info
+
     svc = ProjectModuleService(db)
+    lib_mod = db.query(ModuleLibrary).filter(ModuleLibrary.id == request.module_library_id).first()
+    m_top, m_nested = collect_sensitive_schema_info(
+        variables_schema=lib_mod.variables_schema if lib_mod else None,
+        inputs_metadata=lib_mod.inputs_metadata if lib_mod else None,
+    )
+    proj_top, proj_nested, _ = collect_project_module_schemas(db, project_id)
+    validate_module_override_shell_safety(
+        request.variable_overrides,
+        sensitive_top_names=m_top | proj_top,
+        sensitive_nested_paths=m_nested | proj_nested,
+    )
     result = svc.add_module(
         project_id=project_id,
         module_library_id=request.module_library_id,
@@ -223,7 +282,17 @@ def update_project_module(
     db: Session = Depends(get_db),
 ):
     """Update module configuration"""
+    from services.secret_containment import collect_module_effective_sensitivity
+
     svc = ProjectModuleService(db)
+    if request.variable_overrides is not None:
+        mod_obj = svc.get_module(module_id)
+        eff_top, eff_nested = collect_module_effective_sensitivity(db, mod_obj)
+        validate_module_override_shell_safety(
+            request.variable_overrides,
+            sensitive_top_names=eff_top,
+            sensitive_nested_paths=eff_nested,
+        )
     result = svc.update_module(
         module_id=module_id,
         variable_overrides=request.variable_overrides,

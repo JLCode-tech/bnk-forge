@@ -384,10 +384,13 @@ class ImportedBlueprintService:
         # would orphan an empty project. Roll back the in-flight work and delete the
         # already-committed project so the operation is atomic for the caller.
         try:
-            variables = request.variables or {}
-            variables = self._apply_blueprint_input_defaults(manifest, variables)
-            variables = self._apply_credential_template_inheritance(request, variables)
-            variables = self._apply_explicit_input_source_mappings(manifest, request, variables)
+            raw_user_variables = dict(request.variables or {})
+            variables = self._apply_blueprint_input_defaults(manifest, raw_user_variables)
+            variables, inherited_cred_secrets = self._apply_credential_template_inheritance_tracked(request, variables)
+            variables, mapped_cred_secrets = self._apply_explicit_input_source_mappings_tracked(
+                manifest, request, variables
+            )
+            inherited_cred_secrets.update(mapped_cred_secrets)
             self._validate_secret_inputs_preflight(variables)
             project = project_service._get_project(project_id)
 
@@ -396,11 +399,19 @@ class ImportedBlueprintService:
                 manifest=manifest,
                 modules=modules,
                 variables=variables,
+                credential_template_inherited_fields=inherited_cred_secrets,
             )
             StackService(self.db)._persist_stack_variable_defaults(project, sanitized_variables)
             self.db.flush()
 
-            created_module_ids = self._create_release_modules(release, manifest, modules, project_id, variables)
+            created_module_ids = self._create_release_modules(
+                release,
+                manifest,
+                modules,
+                project_id,
+                variables,
+                credential_template_inherited_fields=inherited_cred_secrets,
+            )
 
             # Create a StackInstance that tracks this blueprint-backed project so that
             # deploy-all can auto-chain all layers via _trigger_next_stack_module.
@@ -466,10 +477,13 @@ class ImportedBlueprintService:
         project_service = ProjectService(self.db)
         project = project_service._get_project(project_id)
 
-        variables = request.variables or {}
-        variables = self._apply_blueprint_input_defaults(manifest, variables)
-        variables = self._apply_credential_template_inheritance(project, variables)
-        variables = self._apply_explicit_input_source_mappings(manifest, project, variables)
+        raw_user_variables = dict(request.variables or {})
+        variables = self._apply_blueprint_input_defaults(manifest, raw_user_variables)
+        variables, inherited_cred_secrets = self._apply_credential_template_inheritance_tracked(project, variables)
+        variables, mapped_cred_secrets = self._apply_explicit_input_source_mappings_tracked(
+            manifest, project, variables
+        )
+        inherited_cred_secrets.update(mapped_cred_secrets)
         self._reject_surviving_inherit_sentinels(variables)
         self._validate_secret_inputs_preflight(variables)
 
@@ -496,11 +510,19 @@ class ImportedBlueprintService:
             manifest=manifest,
             modules=modules,
             variables=variables,
+            credential_template_inherited_fields=inherited_cred_secrets,
         )
         StackService(self.db)._persist_stack_variable_defaults(project, sanitized_variables)
         self.db.flush()
 
-        created_module_ids = self._create_release_modules(release, manifest, modules, project_id, variables)
+        created_module_ids = self._create_release_modules(
+            release,
+            manifest,
+            modules,
+            project_id,
+            variables,
+            credential_template_inherited_fields=inherited_cred_secrets,
+        )
 
         stack = StackInstance(
             project_id=project_id,
@@ -572,6 +594,8 @@ class ImportedBlueprintService:
         modules: list[dict[str, Any]],
         project_id: int,
         variables: dict[str, Any],
+        *,
+        credential_template_inherited_fields: dict[str, str] | None = None,
     ) -> list[int]:
         """Create ProjectModule rows for every module in a blueprint release.
 
@@ -615,10 +639,19 @@ class ImportedBlueprintService:
 
             module_inputs = module_def.get("inputs") if isinstance(module_def.get("inputs"), dict) else {}
             module_extra_sensitive = set(bp_sensitive_top)
+            inherited_bp = credential_template_inherited_fields or {}
+            module_inherited_fields: dict[str, str] = {}
+            for inh_k, inh_sf in inherited_bp.items():
+                module_inherited_fields[inh_k] = inh_sf
             for mk, mv in module_inputs.items():
                 if isinstance(mv, str):
                     for sname in bp_sensitive_top:
                         if f"${{{sname}}}" in mv or f"${{inputs.{sname}}}" in mv:
+                            module_extra_sensitive.add(mk)
+                    stripped_mv = mv.strip()
+                    for inh_name, inh_sf in inherited_bp.items():
+                        if stripped_mv in (f"${{{inh_name}}}", f"${{inputs.{inh_name}}}"):
+                            module_inherited_fields[mk] = inh_sf
                             module_extra_sensitive.add(mk)
             resolved_inputs = self._resolve_module_inputs(module_inputs, variables)
             for var_def in library_module.variables_schema or []:
@@ -640,6 +673,7 @@ class ImportedBlueprintService:
                 context_resolved_var_names=blueprint_context_resolved_names,
                 extra_sensitive_var_names=module_extra_sensitive,
                 dedupe_secrets_against_project=True,
+                credential_template_inherited_fields=module_inherited_fields,
             )
             module_id = int(result["module_id"])
             created_module_ids.append(module_id)
@@ -808,9 +842,12 @@ class ImportedBlueprintService:
         manifest: dict[str, Any],
         modules: list[dict[str, Any]],
         variables: dict[str, Any] | None,
+        credential_template_inherited_fields: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Route sensitive blueprint/module inputs into encrypted ProjectSecrets and strip plaintext."""
         top_sensitive, nested_sensitive = collect_sensitive_schema_info(blueprint_manifest=manifest)
+        if credential_template_inherited_fields:
+            top_sensitive |= set(credential_template_inherited_fields.keys())
         module_schemas_by_path: dict[str, tuple[set[str], set[tuple[str, ...]]]] = {}
 
         for module_def in modules or []:
@@ -837,33 +874,43 @@ class ImportedBlueprintService:
             sensitive_top_names=top_sensitive,
             sensitive_nested_paths=nested_sensitive,
             module_schemas_by_path=module_schemas_by_path,
+            credential_template_inherited_fields=credential_template_inherited_fields,
         )
         return sanitized
 
-    def _apply_credential_template_inheritance(self, request: Any, variables: dict[str, Any]) -> dict[str, Any]:
+    def _apply_credential_template_inheritance_tracked(
+        self, request: Any, variables: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, str]]:
         resolved = dict(variables)
+        inherited_secrets: dict[str, str] = {}
 
-        def fill(field: str, value: str | None) -> None:
+        def fill(field: str, value: str | None) -> bool:
             if value and _is_inherit_request(resolved.get(field)):
                 resolved[field] = value
+                return True
+            return False
 
         region = getattr(request, "region", None)
         fill("ibmcloud_cluster_region", region)
 
         credential_template_id = getattr(request, "credential_template_id", None)
         if not credential_template_id:
-            return resolved
+            return resolved, inherited_secrets
 
         cred_svc = CredentialTemplateService(self.db)
         template = cred_svc.get_template_or_404(credential_template_id)
         if template.provider != "ibm":
-            return resolved
+            return resolved, inherited_secrets
 
         fill("ibmcloud_cluster_region", template.region)
         fill("ibmcloud_resource_group", template.ibmcloud_resource_group)
-        api_key_val, _ = cred_svc.resolve_source_field(template, "ibmcloud_api_key")
-        if api_key_val:
-            fill("ibmcloud_api_key", api_key_val)
+        api_key_val, is_sec = cred_svc.resolve_source_field(template, "ibmcloud_api_key")
+        if api_key_val and fill("ibmcloud_api_key", api_key_val) and is_sec:
+            inherited_secrets["ibmcloud_api_key"] = "ibmcloud_api_key"
+        return resolved, inherited_secrets
+
+    def _apply_credential_template_inheritance(self, request: Any, variables: dict[str, Any]) -> dict[str, Any]:
+        resolved, _ = self._apply_credential_template_inheritance_tracked(request, variables)
         return resolved
 
     @staticmethod
@@ -895,10 +942,11 @@ class ImportedBlueprintService:
                         code="INVALID_JWT_TOKEN",
                     )
 
-    def _apply_explicit_input_source_mappings(
+    def _apply_explicit_input_source_mappings_tracked(
         self, manifest: dict[str, Any], request: Any, variables: dict[str, Any]
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, str]]:
         resolved = dict(variables)
+        inherited_secrets: dict[str, str] = {}
         inputs = manifest.get("inputs") or {}
         all_inputs = [*(inputs.get("required") or []), *(inputs.get("optional") or [])]
 
@@ -962,8 +1010,16 @@ class ImportedBlueprintService:
                 continue
 
             if source == "credential_template" and template is not None:
-                val, _is_secret = cred_svc.resolve_source_field(template, source_field)
+                val, is_secret = cred_svc.resolve_source_field(template, source_field)
                 if val:
                     resolved[name] = val
+                    if is_secret or is_sensitive_input(input_def):
+                        inherited_secrets[name] = source_field
 
+        return resolved, inherited_secrets
+
+    def _apply_explicit_input_source_mappings(
+        self, manifest: dict[str, Any], request: Any, variables: dict[str, Any]
+    ) -> dict[str, Any]:
+        resolved, _ = self._apply_explicit_input_source_mappings_tracked(manifest, request, variables)
         return resolved

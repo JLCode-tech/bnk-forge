@@ -29,8 +29,12 @@ from services.project_service import detect_module_dependencies, update_project_
 from services.secret_containment import (
     REDACTED_VALUE,
     active_secret_presence_for_project,
+    collect_module_effective_sensitivity,
+    collect_sensitive_output_names,
     collect_sensitive_schema_info,
     extract_and_persist_secrets,
+    record_module_sensitive_provenance,
+    redact_log_text_for_project,
     redact_variables_dict,
 )
 from services.variable_parser import VariableValidator
@@ -228,6 +232,7 @@ class ProjectModuleService(BaseService):
         context_resolved_var_names: set[str] | None = None,
         extra_sensitive_var_names: set[str] | None = None,
         dedupe_secrets_against_project: bool = False,
+        credential_template_inherited_fields: dict[str, str] | None = None,
     ) -> dict:
         """Add a module from the library to a project."""
         self.get_project(project_id)
@@ -274,6 +279,12 @@ class ProjectModuleService(BaseService):
         )
         if extra_sensitive_var_names:
             mod_top |= set(extra_sensitive_var_names)
+            record_module_sensitive_provenance(
+                self.db,
+                project_id,
+                module_scope=path_in_project,
+                sensitive_names=set(extra_sensitive_var_names),
+            )
 
         sanitized_overrides, _ = extract_and_persist_secrets(
             self.db,
@@ -283,6 +294,8 @@ class ProjectModuleService(BaseService):
             sensitive_top_names=mod_top,
             sensitive_nested_paths=mod_nested,
             dedupe_against_project_global=dedupe_secrets_against_project,
+            validate_redacted_placeholders=True,
+            credential_template_inherited_fields=credential_template_inherited_fields,
         )
 
         # Detect auto-dependencies
@@ -360,32 +373,9 @@ class ProjectModuleService(BaseService):
         warnings = []
         if variable_overrides is not None:
             library_module = module.library_module
-            skip_names = self._collect_update_context_resolved_names(module)
-            # Treat round-tripped "[REDACTED]" markers on already-stored secrets as satisfied
-            validation_payload = {
-                k: v for k, v in variable_overrides.items() if v != REDACTED_VALUE
-            }
-            redacted_keys = {k for k, v in variable_overrides.items() if v == REDACTED_VALUE}
-            if library_module:
-                warnings = self._validate_module_variables(
-                    library_module,
-                    validation_payload,
-                    context_resolved_var_names=skip_names | redacted_keys,
-                )
+            mod_top, mod_nested = collect_module_effective_sensitivity(self.db, module)
 
-            mod_top, mod_nested = collect_sensitive_schema_info(
-                variables_schema=library_module.variables_schema if library_module else None,
-                inputs_metadata=library_module.inputs_metadata if library_module else None,
-            )
-            sanitized_overrides, _ = extract_and_persist_secrets(
-                self.db,
-                project_id=module.project_id,
-                variables=variable_overrides,
-                module_scope=module.path_in_project,
-                sensitive_top_names=mod_top,
-                sensitive_nested_paths=mod_nested,
-            )
-            module.variable_overrides = sanitized_overrides
+            # 1. Migrate legacy base variables FIRST (lower precedence than overrides)
             if module.variables and isinstance(module.variables, dict):
                 sanitized_base, _ = extract_and_persist_secrets(
                     self.db,
@@ -396,6 +386,59 @@ class ProjectModuleService(BaseService):
                     sensitive_nested_paths=mod_nested,
                 )
                 module.variables = sanitized_base
+
+            # 2. Migrate any legacy plaintext still in existing variable_overrides BEFORE
+            #    handling '[REDACTED]' no-change markers or new override values!
+            if module.variable_overrides and isinstance(module.variable_overrides, dict):
+                extract_and_persist_secrets(
+                    self.db,
+                    project_id=module.project_id,
+                    variables=module.variable_overrides,
+                    module_scope=module.path_in_project,
+                    sensitive_top_names=mod_top,
+                    sensitive_nested_paths=mod_nested,
+                )
+
+            # 3. Validate '[REDACTED]' placeholders against actual active secrets BEFORE
+            #    exempting them from required-variable checks, then validate schema types.
+            skip_names = self._collect_update_context_resolved_names(module)
+            present_after_legacy, _ = active_secret_presence_for_project(
+                self.db,
+                module.project_id,
+                module_path=library_module.path if library_module else None,
+                path_in_project=module.path_in_project,
+            )
+            redacted_keys = {k for k, v in variable_overrides.items() if v == REDACTED_VALUE}
+            orphan_redacted = redacted_keys - present_after_legacy
+            if orphan_redacted:
+                orphan_list = ", ".join(sorted(orphan_redacted))
+                raise BadRequestError(
+                    f"Redaction placeholder '[REDACTED]' submitted for unset secret variable(s): {orphan_list}"
+                )
+
+            validation_payload = {
+                k: v for k, v in variable_overrides.items() if v != REDACTED_VALUE
+            }
+            if library_module:
+                warnings = self._validate_module_variables(
+                    library_module,
+                    validation_payload,
+                    context_resolved_var_names=skip_names | redacted_keys,
+                )
+
+            # 4. Apply new overrides (winning over legacy base), clearing empty/omitted managed secrets.
+            sanitized_overrides, _ = extract_and_persist_secrets(
+                self.db,
+                project_id=module.project_id,
+                variables=variable_overrides,
+                module_scope=module.path_in_project,
+                sensitive_top_names=mod_top,
+                sensitive_nested_paths=mod_nested,
+                clear_empty_secrets=True,
+                validate_redacted_placeholders=True,
+                sync_omitted_managed_secrets=True,
+            )
+            module.variable_overrides = sanitized_overrides
 
         if deployment_order is not None:
             module.deployment_order = deployment_order
@@ -560,7 +603,9 @@ class ProjectModuleService(BaseService):
             "id": module.id,
             "status": module.status,
             "last_deployed_at": module.last_deployed_at.isoformat() if module.last_deployed_at else None,
-            "deployment_error": module.deployment_error,
+            "deployment_error": redact_log_text_for_project(
+                self.db, module.project_id, module.deployment_error
+            ),
             "stage_detail": module.stage_detail,
             "latest_task_id": latest_task_id,
         }
@@ -574,10 +619,7 @@ class ProjectModuleService(BaseService):
             **(module.variable_overrides or {}),
         }
 
-        mod_top, mod_nested = collect_sensitive_schema_info(
-            variables_schema=lib.variables_schema if lib else None,
-            inputs_metadata=lib.inputs_metadata if lib else None,
-        )
+        mod_top, mod_nested = collect_module_effective_sensitivity(self.db, module)
         present_top, present_nested = active_secret_presence_for_project(
             self.db,
             module.project_id,
@@ -601,8 +643,12 @@ class ProjectModuleService(BaseService):
             if v_name in platform_vars:
                 continue
             entry = dict(v)
-            sensitive_flag = bool(is_sensitive_input(entry))
+            sensitive_flag = bool(
+                is_sensitive_input(entry) or (isinstance(v_name, str) and v_name in mod_top)
+            )
             entry["sensitive"] = sensitive_flag
+            if sensitive_flag and entry.get("default") not in (None, ""):
+                entry["default"] = REDACTED_VALUE
             entry["is_set"] = bool(
                 (isinstance(v_name, str) and v_name in present_top)
                 or (isinstance(v_name, str) and redacted_variables.get(v_name) not in (None, ""))
@@ -1802,10 +1848,7 @@ class ProjectModuleService(BaseService):
             else {"engine_type": "opentofu"}
         )
 
-        mod_top, mod_nested = collect_sensitive_schema_info(
-            variables_schema=m.library_module.variables_schema if m.library_module else None,
-            inputs_metadata=m.library_module.inputs_metadata if m.library_module else None,
-        )
+        mod_top, mod_nested = collect_module_effective_sensitivity(self.db, m)
         present_top, present_nested = active_secret_presence_for_project(
             self.db,
             m.project_id,
@@ -1826,16 +1869,7 @@ class ProjectModuleService(BaseService):
                 inject_present_secrets=True,
             )
 
-        sensitive_output_names: set[str] = set()
-        if m.library_module and isinstance(m.library_module.outputs_metadata, list):
-            for out_item in m.library_module.outputs_metadata:
-                if isinstance(out_item, dict) and isinstance(out_item.get("name"), str) and is_sensitive_input(out_item):
-                    sensitive_output_names.add(out_item["name"])
-        elif m.library_module and isinstance(m.library_module.outputs_metadata, dict):
-            for out_key, out_item in m.library_module.outputs_metadata.items():
-                if isinstance(out_key, str) and isinstance(out_item, dict) and is_sensitive_input({"name": out_key, **out_item}):
-                    sensitive_output_names.add(out_key)
-
+        sensitive_output_names = collect_sensitive_output_names(m.library_module)
         redacted_outputs = (
             redact_variables_dict(outputs, sensitive_top_names=sensitive_output_names)
             if isinstance(outputs, dict)
@@ -1864,7 +1898,7 @@ class ProjectModuleService(BaseService):
             "variable_overrides": redacted_overrides,
             "has_sensitive": has_sensitive,
             "last_deployed_at": m.last_deployed_at.isoformat() if m.last_deployed_at else None,
-            "deployment_error": m.deployment_error,
+            "deployment_error": redact_log_text_for_project(self.db, m.project_id, m.deployment_error),
             "stage_detail": m.stage_detail,
             "git_source": m.library_module.git_source if m.library_module else None,
             **engine_metadata,

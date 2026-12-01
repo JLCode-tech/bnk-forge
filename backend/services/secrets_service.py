@@ -227,6 +227,15 @@ class SecretsService:
         and updated instead of inserting a new row (avoids unique constraint
         violation on the project_id+name index).
         """
+        from core.errors import BadRequestError
+        from services.secret_containment import REDACTED_VALUE
+
+        if isinstance(value, str) and value.strip() == REDACTED_VALUE:
+            existing_active = self.get_secret_by_name(project_id, name)
+            if existing_active is not None:
+                return existing_active
+            raise BadRequestError("Cannot store redaction marker '[REDACTED]' as a secret value")
+
         return self._upsert_secret(
             project_id,
             name,
@@ -294,7 +303,9 @@ class SecretsService:
         if secret.secret_type != "value":
             raise ValueError("Secret is not a value secret")
 
-        if value is not None:
+        from services.secret_containment import REDACTED_VALUE
+
+        if value is not None and not (isinstance(value, str) and value.strip() == REDACTED_VALUE):
             secret.value_encrypted = encrypt_value(value)
         if description is not None:
             secret.description = description
@@ -451,6 +462,68 @@ class SecretsService:
         matched.sort(key=lambda item: (item[0], item[1]))
         return [(spec, sec) for spec, _, sec in matched]
 
+    def _resolve_value_secret_for_execution(self, project_id: int, secret: ProjectSecret) -> Any:
+        """Decrypt a value secret (or resolve a dynamic credential_template ref), failing closed on error."""
+        from models import CloudCredentialTemplate, Project
+        from services.credential_template_service import CredentialTemplateService
+        from services.secret_containment import (
+            SecretResolutionError,
+            decode_secret_value,
+            extract_credential_template_ref,
+        )
+
+        var_label = secret.target_variable_name or secret.name or f"id={secret.id}"
+        if not secret.value_encrypted:
+            raise SecretResolutionError(
+                f"Active secret '{var_label}' (id={secret.id}) in project {project_id} has empty ciphertext"
+            )
+        try:
+            decrypted_raw = self.get_decrypted_value(secret)
+        except Exception as exc:
+            raise SecretResolutionError(
+                f"Failed to decrypt active secret '{var_label}' (id={secret.id}) in project {project_id}"
+            ) from exc
+
+        ref_field = extract_credential_template_ref(decrypted_raw)
+        if ref_field is not None:
+            project = self.db.query(Project).filter(Project.id == project_id).first()
+            tpl = getattr(project, "credential_template", None) if project is not None else None
+            if tpl is None and project is not None and project.credential_template_id:
+                tpl = (
+                    self.db.query(CloudCredentialTemplate)
+                    .filter(CloudCredentialTemplate.id == project.credential_template_id)
+                    .first()
+                )
+            if tpl is None:
+                raise SecretResolutionError(
+                    f"Active inherited secret '{var_label}' in project {project_id} has no bound credential_template"
+                )
+            try:
+                val, _is_sec = CredentialTemplateService.resolve_source_field(tpl, ref_field)
+            except Exception as exc:
+                raise SecretResolutionError(
+                    f"Failed to decrypt credential_template field '{ref_field}' for project {project_id}"
+                ) from exc
+            if val in (None, ""):
+                raise SecretResolutionError(
+                    f"Bound credential_template field '{ref_field}' is empty for secret '{var_label}' in project {project_id}"
+                )
+            return val
+
+        return decode_secret_value(decrypted_raw)
+
+    def _resolve_file_secret_for_execution(self, project_id: int, secret: ProjectSecret) -> bytes:
+        """Decrypt a file secret, failing closed with safe metadata on error."""
+        from services.secret_containment import SecretResolutionError
+
+        var_label = secret.target_variable_name or secret.name or f"id={secret.id}"
+        try:
+            return self.get_decrypted_file_content(secret)
+        except Exception as exc:
+            raise SecretResolutionError(
+                f"Failed to decrypt active file secret '{var_label}' (id={secret.id}) in project {project_id}"
+            ) from exc
+
     def get_secrets_for_execution(
         self,
         project_id: int,
@@ -459,7 +532,6 @@ class SecretsService:
     ) -> dict[str, Any]:
         """Resolve decrypted value secrets (including module-scoped & nested) in memory."""
         from services.secret_containment import (
-            decode_secret_value,
             is_nested_secret_record,
             set_nested_path,
         )
@@ -482,11 +554,11 @@ class SecretsService:
                 if var_key in inline_content_secret_names or secret.name in inline_content_secret_names:
                     target_key = var_key if var_key in inline_content_secret_names else secret.name
                     if target_key not in explicit_value_keys:
-                        content = self.get_decrypted_file_content(secret)
+                        content = self._resolve_file_secret_for_execution(project_id, secret)
                         decoded_text = content.decode("utf-8", errors="replace")
                         value_secrets[target_key] = self._normalize_inline_secret_value(target_key, decoded_text)
             elif secret.secret_type == "value":
-                raw_val = decode_secret_value(self.get_decrypted_value(secret))
+                raw_val = self._resolve_value_secret_for_execution(project_id, secret)
                 normalized = (
                     self._normalize_inline_secret_value(var_key, raw_val)
                     if isinstance(raw_val, str)
@@ -515,7 +587,6 @@ class SecretsService:
         3. Returns list of file paths for file secrets
         """
         from services.secret_containment import (
-            decode_secret_value,
             is_nested_secret_record,
             set_nested_path,
         )
@@ -541,7 +612,7 @@ class SecretsService:
             if secret.secret_type == "file":
                 safe_fname = os.path.basename(secret.filename or secret.name or f"secret_{secret.id}")
                 file_path = os.path.join(secrets_dir, safe_fname)
-                content = self.get_decrypted_file_content(secret)
+                content = self._resolve_file_secret_for_execution(project_id, secret)
                 with open(file_path, "wb") as f:
                     f.write(content)
                 os.chmod(file_path, 0o600)
@@ -559,7 +630,7 @@ class SecretsService:
                 logger.debug("Wrote file secret '%s' to %s", secret.name, file_path)
 
             elif secret.secret_type == "value" and var_key:
-                raw_val = decode_secret_value(self.get_decrypted_value(secret))
+                raw_val = self._resolve_value_secret_for_execution(project_id, secret)
                 normalized = (
                     self._normalize_inline_secret_value(var_key, raw_val)
                     if isinstance(raw_val, str)

@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import tarfile
+from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from pydantic import BaseModel
@@ -23,8 +24,11 @@ from routes.auth import (
     require_project_read_access,
 )
 from services.secret_containment import (
+    REDACTED_VALUE,
+    _has_active_secret_for_path,
     build_scoped_secret_identity,
     collect_project_module_schemas,
+    deactivate_scoped_secret,
     upsert_encrypted_project_secret,
 )
 from services.secrets_service import SecretsService
@@ -634,17 +638,22 @@ def update_stack_variable_secret(
 
     variables = dict(stack.variables or {})
     matched_scopes: list[str | None] = []
+    legacy_values_by_scope: dict[str | None, Any] = {}
     scrubbed = False
 
     if data.name in variables and not isinstance(variables[data.name], dict):
-        variables.pop(data.name, None)
+        legacy_val = variables.pop(data.name, None)
+        if legacy_val not in (None, "", REDACTED_VALUE):
+            legacy_values_by_scope[None] = legacy_val
         matched_scopes.append(None)
         scrubbed = True
 
     for module_path, module_vars in list(variables.items()):
         if isinstance(module_vars, dict) and data.name in module_vars:
             module_vars_copy = dict(module_vars)
-            module_vars_copy.pop(data.name, None)
+            legacy_val = module_vars_copy.pop(data.name, None)
+            if legacy_val not in (None, "", REDACTED_VALUE):
+                legacy_values_by_scope[module_path] = legacy_val
             variables[module_path] = module_vars_copy
             matched_scopes.append(module_path)
             scrubbed = True
@@ -670,16 +679,49 @@ def update_stack_variable_secret(
     if not matched_scopes:
         raise NotFoundError("stack_variable", data.name)
 
-    for scope in dict.fromkeys(matched_scopes):
+    # First migrate any unmigrated legacy plaintext value before handling '[REDACTED]' or empty clear
+    for scope, legacy_val in legacy_values_by_scope.items():
         sec_name, target_mod, target_var = build_scoped_secret_identity((data.name,), module_scope=scope)
         upsert_encrypted_project_secret(
             db,
             project_id=project_id,
             name=sec_name,
-            raw_value=data.value,
+            raw_value=legacy_val,
             target_module_path=target_mod,
             target_variable_name=target_var,
         )
+
+    raw_submitted = data.value
+    if isinstance(raw_submitted, str) and raw_submitted.strip() == REDACTED_VALUE:
+        for scope in dict.fromkeys(matched_scopes):
+            if not _has_active_secret_for_path(
+                db,
+                project_id=project_id,
+                var_path=(data.name,),
+                module_scope=scope,
+            ):
+                raise BadRequestError(
+                    f"Redaction placeholder '[REDACTED]' cannot be submitted for unset secret '{data.name}'"
+                )
+    elif raw_submitted is None or (isinstance(raw_submitted, str) and raw_submitted.strip() == ""):
+        for scope in dict.fromkeys(matched_scopes):
+            deactivate_scoped_secret(
+                db,
+                project_id=project_id,
+                var_path=(data.name,),
+                module_scope=scope,
+            )
+    else:
+        for scope in dict.fromkeys(matched_scopes):
+            sec_name, target_mod, target_var = build_scoped_secret_identity((data.name,), module_scope=scope)
+            upsert_encrypted_project_secret(
+                db,
+                project_id=project_id,
+                name=sec_name,
+                raw_value=raw_submitted,
+                target_module_path=target_mod,
+                target_variable_name=target_var,
+            )
 
     if scrubbed:
         stack.variables = variables

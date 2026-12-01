@@ -354,6 +354,17 @@ from core.auth_middleware import AuthMiddleware
 
 app.add_middleware(AuthMiddleware)
 
+
+@app.middleware("http")
+async def _enable_schema_aware_module_validation(request: Request, call_next):
+    from routes.project_modules import _HTTP_SCHEMA_AWARE_VALIDATION
+
+    tok = _HTTP_SCHEMA_AWARE_VALIDATION.set(True)
+    try:
+        return await call_next(request)
+    finally:
+        _HTTP_SCHEMA_AWARE_VALIDATION.reset(tok)
+
 # Register shutdown with atexit as backup
 atexit.register(lambda: scheduler.shutdown() if scheduler.running else None)
 
