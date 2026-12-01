@@ -2,44 +2,63 @@
 
 ## 1. Purpose & Scope
 
-Prior to the Package A secret-containment release, sensitive inputs supplied through blueprint creation, stack creation, project variable defaults, or module overrides could be persisted in plaintext inside ordinary JSON database columns in addition to (or instead of) encrypted `project_secrets` rows.
+Prior to the Package A secret-containment release, sensitive inputs supplied through blueprint creation, stack creation, project variable defaults, module overrides, templates, snapshots, or execution logs could be persisted in plaintext inside ordinary database columns or workspace/state artifacts in addition to (or instead of) encrypted `project_secrets` rows.
 
-This operator runbook defines the **approved, idempotent discovery, backfill, and scrubbing procedure** for remediating pre-existing plaintext secret values across deployed BNK-Forge environments without disrupting subsequent `plan`, `apply`, `retry`, or `destroy` operations.
+This operator runbook defines the **approved, conflict-safe, idempotent discovery, backfill, scrubbing, and retention procedure** for remediating pre-existing plaintext secret material across deployed BNK-Forge environments without disrupting subsequent `plan`, `apply`, `retry`, or `destroy` operations.
 
-> **Safety Invariant**: Never execute remediation against a production database without an operator-verified backup, a verified `ENCRYPTION_KEY`, and a reviewed `--dry-run` audit report. All automated CI/integration tests exercise the remediation helper exclusively against disposable SQLite databases.
+> **Safety Invariant**: Never execute remediation against a production database without an access-restricted backup (`0600`), a verified `ENCRYPTION_KEY` fingerprint, and a reviewed `--dry-run` audit report (including `conflicts`). All automated CI/integration tests exercise `remediate_plaintext_secrets.py` exclusively against disposable SQLite databases.
 
-### Columns & Artifacts Covered
+### Surfaces & Artifacts Covered
 
-| Surface | Table / Path | Remediation Action |
+| Surface | Table / Path | Remediation Mechanism & Gate |
 |---|---|---|
-| Project variables & defaults | `projects.project_variables` | Route sensitive scalars/objects into encrypted `project_secrets` (`secret_type = 'value'`) and strip plaintext keys from JSON |
-| Module base variables & overrides | `project_modules.variables`, `project_modules.variable_overrides` | Route module-scoped & nested sensitive fields into scoped `project_secrets` (`module:<path>:<var>`, `module:<path>:__nested__:<a.b>`) and strip plaintext keys |
-| Stack instance inputs | `stack_instances.variables` | Route flat and module-scoped sensitive inputs into encrypted `project_secrets` and strip plaintext keys |
-| Config snapshots & custom stack templates | `config_snapshots.config_data`, `stack_templates.modules` | Scrub any legacy sensitive keys captured in historical module snapshots or user-saved templates (`[REDACTED]` / stripped) |
-| Persistent OpenTofu workspaces | `/app/workspaces/<project_id>/<module_id>/terraform.tfvars.json` | Remove lingering plaintext `terraform.tfvars.json` files outside active runs (regenerated on next `plan`/`apply` from encrypted `project_secrets`) |
-| OpenTofu state & deployment logs | `/app/state/...`, `deployments.stdout` / `stderr`, `tasks.logs` | Verify OpenTofu state encryption (`state_encryption_enabled = true`) and purge/rotate historical logs if secret values were echoed prior to containment |
+| Project variables & defaults | `projects.project_variables` | Automated (`remediate_plaintext_secrets.py`): conflict-checked migration into encrypted `project_secrets` (`secret_type = 'value'`) and JSON key stripping |
+| Module overrides & base variables | `project_modules.variable_overrides`, `project_modules.variables` | Automated (`remediate_plaintext_secrets.py`): precedence-ordered (`variable_overrides` before `variables`) migration into scoped `project_secrets` (`module:<path>:<var>`, `module:<path>:__nested__:<a.b>`) and JSON stripping |
+| Stack instance inputs & errors | `stack_instances.variables`, `stack_instances.error_message` | Automated (`remediate_plaintext_secrets.py`): conflict-checked migration into encrypted `project_secrets`, JSON stripping, and error scrubbing |
+| Config snapshots | `config_snapshots.config_data` | Automated (`remediate_plaintext_secrets.py`): schema-, blueprint-, array-, and `outputs_metadata`-aware `[REDACTED]` scrubbing |
+| Stack templates (referenced & unreferenced) | `stack_templates.modules`, `stack_templates.variable_templates` | Automated (`remediate_plaintext_secrets.py`): catalog-schema-aware discovery & stripping of sensitive defaults across all templates |
+| Historical deployment & task logs | `deployments.stdout` / `stderr`, `deployment_logs.message`, `tasks.logs` / `error`, `project_modules.deployment_error` | Automated in-place scrubbing (`remediate_plaintext_secrets.py`) + explicit retention/purge SQL for retired credentials (§5.3) |
+| Persistent OpenTofu workspaces | `/app/workspaces/<project_id>/<module_id>/terraform.tfvars.json` | Operator filesystem hygiene (§5.2): delete idle plaintext `terraform.tfvars.json` & `secrets/*` files (regenerated from `project_secrets` on next run) |
+| Historical OpenTofu state & backups | `/app/state/<project_id>/<module_id>/terraform.tfstate*`, S3 state object versions | Operator state containment (§5.4): enable state encryption, re-encrypt existing state via `tofu state push` / `apply -refresh-only`, purge plaintext `.tfstate.backup` & unencrypted S3 versions, and rotate pre-containment credentials |
 
 ---
 
-## 2. Pre-Flight Checklist
+## 2. Pre-Flight Checklist & Restrictive Backup Handling
 
-1. **Verify `ENCRYPTION_KEY` stability**:
-   - Confirm `ENCRYPTION_KEY` (or persistent `/app/keys/encryption.key`) is backed up in your external secrets manager (Vault / OpenBao / Kubernetes Secret) and matches the active application key.
+1. **Verify `ENCRYPTION_KEY` stability and record key fingerprint**:
+   - Confirm `ENCRYPTION_KEY` (or persistent `/app/keys/encryption.key`) is backed up in your external secrets manager (Vault / OpenBao / Kubernetes Secret) and record its non-secret SHA-256 fingerprint before and after remediation:
+     ```sh
+     python3 -c "import hashlib, os; k = os.environ['ENCRYPTION_KEY'].encode(); print('key_sha256_prefix=' + hashlib.sha256(k).hexdigest()[:16])"
+     ```
 2. **Quiesce active Celery mutating tasks**:
-   - Ensure no `init`, `plan`, `apply`, or `destroy` tasks are actively mid-flight (`SELECT count(*) FROM tasks WHERE status IN ('queued', 'pending', 'in_progress');` should be `0`).
-3. **Take a verified PostgreSQL backup**:
-   ```sh
-   pg_dump --format=custom --file="bnk_forge_pre_secret_remediation_$(date -u +%Y%m%dT%H%M%SZ).dump" "$DATABASE_URL"
-   ```
-4. **Deploy the Package A backend code** so new writes already route sensitive fields into `project_secrets` and defense-in-depth read redaction is active.
+   - Ensure no `init`, `plan`, `apply`, or `destroy` tasks are actively mid-flight:
+     ```sql
+     SELECT count(*) AS in_flight_tasks
+     FROM tasks
+     WHERE status IN ('queued', 'pending', 'in_progress');
+     -- Gate: must equal 0
+     ```
+3. **Create an access-restricted, encrypted pre-remediation PostgreSQL backup**:
+   - Pre-remediation backups contain the legacy plaintext rows being scrubbed and MUST be written with `umask 077` (`chmod 0600`) to an encrypted operator volume, never to world-readable `/tmp` or shared CI artifacts:
+     ```sh
+     (
+       umask 077
+       BACKUP_FILE="/var/backups/bnk-forge-restricted/pre_secret_remediation_$(date -u +%Y%m%dT%H%M%SZ).dump"
+       pg_dump --format=custom --file="$BACKUP_FILE" "$DATABASE_URL"
+       chmod 0600 "$BACKUP_FILE"
+       ls -la "$BACKUP_FILE"
+     )
+     ```
+   - **Backup Retention & Destruction Schedule**: Retain this pre-remediation dump for **at most 7 days** (or until post-remediation `plan` verification and §4.3 acceptance gates sign off), then securely overwrite/delete it (`shred -u "$BACKUP_FILE"` or KMS-encrypted volume purge) so legacy plaintext does not persist indefinitely in backups.
+4. **Deploy the Package A backend release** so all new writes route sensitive fields into `project_secrets` and defense-in-depth read redaction is active on every API endpoint.
 
 ---
 
-## 3. Step 1 — Read-Only SQL Discovery & Dry-Run Audit
+## 3. Step 1 — Read-Only SQL Discovery & Conflict-Safe Dry-Run Audit
 
-### 3.1 Read-Only PostgreSQL Discovery Queries
+### 3.1 Read-Only PostgreSQL Discovery Queries (Key Metadata Only)
 
-Run the following read-only SQL queries (which inspect **key names only** and never print secret values) to estimate affected rows:
+Run the following read-only SQL queries (which inspect **key names and counts only**, never secret values) across all declared JSON and template surfaces:
 
 ```sql
 -- 1. Projects with candidate secret keys in projects.project_variables
@@ -70,55 +89,74 @@ LATERAL (
 ) k
 WHERE k.key ~* '(secret|password|passwd|token|api_key|apikey|private_key|client_secret|kubeconfig|pull_secret)';
 
--- 3. Stack instances with candidate secret keys (flat or 1-level module-scoped)
+-- 3. Stack instances with candidate secret keys
 SELECT si.id AS stack_id, si.project_id, si.name AS stack_name
 FROM stack_instances si
 WHERE si.variables IS NOT NULL
   AND si.variables::text ~* '"[a-z0-9_]*(secret|password|passwd|token|api_key|apikey|private_key|client_secret|kubeconfig|pull_secret)[a-z0-9_]*"';
+
+-- 4. Stack templates (both referenced and unreferenced) with candidate secret keys in modules or variable_templates
+SELECT st.id AS template_id, st.slug, st.is_public
+FROM stack_templates st
+WHERE COALESCE(st.modules::text, '') ~* '"[a-z0-9_]*(secret|password|passwd|token|api_key|apikey|private_key|client_secret|kubeconfig|pull_secret)[a-z0-9_]*"'
+   OR COALESCE(st.variable_templates::text, '') ~* '"[a-z0-9_]*(secret|password|passwd|token|api_key|apikey|private_key|client_secret|kubeconfig|pull_secret)[a-z0-9_]*"';
 ```
 
-### 3.2 Schema-Aware Dry-Run Helper
+### 3.2 Schema-, Provenance-, and Conflict-Aware Dry-Run Helper
 
-The Python remediation helper inspects **all three classification sources** (known secret key names, module `variables_schema` / `inputs_metadata` including nested JSON-Schema properties, and blueprint release / stack template manifests) without printing any secret values:
+The Python remediation helper inspects **all classification sources** (known secret names, module `variables_schema` / `inputs_metadata` / `outputs_metadata` including nested objects and array `items`, blueprint manifests, `Project.meta_data` provenance, `StackTemplate` definitions, and historical log/error columns) without printing any secret values:
 
 ```sh
 PYTHONPATH=backend python backend/scripts/remediate_plaintext_secrets.py --dry-run
 ```
 
-To inspect a single canary project first:
+To inspect a single canary project (and its referenced `StackTemplate` rows) first:
 
 ```sh
 PYTHONPATH=backend python backend/scripts/remediate_plaintext_secrets.py --dry-run --project-id <PROJECT_ID>
 ```
 
-Review the JSON summary emitted to stdout (`projects_scanned`, `projects_with_findings`, `secrets_to_migrate`, `columns_to_scrub`, and per-table key paths). Zero secret plaintext values are ever logged or printed.
+### 3.3 Reviewing Reported Conflicts (`conflicts_detected`)
+
+When an encrypted `project_secrets` row already exists for a target identity (`<var>`, `__nested__:<a.b>`, `module:<scope>:<var>`, or `module:<scope>:__nested__:<a.b>`), `--dry-run` classifies the relationship without exposing either value:
+
+- **Identical encrypted value**: Treated as a proven duplicate copy; `project_secrets` is untouched and the JSON copy is scheduled for scrubbing.
+- **`value_mismatch`**: `project_secrets` already holds a newer rotated credential that differs from the stale plaintext JSON copy.
+- **`inactive_secret`**: `project_secrets` has an explicitly deleted/deactivated row (`is_active = false`); remediation **never** silently reactivates deleted secrets.
+- **`secret_type_mismatch`**: `project_secrets` holds a `file` secret; remediation **never** replaces a `file` secret with a scalar `value` row.
+- **`credential_template_ref`**: `project_secrets` holds a live `CloudCredentialTemplate` inheritance pointer; remediation preserves live rotation behavior.
+
+Conflict resolution flags:
+- `--resolve-conflicts keep-encrypted` (**default & recommended**): Preserves existing `project_secrets` rows (`value_encrypted`, `secret_type`, `is_active` untouched) and scrubs the stale plaintext JSON keys.
+- `--resolve-conflicts quarantine`: Leaves conflicting JSON keys untouched alongside `project_secrets` while migrating non-conflicting rows, allowing manual per-project sign-off.
+- `--resolve-conflicts prefer-json`: Operator override that updates active `value` rows from JSON on `value_mismatch` (still never reactivates `inactive_secret` or overwrites `file` rows).
 
 ---
 
-## 4. Step 2 — Idempotent Backfill & JSON Scrubbing
+## 4. Step 2 — Idempotent Backfill & Scrubbing Execution
 
 ### 4.1 Canary Project Execution
 
-Run `--apply` against one non-critical / canary project first:
+Run `--apply` against one canary project first:
 
 ```sh
 PYTHONPATH=backend python backend/scripts/remediate_plaintext_secrets.py --apply --project-id <CANARY_PROJECT_ID>
 ```
 
-Verify:
-1. Re-running `--dry-run --project-id <CANARY_PROJECT_ID>` reports `secrets_to_migrate: 0` and `columns_to_scrub: 0`.
-2. `GET /api/projects/<CANARY_PROJECT_ID>/variables` and `GET /api/project-modules/project/<CANARY_PROJECT_ID>` return `[REDACTED]` / `has_sensitive: true` metadata.
-3. Running `plan` on an initialized module in the canary project succeeds without missing-variable errors.
+Verify on the canary project:
+1. Re-running `--dry-run --project-id <CANARY_PROJECT_ID>` reports `"secrets_to_migrate": 0`, `"columns_to_scrub": 0`, and `"conflicts_detected": 0`.
+2. `GET /api/projects/<CANARY_PROJECT_ID>/variables` and `GET /api/project-modules/project/<CANARY_PROJECT_ID>` return `[REDACTED]` / `has_sensitive: true`.
+3. Running `plan` on an initialized module in `<CANARY_PROJECT_ID>` succeeds cleanly.
 
 ### 4.2 Full Environment Execution
 
-Once the canary succeeds, execute across all projects:
+Execute across all projects, snapshots, logs, and all `stack_templates` (both referenced and standalone):
 
 ```sh
-PYTHONPATH=backend python backend/scripts/remediate_plaintext_secrets.py --apply
+PYTHONPATH=backend python backend/scripts/remediate_plaintext_secrets.py --apply --resolve-conflicts keep-encrypted
 ```
 
-### 4.3 Post-Apply Verification (Idempotency Gate)
+### 4.3 Post-Apply Zero-Findings Gate
 
 Re-run `--dry-run` immediately after `--apply`:
 
@@ -126,43 +164,105 @@ Re-run `--dry-run` immediately after `--apply`:
 PYTHONPATH=backend python backend/scripts/remediate_plaintext_secrets.py --dry-run
 ```
 
-Expected output:
+**Mandatory Acceptance Gate** — output MUST report:
 - `"secrets_to_migrate": 0`
 - `"columns_to_scrub": 0`
-
-Because `remediate_plaintext_secrets.py` uses deterministic scoped `ProjectSecret` identities (`<var>`, `__nested__:<a.b>`, `module:<scope>:<var>`, `module:<scope>:__nested__:<a.b>`) and skips already-redacted/empty placeholders, running `--apply` multiple times is strictly idempotent.
+- `"conflicts_detected": 0`
+- `"findings": []`
 
 ---
 
-## 5. Step 3 — Workspace, Cache, State & Log Hygiene
+## 5. Step 3 — Cache, Workspace, Log Retention & Historical State Hygiene
 
-1. **Invalidate Redis API caches** so cached `/api/projects/{id}/variables` entries refresh immediately:
-   ```sh
-   redis-cli --scan --pattern "project:variables:*" | xargs -r redis-cli del
-   redis-cli --scan --pattern "projects:*" | xargs -r redis-cli del
-   ```
-2. **Clean idle persistent workspace `terraform.tfvars.json` files** (regenerated automatically from `project_secrets` on the next OpenTofu operation):
-   ```sh
-   find /app/workspaces -mindepth 3 -maxdepth 3 -name "terraform.tfvars.json" -delete
-   find /app/workspaces -mindepth 4 -maxdepth 4 -path "*/secrets/*" -type f -delete
-   ```
-3. **Verify OpenTofu State Encryption**:
+### 5.1 Invalidate Redis Caches
+
+Flush cached variable, module, state, and snapshot payloads so no pre-remediation cache entry is served:
+
+```sh
+redis-cli --scan --pattern "project:variables:*" | xargs -r redis-cli del
+redis-cli --scan --pattern "projects:*" | xargs -r redis-cli del
+redis-cli --scan --pattern "state:project:*" | xargs -r redis-cli del
+```
+
+### 5.2 Clean Idle Workspace Plaintext Files
+
+Remove lingering workspace `terraform.tfvars.json` and transient `secrets/*` files (regenerated on demand from encrypted `project_secrets` during future runs):
+
+```sh
+find /app/workspaces -mindepth 3 -maxdepth 3 -name "terraform.tfvars.json" -delete
+find /app/workspaces -mindepth 4 -maxdepth 4 -path "*/secrets/*" -type f -delete
+# Verification gate (must output 0):
+find /app/workspaces -mindepth 3 -maxdepth 3 -name "terraform.tfvars.json" | wc -l
+```
+
+### 5.3 Historical Log Scrubbing & Retention Enforcement
+
+1. `remediate_plaintext_secrets.py --apply` scrubs structured credential assignments and all known `ProjectSecret` / `CloudCredentialTemplate` secret values from `deployments.stdout`, `deployments.stderr`, `deployment_logs.message`, `tasks.logs`, `tasks.error`, `project_modules.deployment_error`, and `stack_instances.error_message`.
+2. **Retired credentials no longer present in `ProjectSecret`**: If an environment previously echoed raw third-party output containing retired secrets under non-heuristic names, purge terminal historical task/deployment logs older than your approved incident window (or predating the cutover timestamp `<CUTOVER_ISO8601>`):
    ```sql
-   SELECT id, name, state_encryption_enabled, encryption_provider
-   FROM projects
-   WHERE state_encryption_enabled IS DISTINCT FROM TRUE;
+   -- Purge pre-cutover terminal task logs and deployment stdout/stderr where retired secrets may have been echoed
+   UPDATE deployments
+   SET stdout = '[PURGED_PRE_CONTAINMENT_LOG]', stderr = NULL
+   WHERE completed_at < '<CUTOVER_ISO8601>'
+     AND status IN ('success', 'failed', 'cancelled');
+
+   DELETE FROM deployment_logs
+   WHERE timestamp < '<CUTOVER_ISO8601>';
+
+   DELETE FROM tasks
+   WHERE created_at < '<CUTOVER_ISO8601>'
+     AND status IN ('completed', 'failed', 'cancelled');
    ```
-   Enable state encryption on any project storing infrastructure state on disk or S3 before its next `apply`.
-4. **Credential Rotation Policy**:
-   - Containment + DB scrubbing eliminates plaintext persistence going forward and removes historical DB JSON exposure.
-   - If an environment previously exposed `GET /api/projects/{id}/variables`, `GET /api/project-modules/...`, or `GET /api/stacks/...` to untrusted multi-user accounts prior to this upgrade, schedule rotation of affected cloud API keys, pull secrets, and license JWTs via `PUT /api/projects/{id}/secrets/{secret_id}/value` or `CloudCredentialTemplate` rotation.
+3. **Verification gate**: Confirm zero unredacted heuristic assignments remain in `deployments` or `tasks`:
+   ```sql
+   SELECT count(*) FROM deployments
+   WHERE COALESCE(stdout, '') ~* '(password|token|secret|api_key|private_key)\s*[=:]\s*(?!\[REDACTED\]|\*\*\*REDACTED\*\*\*)[^\s,;&"'']+';
+   -- Gate: must equal 0
+   ```
+
+### 5.4 Historical OpenTofu State & Backup Containment
+
+Enabling `state_encryption_enabled = true` alone only encrypts **future** state writes; operators MUST contain existing plaintext `.tfstate`, `.tfstate.backup`, and S3 object versions:
+
+1. **Audit unencrypted state files on disk**:
+   ```sh
+   python3 -c "
+   import glob, json
+   plain = []
+   for p in glob.glob('/app/state/*/*/terraform.tfstate*'):
+       with open(p) as f:
+           data = json.load(f)
+       if 'encryption' not in data and isinstance(data.get('resources'), list):
+           plain.append(p)
+   print('plaintext_state_files=', len(plain), plain)
+   "
+   ```
+2. **Migrate existing plaintext state to OpenTofu native encryption**:
+   - Set `state_encryption_enabled = true` on all active projects:
+     ```sql
+     SELECT id, name, state_encryption_enabled FROM projects WHERE state_encryption_enabled IS DISTINCT FROM TRUE;
+     ```
+   - For each module with a plaintext `terraform.tfstate`, trigger a non-destructive `refresh` (`POST /api/state/module/<MODULE_ID>/refresh` / `tofu apply -refresh-only`) with OpenTofu state encryption configured so the active `terraform.tfstate` is rewritten in encrypted form.
+3. **Purge plaintext `.tfstate.backup` files and S3 historical versions**:
+   - Delete legacy plaintext backup files on disk:
+     ```sh
+     find /app/state -name "*.tfstate.backup" -type f -delete
+     ```
+   - If using an S3 state backend with bucket versioning enabled, apply an S3 lifecycle/object-version expiration on non-current pre-cutover `.tfstate` object versions so plaintext historical versions are purged.
+   - Re-run the audit snippet in step 1 and verify `plaintext_state_files= 0 []`.
+
+### 5.5 Mandatory Credential Rotation Policy
+
+- DB/log scrubbing and state re-encryption contain stored artifacts, **not** credentials that may have been read prior to upgrade or captured in external log forwarders (ELK / CloudWatch / Datadog).
+- Any cloud credential (`CloudCredentialTemplate`), license token (`jwt_token`), pull secret (`cne_pull_secret`), or database/SSH credential that existed in plaintext JSON, unencrypted `.tfstate`, or forwarded logs prior to cutover MUST be rotated via `PUT /api/projects/{id}/secrets/{secret_id}/value` or `CloudCredentialTemplate` rotation (Package A dynamically resolves rotated `CloudCredentialTemplate` fields without requiring blueprint recreation).
 
 ---
 
-## 6. Rollback Procedure
+## 6. Rollback & Key-Matching Procedure
 
-Because `--apply` migrates plaintext secrets into `project_secrets` before removing keys from JSON columns AND the deployed Package A runtime (`variable_assembler.py` + `SecretsService`) hydrates `project_secrets` automatically, rollback is only required if an unexpected database error occurs:
+Rollback is only required if an unexpected database or infrastructure failure interrupts cutover:
 
-1. Stop backend API and Celery workers.
-2. Restore the pre-remediation `pg_dump` archive into a staging/recovery database or target instance (`pg_restore --clean --if-exists --dbname="$DATABASE_URL" <backup.dump>`).
-3. Flush Redis (`redis-cli flushdb`) and restart services.
+1. Stop backend API and Celery workers so no writes occur during restore.
+2. **Verify `ENCRYPTION_KEY` matches the pre-remediation fingerprint** recorded in §2.1 (`key_sha256_prefix=...`). Never mix a post-rotation `ENCRYPTION_KEY` with a pre-rotation database dump (or vice versa), as Package A fails closed (`SecretResolutionError`) on undecryptable `project_secrets` rows.
+3. Restore the restricted pre-remediation dump (`pg_restore --clean --if-exists --dbname="$DATABASE_URL" "$BACKUP_FILE"`).
+4. Flush Redis (`redis-cli flushdb`), restart services, and retain `$BACKUP_FILE` under `0600` permissions until the remediated cutover is re-run and verified.

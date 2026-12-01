@@ -21,6 +21,7 @@ from models import (
     ProjectSecret,
     StackInstance,
     StackTemplate,
+    Task,
 )
 from routes.project_variables import export_tfvars
 from scripts.remediate_plaintext_secrets import remediate_plaintext_secrets
@@ -920,3 +921,1163 @@ class TestRuntimeRotationRetryAndRemediation:
             db.query(ProjectSecret).filter(ProjectSecret.project_id == project.id).count()
             == secret_count_after_first
         )
+
+
+class TestConvergeRound1Regressions:
+    """Comprehensive regression suite covering cold-review findings A-01 through A-18."""
+
+    @pytest.fixture(autouse=True)
+    def _seed_auth_users(self, sample_user, sample_operator_user, sample_viewer_user):
+        return None
+
+    def test_a01_blueprint_provenance_and_renamed_alias_stay_contained_across_edits_reads_and_remediation(
+        self, client, admin_headers, db, make_project, make_module_library
+    ):
+        from services.project_module_service import ProjectModuleService
+        from tests.component.test_imported_blueprint_service import _make_release, _minimal_request
+
+        # 1. Direct add_module with extra_sensitive_var_names provenance
+        proj = make_project(name="A01 Direct Provenance")
+        lib = make_module_library(
+            name="a01-plain-mod",
+            path="modules/a01-plain",
+            version="1.0.0",
+            variables_schema=[
+                {"name": "opaque_blob", "type": "string", "required": False},
+                {"name": "alias_blob", "type": "string", "required": False},
+            ],
+        )
+        s_init = _synth_secret("a01-init")
+        s_upd = _synth_secret("a01-upd")
+        add_res = ProjectModuleService(db).add_module(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="modules/a01-plain",
+            variable_overrides={"opaque_blob": s_init},
+            extra_sensitive_var_names={"opaque_blob"},
+        )
+        db.commit()
+        mid = add_res["module_id"]
+
+        put_resp = client.put(
+            f"/api/project-modules/{mid}",
+            headers=admin_headers,
+            json={"variable_overrides": {"opaque_blob": s_upd}},
+        )
+        assert put_resp.status_code == 200
+        db.expire_all()
+        pm_row = db.query(ProjectModule).filter_by(id=mid).one()
+        assert s_upd not in json.dumps(pm_row.variable_overrides)
+        get_resp = client.get(f"/api/project-modules/{mid}/variables", headers=admin_headers)
+        assert get_resp.status_code == 200 and s_upd not in get_resp.text
+        assert build_variables(db, pm_row)["opaque_blob"] == s_upd
+
+        # 2. ImportedBlueprintService with renamed ${opaque_blob} -> alias_blob mapping
+        s_bp_init = _synth_secret("a01-bp-init")
+        s_bp_upd = _synth_secret("a01-bp-upd")
+        manifest = {
+            "schema_version": 1,
+            "blueprint": {"id": "a01-bp", "name": "A01 BP", "version": "1.0.0"},
+            "inputs": {
+                "required": [
+                    {
+                        "name": "opaque_blob",
+                        "type": "string",
+                        "description": "sensitive blueprint input",
+                        "sensitive": True,
+                        "source": "user",
+                    }
+                ],
+                "optional": [],
+            },
+            "modules": [
+                {
+                    "id": "mod1",
+                    "module": lib.path,
+                    "version": "1.0.0",
+                    "depends_on": [],
+                    "inputs": {"alias_blob": "${opaque_blob}"},
+                }
+            ],
+        }
+        rel = _make_release(db, manifest)
+        created = ImportedBlueprintService(db).create_project_from_release(
+            rel["id"], _minimal_request(variables={"opaque_blob": s_bp_init})
+        )
+        bp_pm = db.query(ProjectModule).filter_by(project_id=created["project_id"]).one()
+        assert s_bp_init not in json.dumps(bp_pm.variable_overrides)
+
+        # Update renamed module alias via HTTP PUT; provenance must keep it encrypted & redacted
+        alias_put = client.put(
+            f"/api/project-modules/{bp_pm.id}",
+            headers=admin_headers,
+            json={"variable_overrides": {"alias_blob": s_bp_upd}},
+        )
+        assert alias_put.status_code == 200
+        db.expire_all()
+        bp_pm = db.query(ProjectModule).filter_by(id=bp_pm.id).one()
+        assert s_bp_upd not in json.dumps(bp_pm.variable_overrides)
+        alias_get = client.get(f"/api/project-modules/{bp_pm.id}/variables", headers=admin_headers)
+        assert alias_get.status_code == 200 and s_bp_upd not in alias_get.text
+        assert build_variables(db, bp_pm)["alias_blob"] == s_bp_upd
+
+        # Snapshot export also redacts provenance-marked fields if legacy plaintext is seeded
+        s_legacy = _synth_secret("a01-legacy")
+        bp_pm.variables = {"alias_blob": s_legacy}
+        db.commit()
+        exported = SnapshotService(db)._export_modules_only(created["project_id"])
+        assert s_legacy not in json.dumps(exported)
+        remediate_plaintext_secrets(db, dry_run=False, project_id=created["project_id"])
+        db.expire_all()
+        bp_pm = db.query(ProjectModule).filter_by(id=bp_pm.id).one()
+        assert s_legacy not in json.dumps(bp_pm.variables)
+
+    def test_a02_a16_array_schema_and_heuristic_secrets_contained_redacted_and_hydrated_preserving_siblings(
+        self, client, admin_headers, db, make_project, make_module_library
+    ):
+        from services.project_module_service import ProjectModuleService
+        from services.secret_containment import (
+            collect_sensitive_schema_info,
+            extract_and_persist_secrets,
+            merge_hydrated_secrets,
+            redact_variables_dict,
+        )
+
+        proj = make_project(name="A02 A16 Array Project")
+        schema = [
+            {
+                "name": "accounts",
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "port": {"type": "integer"},
+                        "credential_blob": {"type": "string", "sensitive": True},
+                    },
+                },
+            }
+        ]
+        lib = make_module_library(
+            name="a02-array-mod",
+            path="infra/a02-array",
+            variables_schema=schema,
+        )
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a02-array",
+        )
+        db.add(pm)
+        db.commit()
+
+        c0 = _synth_secret("a02-cred-0")
+        c1 = _synth_secret("a02-cred-1")
+        p0 = _synth_secret("a16-pass-0")
+        payload = {
+            "accounts": [
+                {"name": "alpha", "port": 443, "credential_blob": c0, "password": p0},
+                {"name": "beta", "port": 8443, "credential_blob": c1},
+            ]
+        }
+
+        top, nested = collect_sensitive_schema_info(variables_schema=schema)
+        red = redact_variables_dict(payload, sensitive_top_names=top, sensitive_nested_paths=nested)
+        for s in (c0, c1, p0):
+            assert s not in json.dumps(red)
+        assert red["accounts"][0]["name"] == "alpha"
+        assert red["accounts"][0]["port"] == 443
+        assert red["accounts"][1]["name"] == "beta"
+
+        ProjectModuleService(db).update_module(pm.id, variable_overrides=payload)
+        db.commit()
+        db.expire_all()
+        pm_after = db.query(ProjectModule).filter_by(id=pm.id).one()
+        stored_json = json.dumps(pm_after.variable_overrides)
+        for s in (c0, c1, p0):
+            assert s not in stored_json
+        assert pm_after.variable_overrides["accounts"] == [
+            {"name": "alpha", "port": 443},
+            {"name": "beta", "port": 8443},
+        ]
+
+        # Runtime hydration preserves exact array order, types, non-secret siblings, and per-index secrets
+        runtime_vars = build_variables(db, pm_after)
+        assert runtime_vars["accounts"] == [
+            {"name": "alpha", "port": 443, "credential_blob": c0, "password": p0},
+            {"name": "beta", "port": 8443, "credential_blob": c1},
+        ]
+
+        # Standalone extract + merge_hydrated_secrets control check
+        proj2 = make_project(name="A16 Direct Merge")
+        s_arr = _synth_secret("a16-direct")
+        cleaned, _ = extract_and_persist_secrets(
+            db, project_id=proj2.id, variables={"peers": [{"password": s_arr, "host": "10.0.0.1"}]}
+        )
+        hydrated_map = SecretsService(db).get_secrets_for_execution(proj2.id)
+        merged = merge_hydrated_secrets(cleaned, hydrated_map)
+        assert merged["peers"] == [{"password": s_arr, "host": "10.0.0.1"}]
+
+    def test_a03_a04_a06_legacy_redacted_roundtrip_override_precedence_and_placeholder_rejection(
+        self, client, admin_headers, db, make_project, make_module_library, make_stack_template
+    ):
+        from services.project_module_service import ProjectModuleService
+
+        # A-03: Legacy module & project defaults GET -> PUT [REDACTED] round-trip migrates before stripping
+        proj = make_project(name="A03 A04 A06 Project")
+        lib = make_module_library(
+            name="a03-mod",
+            path="infra/a03",
+            variables_schema=[
+                {"name": "db_password", "type": "string", "sensitive": True, "required": False},
+                {
+                    "name": "nested_auth",
+                    "type": "object",
+                    "required": False,
+                    "properties": {"secret_pin": {"type": "string", "sensitive": True}},
+                },
+            ],
+        )
+        leg_mod_val = _synth_secret("a03-legacy-mod")
+        leg_def_val = _synth_secret("a03-legacy-def")
+        proj.project_variables = {"variable_defaults": {"db_password": leg_def_val}}
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a03",
+            variable_overrides={"db_password": leg_mod_val},
+        )
+        db.add(pm)
+        db.commit()
+
+        mod_read = client.get(f"/api/project-modules/{pm.id}/variables", headers=admin_headers)
+        assert mod_read.status_code == 200 and leg_mod_val not in mod_read.text
+        mod_put = client.put(
+            f"/api/project-modules/{pm.id}",
+            headers=admin_headers,
+            json={"variable_overrides": mod_read.json()["variables"]},
+        )
+        assert mod_put.status_code == 200
+        assert (
+            SecretsService(db)
+            .get_secrets_for_execution(proj.id, path_in_project=pm.path_in_project)
+            .get("db_password")
+            == leg_mod_val
+        )
+
+        def_read = client.get(f"/api/projects/{proj.id}/variable-defaults", headers=admin_headers)
+        assert def_read.status_code == 200 and leg_def_val not in def_read.text
+        def_put = client.put(
+            f"/api/projects/{proj.id}/variable-defaults",
+            headers=admin_headers,
+            json={"defaults": def_read.json()["custom_defaults"]},
+        )
+        assert def_put.status_code == 200
+        assert SecretsService(db).get_secrets_for_execution(proj.id).get("db_password") == leg_def_val
+
+        # Orphan [REDACTED] when no secret exists must return 400 (never silently vanish or encrypt placeholder)
+        proj_empty = make_project(name="A03 Orphan Placeholder")
+        pm_empty = ProjectModule(
+            project_id=proj_empty.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a03",
+        )
+        db.add(pm_empty)
+        db.commit()
+        orphan_resp = client.put(
+            f"/api/project-modules/{pm_empty.id}",
+            headers=admin_headers,
+            json={"variable_overrides": {"db_password": "[REDACTED]"}},
+        )
+        assert orphan_resp.status_code == 400
+
+        # A-04: New override wins when legacy base pm.variables holds a stale value (flat & nested)
+        stale_base = _synth_secret("a04-stale-base")
+        stale_nested = _synth_secret("a04-stale-nested")
+        fresh_override = _synth_secret("a04-fresh-override")
+        fresh_nested = _synth_secret("a04-fresh-nested")
+        pm_prec = ProjectModule(
+            project_id=proj_empty.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a04-prec",
+            variables={"db_password": stale_base, "nested_auth": {"secret_pin": stale_nested}},
+        )
+        db.add(pm_prec)
+        db.commit()
+        ProjectModuleService(db).update_module(
+            pm_prec.id,
+            variable_overrides={
+                "db_password": fresh_override,
+                "nested_auth": {"secret_pin": fresh_nested},
+            },
+        )
+        db.commit()
+        exec_prec = SecretsService(db).get_secrets_for_execution(
+            proj_empty.id, path_in_project=pm_prec.path_in_project
+        )
+        assert exec_prec["db_password"] == fresh_override
+        assert exec_prec["nested_auth"]["secret_pin"] == fresh_nested
+
+        # A-06: Stack-variable and value-secret endpoints never encrypt literal [REDACTED]
+        tpl = make_stack_template()
+        stack = StackInstance(
+            project_id=proj.id, template_id=tpl.id, name="a06-stack", status="deployed", variables={}
+        )
+        db.add(stack)
+        db.commit()
+
+        stack_noop = client.put(
+            f"/api/projects/{proj.id}/secrets/stack-variable",
+            headers=admin_headers,
+            json={"name": "db_password", "value": "[REDACTED]"},
+        )
+        assert stack_noop.status_code == 200
+        assert SecretsService(db).get_secrets_for_execution(proj.id).get("db_password") == leg_def_val
+
+        # Unset stack secret with [REDACTED] -> 400
+        proj_truly_empty = make_project(name="A06 Truly Unset")
+        pm_truly_empty = ProjectModule(
+            project_id=proj_truly_empty.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a03",
+        )
+        stack_empty = StackInstance(
+            project_id=proj_truly_empty.id,
+            template_id=tpl.id,
+            name="a06-empty-stack",
+            status="deployed",
+            variables={},
+        )
+        db.add_all([pm_truly_empty, stack_empty])
+        db.commit()
+        stack_unset = client.put(
+            f"/api/projects/{proj_truly_empty.id}/secrets/stack-variable",
+            headers=admin_headers,
+            json={"name": "db_password", "value": "[REDACTED]"},
+        )
+        assert stack_unset.status_code == 400
+
+        # Direct create_value_secret / POST value secret rejects [REDACTED] -> 400
+        create_ph = client.post(
+            f"/api/projects/{proj.id}/secrets/value",
+            headers=admin_headers,
+            json={"name": "manual_secret", "value": "[REDACTED]"},
+        )
+        assert create_ph.status_code == 400
+
+    def test_a05_remediation_conflict_detection_preserves_rotated_inactive_and_file_secrets(
+        self, db, make_project, make_module_library, make_stack_template
+    ):
+        proj = make_project(name="A05 Conflict Safe")
+        lib = make_module_library(
+            name="a05-mod",
+            path="infra/a05",
+            variables_schema=[
+                {"name": "db_password", "type": "string", "sensitive": True},
+                {"name": "deleted_token", "type": "string", "sensitive": True},
+                {"name": "kubeconfig", "type": "string", "sensitive": True},
+            ],
+        )
+        tpl = make_stack_template(modules=[{"path": "infra/a05"}])
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a05",
+        )
+        st = StackInstance(
+            project_id=proj.id,
+            template_id=tpl.id,
+            name="a05-stack",
+            status="deployed",
+            variables={},
+        )
+        db.add_all([pm, st])
+        db.flush()
+
+        current_proj = _synth_secret("a05-current-proj")
+        stale_proj = _synth_secret("a05-stale-proj")
+        current_mod = _synth_secret("a05-current-mod")
+        stale_mod = _synth_secret("a05-stale-mod")
+        deleted_old = _synth_secret("a05-deleted-old")
+        file_content = _synth_secret("a05-file-kubeconfig").encode()
+        stale_file_json = _synth_secret("a05-stale-kubeconfig-json")
+
+        # 1. Active rotated project & module secrets
+        SecretsService(db).create_value_secret(
+            proj.id, "db_password", current_proj, target_variable_name="db_password"
+        )
+        SecretsService(db).create_value_secret(
+            proj.id,
+            "module:infra/a05:db_password",
+            current_mod,
+            target_module_path="infra/a05",
+            target_variable_name="db_password",
+        )
+        # 2. Deactivated/deleted secret
+        inactive_sec = SecretsService(db).create_value_secret(
+            proj.id, "deleted_token", deleted_old, target_variable_name="deleted_token"
+        )
+        inactive_sec.is_active = False
+        # 3. File-type secret
+        file_sec = ProjectSecret(
+            project_id=proj.id,
+            name="kubeconfig",
+            secret_type="file",
+            file_content_encrypted=encrypt_value(base64.b64encode(file_content).decode()),
+            filename="kubeconfig.yaml",
+            file_size=len(file_content),
+            mime_type="application/x-yaml",
+            target_variable_name="kubeconfig",
+            is_active=True,
+        )
+        db.add(file_sec)
+
+        proj.project_variables = {
+            "db_password": stale_proj,
+            "deleted_token": deleted_old,
+            "kubeconfig": stale_file_json,
+        }
+        st.variables = {"db_password": stale_proj}
+        pm.variables = {"db_password": stale_mod}
+        db.commit()
+
+        dry = remediate_plaintext_secrets(db, dry_run=True, project_id=proj.id)
+        assert dry["conflicts_detected"] >= 4
+        dry_str = json.dumps(dry)
+        for s in (current_proj, stale_proj, current_mod, stale_mod, deleted_old, stale_file_json):
+            assert s not in dry_str
+
+        applied = remediate_plaintext_secrets(db, dry_run=False, project_id=proj.id)
+        assert applied["conflicts_detected"] >= 4
+        db.expire_all()
+
+        # Current active secrets preserved
+        assert SecretsService(db).get_secrets_for_execution(proj.id).get("db_password") == current_proj
+        assert (
+            SecretsService(db)
+            .get_secrets_for_execution(proj.id, path_in_project="infra/a05")
+            .get("db_password")
+            == current_mod
+        )
+        # Inactive secret NOT reactivated
+        reloaded_inactive = db.query(ProjectSecret).filter_by(id=inactive_sec.id).one()
+        assert reloaded_inactive.is_active is False
+        # File secret NOT replaced with value secret
+        reloaded_file = db.query(ProjectSecret).filter_by(id=file_sec.id).one()
+        assert reloaded_file.secret_type == "file"
+        assert reloaded_file.value_encrypted is None
+
+        # Second run is clean
+        rerun = remediate_plaintext_secrets(db, dry_run=True, project_id=proj.id)
+        assert rerun["conflicts_detected"] == 0
+        assert rerun["columns_to_scrub"] == 0
+
+    def test_a07_a08_snapshot_task_and_cluster_export_enforce_project_boundary_and_redact_legacy_snapshots(
+        self,
+        client,
+        admin_headers,
+        viewer_headers,
+        operator_headers,
+        db,
+        make_project,
+        make_module_library,
+        make_task,
+        make_k8s_cluster,
+        sample_user,
+    ):
+        priv_proj = make_project(name="A07 Private", user_id=sample_user.id, visibility="private")
+        pub_proj = make_project(name="A07 Public", user_id=sample_user.id, visibility="public")
+        lib = make_module_library(
+            name="a08-snap-mod",
+            path="infra/a08-snap",
+            variables_schema=[{"name": "opaque_in", "type": "string", "sensitive": True}],
+            outputs_metadata=[{"name": "opaque_out", "type": "string", "sensitive": True}],
+        )
+        priv_pm = ProjectModule(
+            project_id=priv_proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a08-snap",
+        )
+        db.add(priv_pm)
+        db.flush()
+
+        s_in = _synth_secret("a08-snap-in")
+        s_out = _synth_secret("a08-snap-out")
+        snap_priv = ConfigSnapshot(
+            project_id=priv_proj.id,
+            trigger="manual",
+            config_data={
+                "module_config": {
+                    "infra/a08-snap": {
+                        "variables": {"opaque_in": s_in, "db_password": s_in},
+                        "outputs": {"opaque_out": s_out},
+                    }
+                }
+            },
+        )
+        snap_pub_1 = ConfigSnapshot(
+            project_id=pub_proj.id,
+            trigger="manual",
+            config_data={
+                "module_config": {
+                    "infra/a08-snap": {
+                        "variables": {"opaque_in": s_in},
+                        "outputs": {"opaque_out": s_out},
+                    }
+                }
+            },
+        )
+        snap_pub_2 = ConfigSnapshot(
+            project_id=pub_proj.id,
+            trigger="manual",
+            config_data={"module_config": {"infra/a08-snap": {"variables": {}, "outputs": {}}}},
+        )
+        priv_task = make_task(project=priv_proj, module=priv_pm, logs=f"db_password={s_in}")
+        priv_cluster = make_k8s_cluster(project=priv_proj, name="a07-priv-cluster")
+        db.add_all([snap_priv, snap_pub_1, snap_pub_2])
+        db.commit()
+
+        # Unrelated viewer/operator denied on private project's snapshots, tasks, and cluster export
+        for hdrs in (viewer_headers, operator_headers):
+            assert client.get(f"/api/snapshots/{snap_priv.id}", headers=hdrs).status_code == 403
+            assert client.get(f"/api/projects/{priv_proj.id}/snapshots", headers=hdrs).status_code == 403
+            assert (
+                client.post(
+                    "/api/snapshots/diff",
+                    headers=hdrs,
+                    json={"snapshot_a_id": snap_priv.id, "snapshot_b_id": snap_pub_1.id},
+                ).status_code
+                == 403
+            )
+            assert client.get(f"/api/tasks/{priv_task.id}", headers=hdrs).status_code == 403
+            assert client.get(f"/api/tasks?project_id={priv_proj.id}", headers=hdrs).status_code == 403
+            assert client.get(f"/api/tasks?module_id={priv_pm.id}", headers=hdrs).status_code == 403
+            # Module/project query mismatch must NOT choose weaker public project context
+            assert (
+                client.get(
+                    f"/api/tasks?project_id={pub_proj.id}&module_id={priv_pm.id}", headers=hdrs
+                ).status_code
+                == 403
+            )
+            assert (
+                client.get(f"/api/clusters/{priv_cluster.id}/bnk/export/json", headers=hdrs).status_code
+                == 403
+            )
+            # Unscoped task listing omits private project's task
+            unscoped = client.get("/api/tasks", headers=hdrs).json()
+            assert priv_task.id not in [t["id"] for t in unscoped["tasks"]]
+
+        # Downscoped admin token restricted to pub_proj is denied on priv_proj snapshots, tasks & restore/delete
+        scoped_hdrs = _auth_hdr(sample_user.username, "admin", scopes=[f"project:{pub_proj.id}"])
+        assert client.get(f"/api/snapshots/{snap_priv.id}", headers=scoped_hdrs).status_code == 403
+        assert client.delete(f"/api/snapshots/{snap_priv.id}", headers=scoped_hdrs).status_code == 403
+        assert client.post(f"/api/snapshots/{snap_priv.id}/restore", headers=scoped_hdrs).status_code == 403
+        assert client.get(f"/api/tasks/{priv_task.id}", headers=scoped_hdrs).status_code == 403
+        assert (
+            client.get(f"/api/clusters/{priv_cluster.id}/bnk/export/json", headers=scoped_hdrs).status_code
+            == 403
+        )
+
+        # A-08: Authorized viewer CAN read public snapshot detail & diff, with legacy plaintext redacted
+        pub_detail = client.get(f"/api/snapshots/{snap_pub_1.id}", headers=viewer_headers)
+        assert pub_detail.status_code == 200
+        assert s_in not in pub_detail.text and s_out not in pub_detail.text
+
+        pub_diff = client.post(
+            "/api/snapshots/diff",
+            headers=viewer_headers,
+            json={"snapshot_a_id": snap_pub_1.id, "snapshot_b_id": snap_pub_2.id},
+        )
+        assert pub_diff.status_code == 200
+        assert s_in not in pub_diff.text and s_out not in pub_diff.text
+
+        # Confirm GET did not mutate stored historical ConfigSnapshot row
+        db.expire_all()
+        raw_snap = db.query(ConfigSnapshot).filter_by(id=snap_pub_1.id).one()
+        assert raw_snap.config_data["module_config"]["infra/a08-snap"]["variables"]["opaque_in"] == s_in
+
+    def test_a09_state_viewer_redacts_plaintext_decrypted_and_db_fallback_state_outputs_and_resources(
+        self, client, viewer_headers, db, make_project, make_module_library
+    ):
+        from unittest.mock import patch
+
+        proj = make_project(name="A09 State Public", visibility="public")
+        lib = make_module_library(
+            name="a09-state-mod",
+            path="infra/a09-state",
+            outputs_metadata=[{"name": "meta_secret_out", "type": "string", "sensitive": True}],
+        )
+        s_out1 = _synth_secret("a09-out-tf")
+        s_out2 = _synth_secret("a09-out-meta")
+        s_attr = _synth_secret("a09-res-attr")
+        s_pkey = _synth_secret("a09-res-pkey")
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a09-state",
+            outputs={"meta_secret_out": s_out2, "public_endpoint": "https://example.invalid"},
+        )
+        db.add(pm)
+        db.commit()
+
+        raw_v4_state = {
+            "version": 4,
+            "terraform_version": "1.8.0",
+            "serial": 3,
+            "lineage": "a09-lineage",
+            "outputs": {
+                "tf_sensitive_out": {"value": s_out1, "type": "string", "sensitive": True},
+                "meta_secret_out": {"value": s_out2, "type": "string", "sensitive": False},
+                "public_url": {"value": "https://ok.invalid", "type": "string", "sensitive": False},
+            },
+            "resources": [
+                {
+                    "mode": "managed",
+                    "type": "custom_appliance",
+                    "name": "main",
+                    "provider": 'provider["registry.opentofu.org/vendor/custom"]',
+                    "instances": [
+                        {
+                            "schema_version": 0,
+                            "attributes": {"id": "app-1", "opaque_token_field": s_attr, "name": "main"},
+                            "sensitive_attributes": [[{"type": "get_attr", "value": "opaque_token_field"}]],
+                        }
+                    ],
+                },
+                {
+                    "mode": "managed",
+                    "type": "tls_private_key",
+                    "name": "ssh",
+                    "provider": 'provider["registry.opentofu.org/hashicorp/tls"]',
+                    "instances": [
+                        {
+                            "schema_version": 0,
+                            "attributes": {"id": "k1", "private_key_pem": s_pkey, "algorithm": "RSA"},
+                        }
+                    ],
+                },
+            ],
+        }
+
+        # 1. Unencrypted state file across /module/{id}, /resources, /resource/{addr}, /outputs
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".tfstate", delete=False) as tf:
+            json.dump(raw_v4_state, tf)
+            tmp_state_path = tf.name
+
+        try:
+            with (
+                patch("routes.state_viewer.get_module_state_path", return_value=tmp_state_path),
+                patch("routes.state_viewer.is_state_encrypted", return_value=False),
+            ):
+                for url in (
+                    f"/api/state/module/{pm.id}",
+                    f"/api/state/module/{pm.id}/resources",
+                    f"/api/state/module/{pm.id}/resource/custom_appliance.main",
+                    f"/api/state/module/{pm.id}/outputs",
+                ):
+                    r = client.get(url, headers=viewer_headers)
+                    assert r.status_code == 200
+                    for secret_val in (s_out1, s_out2, s_attr, s_pkey):
+                        assert secret_val not in r.text
+
+            # 2. Encrypted state — decrypted path
+            async def _dec_ok(*_a, **_kw):
+                return True, raw_v4_state
+
+            with (
+                patch("routes.state_viewer.get_module_state_path", return_value=tmp_state_path),
+                patch("routes.state_viewer.is_state_encrypted", return_value=True),
+                patch("routes.state_viewer.decrypt_state_async", side_effect=_dec_ok),
+            ):
+                r_enc = client.get(f"/api/state/module/{pm.id}", headers=viewer_headers)
+                assert r_enc.status_code == 200
+                for secret_val in (s_out1, s_out2, s_attr, s_pkey):
+                    assert secret_val not in r_enc.text
+
+            # 3. Encrypted state — decryption failure DB fallback path
+            async def _dec_fail(*_a, **_kw):
+                return False, {"error": f"decrypt failed password={s_out1}"}
+
+            with (
+                patch("routes.state_viewer.get_module_state_path", return_value=tmp_state_path),
+                patch("routes.state_viewer.is_state_encrypted", return_value=True),
+                patch("routes.state_viewer.decrypt_state_async", side_effect=_dec_fail),
+                patch("routes.state_viewer.get_state_metadata", return_value={"serial": 3}),
+            ):
+                r_fb = client.get(f"/api/state/module/{pm.id}", headers=viewer_headers)
+                assert r_fb.status_code == 200
+                assert s_out2 not in r_fb.text and s_out1 not in r_fb.text
+                assert r_fb.json()["outputs"]["public_endpoint"] == "https://example.invalid"
+        finally:
+            import os
+
+            if os.path.exists(tmp_state_path):
+                os.unlink(tmp_state_path)
+
+    def test_a10_logs_template_exports_and_outputs_metadata_redacted(
+        self, client, admin_headers, db, make_project, make_module_library, make_stack_template, make_task
+    ):
+        from models import Deployment, DeploymentLog
+        from services.stack_service import StackService
+
+        proj = make_project(name="A10 Redaction Surface")
+        lib = make_module_library(
+            name="a10-mod",
+            path="infra/a10",
+            variables_schema=[{"name": "opaque_blob", "type": "string", "sensitive": True}],
+            outputs_metadata=[{"name": "opaque_out", "type": "string", "sensitive": True}],
+        )
+        s_log = _synth_secret("a10-log-cred")
+        s_known = _synth_secret("a10-known-sec")
+        s_tpl = _synth_secret("a10-tpl-sec")
+        s_out = _synth_secret("a10-meta-out")
+
+        SecretsService(db).create_value_secret(
+            proj.id, "custom_sec", s_known, target_variable_name="custom_sec"
+        )
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a10",
+            outputs={"opaque_out": s_out, "public_id": "vpc-123"},
+            deployment_error=f"apply failed opaque_blob={s_log} raw={s_known}",
+        )
+        db.add(pm)
+        db.flush()
+
+        dep = Deployment(
+            module_id=pm.id,
+            action="apply",
+            status="failed",
+            stdout=f"step 1 db_password={s_log}\nopaque_blob={s_log}\n{s_known}",
+            stderr=f"err token={s_log}",
+        )
+        dlog = DeploymentLog(module_id=pm.id, level="error", message=f"retry password={s_log} {s_known}")
+        task = make_task(
+            project=proj,
+            module=pm,
+            logs=f"plan opaque_blob={s_log}\nknown={s_known}",
+            error=f"err password={s_log}",
+        )
+        tpl = make_stack_template(
+            modules=[{"path": lib.path, "variables": {"opaque_blob": s_tpl}}]
+        )
+        db.add_all([dep, dlog])
+        db.commit()
+
+        # Deployment output, module logs, module status, and task detail all redact
+        for url in (
+            f"/api/project-modules/{pm.id}/deployments/{dep.id}/output",
+            f"/api/project-modules/{pm.id}/logs",
+            f"/api/project-modules/{pm.id}/status",
+            f"/api/tasks/{task.id}",
+        ):
+            resp = client.get(url, headers=admin_headers)
+            assert resp.status_code == 200
+            assert s_log not in resp.text and s_known not in resp.text
+
+        # Template export and get_template redact schema-sensitive opaque_blob
+        assert s_tpl not in json.dumps(StackService(db).export_template(tpl.id))
+        assert s_tpl not in json.dumps(StackService(db).get_template(tpl.slug), default=str)
+
+        # Snapshot export redacts outputs_metadata-marked opaque_out
+        snap_export = SnapshotService(db)._export_modules_only(proj.id)
+        assert s_out not in json.dumps(snap_export)
+        assert snap_export["module_config"]["infra/a10"]["outputs"]["public_id"] == "vpc-123"
+
+    def test_a11_a12_credential_template_scalar_unpacking_live_rotation_and_user_override_precedence(
+        self, db, make_project, make_module_library
+    ):
+        from services.project_module_service import ProjectModuleService
+        from tests.component.test_imported_blueprint_service import _make_release, _minimal_request
+
+        # A-11: Scalar unpacking & missing-field handling for credential_template source mappings
+        proj_aws = make_project(name="A11 AWS Scalar")
+        tpl_aws = CloudCredentialTemplate(
+            name="a11-aws-tpl", provider="aws", region="eu-west-1", aws_auth_method="static"
+        )
+        db.add(tpl_aws)
+        db.flush()
+        proj_aws.credential_template_id = tpl_aws.id
+        lib_aws = make_module_library(
+            name="a11-aws-mod",
+            path="infra/a11-aws",
+            inputs_metadata={
+                "required": [
+                    {
+                        "name": "location",
+                        "type": "string",
+                        "source": "credential_template",
+                        "source_field": "aws_region",
+                    },
+                    {
+                        "name": "unset_optional_cred",
+                        "type": "string",
+                        "source": "credential_template",
+                        "source_field": "aws_session_token",
+                    },
+                ]
+            },
+        )
+        pm_aws = ProjectModule(
+            project_id=proj_aws.id,
+            module_library_id=lib_aws.id,
+            path_in_project="infra/a11-aws",
+        )
+        db.add(pm_aws)
+        db.commit()
+
+        built_aws = build_variables(db, pm_aws)
+        assert built_aws["location"] == "eu-west-1"
+        assert not isinstance(built_aws["location"], tuple)
+        assert "unset_optional_cred" not in built_aws
+
+        # A-12: Live CloudCredentialTemplate rotation propagates to direct & renamed blueprint aliases,
+        # invalidates vars_hash, and preserves explicit user overrides
+        old_az = _synth_secret("a12-az-old")
+        new_az = _synth_secret("a12-az-new")
+        explicit_user_override = _synth_secret("a12-user-override")
+        tpl_az = CloudCredentialTemplate(
+            name="a12-azure-tpl",
+            provider="azure",
+            azure_auth_method="service_principal",
+            azure_client_secret_encrypted=encrypt_value(old_az),
+        )
+        db.add(tpl_az)
+        db.flush()
+
+        lib_az = make_module_library(
+            name="a12-az-mod",
+            path="modules/a12-az",
+            version="1.0.0",
+            variables_schema=[
+                {
+                    "name": "azure_client_secret",
+                    "type": "string",
+                    "sensitive": True,
+                    "source": "credential_template",
+                },
+                {"name": "sp_alias_secret", "type": "string", "sensitive": True},
+            ],
+        )
+        manifest = {
+            "schema_version": 1,
+            "blueprint": {"id": "a12-rot", "name": "A12 Rot", "version": "1.0.0"},
+            "inputs": {
+                "required": [
+                    {
+                        "name": "azure_client_secret",
+                        "type": "string",
+                        "description": "az secret",
+                        "source": "credential_template",
+                        "source_field": "azure_client_secret",
+                    }
+                ],
+                "optional": [],
+            },
+            "modules": [
+                {
+                    "id": "m1",
+                    "module": lib_az.path,
+                    "version": "1.0.0",
+                    "depends_on": [],
+                    "inputs": {
+                        "azure_client_secret": "${azure_client_secret}",
+                        "sp_alias_secret": "${azure_client_secret}",
+                    },
+                }
+            ],
+        }
+        rel = _make_release(db, manifest)
+        created = ImportedBlueprintService(db).create_project_from_release(
+            rel["id"],
+            _minimal_request(
+                project_type="cloud-azure",
+                cloud_provider="azure",
+                region="eastus",
+                credential_template_id=tpl_az.id,
+            ),
+        )
+        pm_az = db.query(ProjectModule).filter_by(project_id=created["project_id"]).one()
+        wm = WorkspaceManager(db)
+        hash_before = wm.compute_vars_hash(pm_az)
+        assert build_variables(db, pm_az)["azure_client_secret"] == old_az
+        assert build_variables(db, pm_az)["sp_alias_secret"] == old_az
+
+        # Rotate CloudCredentialTemplate in place without touching module overrides
+        tpl_az.azure_client_secret_encrypted = encrypt_value(new_az)
+        db.commit()
+        db.expire_all()
+        pm_az = db.query(ProjectModule).filter_by(id=pm_az.id).one()
+        hash_after = wm.compute_vars_hash(pm_az)
+        assert hash_after != hash_before
+        assert build_variables(db, pm_az)["azure_client_secret"] == new_az
+        assert build_variables(db, pm_az)["sp_alias_secret"] == new_az
+
+        # Explicit user override on sp_alias_secret wins over template rotation
+        ProjectModuleService(db).update_module(
+            pm_az.id,
+            variable_overrides={
+                "azure_client_secret": "[REDACTED]",
+                "sp_alias_secret": explicit_user_override,
+            },
+        )
+        db.commit()
+        third_az = _synth_secret("a12-az-third")
+        tpl_az.azure_client_secret_encrypted = encrypt_value(third_az)
+        db.commit()
+        db.expire_all()
+        pm_az = db.query(ProjectModule).filter_by(id=pm_az.id).one()
+        vars_final = build_variables(db, pm_az)
+        assert vars_final["azure_client_secret"] == third_az
+        assert vars_final["sp_alias_secret"] == explicit_user_override
+
+    def test_a13_clearing_or_resetting_secret_variables_deactivates_effective_runtime_override(
+        self, client, admin_headers, db, make_project, make_module_library
+    ):
+        from services.project_module_service import ProjectModuleService
+
+        proj = make_project(name="A13 Clear Semantics")
+        lib = make_module_library(
+            name="a13-mod",
+            path="infra/a13",
+            variables_schema=[
+                {"name": "db_password", "type": "string", "sensitive": True, "default": "mod-default"},
+                {"name": "secondary_secret", "type": "string", "sensitive": True},
+            ],
+        )
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a13",
+        )
+        db.add(pm)
+        db.commit()
+
+        s1 = _synth_secret("a13-s1")
+        s2 = _synth_secret("a13-s2")
+        svc = ProjectModuleService(db)
+        svc.update_module(pm.id, variable_overrides={"db_password": s1, "secondary_secret": s2})
+        db.commit()
+        assert SecretsService(db).get_secrets_for_execution(proj.id, path_in_project="infra/a13") == {
+            "db_password": s1,
+            "secondary_secret": s2,
+        }
+
+        # Clear db_password with "" and omit secondary_secret in replacement PUT while keeping [REDACTED] distinct
+        svc.update_module(pm.id, variable_overrides={"db_password": ""})
+        db.commit()
+        assert SecretsService(db).get_secrets_for_execution(proj.id, path_in_project="infra/a13") == {}
+
+        # Project variable-defaults set then DELETE resets global managed secret
+        s_def = _synth_secret("a13-proj-def")
+        put_def = client.put(
+            f"/api/projects/{proj.id}/variable-defaults",
+            headers=admin_headers,
+            json={"defaults": {"db_password": s_def}},
+        )
+        assert put_def.status_code == 200
+        assert SecretsService(db).get_secrets_for_execution(proj.id).get("db_password") == s_def
+
+        del_def = client.delete(f"/api/projects/{proj.id}/variable-defaults", headers=admin_headers)
+        assert del_def.status_code == 200
+        assert "db_password" not in SecretsService(db).get_secrets_for_execution(proj.id)
+
+    def test_a14_a15_schema_sensitive_password_metacharacters_and_mixed_case_nested_keys_accepted(
+        self, client, admin_headers, db, make_project, make_module_library
+    ):
+        proj = make_project(name="A14 A15 Validation")
+        lib = make_module_library(
+            name="a14-mod",
+            path="infra/a14",
+            variables_schema=[
+                {"name": "bootstrap_blob", "type": "string", "format": "password", "required": False},
+                {"name": "plain_hostname", "type": "string", "required": False},
+                {
+                    "name": "auth_config",
+                    "type": "object",
+                    "required": False,
+                    "properties": {
+                        "BindUser": {"type": "string"},
+                        "BindPin": {"type": "string", "sensitive": True},
+                    },
+                },
+                {"name": "labels", "type": "object", "required": False},
+            ],
+        )
+        db.commit()
+
+        complex_pw = _synth_secret("a14-pw") + ";a&b$(id)"
+        nested_pw = _synth_secret("a14-nested") + "|&;()"
+
+        # Add module via HTTP with schema-sensitive password chars & mixed-case/map nested keys
+        add_resp = client.post(
+            f"/api/project-modules/project/{proj.id}/add",
+            headers=admin_headers,
+            json={
+                "module_library_id": lib.id,
+                "path_in_project": "infra/a14",
+                "variable_overrides": {
+                    "bootstrap_blob": complex_pw,
+                    "auth_config": {"BindUser": "CN=Admin,DC=corp", "BindPin": nested_pw},
+                    "labels": {"app.kubernetes.io/name": "gateway", "registry.io:5000/org": "enabled"},
+                },
+            },
+        )
+        assert add_resp.status_code in (200, 201)
+        mid = add_resp.json()["module_id"]
+
+        # Genuine non-secret field with shell injection metacharacters still rejected with 422 and never echoes secrets
+        bad_resp = client.put(
+            f"/api/project-modules/{mid}",
+            headers=admin_headers,
+            json={
+                "variable_overrides": {
+                    "bootstrap_blob": complex_pw,
+                    "plain_hostname": "host.local; rm -rf /",
+                }
+            },
+        )
+        assert bad_resp.status_code == 422
+        assert complex_pw not in bad_resp.text
+
+    def test_a17_corrupt_ciphertext_fails_closed_across_variable_assembler_container_and_presence_gates(
+        self, db, make_project, make_module_library, tmp_path
+    ):
+        from unittest.mock import MagicMock, patch
+
+        from services.secret_containment import SecretResolutionError, active_secret_presence_for_project
+        from tasks import container_tasks
+
+        proj = make_project(name="A17 Fail Closed")
+        lib = make_module_library(
+            name="a17-mod",
+            path="infra/a17",
+            variables_schema=[{"name": "db_password", "type": "string", "sensitive": True, "required": True}],
+        )
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a17",
+        )
+        db.add(pm)
+        sec = SecretsService(db).create_value_secret(
+            proj.id, "db_password", _synth_secret("a17-orig"), target_variable_name="db_password"
+        )
+        corrupt_marker = "corrupt-not-valid-fernet-ciphertext"
+        sec.value_encrypted = corrupt_marker
+        db.commit()
+
+        # 1. Presence gate does NOT treat unreadable ciphertext as satisfied
+        top_pres, _ = active_secret_presence_for_project(db, proj.id)
+        assert "db_password" not in top_pres
+
+        # 2. build_variables fails closed with sanitized SecretResolutionError
+        with pytest.raises(SecretResolutionError) as exc_info:
+            build_variables(db, pm)
+        assert corrupt_marker not in str(exc_info.value)
+
+        # 3. Container _build_engine_and_ctx also fails closed with SecretResolutionError
+        fake_wm = MagicMock()
+        fake_wm.artifact_workspace_key.return_value = "ws"
+        fake_wm.ensure_artifact_workspace.return_value = tmp_path
+        fake_wm.artifact_workspace_host_path.return_value = str(tmp_path)
+        fake_wm.artifact_workspace_volume.return_value = "vol"
+        fake_wm.artifact_workspace_subpath.return_value = "sub"
+
+        with (
+            patch.object(container_tasks, "_artifact_manifest", return_value={"state": {}}),
+            patch.object(container_tasks, "_registry_host", return_value="registry.example.invalid"),
+            patch.object(container_tasks, "_resolve_runner", return_value=MagicMock()),
+            patch("services.workspace_manager.WorkspaceManager", return_value=fake_wm),
+            patch("services.execution.container_run_secrets.resolve_pull_authfile_for_module", return_value=None),
+            patch("services.credentials_service.get_cloud_credentials_only", return_value={}),
+        ):
+            with pytest.raises(SecretResolutionError):
+                container_tasks._build_engine_and_ctx(db, pm)
+
+    def test_a18_remediation_scrubs_referenced_and_standalone_templates_and_historical_logs_idempotently(
+        self, db, make_project, make_module_library, make_stack_template, make_task
+    ):
+        from models import Deployment
+
+        proj = make_project(name="A18 Full Scope")
+        lib = make_module_library(
+            name="a18-mod",
+            path="infra/a18",
+            variables_schema=[{"name": "opaque_blob", "type": "string", "sensitive": True}],
+            outputs_metadata=[{"name": "opaque_out", "type": "string", "sensitive": True}],
+        )
+        pm = ProjectModule(
+            project_id=proj.id,
+            module_library_id=lib.id,
+            path_in_project="infra/a18",
+        )
+        db.add(pm)
+        db.flush()
+
+        s_ref_tpl = _synth_secret("a18-ref-tpl")
+        s_orphan_tpl = _synth_secret("a18-orphan-tpl")
+        s_snap_out = _synth_secret("a18-snap-out")
+        s_hist_log = _synth_secret("a18-hist-log")
+
+        tpl_ref = make_stack_template(
+            name="A18 Ref Tpl",
+            slug="a18-ref-tpl",
+            modules=[{"path": lib.path, "variables": {"opaque_blob": s_ref_tpl, "region": "us-west-2"}}],
+        )
+        tpl_standalone = make_stack_template(
+            name="A18 Standalone Tpl",
+            slug="a18-standalone-tpl",
+            modules=[{"path": lib.path, "variables": {"opaque_blob": s_orphan_tpl}}],
+        )
+        st = StackInstance(
+            project_id=proj.id,
+            template_id=tpl_ref.id,
+            name="a18-stack",
+            status="deployed",
+            variables={},
+        )
+        snap = ConfigSnapshot(
+            project_id=proj.id,
+            trigger="manual",
+            config_data={"module_config": {lib.path: {"variables": {}, "outputs": {"opaque_out": s_snap_out}}}},
+        )
+        dep = Deployment(
+            module_id=pm.id,
+            action="apply",
+            status="failed",
+            stdout=f"failing line opaque_blob={s_hist_log}",
+        )
+        task = make_task(project=proj, module=pm, logs=f"task line password={s_hist_log}")
+        db.add_all([st, snap, dep])
+        db.commit()
+
+        # Global dry-run discovers both referenced & standalone templates, snapshots, and logs without leaking values
+        dry = remediate_plaintext_secrets(db, dry_run=True)
+        dry_tables = {f["table"] for f in dry["findings"]}
+        assert {"stack_templates", "config_snapshots", "deployments", "tasks"}.issubset(dry_tables)
+        for s in (s_ref_tpl, s_orphan_tpl, s_snap_out, s_hist_log):
+            assert s not in json.dumps(dry)
+
+        # Global apply scrubs every surface cleanly
+        applied = remediate_plaintext_secrets(db, dry_run=False)
+        for s in (s_ref_tpl, s_orphan_tpl, s_snap_out, s_hist_log):
+            assert s not in json.dumps(applied)
+
+        db.expire_all()
+        assert s_ref_tpl not in json.dumps(db.query(StackTemplate).filter_by(id=tpl_ref.id).one().modules)
+        assert s_orphan_tpl not in json.dumps(db.query(StackTemplate).filter_by(id=tpl_standalone.id).one().modules)
+        assert s_snap_out not in json.dumps(db.query(ConfigSnapshot).filter_by(id=snap.id).one().config_data)
+        assert s_hist_log not in (db.query(Deployment).filter_by(id=dep.id).one().stdout or "")
+        assert s_hist_log not in (db.query(Task).filter_by(id=task.id).one().logs or "")
+
+        # Post-apply dry-run gate reports zero findings across the entire declared scope
+        post_dry = remediate_plaintext_secrets(db, dry_run=True)
+        assert post_dry["secrets_to_migrate"] == 0
+        assert post_dry["columns_to_scrub"] == 0
+        assert post_dry["conflicts_detected"] == 0
+        assert post_dry["findings"] == []
+
