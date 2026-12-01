@@ -662,6 +662,7 @@ class BareMetalDeploymentService:
                 f"Cannot resume deployment in status '{deployment.status}' — must be 'failed' or 'paused'"
             )
 
+        self._validate_active_release(deployment.deployable_release)
         # Determine resume point
         if from_step is not None:
             deployment.resume_from_step = from_step

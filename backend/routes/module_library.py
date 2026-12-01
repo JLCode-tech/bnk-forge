@@ -17,6 +17,7 @@ from core.errors import BadRequestError, ForbiddenError, NotFoundError, handle_r
 from database import get_db
 from models import ApplicationSetting, CloudCredentialTemplate, ModuleLibrary, Project
 from routes.auth import require_operator, require_viewer
+from schemas.catalog_lifecycle import ModuleActivationRequest, ModuleActivationResponse
 from services.defaults_service import get_default
 from services.git_auth_service import GitAuthService
 from services.module_capabilities import serialize_engine_metadata
@@ -589,30 +590,14 @@ def delete_user_module(module_id: int, db: Session = Depends(get_db)):
     return {"success": True, "message": f'Module "{deleted_name}" deleted successfully'}
 
 
-class ModuleActivationRequest(BaseModel):
-    is_active: bool
-    path: str | None = None
-    version: str | None = None
-
-
-@router.post("/{module_id}/activate", dependencies=[Depends(require_operator)])
+@router.post("/{module_id}/activate", response_model=ModuleActivationResponse, dependencies=[Depends(require_operator)])
 @handle_route_errors("activate catalog module")
 def activate_catalog_module(module_id: int, body: ModuleActivationRequest, db: Session = Depends(get_db)):
-    from utils.catalog_lifecycle import module_identity, set_operator_removed
+    from services.catalog_lifecycle_service import activate_module
 
-    module = db.get(ModuleLibrary, module_id)
-    if module is None:
-        raise NotFoundError("module", module_id)
-    # A deleted version's numeric id cannot be restored; an operator may clear
-    # that source/path/version opt-out explicitly using another row of the source.
-    identity = (module.module_source_id, body.path, body.version) if body.path else module_identity(module)
-    set_operator_removed(db, "module", identity, removed=not body.is_active)
-    if not body.path:
-        module.is_active = body.is_active
-        recompute_is_latest(db, module.module_source_id, module.path)
+    result = activate_module(db, body, module_id=module_id)
     db.commit()
-    invalidate_cache("module_library:*")
-    return {"success": True, "is_active": body.is_active}
+    return result
 
 
 @router.get("/{module_id}", dependencies=[Depends(require_viewer)])

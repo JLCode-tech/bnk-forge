@@ -280,7 +280,12 @@ class ModuleSourceService:
             return
         normalized_source = GitAuthService.strip_url_credentials(source.url).rstrip("/").removesuffix(".git")
         normalized_default = GitAuthService.strip_url_credentials(default_url).rstrip("/").removesuffix(".git")
-        if normalized_source == normalized_default:
+        from services.blueprint_default_source_service import LEGACY_CATALOG_BRANCHES
+        from services.module_catalog_service import _build_official_source_name
+
+        repo_name = normalized_default.rsplit('/', 1)[-1]
+        if (normalized_source == normalized_default and source.name == _build_official_source_name(repo_name)
+                and (source.git_ref or source.branch or '') in LEGACY_CATALOG_BRANCHES):
             default_ref = self._get_default_module_source_ref()
             source.branch = default_ref
             source.git_ref = default_ref

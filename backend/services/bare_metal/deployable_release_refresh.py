@@ -235,7 +235,7 @@ class DeployableReleaseRefreshService:
 
         lock_catalog_identity(self.db, f"oci:{release_line(manifest_version)}")
         def comparable(values):
-            return {k: v.lstrip('v') for k, v in (values or {}).items() if k != "oci_manifest_digest"}
+            return {k: v.lstrip('v') if isinstance(v, str) else v for k, v in (values or {}).items() if k != "oci_manifest_digest"}
         query = self.db.query(BnkDeployableRelease).filter(
             BnkDeployableRelease.bnk_manifest_version == manifest_version
         )
@@ -260,7 +260,7 @@ class DeployableReleaseRefreshService:
                           if release_line(row.bnk_manifest_version) == manifest_version
                           and row.source_id in (None, source_id)
                           and (comparable(row.full_manifest) == comparable(component_versions) or (
-                              row.full_manifest is None and row.flo_version.lstrip('v') == flo_version.lstrip('v')
+                              not row.full_manifest and row.flo_version.lstrip('v') == flo_version.lstrip('v')
                           ))]
             if len(candidates) == 1:
                 existing = candidates[0]

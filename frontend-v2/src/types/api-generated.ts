@@ -8402,6 +8402,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/module-sources/{source_id}/modules/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Activate Source Module */
+        post: operations["activate_source_module_api_module_sources__source_id__modules_activate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/module-sources/{source_id}/sync": {
         parameters: {
             query?: never;
@@ -22851,6 +22868,16 @@ export interface components {
             /** Version */
             version?: string | null;
         };
+        /** ModuleActivationResponse */
+        ModuleActivationResponse: {
+            /**
+             * Success
+             * @default true
+             */
+            success: boolean;
+            /** Is Active */
+            is_active: boolean;
+        };
         /**
          * ModuleDriftStatus
          * @description Per-module drift status entry within a cluster drift status response.
@@ -36424,7 +36451,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ModuleActivationResponse"];
                 };
             };
             /** @description Validation Error */
@@ -42308,6 +42335,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    activate_source_module_api_module_sources__source_id__modules_activate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModuleActivationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModuleActivationResponse"];
                 };
             };
             /** @description Validation Error */

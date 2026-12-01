@@ -337,6 +337,8 @@ class ProjectModuleService(BaseService):
         # Scope strictly to the CURRENT row's source: two sources can
         # legitimately catalog the same (path, version) with different
         # content/digests, and a re-pin must never silently jump sources.
+        from services.module_resolution import active_module_source
+
         target = (
             self.db.query(ModuleLibrary)
             .filter(
@@ -344,6 +346,7 @@ class ProjectModuleService(BaseService):
                 ModuleLibrary.version == target_version,
                 ModuleLibrary.module_source_id == current.module_source_id,
                 ModuleLibrary.is_active,
+                active_module_source(),
             )
             .order_by(ModuleLibrary.id.desc())
             .first()
@@ -825,7 +828,9 @@ class ProjectModuleService(BaseService):
     def submit_init(self, module_id: int, triggered_by: str = "user") -> dict:
         """Submit an OpenTofu init task for a module."""
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
 
+        assert_module_catalog_active(module)
         if not module.library_module:
             raise BadRequestError("Module has no library module associated")
         if not module.library_module.git_source:
@@ -867,6 +872,9 @@ class ProjectModuleService(BaseService):
         """Submit an engine-aware plan task for a module."""
 
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        assert_module_catalog_active(module)
         project = module.project
 
         # Validate
@@ -914,6 +922,9 @@ class ProjectModuleService(BaseService):
                           as-is unless it is invalid/stale, which is detected independently.
         """
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        assert_module_catalog_active(module)
         project = module.project
 
         # Validate
@@ -1060,7 +1071,9 @@ class ProjectModuleService(BaseService):
         The module's status is never changed by an action run.
         """
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
 
+        assert_module_catalog_active(module)
         # An action runs the artifact's own image against live infrastructure,
         # so a disabled module must not be actionable either (issue #527).
         if not module.enabled:
@@ -1343,6 +1356,18 @@ class ProjectModuleService(BaseService):
                 logger.error(f"Error cancelling deployment: {e}")
                 raise InternalError(f"Failed to cancel deployment: {str(e)}")
         else:
+            # Id-less tasks were never dispatched; cancel their durable queued
+            # rows as well so teardown is not locked by an orphan submission.
+            for task in cancellable:
+                task.status = "cancelled"
+                task.error = "Undispatched operation cancelled by user"
+                task.completed_at = datetime.now(UTC)
+            if cancellable:
+                self._reset_module_status(module, "Undispatched operation cancelled by user")
+                update_project_counts(self.db, module.project_id)
+                return {"success": True, "message": "Undispatched tasks cancelled",
+                        "tasks_cancelled": len(cancellable), "containers_killed": 0,
+                        "containers_kill_confirmed": True}
             # No active task — reset stuck status if needed
             if module.status in ["initializing", "planning", "applying", "destroying"]:
                 logger.warning(
@@ -1389,7 +1414,9 @@ class ProjectModuleService(BaseService):
         - Already deploying (APPLYING/INITIALIZING/PLANNING): raises BadRequestError.
         """
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
 
+        assert_module_catalog_active(module)
         # A disabled module is not runnable by ANY path (issue #527). This one
         # does not go through _validate_for_operation the way submit_plan and
         # submit_apply do, so without this check the endpoint the UI's Deploy
@@ -1445,8 +1472,10 @@ class ProjectModuleService(BaseService):
     def retry_deployment(self, module_id: int, triggered_by: str = "user") -> dict:
         """Retry a failed deployment (init or apply based on failure type)."""
         from models import DeploymentLog
+        from utils.catalog_lifecycle import assert_module_catalog_active
 
         module = self.get_module(module_id)
+        assert_module_catalog_active(module)
 
         if not module.enabled:
             raise BadRequestError("Module is disabled — enable it before retrying")
@@ -1774,6 +1803,9 @@ class ProjectModuleService(BaseService):
         """
         import os
 
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        assert_module_catalog_active(module)
         errors = []
         warnings = []
 

@@ -65,7 +65,9 @@ class ImportedBlueprintService:
         pinned-version contract) resolve to the is_latest row, newest id as
         tiebreak.
         """
-        query = self.db.query(ModuleLibrary).filter(ModuleLibrary.path == module_ref, ModuleLibrary.is_active)
+        from services.module_resolution import active_module_source
+
+        query = self.db.query(ModuleLibrary).filter(ModuleLibrary.path == module_ref, ModuleLibrary.is_active, active_module_source())
         if pinned_version:
             # D-033 identity is (module_source_id, path, version), but a blueprint
             # pin carries no source -- so if two sources catalog the same

@@ -105,7 +105,8 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
             manifest_is_active = bool(manifest_dict.get("is_active", True)) and not operator_removed(
                 db, "blueprint_release", (*source_identity(source), blueprint_id, blueprint_version)
             )
-            if not manifest_is_active:
+            system_retired = not bool(manifest_dict.get("is_active", True))
+            if system_retired:
                 active_priors = (
                     db.query(BlueprintRelease)
                     .filter(BlueprintRelease.blueprint_source_id == source.id)
@@ -130,7 +131,7 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
             if existing is not None:
                 if not manifest_is_active and existing.is_active:
                     existing.is_active = False
-                    existing.state_reason = "Retired in-tree duplicate superseded by external catalog"
+                    existing.state_reason = "Retired in-tree duplicate superseded by external catalog" if system_retired else "Removed from deployable catalog"
                     db.flush()
                 if existing.content_sha256 == content_sha:
                     if manifest_is_active and existing.state_reason == "Retired in-tree duplicate superseded by external catalog":

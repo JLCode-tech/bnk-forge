@@ -307,6 +307,16 @@ def _trigger_next_stack_module(stack, completed_module: ProjectModule, db) -> No
                     break
 
             if all_deps_ready:
+                from core.errors import BadRequestError
+                from utils.catalog_lifecycle import assert_module_catalog_active
+
+                try:
+                    assert_module_catalog_active(module)
+                except BadRequestError as exc:
+                    stack.status = "failed"
+                    stack.error_message = str(exc)
+                    db.commit()
+                    return
                 # S15-008: Check if a task is already queued/in-progress for this module
                 # Prevents double-queueing when two predecessor modules complete simultaneously
                 existing_task = db.query(TaskModel).filter(

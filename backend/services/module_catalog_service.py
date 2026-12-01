@@ -49,7 +49,14 @@ def _ensure_official_module_source(db: Session, *, clean_url: str, repo_name: st
 
         raise BadRequestError("Module source was removed", code="SOURCE_INACTIVE")
     existing = next((row for row in db.query(ModuleSource).filter(ModuleSource.source_type == "git").all()
-                     if source_identity(row)[0] == identity[0]), None)
+                     if source_identity(row) == identity), None)
+    if existing is None:
+        from services.blueprint_default_source_service import LEGACY_CATALOG_BRANCHES
+
+        existing = next((row for row in db.query(ModuleSource).filter(ModuleSource.source_type == 'git').all()
+                         if row.name == _build_official_source_name(repo_name)
+                         and source_identity(row)[0] == identity[0]
+                         and (row.git_ref or row.branch or '') in LEGACY_CATALOG_BRANCHES), None)
     if existing:
         existing.branch = repo_ref
         existing.git_ref = repo_ref
@@ -234,7 +241,7 @@ def sync_module_catalog(db: Session, force: bool = False):
 
         identity = source_identity(SimpleNamespace(url=repo_config["url"], git_ref=repo_config["ref"], branch=None))
         existing_source = next((row for row in db.query(ModuleSource).filter(ModuleSource.source_type == "git").all()
-                                if source_identity(row)[0] == identity[0]), None)
+                                if source_identity(row) == identity), None)
         if operator_removed(db, "module_source", identity) or (existing_source is not None and not existing_source.is_active):
             stats["skipped_inactive"] = True
             return stats

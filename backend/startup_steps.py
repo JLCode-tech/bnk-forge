@@ -152,7 +152,7 @@ def sync_module_catalog_step():
         if operator_removed(db, "module_source", identity):
             return
         existing_source = next((row for row in db.query(ModuleSource).filter(ModuleSource.source_type == "git").all()
-                                if source_identity(row)[0] == clean_url), None)
+                                if source_identity(row) == identity), None)
         if existing_source is not None and not existing_source.is_active:
             logger.info(
                 "  Module catalog sync skipped — official module source '%s' is deactivated",

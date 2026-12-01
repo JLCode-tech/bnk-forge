@@ -86,7 +86,7 @@ MINIMAL_DEFAULT_MATRIX: dict[str, Any] = {
     },
 }
 
-_MINOR_TRACK_RE = re.compile(r"(?:^|/|v)(\d+\.\d+)(?:\.\d+)?")
+_MINOR_TRACK_RE = re.compile(r"(?:^|/|v|\s)(\d+\.\d+)(?:\.\d+)?")
 _BASE_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+)")
 
 

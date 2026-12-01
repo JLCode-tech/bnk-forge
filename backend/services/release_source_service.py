@@ -240,7 +240,9 @@ class ReleaseSourceService:
         existing_versions: set[str] = {
             row.bnk_manifest_version
             for row in self.db.query(BnkDeployableRelease.bnk_manifest_version).filter(
-                (BnkDeployableRelease.source_id == source_id) | BnkDeployableRelease.source_id.is_(None),
+                (BnkDeployableRelease.source_id == source_id) | (
+                    BnkDeployableRelease.source_id.is_(None) & BnkDeployableRelease.full_manifest.isnot(None)
+                ),
                 BnkDeployableRelease.is_active.is_(True),
             ).all()
             if row.bnk_manifest_version
@@ -294,7 +296,7 @@ class ReleaseSourceService:
 
         try:
             with registry_session(source) as sess:
-                for tag in tags:
+                for tag in sorted(set(tags)):
                     # Network I/O outside savepoint — a pull failure is recorded in failed[].
                     try:
                         manifest_yaml = sess.pull_manifest_yaml(tag)

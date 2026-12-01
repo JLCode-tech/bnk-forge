@@ -45,6 +45,9 @@ export type AssertKeysMatch<
   BackendType,
 > = [Exclude<keyof FrontendType, keyof BackendType>] extends [never] ? true : false;
 
+export type AssertExactKeys<A, B> = AssertKeysMatch<A, B> extends true
+  ? AssertKeysMatch<B, A> : false;
+
 // ── Auth ────────────────────────────────────────────────────────────────────
 export type ApiLoginRequest = Schemas['LoginRequest'];
 export type ApiChangePasswordRequest = Schemas['ChangePasswordRequest'];
@@ -110,10 +113,10 @@ export type ApiClusterScanEnvelope = Schemas['ClusterScanEnvelope'];
 export type ApiStackInstanceResponse = Schemas['StackInstanceResponse'];
 
 type RequireTrue<T extends true> = T;
-export type ClusterScanKeysContract = RequireTrue<AssertKeysMatch<
+export type ClusterScanKeysContract = RequireTrue<AssertExactKeys<
   Schemas['ClusterScanEnvelope'], import('./kubernetes').ClusterScanResponse
 >>;
-export type StackInstanceKeysContract = RequireTrue<AssertKeysMatch<
+export type StackInstanceKeysContract = RequireTrue<AssertExactKeys<
   Schemas['StackInstanceResponse'], import('./stacks').StackInstance
 >>;
 export type ApiSaveAsTemplateRequest = Schemas['SaveAsTemplateRequest'];

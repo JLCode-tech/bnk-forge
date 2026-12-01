@@ -110,7 +110,8 @@ class ReleaseRegistryService:
             matching_lines = {release_line(dep.bnk_manifest_version) for dep in dep_rows
                               if (dep.flo_version or '').lstrip('v').strip() == fv}
             if len(matching_lines) > 1:
-                return None  # FLO alone cannot identify GA vs EHF; do not invent a binding.
+                ga_lines = {line for line in matching_lines if '-ehf-' not in line.lower()}
+                dep_rows = [dep for dep in dep_rows if release_line(dep.bnk_manifest_version) in ga_lines] if len(ga_lines) == 1 else []
             for dep in dep_rows:
                 if (dep.flo_version or "").lstrip("v").strip() == fv:
                     if dep.bnk_release_id and dep.bnk_release_id in rel_by_id:
@@ -130,7 +131,7 @@ class ReleaseRegistryService:
             # Pass 3: prefix match sorted by longest prefix descending
             prefix_candidates = sorted(
                 (rel for rel in active_releases if rel.flo_version_prefix),
-                key=lambda r: len((r.flo_version_prefix or "").lstrip("v")),
+                key=lambda r: ('-ehf-' not in (r.manifest_version or '').lower(), len((r.flo_version_prefix or "").lstrip("v"))),
                 reverse=True,
             )
             for rel in prefix_candidates:
@@ -253,13 +254,31 @@ class ReleaseRegistryService:
                     or _tag_sort_key(effective_mv) > _tag_sort_key(existing.manifest_version)
                 ):
                     existing.manifest_version = effective_mv
-                    existing.flo_version_prefix = flo_prefix
-                    existing.flo_version_min = flo
                     if not existing.notes or existing.notes.startswith("Synced from FAR OCI manifest"):
                         existing.notes = f"Synced from FAR OCI manifest {effective_mv} (FLO {flo})"
                     changed = True
-                if not existing.flo_version_prefix:
+                old_prefix = existing.flo_version_prefix
+                if old_prefix and old_prefix != flo_prefix:
+                    import re
+
+                    prior_parts = re.split(r'[-.]', old_prefix.lstrip('v'))
+                    new_parts = re.split(r'[-.]', flo_prefix)
+                    common = 0
+                    for left, right in zip(prior_parts, new_parts, strict=False):
+                        if left != right:
+                            break
+                        common += 1
+                    if common >= 2:
+                        # Slice at complete segments, preserving '.' vs '-' delimiters.
+                        shared = re.match(r'(?:[^.-]+[.-]){' + str(common - 1) + r'}[^.-]+', old_prefix.lstrip('v')).group()
+                        if old_prefix != shared:
+                            existing.flo_version_prefix = shared
+                            changed = True
+                elif not old_prefix:
                     existing.flo_version_prefix = flo_prefix
+                    changed = True
+                if not existing.flo_version_min or parse_version(flo) < parse_version(existing.flo_version_min):
+                    existing.flo_version_min = flo
                     changed = True
                 if compat.get("k8s_min") and existing.min_k8s != compat.get("k8s_min"):
                     existing.min_k8s = compat.get("k8s_min")

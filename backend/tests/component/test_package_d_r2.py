@@ -263,7 +263,7 @@ def test_d11_prune_counts_and_module_reactivation(db, make_module_library, clien
     source = ModuleSource(name='counts', source_type='git', url='https://example.invalid/catalog')
     db.add(source)
     db.flush()
-    old = make_module_library(module_source_id=source.id, path='pack', version='1.0.0')
+    old = make_module_library(module_source_id=source.id, path='pack', version='1.0.0', execution_engine='opentofu')
     make_module_library(module_source_id=source.id, path='pack', version='2.0.0')
     prune_module_source(db, source.id)
     assert source.module_count == 1
@@ -286,7 +286,7 @@ def test_d12_registry_metadata_tracks_new_build_and_repairs_prefix(db):
     info = registry.resolve_ga(flo_version='2.30.0-0.11.9')
     assert info.label == 'BNK 2.4.3 GA'
     row = db.query(BnkRelease).filter(BnkRelease.ga_label == info.label).one()
-    assert row.flo_version_prefix == '2.30.0-0.11.9'
+    assert row.flo_version_prefix == '2.30.0-0.11'
 
 
 def test_d13_seed_first_pull_counts_as_added(db):

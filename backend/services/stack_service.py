@@ -168,6 +168,8 @@ class StackService(BaseService):
             if isinstance(module, dict) and isinstance(module.get("path"), str)
         }
 
+        from services.module_resolution import active_module_source
+
         modules_by_path: dict[str, ModuleLibrary] = {}
         if module_paths:
             module_rows = (
@@ -175,6 +177,7 @@ class StackService(BaseService):
                 .filter(
                     ModuleLibrary.path.in_(module_paths),
                     ModuleLibrary.is_active,
+                    active_module_source(),
                 )
                 # D-033: multiple version rows may share a path. Ordering lives in
                 # services.module_resolution so this map cannot drift away from
@@ -979,6 +982,15 @@ class StackService(BaseService):
         if not stack.deployed_modules:
             raise BadRequestError("Stack has no modules to deploy", code="EMPTY_STACK")
 
+        # Check catalog eligibility before host/default/status mutations or task commits.
+        from services.workspace_manager import WorkspaceManager
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        preflight_workspace = WorkspaceManager(self.db)
+        for module in stack.modules:
+            if module.enabled and (module.status != ModuleStatus.APPLIED or preflight_workspace.vars_changed(module)):
+                assert_module_catalog_active(module)
+
         # ADR-478 P1b: re-stamp host release on run-deploy (idempotent; supports retry with a different release).
         if deployable_release_id is not None:
             self._stamp_host_release(stack, deployable_release_id)
@@ -1088,9 +1100,7 @@ class StackService(BaseService):
 
         # S18-001: For applied modules, check if variables changed — if so, treat
         # them as needing re-plan/re-apply instead of skipping them
-        from services.workspace_manager import WorkspaceManager
-
-        workspace = WorkspaceManager(self.db)
+        workspace = preflight_workspace
 
         unchanged_applied = [m for m in modules if m.status == ModuleStatus.APPLIED and not workspace.vars_changed(m)]
         changed_applied = [m for m in modules if m.status == ModuleStatus.APPLIED and workspace.vars_changed(m)]
@@ -1107,6 +1117,8 @@ class StackService(BaseService):
         pending_modules = [
             m for m in ([m for m in modules if m.status != ModuleStatus.APPLIED] + changed_applied) if m.enabled
         ]
+        for module in pending_modules:
+            assert_module_catalog_active(module)
         skipped_disabled = [
             m.id for m in modules if not m.enabled and (m.status != ModuleStatus.APPLIED or m in changed_applied)
         ]

@@ -27,7 +27,7 @@ class TestEnsureDefaultBlueprintSource:
         source = ensure_default_blueprint_source(db)
 
         assert source is not None
-        assert source.url == "https://github.com/example/blueprints.git"
+        assert source.url == "https://github.com/example/blueprints"
         assert source.branch == "main"
         assert source.git_ref == "main"
         assert source.name == "official-blueprints-blueprints"
@@ -45,7 +45,8 @@ class TestEnsureDefaultBlueprintSource:
 
         reused = ensure_default_blueprint_source(db)
         assert reused is not None
-        assert reused.id == created.id
+        assert reused.id != created.id
+        assert created.git_ref == 'main'
         assert reused.branch == "release/2.3"
         assert reused.git_ref == "release/2.3"
 
@@ -94,14 +95,12 @@ class TestEnsureDefaultCatalogSources:
         active_sources = ensure_default_catalog_blueprint_sources(db)
         db.commit()
 
-        assert len(active_sources) == 1
-        assert active_sources[0].name == "bnk-forge-modules-aws-eks"
-
+        assert len(active_sources) == 2
         db.refresh(existing)
         assert existing.is_active is False
-        assert existing.branch == "release/2.4"
-        assert existing.git_ref == "release/2.4"
-        assert db.query(BlueprintSource).filter(BlueprintSource.source_type == "git").count() == 2
+        assert existing.branch == "release/2.4.1"
+        assert existing.git_ref is None
+        assert db.query(BlueprintSource).filter(BlueprintSource.source_type == "git").count() == 3
 
     def test_creates_default_catalog_module_sources_and_is_idempotent(self, db):
         sources = ensure_default_catalog_module_sources(db)

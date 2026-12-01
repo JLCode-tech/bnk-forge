@@ -170,6 +170,9 @@ class BlueprintSyncService:
                 ).all():
                     if row.id not in original_ids:
                         row.is_active = False
+                        row.release_state = "discovered"
+                        row.imported_at = None
+                        row.state_reason = "discovered from git source sync"
                 for prior, reason in originally_active:
                     prior.is_active = True
                     prior.state_reason = reason

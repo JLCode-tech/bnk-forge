@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from models import BlueprintSource, ModuleSource
 from services.defaults_service import get_default, set_default
 from services.git_auth_service import GitAuthService
-from utils.catalog_lifecycle import operator_removed
+from utils.catalog_lifecycle import operator_removed, source_identity
 
 logger = logging.getLogger(__name__)
 
@@ -128,10 +128,19 @@ def ensure_default_blueprint_source(db: Session) -> BlueprintSource | None:
     if repo_name.endswith(".git"):
         repo_name = repo_name[:-4]
 
-    if operator_removed(db, "blueprint_source", (clean_url.rstrip("/").removesuffix(".git"), git_ref)):
+    clean_url = _normalize_git_url(clean_url)
+    identity = (clean_url, git_ref)
+    if operator_removed(db, "blueprint_source", identity):
         return None
+    from utils.catalog_lifecycle import source_identity
+
     existing = next((row for row in db.query(BlueprintSource).filter(BlueprintSource.source_type == "git").all()
-                     if _normalize_git_url(row.url) == _normalize_git_url(clean_url)), None)
+                     if source_identity(row) == identity), None)
+    if existing is None:
+        existing = next((row for row in db.query(BlueprintSource).filter(BlueprintSource.source_type == 'git').all()
+                         if row.name == _build_official_blueprint_source_name(repo_name)
+                         and source_identity(row)[0] == clean_url
+                         and (row.git_ref or row.branch or '') in LEGACY_CATALOG_BRANCHES), None)
     if existing:
         existing.branch = git_ref
         existing.git_ref = git_ref
@@ -171,8 +180,9 @@ def is_default_blueprint_source(source: BlueprintSource, db: Session) -> bool:
 
     return (
         source.source_type == "git"
-        and source.url == str(git_url).strip()
-        and (source.git_ref or source.branch or "main") == git_ref
+        and _normalize_git_url(source.url) == _normalize_git_url(str(git_url))
+        and (source.git_ref or source.branch or "main").removeprefix('refs/heads/').removeprefix('refs/tags/')
+        == git_ref.removeprefix('refs/heads/').removeprefix('refs/tags/')
     )
 
 
@@ -204,14 +214,17 @@ def ensure_default_catalog_blueprint_sources(db: Session) -> list[BlueprintSourc
             (
                 row
                 for row in existing_sources
-                if _normalize_git_url(row.url) == target_url or row.name == spec["name"]
+                if source_identity(row) == (target_url, spec['git_ref']) or (
+                    row.name == spec['name'] and _normalize_git_url(row.url) == target_url
+                    and (row.git_ref or row.branch or '') in LEGACY_CATALOG_BRANCHES
+                )
             ),
             None,
         )
         if matched is not None:
-            if (matched.branch or "").strip() in LEGACY_CATALOG_BRANCHES:
+            if matched.name == spec['name'] and (matched.branch or "").strip() in LEGACY_CATALOG_BRANCHES:
                 matched.branch = spec["branch"]
-            if (matched.git_ref or "").strip() in LEGACY_CATALOG_BRANCHES:
+            if matched.name == spec['name'] and (matched.git_ref or "").strip() in LEGACY_CATALOG_BRANCHES:
                 matched.git_ref = spec["git_ref"]
             db.flush()
             if matched.is_active:
@@ -262,14 +275,17 @@ def ensure_default_catalog_module_sources(db: Session) -> list[ModuleSource]:
             (
                 row
                 for row in existing_sources
-                if _normalize_git_url(row.url) == target_url or row.name == spec["name"]
+                if source_identity(row) == (target_url, spec['git_ref']) or (
+                    row.name == spec['name'] and _normalize_git_url(row.url) == target_url
+                    and (row.git_ref or row.branch or '') in LEGACY_CATALOG_BRANCHES
+                )
             ),
             None,
         )
         if matched is not None:
-            if (matched.branch or "").strip() in LEGACY_CATALOG_BRANCHES:
+            if matched.name == spec['name'] and (matched.branch or "").strip() in LEGACY_CATALOG_BRANCHES:
                 matched.branch = spec["branch"]
-            if (matched.git_ref or "").strip() in LEGACY_CATALOG_BRANCHES:
+            if matched.name == spec['name'] and (matched.git_ref or "").strip() in LEGACY_CATALOG_BRANCHES:
                 matched.git_ref = spec["git_ref"]
             db.flush()
             if matched.is_active:

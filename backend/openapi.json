@@ -13236,7 +13236,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ModuleActivationResponse"
+                }
               }
             }
           },
@@ -21673,6 +21675,58 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/module-sources/{source_id}/modules/activate": {
+      "post": {
+        "tags": [
+          "module-sources"
+        ],
+        "summary": "Activate Source Module",
+        "operationId": "activate_source_module_api_module_sources__source_id__modules_activate_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModuleActivationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModuleActivationResponse"
+                }
               }
             }
           },
@@ -60816,6 +60870,24 @@
           "is_active"
         ],
         "title": "ModuleActivationRequest"
+      },
+      "ModuleActivationResponse": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "is_active": {
+            "type": "boolean",
+            "title": "Is Active"
+          }
+        },
+        "type": "object",
+        "required": [
+          "is_active"
+        ],
+        "title": "ModuleActivationResponse"
       },
       "ModuleDriftStatus": {
         "properties": {
