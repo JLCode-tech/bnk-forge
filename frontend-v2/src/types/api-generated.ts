@@ -17903,6 +17903,14 @@ export interface components {
             platform_context?: {
                 [key: string]: unknown;
             } | null;
+            /** Eks Readiness */
+            eks_readiness?: {
+                [key: string]: unknown;
+            } | null;
+            /** Release Currency */
+            release_currency?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** ClusterSearchResult */
         ClusterSearchResult: {
@@ -22162,6 +22170,8 @@ export interface components {
             project_name: string;
             /** Blueprint Release Id */
             blueprint_release_id: number;
+            /** Stack Instance Id */
+            stack_instance_id?: number | null;
             /** Module Count */
             module_count: number;
             /** Created Module Ids */

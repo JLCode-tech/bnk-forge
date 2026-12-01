@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.3.2"
+    "version": "4.5.2"
   },
   "paths": {
     "/": {
@@ -47101,6 +47101,30 @@
               }
             ],
             "title": "Platform Context"
+          },
+          "eks_readiness": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eks Readiness"
+          },
+          "release_currency": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Currency"
           }
         },
         "type": "object",
@@ -59217,6 +59241,17 @@
           "blueprint_release_id": {
             "type": "integer",
             "title": "Blueprint Release Id"
+          },
+          "stack_instance_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stack Instance Id"
           },
           "module_count": {
             "type": "integer",

@@ -671,3 +671,32 @@ def deactivate_older_active_blueprint_releases(
     if deactivated_ids:
         db.flush()
     return deactivated_ids
+
+
+def deactivate_orphaned_blueprint_releases(
+    db: Session,
+    *,
+    blueprint_source_id: int,
+    present_blueprint_ids: set[str],
+    ref_label: str = "HEAD",
+) -> list[int]:
+    """Deactivate active BlueprintRelease rows for a source whose blueprint_id is no longer in the synced ref."""
+    if not present_blueprint_ids:
+        return []
+    from models import BlueprintRelease
+
+    orphans = (
+        db.query(BlueprintRelease)
+        .filter(BlueprintRelease.blueprint_source_id == blueprint_source_id)
+        .filter(BlueprintRelease.is_active == True)  # noqa: E712
+        .filter(~BlueprintRelease.blueprint_id.in_(present_blueprint_ids))
+        .all()
+    )
+    deactivated_ids: list[int] = []
+    for rel in orphans:
+        rel.is_active = False
+        rel.state_reason = f"Blueprint absent from synced ref {ref_label}"
+        deactivated_ids.append(rel.id)
+    if deactivated_ids:
+        db.flush()
+    return deactivated_ids

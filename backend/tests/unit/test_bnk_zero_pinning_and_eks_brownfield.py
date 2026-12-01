@@ -355,3 +355,49 @@ class TestBrownfieldEksScannerAndLifecycle:
         assert ok is True
         assert "1 module records removed" in msg
         assert db.query(ProjectModule).filter_by(id=mod.id).first() is None
+
+    def test_seed_stack_templates_retires_system_templates_but_preserves_user_templates(self, db):
+        from models.stack import StackTemplate
+        from services.stack_template_seed import seed_stack_templates
+
+        retired_sys = StackTemplate(
+            name="Old AWS K8s Foundation",
+            slug="aws-k8s-foundation",
+            category="infrastructure",
+            cloud_provider="aws",
+            created_by="system",
+            is_active=True,
+        )
+        forked_sys = StackTemplate(
+            name="User Forked Foundation",
+            slug="user-forked-aws-k8s",
+            category="infrastructure",
+            cloud_provider="aws",
+            created_by="alice",
+            is_active=True,
+        )
+        db.add_all([retired_sys, forked_sys])
+        db.commit()
+
+        seed_stack_templates(db)
+        db.refresh(retired_sys)
+        db.refresh(forked_sys)
+        assert retired_sys.is_active is False
+        assert forked_sys.is_active is True
+
+    def test_imported_blueprint_project_create_response_preserves_stack_instance_id(self):
+        from schemas.stacks import ImportedBlueprintProjectCreateResponse
+
+        parsed = ImportedBlueprintProjectCreateResponse.model_validate(
+            {
+                "success": True,
+                "project_id": 7,
+                "project_name": "eks-brownfield",
+                "blueprint_release_id": 33,
+                "stack_instance_id": 42,
+                "module_count": 12,
+                "created_module_ids": [1, 2],
+                "message": "ok",
+            }
+        )
+        assert parsed.stack_instance_id == 42

@@ -25,7 +25,11 @@ from services.blueprint_manifest_service import (
 from services.bnk_compatibility_service import BnkCompatibilityService
 from services.git_auth_service import GitAuthService
 from services.module_sync_service import ModuleSyncService
-from utils.catalog_versioning import canonical_json_sha256, deactivate_older_active_blueprint_releases
+from utils.catalog_versioning import (
+    canonical_json_sha256,
+    deactivate_older_active_blueprint_releases,
+    deactivate_orphaned_blueprint_releases,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,12 +78,14 @@ class BlueprintSyncService:
 
             catalog_service = BlueprintCatalogService(self.db)
             source_ref = source.git_ref or (f"refs/heads/{source.branch}" if source.branch else None)
+            discovered_blueprint_ids: set[str] = set()
 
             for manifest_path, manifest in discovered_blueprints:
                 try:
                     blueprint_id, blueprint_version = self._manifest_identity(manifest)
                     if not blueprint_id or not blueprint_version:
                         raise ValueError("Blueprint manifest must include non-empty blueprint.id and blueprint.version")
+                    discovered_blueprint_ids.add(blueprint_id)
 
                     manifest_sha = self._content_sha256(self._canonical_manifest(manifest))
                     existing = (
@@ -142,6 +148,13 @@ class BlueprintSyncService:
                     results["errors"].append(f"{manifest_path}: {e}")
 
             deactivate_older_active_blueprint_releases(self.db, blueprint_source_id=source.id)
+            if discovered_blueprint_ids and not results["errors"]:
+                deactivate_orphaned_blueprint_releases(
+                    self.db,
+                    blueprint_source_id=source.id,
+                    present_blueprint_ids=discovered_blueprint_ids,
+                    ref_label=source.branch or source.git_ref or "HEAD",
+                )
             source.sync_status = "success"
             source.sync_error = None if results["blueprints_found"] > 0 else "No forge-blueprint.json manifests found"
             source.last_synced_at = func.now()

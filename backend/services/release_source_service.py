@@ -300,12 +300,13 @@ class ReleaseSourceService:
 
                         with self.db.begin_nested():
                             ReleaseRegistryService(self.db).sync_bnk_releases_from_entries(
-                                parse_manifest_yaml(manifest_yaml)
+                                parse_manifest_yaml(manifest_yaml),
+                                oci_tag=tag,
                             )
                             result = DeployableReleaseRefreshService(
                                 self.db
                             ).refresh_deployable_releases_from_oci(
-                                manifest_yaml, source_id=source_id
+                                manifest_yaml, source_id=source_id, oci_tag=tag
                             )
                     except Exception as db_exc:
                         logger.warning(
