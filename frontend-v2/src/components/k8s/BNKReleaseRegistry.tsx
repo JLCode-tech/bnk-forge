@@ -100,7 +100,7 @@ export function BNKReleaseRegistry({ clusterId }: BNKReleaseRegistryProps) {
                     </Badge>
                     {rel.flo_version_prefix && (
                       <span className={cn('text-xs font-mono', textMuted)}>
-                        FLO {rel.flo_version_prefix}.x
+                        FLO {rel.flo_version_prefix}{!rel.flo_version_prefix.includes('-') && rel.flo_version_prefix.split('.').length < 3 ? '.x' : ''}
                       </span>
                     )}
                     {rel.manifest_version && (

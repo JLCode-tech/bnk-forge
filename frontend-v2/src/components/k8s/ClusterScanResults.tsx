@@ -420,7 +420,7 @@ export function ClusterScanResults({
     recommendations?.filter((r) => r.status === "deploy") || [];
   const skipRecs = recommendations?.filter((r) => r.status === "skip") || [];
   const investigateRecs =
-    recommendations?.filter((r) => r.status === "investigate") || [];
+    recommendations?.filter((r) => r.status === "investigate" || r.status === "upgrade") || [];
 
   return (
     <div className="space-y-6">
@@ -653,7 +653,7 @@ export function ClusterScanResults({
             value={cluster_info?.version || "Unknown"}
             mono
           />
-          {cluster_info?.version_status && cluster_info.version_status !== "unknown" && (
+          {cluster_info?.version_status && (
             <StatRow
               label={
                 cluster_info.target_bnk_label
@@ -661,11 +661,15 @@ export function ClusterScanResults({
                   : "BNK 2.4 K8s"
               }
               value={
-                cluster_info.bnk_241_k8s_compatible
+                cluster_info.version_status === "supported"
                   ? `Supported (${cluster_info.min_supported_k8s ?? "1.32"}–${cluster_info.max_supported_k8s ?? "1.35"})`
-                  : `Below min (${cluster_info.min_supported_k8s ?? "1.32"})`
+                  : cluster_info.version_status === "unsupported_old"
+                    ? `Below min (${cluster_info.min_supported_k8s ?? "1.32"})`
+                    : cluster_info.version_status === "untested_new"
+                      ? `Untested (above ${cluster_info.max_supported_k8s ?? "1.35"})`
+                      : "Unknown"
               }
-              status={cluster_info.bnk_241_k8s_compatible ? "detected" : "missing"}
+              status={cluster_info.version_status === "supported" ? "detected" : cluster_info.version_status === "unsupported_old" ? "missing" : "partial"}
             />
           )}
           <StatRow

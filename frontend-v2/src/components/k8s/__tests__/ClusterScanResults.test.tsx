@@ -758,6 +758,42 @@ describe('ClusterScanResults', () => {
     expect(screen.queryByText('Prerequisites Missing')).not.toBeInTheDocument();
   });
 
+  it('renders status upgrade release-currency recommendations', async () => {
+    server.use(http.post('*/api/k8s/clusters/:clusterId/scan', () => HttpResponse.json({
+      ...mockScanResult,
+      recommendations: [{ id: 'bnk-release-currency', status: 'upgrade', severity: 'info', category: 'bnk',
+        title: 'Upgrade BNK maintenance release', description: 'A newer maintenance build is available', module: null }],
+    })));
+    const user = userEvent.setup();
+    render(<ClusterScanResults clusterId={1} clusterName="upgrade-contract" />);
+    await user.click(screen.getByRole('button', { name: /Scan Cluster/ }));
+    expect(await screen.findByText('Upgrade BNK maintenance release')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['supported', true, 'Supported (1.32–1.35)'],
+    ['unsupported_old', false, 'Below min (1.32)'],
+    ['untested_new', true, 'Untested (above 1.35)'],
+    ['unknown', null, 'Unknown'],
+  ])('renders K8s compatibility state %s without boolean mislabeling', async (state, compatible, label) => {
+    server.use(http.post('*/api/k8s/clusters/:clusterId/scan', () => HttpResponse.json({
+      ...mockScanResult,
+      cluster_info: {
+        ...mockScanResult.cluster_info,
+        version: 'v1.36.0', version_status: state,
+        bnk_241_k8s_compatible: compatible,
+        min_supported_k8s: '1.32', max_supported_k8s: '1.35',
+      },
+      eks_readiness: { ready: false }, release_currency: { upgrade_recommended: false },
+    })));
+    const user = userEvent.setup();
+    render(<ClusterScanResults clusterId={1} clusterName="compatibility-contract" />);
+    await user.click(screen.getByRole('button', { name: /Scan Cluster/ }));
+    expect(await screen.findByText('BNK 2.4 K8s')).toBeInTheDocument();
+    expect(screen.getAllByText(label).length).toBeGreaterThan(0);
+    if (state !== 'supported') expect(screen.queryByText(/^Supported \(/)).not.toBeInTheDocument();
+  });
+
   it('renders EKS BNK 2.4.1 readiness indicators when present in scan output', async () => {
     server.use(
       http.post('*/api/k8s/clusters/:clusterId/scan', () => {

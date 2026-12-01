@@ -25,6 +25,7 @@ from services.blueprint_manifest_service import (
 from services.bnk_compatibility_service import BnkCompatibilityService
 from services.git_auth_service import GitAuthService
 from services.module_sync_service import ModuleSyncService
+from utils.catalog_lifecycle import operator_removed, source_identity
 from utils.catalog_versioning import (
     canonical_json_sha256,
     deactivate_older_active_blueprint_releases,
@@ -76,6 +77,9 @@ class BlueprintSyncService:
             discovered_blueprints = self._discover_blueprint_manifests(temp_dir, source)
             results["blueprints_found"] = len(discovered_blueprints)
 
+            originally_active = [(row, row.state_reason) for row in self.db.query(BlueprintRelease).filter(
+                BlueprintRelease.blueprint_source_id == source.id, BlueprintRelease.is_active
+            ).all()]
             catalog_service = BlueprintCatalogService(self.db)
             source_ref = source.git_ref or (f"refs/heads/{source.branch}" if source.branch else None)
             discovered_blueprint_ids: set[str] = set()
@@ -86,6 +90,9 @@ class BlueprintSyncService:
                     if not blueprint_id or not blueprint_version:
                         raise ValueError("Blueprint manifest must include non-empty blueprint.id and blueprint.version")
                     discovered_blueprint_ids.add(blueprint_id)
+                    removed = operator_removed(
+                        self.db, "blueprint_release", (*source_identity(source), blueprint_id, blueprint_version)
+                    )
 
                     manifest_sha = self._content_sha256(self._canonical_manifest(manifest))
                     existing = (
@@ -100,6 +107,9 @@ class BlueprintSyncService:
                         if existing.content_sha256 == manifest_sha:
                             if (
                                 auto_import
+                                and not removed
+                                and source.is_active
+                                and existing.state_reason != "Removed from deployable catalog"
                                 and existing.release_state == "discovered"
                                 and existing.validation_state == "valid"
                             ):
@@ -118,7 +128,7 @@ class BlueprintSyncService:
                         continue
 
                     should_import = False
-                    if auto_import:
+                    if auto_import and not removed and source.is_active:
                         try:
                             validate_blueprint_manifest(manifest)
                             should_import = True
@@ -147,16 +157,37 @@ class BlueprintSyncService:
                     logger.warning("Blueprint sync skipped manifest %s: %s", manifest_path, e)
                     results["errors"].append(f"{manifest_path}: {e}")
 
-            deactivate_older_active_blueprint_releases(self.db, blueprint_source_id=source.id)
+            if results["releases_invalid"]:
+                results["errors"].append("Invalid blueprint manifests; retirement skipped")
+            if not discovered_blueprints and self.db.query(BlueprintRelease).filter(
+                BlueprintRelease.blueprint_source_id == source.id
+            ).first() is not None:
+                results["errors"].append("Empty discovery for a non-empty blueprint catalog; retirement skipped")
+            if results["errors"]:
+                original_ids = {row.id for row, _ in originally_active}
+                for row in self.db.query(BlueprintRelease).filter(
+                    BlueprintRelease.blueprint_source_id == source.id, BlueprintRelease.is_active
+                ).all():
+                    if row.id not in original_ids:
+                        row.is_active = False
+                        row.release_state = "discovered"
+                        row.imported_at = None
+                        row.state_reason = "discovered from git source sync"
+                for prior, reason in originally_active:
+                    prior.is_active = True
+                    prior.state_reason = reason
             if discovered_blueprint_ids and not results["errors"]:
+                deactivate_older_active_blueprint_releases(self.db, blueprint_source_id=source.id)
                 deactivate_orphaned_blueprint_releases(
                     self.db,
                     blueprint_source_id=source.id,
                     present_blueprint_ids=discovered_blueprint_ids,
                     ref_label=source.branch or source.git_ref or "HEAD",
                 )
-            source.sync_status = "success"
-            source.sync_error = None if results["blueprints_found"] > 0 else "No forge-blueprint.json manifests found"
+            source.sync_status = "failed" if results["errors"] else "success"
+            source.sync_error = "; ".join(results["errors"][:3]) if results["errors"] else (
+                None if results["blueprints_found"] > 0 else "No forge-blueprint.json manifests found"
+            )
             source.last_synced_at = func.now()
             source.release_count = self._count_active_releases_for_source(source.id)
             self.db.commit()
@@ -261,6 +292,8 @@ class BlueprintSyncService:
         # stays usable. The module sync below must stay OUTSIDE the SAVEPOINT:
         # it commits internally, and a commit() inside begin_nested() closes
         # the nested transaction and wedges the session (#428).
+        if operator_removed(self.db, "module_source", source_identity(source)):
+            return {"sync_status": "skipped_inactive", "created": False, "results": None}
         with self.db.begin_nested():
             module_source, created = self._get_or_create_linked_module_source(source)
         if not module_source.is_active:
@@ -290,6 +323,10 @@ class BlueprintSyncService:
         }
 
     def _get_or_create_linked_module_source(self, source: BlueprintSource) -> tuple[ModuleSource, bool]:
+        if operator_removed(self.db, "module_source", source_identity(source)):
+            from core.errors import BadRequestError
+
+            raise BadRequestError("Linked module source was removed", code="SOURCE_INACTIVE")
         source_key = self._source_key(source.url, source.branch, source.git_ref)
         existing = (
             self.db.query(ModuleSource).filter(ModuleSource.source_type == "git").order_by(ModuleSource.id.asc()).all()
@@ -316,7 +353,7 @@ class BlueprintSyncService:
     @staticmethod
     def _source_key(url: str | None, branch: str | None, git_ref: str | None) -> tuple[str, str]:
         normalized_url = GitAuthService.strip_url_credentials((url or "").strip()).rstrip("/").removesuffix(".git")
-        normalized_ref = (git_ref or branch or "main").strip() or "main"
+        normalized_ref = ((git_ref or branch or "main").strip() or "main").removeprefix("refs/heads/").removeprefix("refs/tags/")
         return normalized_url, normalized_ref
 
     def _linked_module_source_name(self, blueprint_source_name: str) -> str:
@@ -352,7 +389,11 @@ class BlueprintSyncService:
         discovered: list[tuple[str, dict[str, Any]]] = []
 
         for manifest_path in self._find_blueprint_manifests(repo_path):
-            discovered.append((manifest_path, self._load_manifest(repo_path, manifest_path)))
+            try:
+                discovered.append((manifest_path, self._load_manifest(repo_path, manifest_path)))
+            except (ValueError, OSError) as exc:
+                logger.warning("Failed to parse blueprint %s: %s", manifest_path, exc)
+                discovered.append((manifest_path, {}))  # Per-manifest loop reports the error, preserving valid discoveries.
 
         if discovered:
             return discovered

@@ -223,6 +223,8 @@ def _trigger_next_project_module(completed_module: ProjectModule, db) -> None:
     applied or with an in-flight task. The completed module's run_handle is
     propagated so the whole run shares one handle.
     """
+    from core.errors import BadRequestError
+
     try:
         predecessor_task = (
             db.query(TaskModel)
@@ -237,9 +239,13 @@ def _trigger_next_project_module(completed_module: ProjectModule, db) -> None:
 
         from services.parallel_execution_service import ParallelExecutionService
 
+        # _dispatch_first_wave preflights every runnable row before dirtying
+        # the session, so the caller's entity-lock release cannot commit ghosts.
         ParallelExecutionService(db)._dispatch_first_wave(
             completed_module.project_id, run_handle=run_handle
         )
+    except BadRequestError as exc:
+        logger.warning("Project auto-chain skipped after module %s: %s", completed_module.id, exc)
     except Exception as e:
         logger.warning(
             f"Failed to trigger next project module after {completed_module.id}: {e}"
@@ -307,6 +313,16 @@ def _trigger_next_stack_module(stack, completed_module: ProjectModule, db) -> No
                     break
 
             if all_deps_ready:
+                from core.errors import BadRequestError
+                from utils.catalog_lifecycle import assert_module_catalog_active
+
+                try:
+                    assert_module_catalog_active(module)
+                except BadRequestError as exc:
+                    stack.status = "failed"
+                    stack.error_message = str(exc)
+                    db.commit()
+                    return
                 # S15-008: Check if a task is already queued/in-progress for this module
                 # Prevents double-queueing when two predecessor modules complete simultaneously
                 existing_task = db.query(TaskModel).filter(

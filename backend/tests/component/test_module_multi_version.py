@@ -187,10 +187,10 @@ def test_stale_inactivation_keeps_all_versions_of_present_path(db):
 
     inactivated, pinned = svc._inactivate_stale_manifest_modules(source_id=source.id, discovered_pack_paths=set())
     db.commit()
-    assert inactivated == 2
-    # No project pins these rows in this test, so no pinned-version warnings.
+    assert inactivated == 0
+    # Empty discovery is not authoritative removal of every catalog module.
     assert pinned == []
-    assert not any(r.is_active for r in _rows(db, source.id))
+    assert all(r.is_active for r in _rows(db, source.id))
 
 
 # ── Structural immutability guard ─────────────────────────────────────────
@@ -236,9 +236,7 @@ def test_null_hash_row_stays_fully_mutable(db):
 
 
 def test_conflict_resync_reactivates_inactive_version(db):
-    """A stale-inactivated version whose path reappears with drifted content is
-    reactivated (its immutable content IS that version) while the conflict is
-    still reported — previously it stayed inactive forever."""
+    """A conflicting reappearance must not reactivate an inactive immutable row."""
     source = _source(db)
     svc = ModuleSyncService(db)
     svc._import_pack_module(source, _info("1.20.0", description="original"), "tools/roksbnkctl")
@@ -249,7 +247,7 @@ def test_conflict_resync_reactivates_inactive_version(db):
     outcome = svc._import_pack_module(source, _info("1.20.0", description="drifted"), "tools/roksbnkctl")
     assert outcome == "conflict"
     db.refresh(row)
-    assert row.is_active is True
+    assert row.is_active is False
     assert row.description == "original"  # content still not overwritten
 
 
@@ -296,8 +294,9 @@ def test_import_error_rolls_back_and_sync_still_succeeds(db):
 
     assert results["modules_created"] == 1
     assert len(results["pack_errors"]) == 1
+    assert results["stale_modules_inactivated"] == 0
     db.refresh(source)
-    assert source.sync_status == "success"
+    assert source.sync_status == "failed"
 
 
 def test_hashed_row_allows_no_op_structural_write(db):
@@ -390,9 +389,9 @@ def test_inactivation_warns_when_a_pinned_version_is_dropped(db):
     ProjectModuleFactory(db, project=project, library_module=pinned_row)
     db.flush()
 
-    # Source now publishes nothing -> both rows go stale.
+    # A complete non-empty discovery confirms this path disappeared.
     inactivated, pinned = svc._inactivate_stale_manifest_modules(
-        source_id=source.id, discovered_pack_paths=set()
+        source_id=source.id, discovered_pack_paths={"tools/replacement"}
     )
     db.commit()
 

@@ -662,6 +662,7 @@ class BareMetalDeploymentService:
                 f"Cannot resume deployment in status '{deployment.status}' — must be 'failed' or 'paused'"
             )
 
+        self._validate_active_release(deployment.deployable_release)
         # Determine resume point
         if from_step is not None:
             deployment.resume_from_step = from_step
@@ -805,6 +806,7 @@ class BareMetalDeploymentService:
                 raise BadRequestError(
                     f"BNK release '{release.name}' (id={release.id}) is not active"
                 )
+            self._validate_active_release(release)
             return release
 
         # No explicit selection — fall back to catalog default
@@ -815,7 +817,16 @@ class BareMetalDeploymentService:
         )
         if not release:
             raise BadRequestError("no default BNK release configured")
+        self._validate_active_release(release)
         return release
+
+    @staticmethod
+    def _validate_active_release(release):
+        from core.errors import BadRequestError
+
+        if (not release.is_active or (release.source is not None and not release.source.is_active)
+                or (release.bnk_release is not None and not release.bnk_release.is_active)):
+            raise BadRequestError("BNK release or source is inactive", code="RELEASE_INACTIVE")
 
     def _get_host_for_project(self, host_id: int, project_id: int) -> BareMetalHost:
         """Get a host by ID and validate it belongs to the project."""

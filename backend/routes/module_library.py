@@ -17,6 +17,7 @@ from core.errors import BadRequestError, ForbiddenError, NotFoundError, handle_r
 from database import get_db
 from models import ApplicationSetting, CloudCredentialTemplate, ModuleLibrary, Project
 from routes.auth import require_operator, require_viewer
+from schemas.catalog_lifecycle import ModuleActivationRequest, ModuleActivationResponse
 from services.defaults_service import get_default
 from services.git_auth_service import GitAuthService
 from services.module_capabilities import serialize_engine_metadata
@@ -567,14 +568,16 @@ def delete_user_module(module_id: int, db: Session = Depends(get_db)):
 
     # Check if module is used in any projects
     if module.project_modules and len(module.project_modules) > 0:
-        return {
-            "success": False,
-            "error": f"Module is used in {len(module.project_modules)} project(s). Remove from projects first.",
-        }
+        from core.errors import ConflictError
+
+        raise ConflictError("module", "Module is used by projects; remove those references first")
 
     deleted_name = module.name
     deleted_source_id = module.module_source_id
     deleted_path = module.path
+    from utils.catalog_lifecycle import module_identity, set_operator_removed
+
+    set_operator_removed(db, "module", module_identity(module))
     db.delete(module)
     db.flush()
     # D-033: if the deleted row held is_latest, hand the flag to the newest
@@ -585,6 +588,16 @@ def delete_user_module(module_id: int, db: Session = Depends(get_db)):
     invalidate_cache("module_library:*")
 
     return {"success": True, "message": f'Module "{deleted_name}" deleted successfully'}
+
+
+@router.post("/{module_id}/activate", response_model=ModuleActivationResponse, dependencies=[Depends(require_operator)])
+@handle_route_errors("activate catalog module")
+def activate_catalog_module(module_id: int, body: ModuleActivationRequest, db: Session = Depends(get_db)):
+    from services.catalog_lifecycle_service import activate_module
+
+    result = activate_module(db, body, module_id=module_id)
+    db.commit()
+    return result
 
 
 @router.get("/{module_id}", dependencies=[Depends(require_viewer)])

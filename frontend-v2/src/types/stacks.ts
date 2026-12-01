@@ -162,7 +162,8 @@ export interface StackPreview {
 export interface StackInstance {
   id: number;
   project_id: number;
-  template_id: number;
+  template_id: number | null;
+  blueprint_release_id?: number | null;
   template_slug?: string | null;
   name: string;
   status: string; // "pending", "deploying", "deployed", "failed", "destroying", "destroyed"

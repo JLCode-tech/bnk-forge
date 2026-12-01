@@ -196,6 +196,8 @@ class StackService(BaseService):
             if isinstance(module, dict) and isinstance(module.get("path"), str)
         }
 
+        from services.module_resolution import active_module_source
+
         modules_by_path: dict[str, ModuleLibrary] = {}
         if module_paths:
             module_rows = (
@@ -203,6 +205,7 @@ class StackService(BaseService):
                 .filter(
                     ModuleLibrary.path.in_(module_paths),
                     ModuleLibrary.is_active,
+                    active_module_source(),
                 )
                 # D-033: multiple version rows may share a path. Ordering lives in
                 # services.module_resolution so this map cannot drift away from
@@ -1024,6 +1027,7 @@ class StackService(BaseService):
             "project_id": stack.project_id,
             "template_id": stack.template_id,
             "blueprint_release_id": stack.blueprint_release_id,
+            "template_slug": stack.template_slug,
             "name": stack.name,
             "status": stack.status,
             "variables": self._redact_stack_variables(stack),
@@ -1088,6 +1092,11 @@ class StackService(BaseService):
             )
 
         stack = self._get_stack(project_id, stack_id)
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        inactive_reason = inactive_stack_reason(self.db, stack, deployable_release_id)
+        if inactive_reason:
+            raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
 
         # ADR-478 P1b: stamp the chosen BNK release onto the host carrier before module creation.
         if deployable_release_id is not None:
@@ -1138,9 +1147,23 @@ class StackService(BaseService):
         from services.stack_deployment_service import StackDeploymentService
 
         stack = self._get_stack(project_id, stack_id)
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        inactive_reason = inactive_stack_reason(self.db, stack, deployable_release_id)
+        if inactive_reason:
+            raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
 
         if not stack.deployed_modules:
             raise BadRequestError("Stack has no modules to deploy", code="EMPTY_STACK")
+
+        # Check catalog eligibility before host/default/status mutations or task commits.
+        from services.workspace_manager import WorkspaceManager
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        preflight_workspace = WorkspaceManager(self.db)
+        for module in stack.modules:
+            if module.enabled and (module.status != ModuleStatus.APPLIED or preflight_workspace.vars_changed(module)):
+                assert_module_catalog_active(module)
 
         # ADR-478 P1b: re-stamp host release on run-deploy (idempotent; supports retry with a different release).
         if deployable_release_id is not None:
@@ -1251,9 +1274,7 @@ class StackService(BaseService):
 
         # S18-001: For applied modules, check if variables changed — if so, treat
         # them as needing re-plan/re-apply instead of skipping them
-        from services.workspace_manager import WorkspaceManager
-
-        workspace = WorkspaceManager(self.db)
+        workspace = preflight_workspace
 
         unchanged_applied = [m for m in modules if m.status == ModuleStatus.APPLIED and not workspace.vars_changed(m)]
         changed_applied = [m for m in modules if m.status == ModuleStatus.APPLIED and workspace.vars_changed(m)]
@@ -1270,6 +1291,8 @@ class StackService(BaseService):
         pending_modules = [
             m for m in ([m for m in modules if m.status != ModuleStatus.APPLIED] + changed_applied) if m.enabled
         ]
+        for module in pending_modules:
+            assert_module_catalog_active(module)
         skipped_disabled = [
             m.id for m in modules if not m.enabled and (m.status != ModuleStatus.APPLIED or m in changed_applied)
         ]

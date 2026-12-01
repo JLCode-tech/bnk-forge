@@ -23,8 +23,10 @@ def available_module_versions(
     the correct scope for re-pinning an existing project module, where jumping
     sources silently would change git_source/digests underneath the operator.
     """
+    from services.module_resolution import active_module_source
+
     query = db.query(ModuleLibrary.version).filter(
-        ModuleLibrary.path == path, ModuleLibrary.is_active
+        ModuleLibrary.path == path, ModuleLibrary.is_active, active_module_source()
     )
     if module_source_id is not None:
         query = query.filter(ModuleLibrary.module_source_id == module_source_id)

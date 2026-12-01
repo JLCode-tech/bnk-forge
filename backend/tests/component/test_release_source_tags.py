@@ -413,8 +413,8 @@ releases:
             summary = ReleaseSourceService(db).pull_tags(source.id, tags)
 
         assert summary.failed == []
-        assert summary.added == []
-        assert set(summary.skipped) == set(tags)
+        assert set(summary.added) == set(tags)
+        assert summary.skipped == []
 
         rel_243 = db.query(BnkRelease).filter(BnkRelease.ga_label == "BNK 2.4.3 GA").one()
         dep_243 = db.query(BnkDeployableRelease).filter(BnkDeployableRelease.name == "bnk-2.4.3").one()

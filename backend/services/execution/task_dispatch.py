@@ -81,6 +81,12 @@ def _assert_module_runnable(module, operation: str) -> None:
     """
     if operation == "destroy":
         return
+    from sqlalchemy import inspect
+
+    if inspect(module, raiseerr=False) is not None:
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        assert_module_catalog_active(module)
     if getattr(module, "enabled", True) is False:
         raise ValueError(
             f"Module {getattr(module, 'id', '?')} is disabled; refusing to "

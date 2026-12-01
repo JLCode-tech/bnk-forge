@@ -2,9 +2,23 @@
  * FU-020: lib/api/kubernetes — K8s API calls
  */
 import { describe, it, expect } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { server } from '@/test/mocks/server';
 import { kubernetesApi } from '../kubernetes';
 
 describe('kubernetesApi', () => {
+  it('preserves scan readiness and currency response fields', async () => {
+    server.use(http.post('*/api/k8s/clusters/:clusterId/scan', () => HttpResponse.json({
+      cluster_id: 1, cluster_name: 'contract',
+      cluster_info: { version_status: 'untested_new', bnk_241_k8s_compatible: null },
+      prerequisites: {}, bnk_install: {}, recommendations: [], scan_metadata: {},
+      eks_readiness: { overall_status: 'blocked' }, release_currency: { latest_in_track: '2.4.3' },
+    })));
+    const response = await kubernetesApi.scanCluster(1);
+    expect(response.cluster_info.version_status).toBe('untested_new');
+    expect(response.eks_readiness).toEqual({ overall_status: 'blocked' });
+    expect(response.release_currency).toEqual({ latest_in_track: '2.4.3' });
+  });
   it('getAllClusters returns cluster data', async () => {
     // API does .then(res => res.data) — handler returns { clusters: [...], count: N }
     const result = await kubernetesApi.getAllClusters();

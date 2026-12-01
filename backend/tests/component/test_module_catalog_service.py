@@ -224,7 +224,8 @@ class TestOfficialModuleSourceRepairHelpers:
             repo_name="bnk-forge-modules",
             repo_ref="release-1",
         )
-        assert reused.id == created.id
+        assert reused.id != created.id
+        assert created.git_ref == 'main'
         assert reused.branch == "release-1"
         assert reused.git_ref == "release-1"
 

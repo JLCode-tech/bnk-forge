@@ -68,7 +68,9 @@ class ImportedBlueprintService:
         pinned-version contract) resolve to the is_latest row, newest id as
         tiebreak.
         """
-        query = self.db.query(ModuleLibrary).filter(ModuleLibrary.path == module_ref, ModuleLibrary.is_active)
+        from services.module_resolution import active_module_source
+
+        query = self.db.query(ModuleLibrary).filter(ModuleLibrary.path == module_ref, ModuleLibrary.is_active, active_module_source())
         if pinned_version:
             # D-033 identity is (module_source_id, path, version), but a blueprint
             # pin carries no source -- so if two sources catalog the same
@@ -557,6 +559,10 @@ class ImportedBlueprintService:
     def _validate_release(self, release_id: int) -> BlueprintRelease:
         """Validate a blueprint release is ready for deployment and return it."""
         release = self.get_release(release_id)
+        if not release.is_active:
+            raise BadRequestError("Blueprint release is inactive", code="BLUEPRINT_RELEASE_INACTIVE")
+        if release.source is None or not release.source.is_active:
+            raise BadRequestError("Blueprint source is inactive", code="BLUEPRINT_SOURCE_INACTIVE")
         if release.validation_state != "valid":
             raise BadRequestError(
                 "Blueprint release must be valid before project creation", code="BLUEPRINT_RELEASE_INVALID"

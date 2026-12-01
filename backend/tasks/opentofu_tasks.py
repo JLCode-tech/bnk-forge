@@ -49,6 +49,7 @@ from tasks._tofu_helpers import (
     _update_stack_status_if_needed,
     create_deployment_record,
 )
+from utils.catalog_lifecycle import allow_auto_apply
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +293,7 @@ def run_opentofu_init(
                                 apply_queued = False
                                 if auto_apply:
                                     can_exec, missing = check_dependencies(db, module)
-                                    if can_exec:
+                                    if can_exec and allow_auto_apply(module):
                                         apply_task = TaskModel(
                                             task_type="apply",
                                             status="queued",
@@ -350,7 +351,7 @@ def run_opentofu_init(
                     apply_queued = False
                     if auto_apply:
                         can_exec, missing = check_dependencies(db, module)
-                        if can_exec:
+                        if can_exec and allow_auto_apply(module):
                             apply_task = TaskModel(
                                 task_type="apply",
                                 status="queued",
@@ -435,7 +436,7 @@ def run_opentofu_init(
                 if exit_code == 0 and auto_apply:
                     # Check if dependencies are now satisfied
                     can_exec, missing = check_dependencies(db, module)
-                    if can_exec:
+                    if can_exec and allow_auto_apply(module):
                         # Create apply task
                         apply_task = TaskModel(
                             task_type="apply",

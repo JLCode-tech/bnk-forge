@@ -210,11 +210,12 @@ class TestReleaseSourceCrud:
         db.add(row)
         db.flush()
 
-        ReleaseSourceService(db).delete_source(source.id)
-        db.commit()
+        from core.errors import ConflictError
 
+        with pytest.raises(ConflictError, match="provenance"):
+            ReleaseSourceService(db).delete_source(source.id)
         db.refresh(row)
-        assert row.source_id is None
+        assert row.source_id == source.id
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +407,7 @@ class TestSyncSavepointIsolation:
         # Use a phantom manifest_version so the refresh service's lookup-by-version
         # returns nothing and falls through to INSERT (triggering the collision).
         blocker = BnkDeployableRelease(
-            name="bnk-2.3.1",
+            name="bnk-2.3.1-3.2598.3-0.0.304",
             display_name="Blocker row",
             is_default=False,
             is_active=True,
@@ -432,8 +433,14 @@ class TestSyncSavepointIsolation:
         svc = ReleaseSourceService(db)
 
         # (a) The original IntegrityError propagates — not a PendingRollbackError.
-        with pytest.raises(IntegrityError):
-            svc.sync_source(source.id, SAMPLE_MANIFEST_YAML)
+        from unittest.mock import patch
+
+        # Name collisions are now disambiguated; inject a genuine mid-flush
+        # failure to keep testing savepoint isolation rather than name policy.
+        with patch('services.bare_metal.deployable_release_refresh.DeployableReleaseRefreshService.refresh_deployable_releases_from_oci',
+                   side_effect=IntegrityError('forced flush', {}, Exception('test failure'))):
+            with pytest.raises(IntegrityError):
+                svc.sync_source(source.id, SAMPLE_MANIFEST_YAML)
 
         # (b) Error state was persisted via the except-block flush on the outer session.
         db.refresh(source)
