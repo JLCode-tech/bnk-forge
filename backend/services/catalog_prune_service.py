@@ -43,6 +43,7 @@ from models import BlueprintRelease, ModuleLibrary, ModuleSource, ProjectModule
 from models.blueprint_catalog import BlueprintSource
 from models.stack import StackInstance
 from services.module_version_query import recompute_is_latest
+from utils.catalog_lifecycle import blueprint_identity, module_identity, set_operator_removed
 from utils.catalog_versioning import version_sort_key
 
 logger = logging.getLogger(__name__)
@@ -244,6 +245,7 @@ def prune_module_source(
                               f"{refs} project module(s) pinned to it; hidden, not deleted")
                 )
                 if not dry_run and row.is_active:
+                    set_operator_removed(db, "module", module_identity(row))
                     row.is_active = False
                     touched_paths.add(path)
                 continue
@@ -251,12 +253,14 @@ def prune_module_source(
                 result.items.append(PruneItem(path, row.version or "", "deleted"))
                 if not dry_run:
                     _assert_no_project_modules(db, row)
+                    set_operator_removed(db, "module", module_identity(row))
                     db.delete(row)
                     touched_paths.add(path)
             else:
                 if row.is_active:
                     result.items.append(PruneItem(path, row.version or "", "deactivated"))
                     if not dry_run:
+                        set_operator_removed(db, "module", module_identity(row))
                         row.is_active = False
                         touched_paths.add(path)
                 else:
@@ -337,17 +341,20 @@ def prune_blueprint_source(
                               f"{refs} stack instance(s) deployed from it; hidden, not deleted")
                 )
                 if not dry_run and row.is_active:
+                    set_operator_removed(db, "blueprint_release", blueprint_identity(row))
                     row.is_active = False
                 continue
             if delete:
                 result.items.append(PruneItem(bp_id, row.blueprint_version or "", "deleted"))
                 if not dry_run:
                     _assert_no_stack_instances(db, row)
+                    set_operator_removed(db, "blueprint_release", blueprint_identity(row))
                     db.delete(row)
             else:
                 if row.is_active:
                     result.items.append(PruneItem(bp_id, row.blueprint_version or "", "deactivated"))
                     if not dry_run:
+                        set_operator_removed(db, "blueprint_release", blueprint_identity(row))
                         row.is_active = False
                 else:
                     result.items.append(

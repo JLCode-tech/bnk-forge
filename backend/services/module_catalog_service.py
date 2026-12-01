@@ -45,7 +45,6 @@ def _ensure_official_module_source(db: Session, *, clean_url: str, repo_name: st
         .filter(
             ModuleSource.source_type == "git",
             ModuleSource.url == clean_url,
-            ModuleSource.is_active,
         )
         .first()
     )
@@ -229,6 +228,12 @@ def sync_module_catalog(db: Session, force: bool = False):
     try:
         # Get repository configuration from settings
         repo_config = get_module_repo_config(db)
+        existing_source = db.query(ModuleSource).filter(
+            ModuleSource.source_type == "git", ModuleSource.url == repo_config["url"]
+        ).first()
+        if existing_source is not None and not existing_source.is_active:
+            stats["skipped_inactive"] = True
+            return stats
         auth_ctx = GitAuthService.resolve_for_module_library_token_setting(db)
         git_env, cleanup_git_env = GitAuthService.build_git_environment(auth_ctx)
 
@@ -744,6 +749,11 @@ def upsert_module(db: Session, module_def: dict, existing_module: ModuleLibrary 
     Returns:
         "created", "updated", or "skipped" (immutable hashed row left untouched)
     """
+    from utils.catalog_lifecycle import operator_removed
+
+    identity = (module_def.get("module_source_id"), module_def.get("path") or "", module_def.get("version"))
+    if operator_removed(db, "module", identity):
+        return "skipped"
     # Check if module exists if not provided
     if existing_module is None:
         existing_module = db.query(ModuleLibrary).filter(ModuleLibrary.git_source == module_def["git_source"]).first()

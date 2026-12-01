@@ -12,6 +12,12 @@ import pytest
 from services.catalog_prune_service import prune_blueprint_source, prune_module_source
 
 
+@pytest.fixture(autouse=True)
+def _mock_tombstone_storage():
+    with patch("services.catalog_prune_service.set_operator_removed"):
+        yield
+
+
 def _mod(rid, path, version, active=True, latest=False):
     m = MagicMock()
     m.id, m.path, m.version, m.is_active, m.is_latest = rid, path, version, active, latest

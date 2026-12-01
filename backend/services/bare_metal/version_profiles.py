@@ -267,7 +267,6 @@ class BnkDeployableReleaseService:
             ):
                 existing.bnk_manifest_version = BNK_241_RELEASE["bnk_manifest_version"]
                 existing.flo_version = BNK_241_RELEASE["flo_version"]
-                existing.k8s_version = BNK_241_RELEASE["k8s_version"]
                 repaired += 1
 
         # Idempotently repair historical pre-GA 2.4.1 BnkRelease rows from v2_163 migration
@@ -304,6 +303,24 @@ class BnkDeployableReleaseService:
             pass
 
         if seeded > 0 or repaired > 0:
+            self.db.flush()
+        # Register each verified seed's release line and link by manifest identity,
+        # not a shared FLO minor prefix (2.4.1 and 2.4.3 both use FLO 2.30).
+        from models.bnk_release import BnkRelease
+        from services.release_registry_service import ReleaseRegistryService
+
+        if self.db.get_bind().dialect.has_table(self.db.connection(), BnkRelease.__tablename__):
+            registry = ReleaseRegistryService(self.db)
+            registry.sync_bnk_releases_from_entries([
+                {"manifest_version": spec["bnk_manifest_version"],
+                 "component_versions": {"charts/f5-lifecycle-operator": spec["flo_version"]}}
+                for spec in SEED_RELEASES
+            ])
+            for spec in SEED_RELEASES:
+                row = self.db.query(BnkDeployableRelease).filter(BnkDeployableRelease.name == spec["name"]).first()
+                info = registry.resolve_ga(manifest_version=row.bnk_manifest_version)
+                if info is not None:
+                    row.bnk_release_id = info.release_id
             self.db.flush()
         return seeded
 

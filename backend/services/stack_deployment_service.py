@@ -1288,6 +1288,13 @@ class StackDeploymentService:
         Returns:
             Tuple of (success: bool, message: str)
         """
+        # Block new deploys and redeploys, but retain inactive provenance for history.
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        inactive_reason = inactive_stack_reason(self.db, stack_instance)
+        if inactive_reason:
+            return False, inactive_reason
+
         # Validate stack instance
         if stack_instance.status == StackInstanceStatus.DEPLOYING:
             return False, "Stack is already deploying"

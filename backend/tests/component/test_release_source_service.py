@@ -210,11 +210,12 @@ class TestReleaseSourceCrud:
         db.add(row)
         db.flush()
 
-        ReleaseSourceService(db).delete_source(source.id)
-        db.commit()
+        from core.errors import ConflictError
 
+        with pytest.raises(ConflictError, match="provenance"):
+            ReleaseSourceService(db).delete_source(source.id)
         db.refresh(row)
-        assert row.source_id is None
+        assert row.source_id == source.id
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +407,7 @@ class TestSyncSavepointIsolation:
         # Use a phantom manifest_version so the refresh service's lookup-by-version
         # returns nothing and falls through to INSERT (triggering the collision).
         blocker = BnkDeployableRelease(
-            name="bnk-2.3.1",
+            name="bnk-2.3.1-3.2598.3-0.0.304",
             display_name="Blocker row",
             is_default=False,
             is_active=True,

@@ -31,6 +31,7 @@ from services.module_metadata import (
     normalize_pack_manifest_for_catalog,
 )
 from services.module_version_query import recompute_is_latest
+from utils.catalog_lifecycle import operator_removed
 from utils.catalog_versioning import canonical_json_sha256, version_sort_key
 
 logger = logging.getLogger(__name__)
@@ -196,10 +197,12 @@ class ModuleSyncService:
                             error=e,
                         )
 
-                stale_count, pinned_warnings = self._inactivate_stale_manifest_modules(
-                    source_id=source.id,
-                    discovered_pack_paths=set(pack_paths),
-                )
+                stale_count, pinned_warnings = (0, [])
+                if not results['errors']:
+                    stale_count, pinned_warnings = self._inactivate_stale_manifest_modules(
+                        source_id=source.id,
+                        discovered_pack_paths=set(pack_paths),
+                    )
                 results['stale_modules_inactivated'] = stale_count
                 # Prominent, per-module, naming the projects (#91). A distinct
                 # key, not folded into 'errors': the sync SUCCEEDED; this is a
@@ -228,8 +231,13 @@ class ModuleSyncService:
                         logger.error(error_msg)
                         results['errors'].append(error_msg)
 
+            if results['modules_found'] == 0 and self.db.query(ModuleLibrary.id).filter(
+                ModuleLibrary.module_source_id == source.id
+            ).first() is not None:
+                results['errors'].append('Empty discovery for a non-empty module catalog; retirement skipped')
             # Update source metadata
-            source.sync_status = 'success'
+            source.sync_status = 'failed' if results['errors'] else 'success'
+            source.sync_error = '; '.join(results['errors'][:3]) if results['errors'] else None
             source.last_synced_at = func.now()
             source.module_count = self._count_active_modules_for_source(source.id)
             self.db.commit()
@@ -1058,6 +1066,8 @@ class ModuleSyncService:
         git_source = self._build_git_source(source, module_path)
         source_version = source.git_ref or source.branch
         incoming_version = module_info.get('version')
+        if operator_removed(self.db, "module", (source.id, module_path, incoming_version)):
+            return 'skipped'
 
         existing = self.db.query(ModuleLibrary).filter(
             ModuleLibrary.module_source_id == source.id,
@@ -1262,6 +1272,8 @@ class ModuleSyncService:
         """
         from models import Project, ProjectModule
 
+        if not discovered_pack_paths:
+            return 0, []
         stale_count = 0
         source_rows = self.db.query(ModuleLibrary).filter(
             ModuleLibrary.module_source_id == source_id,

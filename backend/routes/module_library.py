@@ -575,6 +575,9 @@ def delete_user_module(module_id: int, db: Session = Depends(get_db)):
     deleted_name = module.name
     deleted_source_id = module.module_source_id
     deleted_path = module.path
+    from utils.catalog_lifecycle import module_identity, set_operator_removed
+
+    set_operator_removed(db, "module", module_identity(module))
     db.delete(module)
     db.flush()
     # D-033: if the deleted row held is_latest, hand the flag to the newest

@@ -25,6 +25,7 @@ from models.bnk_deployable_release import BnkDeployableRelease
 from models.enums import ReleaseSourceType
 from modules.bare_metal.bnk_prerequisites import parse_component_versions
 from services.bnk_compatibility_service import BnkCompatibilityService
+from utils.release_identity import effective_manifest_version, release_line
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +104,9 @@ def parse_manifest_yaml(yaml_text: str) -> list[dict]:
 def _derive_name(manifest_version: str) -> str:
     """Derive a row name from the OCI manifest version string.
 
-    "2.3.1-3.2598.3-0.0.304" → "bnk-2.3.1"
+    Exact builds, including EHF sequence and build suffix, have distinct names.
     """
-    first_segment = manifest_version.split("-")[0]
-    return f"bnk-{first_segment}"
+    return f"bnk-{manifest_version.lstrip('v')}"
 
 
 class DeployableReleaseRefreshService:
@@ -137,6 +137,7 @@ class DeployableReleaseRefreshService:
         overrides: dict | None = None,
         source_id: int | None = None,
         oci_tag: str | None = None,
+        oci_digest: str | None = None,
     ) -> dict[str, int]:
         """Parse manifest_yaml and upsert each release entry.
 
@@ -169,7 +170,8 @@ class DeployableReleaseRefreshService:
                 is_active=is_active,
                 overrides=overrides or {},
                 source_id=source_id,
-                oci_tag=oci_tag,
+                oci_tag=oci_tag if len(entries) == 1 else None,
+                oci_digest=oci_digest,
             )
             if result == "inserted":
                 inserted += 1
@@ -201,6 +203,7 @@ class DeployableReleaseRefreshService:
         overrides: dict,
         source_id: int | None = None,
         oci_tag: str | None = None,
+        oci_digest: str | None = None,
     ) -> str:
         """Upsert a single parsed manifest entry.
 
@@ -213,18 +216,11 @@ class DeployableReleaseRefreshService:
         """
         raw_mv: str = entry["manifest_version"]
         base_ver = BnkCompatibilityService.strip_build_suffix(raw_mv) or raw_mv.split("-")[0]
-        manifest_version = (
-            oci_tag
-            if (
-                oci_tag
-                and BnkCompatibilityService.strip_build_suffix(oci_tag) == base_ver
-                and "ehf" not in raw_mv.lower()
-                and "ehf" not in oci_tag.lower()
-            )
-            else raw_mv
-        )
+        manifest_version = effective_manifest_version(raw_mv, oci_tag)
         candidate_name = overrides.get("name") or _derive_name(manifest_version)
-        component_versions: dict[str, str] = entry["component_versions"]
+        component_versions: dict[str, str] = dict(entry["component_versions"])
+        if oci_digest:
+            component_versions["oci_manifest_digest"] = oci_digest
 
         flo_version = component_versions.get(_FLO_CHART_NAME, "")
         if not flo_version:
@@ -235,26 +231,55 @@ class DeployableReleaseRefreshService:
             )
             return "skipped"
 
-        existing = (
-            self.db.query(BnkDeployableRelease)
-            .filter(BnkDeployableRelease.bnk_manifest_version.in_({manifest_version, raw_mv, base_ver}))
-            .first()
+        query = self.db.query(BnkDeployableRelease).filter(
+            BnkDeployableRelease.bnk_manifest_version == manifest_version
         )
-        if existing is None and "ehf" not in raw_mv.lower():
-            for row in self.db.query(BnkDeployableRelease).all():
-                row_mv = row.bnk_manifest_version or ""
-                if "ehf" not in row_mv.lower() and BnkCompatibilityService.strip_build_suffix(row_mv) == base_ver:
-                    existing = row
-                    break
+        if source_id is not None:
+            query = query.filter(
+                (BnkDeployableRelease.source_id == source_id) | BnkDeployableRelease.source_id.is_(None)
+            )
+        existing = query.order_by(BnkDeployableRelease.id).first()
+        # Only a canonical placeholder may acquire a build identity. Never
+        # overwrite a different exact build (including another EHF build).
+        if existing is None and manifest_version != release_line(manifest_version):
+            existing = self.db.query(BnkDeployableRelease).filter(
+                BnkDeployableRelease.bnk_manifest_version == release_line(manifest_version),
+                (BnkDeployableRelease.source_id == source_id) | BnkDeployableRelease.source_id.is_(None),
+            ).first()
+        # Canonical pulls are aliases only when exactly one build is known.
+        if existing is None and manifest_version == release_line(manifest_version):
+            candidates = [row for row in self.db.query(BnkDeployableRelease).all()
+                          if release_line(row.bnk_manifest_version) == manifest_version
+                          and row.source_id in (None, source_id)
+                          and (row.full_manifest == component_versions or (
+                              row.full_manifest is None and row.flo_version == flo_version
+                          ))]
+            if len(candidates) == 1:
+                existing = candidates[0]
+        if existing is None and source_id is not None and self.db.query(BnkDeployableRelease.id).filter(
+            BnkDeployableRelease.name == candidate_name,
+            BnkDeployableRelease.bnk_manifest_version == manifest_version,
+        ).first() is not None:
+            candidate_name = f"{candidate_name}-source-{source_id}"
 
         if existing:
+            prior_manifest = dict(existing.full_manifest or {})
+            prior_digest = prior_manifest.pop("oci_manifest_digest", None)
+            incoming_components = {k: v for k, v in component_versions.items() if k != "oci_manifest_digest"}
+            if existing.bnk_manifest_version == manifest_version:
+                if prior_digest and oci_digest and prior_digest != oci_digest:
+                    raise ValueError("Exact OCI build digest changed; refusing to overwrite provenance")
+                if prior_manifest and prior_manifest != incoming_components:
+                    raise ValueError("Exact OCI build already cataloged with different component content")
+            if prior_digest and not oci_digest:
+                component_versions["oci_manifest_digest"] = prior_digest
             # UPDATE — refresh BNK-layer versions; preserve all host-substrate
             # fields (k8s_version, doca_version, etc.) already in the DB.
             existing.flo_version = flo_version
-            existing.is_active = is_active
+            # Refresh is not operator activation; keep an explicit inactive row inactive.
             existing.source_type = ReleaseSourceType.OCI
             existing.full_manifest = component_versions
-            if oci_tag and manifest_version == oci_tag:
+            if existing.bnk_manifest_version == release_line(manifest_version):
                 existing.bnk_manifest_version = manifest_version
             # Resolve or refresh bnk_release_id (e.g. re-link bnk-2.4.3 to BNK 2.4.3 GA).
             resolved_rel_id = self._resolve_bnk_release_id(
@@ -275,7 +300,7 @@ class DeployableReleaseRefreshService:
         name = candidate_name
         display_name = (
             overrides.get("display_name")
-            or f"BNK {base_ver} (OCI)"
+            or f"BNK {manifest_version} (OCI)"
         )
 
         row_data: dict = {

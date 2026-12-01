@@ -913,6 +913,11 @@ class StackService(BaseService):
             )
 
         stack = self._get_stack(project_id, stack_id)
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        inactive_reason = inactive_stack_reason(self.db, stack, deployable_release_id)
+        if inactive_reason:
+            raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
 
         # ADR-478 P1b: stamp the chosen BNK release onto the host carrier before module creation.
         if deployable_release_id is not None:
@@ -963,6 +968,11 @@ class StackService(BaseService):
         from services.stack_deployment_service import StackDeploymentService
 
         stack = self._get_stack(project_id, stack_id)
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        inactive_reason = inactive_stack_reason(self.db, stack, deployable_release_id)
+        if inactive_reason:
+            raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
 
         if not stack.deployed_modules:
             raise BadRequestError("Stack has no modules to deploy", code="EMPTY_STACK")

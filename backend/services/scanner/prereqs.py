@@ -123,7 +123,7 @@ def analyze_cluster_info(
         bnk_241_compatible = False
     elif k8s_mm > max_k8s_tuple:
         version_status = "untested_new"
-        bnk_241_compatible = True
+        bnk_241_compatible = None
     else:
         version_status = "supported"
         bnk_241_compatible = True

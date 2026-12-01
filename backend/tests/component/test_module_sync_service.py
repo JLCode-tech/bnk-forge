@@ -21,6 +21,14 @@ from services.module_sync_service import ModuleSyncService
 
 # ── Helpers ──────────────────────────────────────────────────────────────
 
+@pytest.fixture(autouse=True)
+def _no_operator_tombstones():
+    # These legacy tests mock SQLAlchemy query chains; real tombstone behavior
+    # is exercised with a real DB in test_package_d_lifecycle.py.
+    with patch("services.module_sync_service.operator_removed", return_value=False):
+        yield
+
+
 def _make_service():
     db = MagicMock()
     return ModuleSyncService(db), db

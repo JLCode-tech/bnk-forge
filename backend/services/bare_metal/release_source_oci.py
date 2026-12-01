@@ -127,7 +127,10 @@ def _detect_credential(cred: str) -> tuple[str, str]:
     return "_json_key_base64", stripped
 
 
-_SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9]+(?:[.-][0-9]+)*))?$")
+_SEMVER_TAG_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:-ehf-(\d+))?(?:-([0-9]+[0-9A-Za-z.-]*))?$",
+    re.IGNORECASE,
+)
 
 
 def _tag_sort_key(tag: str) -> tuple[int, ...]:
@@ -136,11 +139,8 @@ def _tag_sort_key(tag: str) -> tuple[int, ...]:
     if not m:
         return (0, 0, 0)
     base = [int(m.group(1)), int(m.group(2)), int(m.group(3))]
-    if m.group(4):
-        base.extend(int(part) for part in re.split(r"[.-]", m.group(4)))
-        base.append(1)
-    else:
-        base.append(0)
+    base.append(int(m.group(4) or 0))
+    base.extend(int(part) for part in re.findall(r"\d+", m.group(5) or ""))
     return tuple(base)
 
 
@@ -158,9 +158,15 @@ def resolve_manifest_tag(tags: list[str], selector: str | None = None) -> str | 
             return None
         return max(stable, key=_tag_sort_key)
 
-    # Full tag exact match
-    if sel in cleaned_tags:
+    # Only build identities get exact precedence; canonical patch selectors
+    # resolve to the newest build even if a canonical alias tag is also listed.
+    if "-" in sel and sel in cleaned_tags and not re.match(r"^v?\d+\.\d+\.\d+-ehf-\d+$", sel, re.IGNORECASE):
         return sel
+    ehf_match = re.match(r"^v?(\d+\.\d+\.\d+-ehf-\d+)$", sel, re.IGNORECASE)
+    if ehf_match:
+        prefix = ehf_match.group(1)
+        candidates = [t for t in stable if t.lstrip("v") == prefix or t.lstrip("v").startswith(f"{prefix}-")]
+        return max(candidates, key=_tag_sort_key) if candidates else None
 
     # Minor track selector: "2.4" or "2.4.x"
     minor_match = re.match(r"^v?(\d+\.\d+)(?:\.x)?$", sel)
@@ -202,6 +208,7 @@ class OciRegistrySession:
         self._config_file = str(Path(config_dir) / "config.json")
         self._username = username
         self._password = password
+        self.last_manifest_digest: str | None = None
 
     def _list_tags_via_https(self) -> list[str]:
         """Query OCI Distribution v2 /_token + /v2/.../tags/list over HTTPS."""
@@ -293,6 +300,7 @@ class OciRegistrySession:
 
         Raises RuntimeError if the pull fails or no manifest YAML is found.
         """
+        self.last_manifest_digest = None
         workdir = tempfile.mkdtemp(prefix="bnk-manifest-")
         try:
             result = subprocess.run(
@@ -316,6 +324,10 @@ class OciRegistrySession:
                 raise RuntimeError(
                     f"helm pull {tag!r} failed (exit {result.returncode}): {result.stderr[:300]}"
                 )
+
+            digest_match = re.search(r"Digest:\s*(sha256:[0-9a-fA-F]{64})", result.stdout + result.stderr)
+            if digest_match:
+                self.last_manifest_digest = digest_match.group(1).lower()
 
             # Locate the manifest YAML: prefer files with "manifest" in the name,
             # excluding Chart.yaml and values.yaml (chart metadata, not release data).

@@ -14,6 +14,7 @@ from models.enums import BlueprintReleaseState, BlueprintValidationState, Module
 from services.blueprint_default_source_service import is_default_blueprint_source, set_default_blueprint_source
 from services.blueprint_manifest_service import BlueprintManifestValidationError, validate_blueprint_manifest
 from services.defaults_service import get_default
+from utils.catalog_lifecycle import blueprint_identity, set_operator_removed, source_identity
 from utils.catalog_versioning import canonical_json_sha256, deactivate_older_active_blueprint_releases
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,7 @@ class BlueprintCatalogService:
             source.git_ref = source_data.git_ref
         if source_data.is_active is not None:
             source.is_active = source_data.is_active
+            set_operator_removed(self.db, "blueprint_source", source_identity(source), removed=not source.is_active)
         if source_data.description is not None:
             source.description = source_data.description
 
@@ -151,8 +153,14 @@ class BlueprintCatalogService:
                 code="DEFAULT_BLUEPRINT_SOURCE_IMMUTABLE",
             )
 
+        for release in source.releases:
+            self._assert_release_unused(release)
+        set_operator_removed(self.db, "blueprint_source", source_identity(source))
         source_name = source.name
-        self.db.delete(source)
+        source.is_active = False
+        for release in list(source.releases):
+            self.db.delete(release)
+        source.release_count = 0
         self.db.flush()
         return {
             "success": True,
@@ -375,6 +383,10 @@ class BlueprintCatalogService:
         elif next_is_active is not None:
             release.is_active = next_is_active
 
+        set_operator_removed(
+            self.db, "blueprint_release", blueprint_identity(release),
+            removed=not release.is_active or next_release_state == BlueprintReleaseState.DISCOVERED.value,
+        )
         release.release_state = next_release_state
         release.state_reason = state_data.state_reason
         self.db.flush()
@@ -437,6 +449,8 @@ class BlueprintCatalogService:
                 "Delete those projects (or their imported modules) first.",
             )
 
+        self._assert_release_unused(release)
+        set_operator_removed(self.db, "blueprint_release", blueprint_identity(release))
         release.release_state = BlueprintReleaseState.DISCOVERED.value
         release.is_active = False
         release.imported_at = None
@@ -476,6 +490,7 @@ class BlueprintCatalogService:
                 code="BLUEPRINT_RELEASE_NOT_IMPORTED",
             )
 
+        set_operator_removed(self.db, "blueprint_release", blueprint_identity(release), removed=not is_visible)
         if is_visible:
             # Ensure release_state is imported and is_active=True.
             # Preserve approved state if already there (don't downgrade).
@@ -516,6 +531,8 @@ class BlueprintCatalogService:
         source = release.source
         release_name = f"{release.blueprint_name} {release.blueprint_version}"
 
+        self._assert_release_unused(release)
+        set_operator_removed(self.db, "blueprint_release", blueprint_identity(release))
         self.db.delete(release)
         self.db.flush()
 
@@ -538,6 +555,16 @@ class BlueprintCatalogService:
     # ------------------------------------------------------------------
     # internals
     # ------------------------------------------------------------------
+
+    def _assert_release_unused(self, release: BlueprintRelease) -> None:
+        from models import ProjectModule, StackInstance
+
+        stack = self.db.query(StackInstance.id).filter(StackInstance.blueprint_release_id == release.id).first()
+        module = self.db.query(ProjectModule.id).filter(
+            ProjectModule.path_in_project.like(f"imported-blueprint/{release.id}/%")
+        ).first()
+        if stack is not None or module is not None:
+            raise ConflictError("blueprint_release", "Cannot remove blueprint release: it is in use by a stack or project")
 
     def _get_source(self, source_id: int) -> BlueprintSource:
         source = self.db.query(BlueprintSource).filter(BlueprintSource.id == source_id).first()

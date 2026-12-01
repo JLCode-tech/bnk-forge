@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from models import BlueprintSource, ModuleSource
 from services.defaults_service import get_default, set_default
 from services.git_auth_service import GitAuthService
+from utils.catalog_lifecycle import operator_removed
 
 logger = logging.getLogger(__name__)
 
@@ -126,10 +127,11 @@ def ensure_default_blueprint_source(db: Session) -> BlueprintSource | None:
     if repo_name.endswith(".git"):
         repo_name = repo_name[:-4]
 
+    if operator_removed(db, "blueprint_source", (clean_url.rstrip("/").removesuffix(".git"), git_ref)):
+        return None
     existing = db.query(BlueprintSource).filter(
         BlueprintSource.source_type == "git",
         BlueprintSource.url == clean_url,
-        BlueprintSource.is_active,
     ).first()
     if existing:
         existing.branch = git_ref
@@ -197,6 +199,8 @@ def ensure_default_catalog_blueprint_sources(db: Session) -> list[BlueprintSourc
 
     for spec in DEFAULT_CATALOG_BLUEPRINT_SOURCES:
         target_url = _normalize_git_url(spec["url"])
+        if operator_removed(db, "blueprint_source", (target_url, spec["git_ref"])):
+            continue
         matched = next(
             (
                 row
@@ -253,6 +257,8 @@ def ensure_default_catalog_module_sources(db: Session) -> list[ModuleSource]:
 
     for spec in DEFAULT_CATALOG_MODULE_SOURCES:
         target_url = _normalize_git_url(spec["url"])
+        if operator_removed(db, "module_source", (target_url, spec["git_ref"])):
+            continue
         matched = next(
             (
                 row

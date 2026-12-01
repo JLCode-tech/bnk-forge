@@ -88,9 +88,10 @@ class ReleaseRegistryService:
         # Pass 1: exact manifest_version (and base X.Y.Z without build suffix)
         if manifest_version:
             mv_clean = manifest_version.strip()
-            mv_base = BnkCompatibilityService.strip_build_suffix(mv_clean)
+            from utils.release_identity import release_line
+
             for rel in active_releases:
-                if rel.manifest_version and rel.manifest_version in {mv_clean, mv_base}:
+                if rel.manifest_version and release_line(rel.manifest_version) == release_line(mv_clean):
                     return self._to_ga_info(rel)
 
         if flo_version:
@@ -196,18 +197,12 @@ class ReleaseRegistryService:
             if not mv or not flo:
                 continue
             base_ver = BnkCompatibilityService.strip_build_suffix(mv) or mv
-            effective_mv = (
-                oci_tag
-                if (
-                    oci_tag
-                    and len(entries) == 1
-                    and BnkCompatibilityService.strip_build_suffix(oci_tag) == base_ver
-                    and "ehf" not in oci_tag.lower()
-                )
-                else mv
-            )
+            from utils.release_identity import effective_manifest_version, release_line
+
+            effective_mv = effective_manifest_version(mv, oci_tag if len(entries) == 1 else None)
+            line = release_line(effective_mv)
             compat = BnkCompatibilityService.get_track_compatibility(self.db, base_ver)
-            ga_label = f"BNK {base_ver} GA"
+            ga_label = f"BNK {line} {'EHF' if '-ehf-' in line else 'GA'}"
             flo_prefix = "-".join(flo.split(".")[:3]) if "-" in flo else ".".join(flo.split(".")[:2])
             if "-" in flo:
                 # e.g. 2.30.0-0.11.8 -> exact patch prefix 2.30.0-0.11.8 (or preserve existing)
@@ -237,7 +232,15 @@ class ReleaseRegistryService:
                 created += 1
             else:
                 changed = False
-                if existing.manifest_version != effective_mv:
+                from services.bare_metal.release_source_oci import _tag_sort_key
+
+                # Install-base rows represent a release line; exact recipes remain
+                # one-per-build in BnkDeployableRelease. Keep the newest known
+                # representative deterministically, regardless of sync order.
+                if existing.manifest_version != effective_mv and (
+                    not existing.manifest_version
+                    or _tag_sort_key(effective_mv) > _tag_sort_key(existing.manifest_version)
+                ):
                     existing.manifest_version = effective_mv
                     changed = True
                 if not existing.flo_version_prefix:
@@ -249,9 +252,7 @@ class ReleaseRegistryService:
                 if compat.get("k8s_max") and existing.max_k8s != compat.get("k8s_max"):
                     existing.max_k8s = compat.get("k8s_max")
                     changed = True
-                if not existing.is_active:
-                    existing.is_active = True
-                    changed = True
+                # Operator deactivation survives registry refresh.
                 if changed:
                     updated += 1
         if created + updated > 0:

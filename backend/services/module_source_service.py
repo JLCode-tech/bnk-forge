@@ -30,6 +30,7 @@ from services.defaults_service import get_default, set_default
 from services.git_auth_service import GitAuthService
 from services.github_app_auth_service import GitHubAppAuthService
 from services.gitlab_auth_service import GitLabAuthService, GitLabValidationError
+from utils.catalog_lifecycle import set_operator_removed, source_identity
 
 logger = logging.getLogger(__name__)
 
@@ -839,6 +840,7 @@ class ModuleSourceService:
             source.sync_interval_hours = source_data.sync_interval_hours
         if source_data.is_active is not None:
             source.is_active = source_data.is_active
+            set_operator_removed(self.db, "module_source", source_identity(source), removed=not source.is_active)
         if source_data.description is not None:
             source.description = source_data.description
 
@@ -1376,7 +1378,7 @@ class ModuleSourceService:
         }
 
     def delete_source(self, source_id: int) -> dict[str, Any]:
-        """Delete a module source and all its catalog modules (if not in use)."""
+        """Remove unused catalog modules; retain an inactive source tombstone."""
         source = self._get_source(source_id)
 
         if source.source_type == "builtin":
@@ -1402,6 +1404,10 @@ class ModuleSourceService:
                 code="SOURCE_IN_USE",
             )
 
+        set_operator_removed(self.db, "module_source", source_identity(source))
+        # Retain an inactive source as a tombstone for linked-source auto discovery.
+        source.is_active = False
+        source.auto_sync = False
         # Delete catalog modules
         modules_to_delete = self.db.query(ModuleLibrary).filter(ModuleLibrary.module_source_id == source_id).all()
         module_count = len(modules_to_delete)
@@ -1409,7 +1415,7 @@ class ModuleSourceService:
             self.db.delete(module)
 
         source_name = source.name
-        self.db.delete(source)
+        source.module_count = 0
         self.db.flush()
 
         invalidate_cache("module_library:*")

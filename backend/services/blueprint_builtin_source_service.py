@@ -16,6 +16,7 @@ from models import BlueprintRelease, BlueprintSource
 from models.enums import BlueprintReleaseState
 from schemas.blueprints import BlueprintManifest
 from services.blueprint_catalog_service import BlueprintCatalogService
+from utils.catalog_lifecycle import operator_removed, source_identity
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +34,6 @@ def ensure_default_builtin_blueprint_source(db: Session) -> BlueprintSource:
         .first()
     )
     if existing:
-        if not existing.is_active:
-            existing.is_active = True
-            db.flush()
         return existing
 
     source = BlueprintSource(
@@ -80,6 +78,8 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
         "errors": [],
     }
 
+    if not source.is_active:
+        return results
     manifests = _discover_builtin_manifests()
     results["blueprints_found"] = len(manifests)
 
@@ -100,7 +100,9 @@ def sync_builtin_source(db: Session, source: BlueprintSource) -> dict[str, Any]:
             normalized_dict = validated.model_dump(mode="json")
             content_sha = _content_sha256(normalized_dict)
 
-            manifest_is_active = bool(manifest_dict.get("is_active", True))
+            manifest_is_active = bool(manifest_dict.get("is_active", True)) and not operator_removed(
+                db, "blueprint_release", (*source_identity(source), blueprint_id, blueprint_version)
+            )
             if not manifest_is_active:
                 active_priors = (
                     db.query(BlueprintRelease)

@@ -25,6 +25,7 @@ from services.blueprint_manifest_service import (
 from services.bnk_compatibility_service import BnkCompatibilityService
 from services.git_auth_service import GitAuthService
 from services.module_sync_service import ModuleSyncService
+from utils.catalog_lifecycle import operator_removed, source_identity
 from utils.catalog_versioning import (
     canonical_json_sha256,
     deactivate_older_active_blueprint_releases,
@@ -76,6 +77,9 @@ class BlueprintSyncService:
             discovered_blueprints = self._discover_blueprint_manifests(temp_dir, source)
             results["blueprints_found"] = len(discovered_blueprints)
 
+            originally_active = [(row, row.state_reason) for row in self.db.query(BlueprintRelease).filter(
+                BlueprintRelease.blueprint_source_id == source.id, BlueprintRelease.is_active
+            ).all()]
             catalog_service = BlueprintCatalogService(self.db)
             source_ref = source.git_ref or (f"refs/heads/{source.branch}" if source.branch else None)
             discovered_blueprint_ids: set[str] = set()
@@ -86,6 +90,9 @@ class BlueprintSyncService:
                     if not blueprint_id or not blueprint_version:
                         raise ValueError("Blueprint manifest must include non-empty blueprint.id and blueprint.version")
                     discovered_blueprint_ids.add(blueprint_id)
+                    removed = operator_removed(
+                        self.db, "blueprint_release", (*source_identity(source), blueprint_id, blueprint_version)
+                    )
 
                     manifest_sha = self._content_sha256(self._canonical_manifest(manifest))
                     existing = (
@@ -100,6 +107,9 @@ class BlueprintSyncService:
                         if existing.content_sha256 == manifest_sha:
                             if (
                                 auto_import
+                                and not removed
+                                and source.is_active
+                                and existing.state_reason != "Removed from deployable catalog"
                                 and existing.release_state == "discovered"
                                 and existing.validation_state == "valid"
                             ):
@@ -118,7 +128,7 @@ class BlueprintSyncService:
                         continue
 
                     should_import = False
-                    if auto_import:
+                    if auto_import and not removed and source.is_active:
                         try:
                             validate_blueprint_manifest(manifest)
                             should_import = True
@@ -147,16 +157,28 @@ class BlueprintSyncService:
                     logger.warning("Blueprint sync skipped manifest %s: %s", manifest_path, e)
                     results["errors"].append(f"{manifest_path}: {e}")
 
-            deactivate_older_active_blueprint_releases(self.db, blueprint_source_id=source.id)
+            if results["releases_invalid"]:
+                results["errors"].append("Invalid blueprint manifests; retirement skipped")
+            if not discovered_blueprints and self.db.query(BlueprintRelease).filter(
+                BlueprintRelease.blueprint_source_id == source.id
+            ).first() is not None:
+                results["errors"].append("Empty discovery for a non-empty blueprint catalog; retirement skipped")
+            if results["errors"]:
+                for prior, reason in originally_active:
+                    prior.is_active = True
+                    prior.state_reason = reason
             if discovered_blueprint_ids and not results["errors"]:
+                deactivate_older_active_blueprint_releases(self.db, blueprint_source_id=source.id)
                 deactivate_orphaned_blueprint_releases(
                     self.db,
                     blueprint_source_id=source.id,
                     present_blueprint_ids=discovered_blueprint_ids,
                     ref_label=source.branch or source.git_ref or "HEAD",
                 )
-            source.sync_status = "success"
-            source.sync_error = None if results["blueprints_found"] > 0 else "No forge-blueprint.json manifests found"
+            source.sync_status = "failed" if results["errors"] else "success"
+            source.sync_error = "; ".join(results["errors"][:3]) if results["errors"] else (
+                None if results["blueprints_found"] > 0 else "No forge-blueprint.json manifests found"
+            )
             source.last_synced_at = func.now()
             source.release_count = self._count_active_releases_for_source(source.id)
             self.db.commit()

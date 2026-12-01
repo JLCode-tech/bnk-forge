@@ -65,6 +65,8 @@ def seed_stack_templates(db: Session) -> tuple[int, int]:
         ).first()
 
         if existing:
+            if existing.created_by not in (None, "system") or existing.forked_from is not None:
+                continue  # A slug collision must not overwrite a user's template.
             # Upsert: update mutable fields from JSON
             changed = False
             for field in UPSERT_FIELDS:
