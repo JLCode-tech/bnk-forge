@@ -20,6 +20,7 @@ import pytest
 from core.encryption import decrypt_value, encrypt_value
 from core.errors import ConflictError
 from models import ModuleLibrary, ModuleSource, ProjectModule, ProjectSecret, StackInstance, Task
+from scripts.remediate_plaintext_secrets import remediate_plaintext_secrets
 from services.credential_normalization import normalize_cne_pull_secret
 from services.execution import supply_chain as sc
 from services.execution.opentofu_runtime import OpenTofuRuntime
@@ -227,6 +228,11 @@ class TestPackageECatalogCredentialIntegrityE2E:
         assert assembled.get("description") != token and assembled["jwt_token"] == token
         _assert_canonical_far(assembled["cne_pull_secret"], sa)
 
+        # R2-03: at-rest remediation of a historical expired plaintext JWT never crashes.
+        legacy = make_project()
+        legacy.project_variables = {"jwt_token": synthetic_jwt(exp=int(time.time()) - 60)}
+        assert remediate_plaintext_secrets(db, dry_run=False, project_id=legacy.id)["secrets_migrated_count"] == 1
+
         # 7. Short/placeholder blueprint inputs fail closed (last: the service rolls back the shared session).
         body.update(name="flo-bad", variables={"jwt_token": "bad", "cne_pull_secret": sa})
         rej = client.post(url, headers=admin_headers, json=body)
@@ -332,13 +338,16 @@ class TestPackageECatalogCredentialIntegrityE2E:
         with pytest.raises(ModuleTreeDigestError):
             runtime._copy_source_from_shared_repo(row.git_source, repo, tempfile.mkdtemp(dir=tmp_path), lib_module=row)
         os.remove(os.path.join(repo, "bnk/flo/leak"))
+        os.symlink(os.path.join(repo, "bnk/flo"), os.path.join(repo, "bnk/alias"))  # R2-02: symlinked subpath
+        with pytest.raises(ModuleTreeDigestError):
+            verify_module_tree(row, os.path.join(repo, "bnk/alias"), repo_root=repo)
 
         # PKG-E-01: v2_164-migrated hashed rows (no tree digest) are never wedged; the latest backfills once.
         grandfathered = ModuleLibraryFactory(db, content_sha256="c" * 64, module_source_id=src.id,
                                              module_source_kind="git_catalog", is_latest=True)
-        verify_module_tree(grandfathered, os.path.join(repo, "bnk/flo"))
-        assert grandfathered.tree_sha256 == row.tree_sha256
+        verify_module_tree(grandfathered, os.path.join(repo, "bnk/flo"), repo_root=repo)
+        assert grandfathered.tree_sha256 == row.tree_sha256 and list(grandfathered.sibling_tree_digests) == ["bnk/common"]
         db.flush()
-        grandfathered.tree_sha256 = "f" * 64  # PKG-E-11: frozen once recorded
+        grandfathered.sibling_tree_digests = {"bnk/common": "f" * 64}  # R2-05: frozen once recorded
         with pytest.raises(ValueError, match="immutable"):
             db.flush()
