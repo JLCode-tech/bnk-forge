@@ -174,7 +174,13 @@ def test_create_project_from_release_creates_modules_and_dependencies(db, make_m
     modules_by_path = {module.path_in_project.split("/")[-2] + "/" + module.path_in_project.split("/")[-1]: module for module in modules}
     cluster_module = modules_by_path["modules/cluster"]
     license_module = modules_by_path["modules/license"]
-    assert cluster_module.variable_overrides["ibmcloud_api_key"] == "secret"
+    assert "ibmcloud_api_key" not in (cluster_module.variable_overrides or {})
+    from services.secrets_service import SecretsService
+
+    exec_secrets = SecretsService(db).get_secrets_for_execution(
+        result["project_id"], path_in_project=cluster_module.path_in_project
+    )
+    assert exec_secrets["ibmcloud_api_key"] == "secret"
     assert license_module.deployment_order > cluster_module.deployment_order
 
 
@@ -355,7 +361,13 @@ def test_create_project_from_release_applies_explicit_ibm_input_source_mappings(
     )
 
     assert cluster_module is not None
-    assert cluster_module.variable_overrides["ibmcloud_api_key"] == "template-secret"
+    assert "ibmcloud_api_key" not in (cluster_module.variable_overrides or {})
+    from services.secrets_service import SecretsService
+
+    exec_secrets = SecretsService(db).get_secrets_for_execution(
+        result["project_id"], path_in_project=cluster_module.path_in_project
+    )
+    assert exec_secrets["ibmcloud_api_key"] == "template-secret"
     assert cluster_module.variable_overrides["ibmcloud_cluster_region"] == "us-south"
     assert cluster_module.variable_overrides["ibmcloud_resource_group"] == "platform-rg"
 
@@ -583,7 +595,13 @@ def test_create_project_from_release_inherits_ibm_values_from_credential_templat
 
     assert cluster_module is not None
     assert cluster_module.variable_overrides["ibmcloud_cluster_region"] == "eu-de"
-    assert cluster_module.variable_overrides["ibmcloud_api_key"] == "template-secret"
+    assert "ibmcloud_api_key" not in (cluster_module.variable_overrides or {})
+    from services.secrets_service import SecretsService
+
+    exec_secrets = SecretsService(db).get_secrets_for_execution(
+        result["project_id"], path_in_project=cluster_module.path_in_project
+    )
+    assert exec_secrets["ibmcloud_api_key"] == "template-secret"
     assert cluster_module.variable_overrides["ibmcloud_resource_group"] == "platform-rg"
     assert cluster_module.variable_overrides["openshift_cluster_name"] == "tf-openshift-abc123"
 
