@@ -408,7 +408,7 @@ app.include_router(cloud_auth_router)
 app.include_router(state_viewer_router)  # State file viewer - fixed for v2
 app.include_router(notifications_router)
 app.include_router(notifications_ws_router)  # WebSocket — no JWT auth (WS has no Request headers)
-app.include_router(tasks_ws_router)  # WebSocket — registered first (no JWT auth, WS has no Request headers)
+app.include_router(tasks_ws_router)  # WebSocket — registered before tasks_router; enforces token & project scope auth
 app.include_router(tasks_router)
 app.include_router(drift_router)  # Drift detection v2 - uses OpenTofuRuntime
 app.include_router(system_public_router)  # Health endpoint — no auth (Docker healthcheck)

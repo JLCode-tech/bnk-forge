@@ -36,12 +36,12 @@ from core.errors import BadRequestError, ForbiddenError, NotFoundError, handle_r
 from database import get_db
 from models import ModuleLibrary, Project, ProjectModule, Task, User
 from routes.auth import (
+    ALL_ROLES,
     ROLE_ADMIN,
     _check_ownership,
     _check_project_token_scope,
     check_project_read_access,
     effective_role,
-    is_project_readable,
     require_operator,
     require_viewer,
 )
@@ -52,46 +52,57 @@ from services.websocket_service import ws_manager
 _TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"], dependencies=[Depends(require_viewer)])
-# WebSocket router — no auth dependency (WebSocket doesn't have Request headers for JWT)
+# WebSocket router — authenticates handshake explicitly via token query/header/subprotocol
 ws_router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 logger = logging.getLogger(__name__)
 
 
 def _apply_readable_task_scope(query, db: Session, user: User):
-    """Restrict a Task query to projects readable by *user* (and within token project scope)."""
+    """Restrict a Task query to projects readable by *user* via pure SQL subqueries (zero N+1 project loads)."""
     from sqlalchemy import and_, or_
 
     scoped_ids = getattr(user, "request_project_ids", None)
-    all_projects = db.query(Project.id, Project.user_id, Project.visibility).all()
-    unreadable_pids = {
-        pid for pid, uid, vis in all_projects if not is_project_readable(user, pid, uid, vis)
-    }
+    role = effective_role(user)
 
     if scoped_ids is not None:
-        allowed_pids = set(scoped_ids) - unreadable_pids
-        if not allowed_pids:
+        if not scoped_ids:
             return query.filter(Task.id == -1)
+        if role == ROLE_ADMIN:
+            readable_proj_subq = db.query(Project.id).filter(Project.id.in_(scoped_ids))
+        else:
+            readable_proj_subq = db.query(Project.id).filter(
+                Project.id.in_(scoped_ids),
+                or_(
+                    Project.user_id.is_(None),
+                    Project.user_id == user.id,
+                    Project.visibility == "public",
+                ),
+            )
         allowed_mod_subq = db.query(ProjectModule.id).filter(
-            ProjectModule.project_id.in_(allowed_pids)
+            ProjectModule.project_id.in_(readable_proj_subq)
         )
-        query = query.filter(
+        return query.filter(
             or_(
-                Task.project_id.in_(allowed_pids),
+                Task.project_id.in_(readable_proj_subq),
                 and_(Task.project_id.is_(None), Task.module_id.in_(allowed_mod_subq)),
             )
         ).filter(
             or_(Task.module_id.is_(None), Task.module_id.in_(allowed_mod_subq))
         )
+
+    if role == ROLE_ADMIN:
         return query
 
-    if effective_role(user) == ROLE_ADMIN or not unreadable_pids:
-        return query
-
+    unreadable_proj_subq = db.query(Project.id).filter(
+        Project.user_id.isnot(None),
+        Project.user_id != user.id,
+        or_(Project.visibility.is_(None), Project.visibility != "public"),
+    )
     unreadable_mod_subq = db.query(ProjectModule.id).filter(
-        ProjectModule.project_id.in_(unreadable_pids)
+        ProjectModule.project_id.in_(unreadable_proj_subq)
     )
     return query.filter(
-        or_(Task.project_id.is_(None), ~Task.project_id.in_(unreadable_pids))
+        or_(Task.project_id.is_(None), ~Task.project_id.in_(unreadable_proj_subq))
     ).filter(
         or_(Task.module_id.is_(None), ~Task.module_id.in_(unreadable_mod_subq))
     )
@@ -244,8 +255,9 @@ def get_tasks(
         func.length(Task.logs).label("logs_full_size")
     ).order_by(desc(Task.created_at)).limit(limit).offset(offset).all()
 
-    # Format response
+    # Format response (memoize per-project schema/secret redaction state across rows)
     tasks_data = []
+    redaction_cache: dict[int, tuple[set[str], list[str]]] = {}
     for task, logs_full_size in rows:
         owning_pid = task.project_id or (task.module.project_id if task.module else None)
         task_dict = {
@@ -264,7 +276,13 @@ def get_tasks(
             "triggered_by": task.triggered_by,
             "command": task.command,
             "exit_code": task.exit_code,
-            "error": redact_log_text_for_project(db, owning_pid, task.error),
+            "error": (
+                redact_log_text_for_project(
+                    db, owning_pid, task.error, _project_cache=redaction_cache
+                )
+                if task.error
+                else task.error
+            ),
             "archived": task.archived,
             # NULL logs → length is NULL → report 0, matching the detail
             # endpoint's ``len(logs) if logs else 0``. ``logs_truncated`` is
@@ -655,8 +673,68 @@ def delete_task(
     return {"success": True, "task_id": task_id, "deleted": True}
 
 
+def _extract_ws_bearer_token(websocket: WebSocket, query_token: str | None) -> str | None:
+    """Extract bearer token from Authorization header, ``?token=`` query param, or WebSocket subprotocol."""
+    auth_header = websocket.headers.get("authorization") or websocket.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        candidate = auth_header.split(" ", 1)[1].strip()
+        if candidate:
+            return candidate
+    if query_token and query_token.strip():
+        return query_token.strip()
+    proto_hdr = websocket.headers.get("sec-websocket-protocol") or ""
+    for part in proto_hdr.split(","):
+        p = part.strip()
+        for prefix in ("bearer.", "bnk-auth."):
+            if p.startswith(prefix) and len(p) > len(prefix):
+                return p[len(prefix):]
+    return None
+
+
+def _authenticate_ws_token_sync(raw_token: str) -> dict | None:
+    """Verify JWT or ``bnk_`` API token against active User state and return auth context."""
+    import database
+    from services.auth_service import enforce_password_change, get_user_from_token
+
+    sess = database.SessionLocal()
+    try:
+        if raw_token.startswith("bnk_"):
+            from services.api_token_service import ApiTokenService, clamp_role
+
+            user, api_token = ApiTokenService(sess).verify(raw_token)
+            user.request_role = clamp_role(api_token.role, user.role)
+            tok_proj_id = getattr(api_token, "project_id", None)
+            tok_proj_ids = getattr(api_token, "project_ids", None)
+            if tok_proj_id is not None:
+                user.request_project_ids = frozenset({int(tok_proj_id)})
+            elif isinstance(tok_proj_ids, (list, tuple, set)):
+                user.request_project_ids = frozenset(int(pid) for pid in tok_proj_ids)
+        else:
+            user = get_user_from_token(sess, raw_token)
+
+        if user is None or not getattr(user, "is_active", True):
+            return None
+        enforce_password_change("/api/tasks/ws/tasks", user)
+        role = effective_role(user)
+        if role not in ALL_ROLES:
+            return None
+        scoped = getattr(user, "request_project_ids", None)
+        return {
+            "user_id": user.id,
+            "role": role,
+            "request_project_ids": frozenset(scoped) if scoped is not None else None,
+        }
+    except Exception:
+        return None
+    finally:
+        sess.close()
+
+
 @ws_router.websocket("/ws/tasks")
-async def websocket_task_updates(websocket: WebSocket):
+async def websocket_task_updates(
+    websocket: WebSocket,
+    token: str | None = Query(None),
+):
     """
     WebSocket endpoint for real-time task updates.
 
@@ -676,7 +754,7 @@ async def websocket_task_updates(websocket: WebSocket):
     }
 
     Usage:
-        const ws = new WebSocket('ws://localhost/api/tasks/ws/tasks');
+        const ws = new WebSocket('ws://localhost/api/tasks/ws/tasks?token=...');
         ws.onmessage = (event) => {
             const update = JSON.parse(event.data);
             if (update.type === 'task_update') {
@@ -684,7 +762,20 @@ async def websocket_task_updates(websocket: WebSocket):
             }
         };
     """
-    await ws_manager.connect(websocket)
+    from core.config import settings
+
+    auth_ctx: dict | None = None
+    if settings.REQUIRE_AUTH:
+        raw_token = _extract_ws_bearer_token(websocket, token)
+        if not raw_token:
+            await websocket.close(code=4401, reason="Unauthorized — authentication token required")
+            return
+        auth_ctx = await asyncio.to_thread(_authenticate_ws_token_sync, raw_token)
+        if auth_ctx is None:
+            await websocket.close(code=4401, reason="Unauthorized — invalid, expired, or revoked token")
+            return
+
+    await ws_manager.connect(websocket, auth_context=auth_ctx)
 
     try:
         # Keep connection alive and listen for client messages

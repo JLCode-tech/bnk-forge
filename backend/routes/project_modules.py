@@ -248,19 +248,20 @@ def add_module_to_project(
 ):
     """Add a module from the library to a project"""
     from models import ModuleLibrary
-    from services.secret_containment import collect_project_module_schemas, collect_sensitive_schema_info
+    from services.secret_containment import collect_add_module_effective_sensitivity
 
     svc = ProjectModuleService(db)
     lib_mod = db.query(ModuleLibrary).filter(ModuleLibrary.id == request.module_library_id).first()
-    m_top, m_nested = collect_sensitive_schema_info(
-        variables_schema=lib_mod.variables_schema if lib_mod else None,
-        inputs_metadata=lib_mod.inputs_metadata if lib_mod else None,
+    eff_top, eff_nested = collect_add_module_effective_sensitivity(
+        db,
+        project_id,
+        lib_mod,
+        request.path_in_project,
     )
-    proj_top, proj_nested, _ = collect_project_module_schemas(db, project_id)
     validate_module_override_shell_safety(
         request.variable_overrides,
-        sensitive_top_names=m_top | proj_top,
-        sensitive_nested_paths=m_nested | proj_nested,
+        sensitive_top_names=eff_top,
+        sensitive_nested_paths=eff_nested,
     )
     result = svc.add_module(
         project_id=project_id,

@@ -31,7 +31,6 @@ from services.secret_containment import (
     active_secret_presence_for_project,
     collect_module_effective_sensitivity,
     collect_sensitive_output_names,
-    collect_sensitive_schema_info,
     extract_and_persist_secrets,
     record_module_sensitive_provenance,
     redact_log_text_for_project,
@@ -273,18 +272,22 @@ class ProjectModuleService(BaseService):
                 context_resolved_var_names=effective_skip_names,
             )
 
-        mod_top, mod_nested = collect_sensitive_schema_info(
-            variables_schema=library_module.variables_schema,
-            inputs_metadata=library_module.inputs_metadata,
-        )
+        from services.secret_containment import collect_add_module_effective_sensitivity
+
         if extra_sensitive_var_names:
-            mod_top |= set(extra_sensitive_var_names)
             record_module_sensitive_provenance(
                 self.db,
                 project_id,
                 module_scope=path_in_project,
                 sensitive_names=set(extra_sensitive_var_names),
             )
+        mod_top, mod_nested = collect_add_module_effective_sensitivity(
+            self.db,
+            project_id,
+            library_module,
+            path_in_project,
+            extra_sensitive_var_names=extra_sensitive_var_names,
+        )
 
         sanitized_overrides, _ = extract_and_persist_secrets(
             self.db,

@@ -1190,12 +1190,16 @@ def create_deployment_record(db, task: TaskModel, module: ProjectModule, action:
     return deployment
 
 
-def _publish_task_completion(task: TaskModel) -> None:
+def _publish_task_completion(task: TaskModel, db=None) -> None:
     """
-    Publish WebSocket update for task completion/failure.
+    Publish WebSocket update for task completion/failure (with project-aware secret redaction).
     DRY helper to avoid duplicated publish_task_update calls.
     """
+    from services.secret_containment import redact_log_text_for_project, redact_variables_dict
     from services.websocket_service import publish_task_update
+
+    safe_error = redact_log_text_for_project(db, task.project_id, task.error) if task.error else task.error
+    safe_meta = redact_variables_dict(task.meta_data) if isinstance(task.meta_data, dict) else task.meta_data
     publish_task_update(
         task_id=task.id,
         status=task.status,
@@ -1203,9 +1207,9 @@ def _publish_task_completion(task: TaskModel) -> None:
         module_id=task.module_id,
         task_type=task.task_type,
         exit_code=task.exit_code,
-        error=task.error,
+        error=safe_error,
         duration_seconds=task.duration_seconds,
-        metadata=task.meta_data
+        metadata=safe_meta,
     )
 
 
@@ -1230,7 +1234,7 @@ class CallbackTask(Task):
                 # this the WebSocket task_update event never fires when the body set
                 # status='completed' before returning, leaving the UI stuck on
                 # 'applying' until manual refresh.
-                _publish_task_completion(task)
+                _publish_task_completion(task, db=db)
             except Exception as e:
                 logger.error(f"Error updating task success status: {e}")
 
@@ -1250,6 +1254,6 @@ class CallbackTask(Task):
                         task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
                     db.commit()
                 # Always publish, same reason as on_success.
-                _publish_task_completion(task)
+                _publish_task_completion(task, db=db)
             except Exception as e:
                 logger.error(f"Error updating task failure status: {e}")

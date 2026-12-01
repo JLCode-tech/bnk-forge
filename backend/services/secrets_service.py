@@ -228,7 +228,7 @@ class SecretsService:
         violation on the project_id+name index).
         """
         from core.errors import BadRequestError
-        from services.secret_containment import REDACTED_VALUE
+        from services.secret_containment import REDACTED_VALUE, encode_secret_value
 
         if isinstance(value, str) and value.strip() == REDACTED_VALUE:
             existing_active = self.get_secret_by_name(project_id, name)
@@ -241,7 +241,7 @@ class SecretsService:
             name,
             {
                 "secret_type": "value",
-                "value_encrypted": encrypt_value(value),
+                "value_encrypted": encrypt_value(encode_secret_value(value)),
                 "description": description,
                 "target_module_path": target_module_path,
                 "target_variable_name": target_variable_name,
@@ -297,16 +297,21 @@ class SecretsService:
         target_variable_name: str | None = None,
     ) -> ProjectSecret:
         """Update a value secret."""
+        from services.secret_containment import (
+            REDACTED_VALUE,
+            TEMPLATE_REF_SECRET_TYPE,
+            encode_secret_value,
+        )
+
         secret = self.get_secret(project_id, secret_id)
         if not secret:
             raise ValueError("Secret not found")
-        if secret.secret_type != "value":
+        if secret.secret_type not in ("value", TEMPLATE_REF_SECRET_TYPE):
             raise ValueError("Secret is not a value secret")
 
-        from services.secret_containment import REDACTED_VALUE
-
         if value is not None and not (isinstance(value, str) and value.strip() == REDACTED_VALUE):
-            secret.value_encrypted = encrypt_value(value)
+            secret.secret_type = "value"
+            secret.value_encrypted = encrypt_value(encode_secret_value(value))
         if description is not None:
             secret.description = description
         if target_module_path is not None:
@@ -349,12 +354,14 @@ class SecretsService:
         Get decrypted value.
 
         Args:
-            secret: ProjectSecret (must be value type)
+            secret: ProjectSecret (must be value or template_ref type)
 
         Returns:
             Decrypted string value
         """
-        if secret.secret_type != "value":
+        from services.secret_containment import TEMPLATE_REF_SECRET_TYPE
+
+        if secret.secret_type not in ("value", TEMPLATE_REF_SECRET_TYPE):
             raise ValueError("Secret is not a value secret")
 
         return decrypt_value(secret.value_encrypted)
@@ -462,14 +469,23 @@ class SecretsService:
         matched.sort(key=lambda item: (item[0], item[1]))
         return [(spec, sec) for spec, _, sec in matched]
 
-    def _resolve_value_secret_for_execution(self, project_id: int, secret: ProjectSecret) -> Any:
-        """Decrypt a value secret (or resolve a dynamic credential_template ref), failing closed on error."""
+    def _resolve_value_secret_for_execution(
+        self,
+        project_id: int,
+        secret: ProjectSecret,
+        *,
+        module_path: str | None = None,
+        path_in_project: str | None = None,
+    ) -> Any:
+        """Decrypt a value secret (or resolve an authenticated out-of-band credential_template ref), failing closed on error."""
         from models import CloudCredentialTemplate, Project
         from services.credential_template_service import CredentialTemplateService
         from services.secret_containment import (
+            TEMPLATE_REF_SECRET_TYPE,
             SecretResolutionError,
             decode_secret_value,
             extract_credential_template_ref,
+            is_authorized_template_ref_target,
         )
 
         var_label = secret.target_variable_name or secret.name or f"id={secret.id}"
@@ -484,8 +500,25 @@ class SecretsService:
                 f"Failed to decrypt active secret '{var_label}' (id={secret.id}) in project {project_id}"
             ) from exc
 
-        ref_field = extract_credential_template_ref(decrypted_raw)
-        if ref_field is not None:
+        if secret.secret_type == TEMPLATE_REF_SECRET_TYPE:
+            ref_field = extract_credential_template_ref(
+                decrypted_raw,
+                secret_type=secret.secret_type,
+                project_id=project_id,
+                secret_name=secret.name,
+                require_authenticated=True,
+            )
+            if ref_field is None or not is_authorized_template_ref_target(
+                self.db,
+                project_id,
+                secret,
+                ref_field,
+                module_path=module_path,
+                path_in_project=path_in_project,
+            ):
+                raise SecretResolutionError(
+                    f"Unauthorized or malformed credential_template reference for secret '{var_label}' in project {project_id}"
+                )
             project = self.db.query(Project).filter(Project.id == project_id).first()
             tpl = getattr(project, "credential_template", None) if project is not None else None
             if tpl is None and project is not None and project.credential_template_id:
@@ -532,6 +565,7 @@ class SecretsService:
     ) -> dict[str, Any]:
         """Resolve decrypted value secrets (including module-scoped & nested) in memory."""
         from services.secret_containment import (
+            TEMPLATE_REF_SECRET_TYPE,
             is_nested_secret_record,
             set_nested_path,
         )
@@ -557,8 +591,13 @@ class SecretsService:
                         content = self._resolve_file_secret_for_execution(project_id, secret)
                         decoded_text = content.decode("utf-8", errors="replace")
                         value_secrets[target_key] = self._normalize_inline_secret_value(target_key, decoded_text)
-            elif secret.secret_type == "value":
-                raw_val = self._resolve_value_secret_for_execution(project_id, secret)
+            elif secret.secret_type in ("value", TEMPLATE_REF_SECRET_TYPE):
+                raw_val = self._resolve_value_secret_for_execution(
+                    project_id,
+                    secret,
+                    module_path=module_path,
+                    path_in_project=path_in_project,
+                )
                 normalized = (
                     self._normalize_inline_secret_value(var_key, raw_val)
                     if isinstance(raw_val, str)
@@ -587,6 +626,7 @@ class SecretsService:
         3. Returns list of file paths for file secrets
         """
         from services.secret_containment import (
+            TEMPLATE_REF_SECRET_TYPE,
             is_nested_secret_record,
             set_nested_path,
         )
@@ -629,8 +669,13 @@ class SecretsService:
 
                 logger.debug("Wrote file secret '%s' to %s", secret.name, file_path)
 
-            elif secret.secret_type == "value" and var_key:
-                raw_val = self._resolve_value_secret_for_execution(project_id, secret)
+            elif secret.secret_type in ("value", TEMPLATE_REF_SECRET_TYPE) and var_key:
+                raw_val = self._resolve_value_secret_for_execution(
+                    project_id,
+                    secret,
+                    module_path=module_path,
+                    path_in_project=path_in_project,
+                )
                 normalized = (
                     self._normalize_inline_secret_value(var_key, raw_val)
                     if isinstance(raw_val, str)

@@ -24,7 +24,9 @@ Ensures plaintext secret values are:
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -34,7 +36,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from core.encryption import decrypt_value, encrypt_value
+from core.encryption import FERNET_KEY, decrypt_value, encrypt_value
 from core.errors import BadRequestError, scrub_secrets
 from models import (
     ModuleLibrary,
@@ -51,6 +53,7 @@ REDACTED_VALUE = "[REDACTED]"
 INHERIT_FROM_TEMPLATE_SENTINEL = "__inherited_from_template__"
 MANAGED_SECRET_DESCRIPTION = "Managed encrypted variable secret"
 TEMPLATE_REF_SECRET_DESCRIPTION = "Inherited credential_template secret"
+TEMPLATE_REF_SECRET_TYPE = "template_ref"
 
 # Prefix conventions for scoped ProjectSecret.name (max 255 chars on column)
 _NESTED_PREFIX = "__nested__:"
@@ -58,6 +61,7 @@ _MODULE_PREFIX = "module:"
 _JSON_ENVELOPE_KEY = "__forge_secret_json_v1__"
 _CRED_TEMPLATE_REF_KEY = "__forge_cred_template_ref_v1__"
 _PROVENANCE_META_KEY = "sensitive_variable_provenance"
+_INHERITED_TEMPLATE_META_KEY = "credential_template_inherited_vars"
 
 
 class SecretResolutionError(RuntimeError):
@@ -78,14 +82,30 @@ def _is_ignorable_secret_placeholder(value: Any) -> bool:
 
 
 def encode_secret_value(value: Any) -> str:
-    """Encode an arbitrary scalar/JSON secret value for ProjectSecret storage."""
+    """Encode an arbitrary scalar/JSON secret value for ProjectSecret storage.
+
+    Escapes strings whose JSON content carries internal envelope keys so user-supplied
+    secret strings can never collide with or forge internal control envelopes.
+    """
     if isinstance(value, str):
+        trimmed = value.lstrip()
+        if trimmed.startswith("{") and (
+            _JSON_ENVELOPE_KEY in trimmed or _CRED_TEMPLATE_REF_KEY in trimmed
+        ):
+            try:
+                parsed = json.loads(trimmed)
+                if isinstance(parsed, dict) and (
+                    _JSON_ENVELOPE_KEY in parsed or _CRED_TEMPLATE_REF_KEY in parsed
+                ):
+                    return json.dumps({_JSON_ENVELOPE_KEY: True, "value": value}, sort_keys=True)
+            except Exception:
+                return value
         return value
     return json.dumps({_JSON_ENVELOPE_KEY: True, "value": value}, sort_keys=True)
 
 
 def decode_secret_value(raw: str) -> Any:
-    """Decode a stored ProjectSecret string, restoring non-string JSON values if wrapped."""
+    """Decode a stored ProjectSecret string, restoring wrapped JSON or escaped strings."""
     if not isinstance(raw, str):
         return raw
     if raw.startswith("{") and _JSON_ENVELOPE_KEY in raw:
@@ -98,27 +118,70 @@ def decode_secret_value(raw: str) -> Any:
     return raw
 
 
-def encode_credential_template_ref(source_field: str) -> str:
+def _compute_template_ref_mac(
+    source_field: str,
+    project_id: int,
+    secret_name: str,
+) -> str:
+    key_bytes = FERNET_KEY if isinstance(FERNET_KEY, bytes) else str(FERNET_KEY).encode("utf-8")
+    msg = f"forge-cred-ref-v2:{project_id}:{secret_name}:{source_field}".encode()
+    return hmac.new(key_bytes, msg, hashlib.sha256).hexdigest()
+
+
+def encode_credential_template_ref(
+    source_field: str,
+    *,
+    project_id: int | None = None,
+    secret_name: str | None = None,
+) -> str:
     """Encode a dynamic reference to a CloudCredentialTemplate field."""
-    return json.dumps(
-        {_CRED_TEMPLATE_REF_KEY: True, "source_field": source_field},
-        sort_keys=True,
-    )
+    payload: dict[str, Any] = {_CRED_TEMPLATE_REF_KEY: True, "source_field": source_field}
+    if project_id is not None and secret_name is not None:
+        payload["project_id"] = project_id
+        payload["secret_name"] = secret_name
+        payload["mac"] = _compute_template_ref_mac(source_field, project_id, secret_name)
+    return json.dumps(payload, sort_keys=True)
 
 
-def extract_credential_template_ref(raw: Any) -> str | None:
-    """Return ``source_field`` when *raw* is a credential-template reference envelope."""
+def extract_credential_template_ref(
+    raw: Any,
+    *,
+    secret_type: str | None = None,
+    project_id: int | None = None,
+    secret_name: str | None = None,
+    require_authenticated: bool = False,
+) -> str | None:
+    """Return ``source_field`` when *raw* is a credential-template reference envelope.
+
+    When ``require_authenticated=True`` (runtime resolution), enforces both out-of-band
+    ``secret_type == 'template_ref'`` AND a valid HMAC binding ``(project_id, secret_name, source_field)``.
+    """
+    if require_authenticated and secret_type != TEMPLATE_REF_SECRET_TYPE:
+        return None
     if not isinstance(raw, str) or not raw.startswith("{") or _CRED_TEMPLATE_REF_KEY not in raw:
         return None
     try:
         parsed = json.loads(raw)
-        if isinstance(parsed, dict) and parsed.get(_CRED_TEMPLATE_REF_KEY) is True:
-            sf = parsed.get("source_field")
-            if isinstance(sf, str) and sf.strip():
-                return sf.strip()
+        if not isinstance(parsed, dict) or parsed.get(_CRED_TEMPLATE_REF_KEY) is not True:
+            return None
+        sf = parsed.get("source_field")
+        if not isinstance(sf, str) or not sf.strip():
+            return None
+        clean_sf = sf.strip()
+        if require_authenticated:
+            if project_id is None or not secret_name:
+                return None
+            if parsed.get("project_id") != project_id or parsed.get("secret_name") != secret_name:
+                return None
+            mac = parsed.get("mac")
+            if not isinstance(mac, str):
+                return None
+            expected = _compute_template_ref_mac(clean_sf, project_id, secret_name)
+            if not hmac.compare_digest(mac, expected):
+                return None
+        return clean_sf
     except Exception:
         return None
-    return None
 
 
 def build_scoped_secret_identity(
@@ -482,6 +545,94 @@ def collect_module_effective_sensitivity(
     return top, nested
 
 
+def _strip_instance_module_prefix(path: str) -> str:
+    """Strip ``imported-blueprint/<id>/`` or ``stack-<id>/`` prefix from a project module path."""
+    clean = path.strip().strip("/")
+    if clean.startswith("imported-blueprint/"):
+        parts = clean.split("/")
+        if len(parts) >= 3:
+            return "/".join(parts[2:])
+    elif clean.startswith("stack-"):
+        parts = clean.split("/")
+        if len(parts) >= 2:
+            return "/".join(parts[1:])
+    return clean
+
+
+def collect_add_module_effective_sensitivity(
+    db: Session,
+    project_id: int,
+    library_module: ModuleLibrary | None,
+    path_in_project: str | None,
+    *,
+    extra_sensitive_var_names: set[str] | None = None,
+) -> tuple[set[str], set[tuple[str, ...]]]:
+    """Gather sensitivity strictly scoped to the module being added (never unrelated project-wide secrets)."""
+    top, nested = collect_sensitive_schema_info(
+        variables_schema=library_module.variables_schema if library_module else None,
+        inputs_metadata=library_module.inputs_metadata if library_module else None,
+    )
+    if extra_sensitive_var_names:
+        top |= set(extra_sensitive_var_names)
+
+    mod_path = library_module.path if library_module else None
+    pip = (path_in_project or "").strip().strip("/") or None
+
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if project is not None and isinstance(project.meta_data, dict):
+        prov = project.meta_data.get(_PROVENANCE_META_KEY)
+        if isinstance(prov, dict):
+            mods_prov = prov.get("modules")
+            if isinstance(mods_prov, dict):
+                for candidate_scope in (pip, mod_path):
+                    if candidate_scope:
+                        clean_cs = candidate_scope.strip().strip("/")
+                        for mname in mods_prov.get(clean_cs) or []:
+                            if isinstance(mname, str) and mname:
+                                top.add(mname)
+
+    if pip and pip.startswith("imported-blueprint/"):
+        all_st = db.query(StackInstance).filter(StackInstance.project_id == project_id).all()
+        if isinstance(all_st, list):
+            for st in all_st:
+                if not isinstance(st, StackInstance):
+                    continue
+                rel = getattr(st, "blueprint_release", None)
+                manifest = getattr(rel, "manifest", None) if rel is not None else None
+                if isinstance(manifest, dict):
+                    bp_top, bp_nested = _blueprint_manifest_module_sensitive_names(
+                        manifest, module_path=mod_path, path_in_project=pip
+                    )
+                    top |= bp_top
+                    nested |= bp_nested
+
+    # Only include ProjectSecret rows explicitly targeting this module path (spec >= 2),
+    # never unscoped project-wide rows created for unrelated secrets.
+    if mod_path or pip:
+        rows = db.query(ProjectSecret).filter(ProjectSecret.project_id == project_id).all()
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, ProjectSecret) or not row.target_module_path:
+                    continue
+                spec = module_target_specificity(
+                    row.target_module_path, module_path=mod_path, path_in_project=pip
+                )
+                if spec < 2:
+                    continue
+                var_key = row.target_variable_name or row.name
+                if not var_key:
+                    continue
+                if is_nested_secret_record(row) and "." in var_key:
+                    parts = tuple(p for p in var_key.split(".") if p)
+                    if parts:
+                        nested.add(parts)
+                        nested.add(tuple("*" if p.isdigit() else p for p in parts))
+                elif not var_key.startswith((_MODULE_PREFIX, _NESTED_PREFIX)):
+                    top.add(var_key)
+
+    return top, nested
+
+
 def collect_catalog_module_sensitivity(
     db: Session,
     module_path: str | None,
@@ -492,10 +643,12 @@ def collect_catalog_module_sensitivity(
     clean_path = module_path.strip().strip("/")
     if not clean_path:
         return set(), set(), set()
+    stripped_path = _strip_instance_module_prefix(clean_path)
+    candidates = {clean_path, stripped_path} - {""}
 
     rows = (
         db.query(ModuleLibrary)
-        .filter((ModuleLibrary.path == clean_path) | (ModuleLibrary.source_path == clean_path))
+        .filter((ModuleLibrary.path.in_(candidates)) | (ModuleLibrary.source_path.in_(candidates)))
         .all()
     )
     if not isinstance(rows, list):
@@ -575,6 +728,74 @@ def upsert_encrypted_project_secret(
     return secret
 
 
+def _record_inherited_template_binding(
+    db: Session,
+    project_id: int,
+    secret_name: str,
+    source_field: str,
+) -> None:
+    """Persist out-of-band provenance for an authorized credential_template ref on Project.meta_data."""
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if project is None:
+        return
+    meta = dict(project.meta_data or {}) if isinstance(project.meta_data, dict) else {}
+    bindings = dict(meta.get(_INHERITED_TEMPLATE_META_KEY) or {})
+    if bindings.get(secret_name) == source_field:
+        return
+    bindings[secret_name] = source_field
+    meta[_INHERITED_TEMPLATE_META_KEY] = bindings
+    project.meta_data = meta
+    flag_modified(project, "meta_data")
+    db.flush()
+
+
+def is_authorized_template_ref_target(
+    db: Session,
+    project_id: int,
+    secret: ProjectSecret,
+    source_field: str,
+    *,
+    module_path: str | None = None,
+    path_in_project: str | None = None,
+) -> bool:
+    """Verify *secret* is an authorized out-of-band credential_template reference for its target variable."""
+    if secret.secret_type != TEMPLATE_REF_SECRET_TYPE:
+        return False
+
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if project is not None and isinstance(project.meta_data, dict):
+        bindings = project.meta_data.get(_INHERITED_TEMPLATE_META_KEY)
+        if isinstance(bindings, dict) and bindings.get(secret.name) == source_field:
+            return True
+
+    # Also allow if the target module explicitly declares source == 'credential_template'
+    var_name = secret.target_variable_name or secret.name
+    for cand_path in (module_path, path_in_project, secret.target_module_path):
+        if not cand_path:
+            continue
+        stripped = _strip_instance_module_prefix(cand_path)
+        libs = (
+            db.query(ModuleLibrary)
+            .filter((ModuleLibrary.path.in_({cand_path, stripped})) | (ModuleLibrary.source_path.in_({cand_path, stripped})))
+            .all()
+        )
+        if isinstance(libs, list):
+            for lib in libs:
+                if not isinstance(lib, ModuleLibrary):
+                    continue
+                for entry in lib.variables_schema or []:
+                    if isinstance(entry, dict) and entry.get("name") == var_name and entry.get("source") == "credential_template":
+                        return True
+                im = lib.inputs_metadata
+                if isinstance(im, dict):
+                    for sec in ("required", "optional"):
+                        for entry in im.get(sec) or []:
+                            if isinstance(entry, dict) and entry.get("name") == var_name and entry.get("source") == "credential_template":
+                                return True
+
+    return False
+
+
 def upsert_credential_template_ref_secret(
     db: Session,
     *,
@@ -584,8 +805,15 @@ def upsert_credential_template_ref_secret(
     target_module_path: str | None = None,
     target_variable_name: str | None = None,
 ) -> ProjectSecret:
-    """Store an encrypted dynamic reference to a CloudCredentialTemplate field."""
-    encrypted = encrypt_value(encode_credential_template_ref(source_field))
+    """Store an out-of-band, HMAC-bound dynamic reference to a CloudCredentialTemplate field."""
+    encrypted = encrypt_value(
+        encode_credential_template_ref(
+            source_field,
+            project_id=project_id,
+            secret_name=name,
+        )
+    )
+    _record_inherited_template_binding(db, project_id, name, source_field)
     existing = (
         db.query(ProjectSecret)
         .filter(
@@ -596,14 +824,14 @@ def upsert_credential_template_ref_secret(
     )
     if existing is not None:
         existing.is_active = True
-        existing.secret_type = "value"
+        existing.secret_type = TEMPLATE_REF_SECRET_TYPE
         existing.value_encrypted = encrypted
         existing.file_content_encrypted = None
         existing.filename = None
         existing.file_size = None
         existing.mime_type = None
         existing.target_module_path = target_module_path
-        existing.target_variable_name = target_variable_name
+        existing.target_variable_name = target_variable_name or name
         existing.description = TEMPLATE_REF_SECRET_DESCRIPTION
         db.flush()
         return existing
@@ -611,10 +839,10 @@ def upsert_credential_template_ref_secret(
     secret = ProjectSecret(
         project_id=project_id,
         name=name,
-        secret_type="value",
+        secret_type=TEMPLATE_REF_SECRET_TYPE,
         value_encrypted=encrypted,
         target_module_path=target_module_path,
-        target_variable_name=target_variable_name,
+        target_variable_name=target_variable_name or name,
         description=TEMPLATE_REF_SECRET_DESCRIPTION,
         is_active=True,
     )
@@ -704,7 +932,11 @@ def _has_active_secret_for_path(
 
 
 def _project_global_secret_matches(db: Session, project_id: int, var_name: str, candidate_value: Any) -> bool:
-    """Return True if an active global ProjectSecret for *var_name* already holds *candidate_value*."""
+    """Return True only if an active global concrete value ProjectSecret for *var_name* holds *candidate_value*.
+
+    Never dedupes an explicit concrete override against a ``template_ref`` row, so
+    module- or stack-scoped credential overrides always survive global template inheritance.
+    """
     existing = (
         db.query(ProjectSecret)
         .filter(
@@ -720,10 +952,37 @@ def _project_global_secret_matches(db: Session, project_id: int, var_name: str, 
         return False
     try:
         raw_dec = decrypt_value(existing.value_encrypted)
-        if extract_credential_template_ref(raw_dec) is not None:
-            return True
         current = decode_secret_value(raw_dec)
         return current == candidate_value
+    except Exception:
+        return False
+
+
+def _project_global_template_ref_matches(db: Session, project_id: int, var_name: str, source_field: str) -> bool:
+    """Return True if an active global ``template_ref`` ProjectSecret for *var_name* already binds *source_field*."""
+    existing = (
+        db.query(ProjectSecret)
+        .filter(
+            ProjectSecret.project_id == project_id,
+            ProjectSecret.name == var_name,
+            ProjectSecret.target_module_path.is_(None),
+            ProjectSecret.is_active.is_(True),
+            ProjectSecret.secret_type == TEMPLATE_REF_SECRET_TYPE,
+        )
+        .first()
+    )
+    if existing is None or not existing.value_encrypted:
+        return False
+    try:
+        raw_dec = decrypt_value(existing.value_encrypted)
+        existing_sf = extract_credential_template_ref(
+            raw_dec,
+            secret_type=existing.secret_type,
+            project_id=project_id,
+            secret_name=existing.name,
+            require_authenticated=True,
+        )
+        return existing_sf == source_field
     except Exception:
         return False
 
@@ -814,7 +1073,7 @@ def extract_and_persist_secrets(
             if (
                 dedupe_against_project_global
                 and active_scope is not None
-                and _project_global_secret_matches(db, project_id, cur_path[0], val)
+                and _project_global_template_ref_matches(db, project_id, cur_path[0], src_field)
             ):
                 should_write_ref = False
             if persist and should_write_ref:
@@ -1076,11 +1335,23 @@ def _is_secret_row_resolvable(db: Session, row: ProjectSecret) -> bool:
             dec_file = decrypt_value(row.file_content_encrypted)
             return bool(dec_file)
 
+        if row.secret_type not in ("value", TEMPLATE_REF_SECRET_TYPE):
+            return False
         if not row.value_encrypted:
             return False
         raw = decrypt_value(row.value_encrypted)
-        src_field = extract_credential_template_ref(raw)
-        if src_field is not None:
+        if row.secret_type == TEMPLATE_REF_SECRET_TYPE:
+            src_field = extract_credential_template_ref(
+                raw,
+                secret_type=row.secret_type,
+                project_id=row.project_id,
+                secret_name=row.name,
+                require_authenticated=True,
+            )
+            if src_field is None:
+                return False
+            if not is_authorized_template_ref_target(db, row.project_id, row, src_field):
+                return False
             project = db.query(Project).filter(Project.id == row.project_id).first()
             tpl = getattr(project, "credential_template", None) if project is not None else None
             if tpl is None:
@@ -1351,8 +1622,22 @@ def redact_snapshot_config_data(
     proj_top: set[str] = set()
     proj_nested: set[tuple[str, ...]] = set()
     by_path: dict[str, tuple[set[str], set[tuple[str, ...]]]] = {}
+    pm_outs_by_path: dict[str, set[str]] = {}
     if isinstance(project_id, int):
         proj_top, proj_nested, by_path = collect_project_module_schemas(db, project_id)
+        pms = db.query(ProjectModule).filter(ProjectModule.project_id == project_id).all()
+        if isinstance(pms, list):
+            for pm in pms:
+                if not isinstance(pm, ProjectModule):
+                    continue
+                pm_outs = collect_sensitive_output_names(pm.library_module)
+                if not pm_outs:
+                    continue
+                if pm.path_in_project:
+                    pm_outs_by_path[pm.path_in_project] = pm_outs_by_path.get(pm.path_in_project, set()) | pm_outs
+                if pm.library_module and pm.library_module.path:
+                    lp = pm.library_module.path
+                    pm_outs_by_path[lp] = pm_outs_by_path.get(lp, set()) | pm_outs
 
     redacted_mc: dict[str, Any] = {}
     for mpath, mentry in mc.items():
@@ -1361,6 +1646,9 @@ def redact_snapshot_config_data(
             continue
         p_top, p_nested = by_path.get(mpath, (set(), set()))
         cat_top, cat_nested, cat_outs = collect_catalog_module_sensitivity(db, mpath)
+        sens_outs = cat_outs | pm_outs_by_path.get(mpath, set()) | pm_outs_by_path.get(
+            _strip_instance_module_prefix(mpath) if isinstance(mpath, str) else "", set()
+        )
         entry_copy = dict(mentry)
         if isinstance(entry_copy.get("variables"), dict):
             entry_copy["variables"] = redact_variables_dict(
@@ -1371,7 +1659,7 @@ def redact_snapshot_config_data(
         if isinstance(entry_copy.get("outputs"), dict):
             entry_copy["outputs"] = redact_variables_dict(
                 entry_copy["outputs"],
-                sensitive_top_names=cat_outs,
+                sensitive_top_names=sens_outs,
             )
         redacted_mc[mpath] = entry_copy
 
@@ -1379,39 +1667,99 @@ def redact_snapshot_config_data(
     return copied
 
 
+def _unwrap_tf_step_value(raw_val: Any) -> tuple[bool, int | str | None]:
+    """Unwrap OpenTofu/Terraform v4 cty-typed step values (e.g. ``{"value": 0, "type": "number"}``)."""
+    if isinstance(raw_val, dict):
+        if "value" in raw_val:
+            inner = raw_val["value"]
+            if isinstance(inner, bool):
+                return False, None
+            if isinstance(inner, (int, str)):
+                return True, inner
+            if isinstance(inner, float) and inner.is_integer():
+                return True, int(inner)
+        return False, None
+    if isinstance(raw_val, bool):
+        return False, None
+    if isinstance(raw_val, (int, str)):
+        return True, raw_val
+    return False, None
+
+
+def _redact_tf_marked_subtree(val: Any) -> Any:
+    """Recursively redact a Terraform state value or subtree identified by ``sensitive_attributes``."""
+    if val in (None, ""):
+        return val
+    if isinstance(val, dict):
+        return {k: _redact_tf_marked_subtree(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_redact_tf_marked_subtree(v) for v in val]
+    return REDACTED_VALUE
+
+
 def _apply_tf_sensitive_attr_mark(container: Any, path_steps: list[dict[str, Any]]) -> None:
-    """Apply a single Terraform v4 ``sensitive_attributes`` path descriptor in place."""
-    if not path_steps:
+    """Apply a single Terraform v4 ``sensitive_attributes`` path descriptor in place (with fail-safe fallback)."""
+    if not path_steps or not isinstance(container, dict):
         return
-    cursor = container
+
+    first_step = path_steps[0]
+    top_attr_key: str | None = None
+    if isinstance(first_step, dict):
+        ok_first, unwrapped_first = _unwrap_tf_step_value(first_step.get("value"))
+        if ok_first and isinstance(unwrapped_first, str) and unwrapped_first in container:
+            top_attr_key = unwrapped_first
+
+    cursor: Any = container
+    parent_ref: Any = None
+    parent_key: int | str | None = None
+
     for step in path_steps[:-1]:
         if not isinstance(step, dict):
+            if top_attr_key is not None:
+                container[top_attr_key] = _redact_tf_marked_subtree(container[top_attr_key])
             return
         stype = step.get("type")
-        sval = step.get("value")
-        if stype == "get_attr" and isinstance(cursor, dict) and sval in cursor:
+        ok_val, sval = _unwrap_tf_step_value(step.get("value"))
+        if not ok_val or sval is None:
+            # Unhashable / cty-complex set index -> fail safe by redacting current subtree
+            if parent_ref is not None and parent_key is not None:
+                parent_ref[parent_key] = _redact_tf_marked_subtree(cursor)
+            elif top_attr_key is not None:
+                container[top_attr_key] = _redact_tf_marked_subtree(container[top_attr_key])
+            return
+
+        if stype == "get_attr" and isinstance(cursor, dict) and isinstance(sval, str) and sval in cursor:
+            parent_ref, parent_key = cursor, sval
             cursor = cursor[sval]
         elif stype == "index" and isinstance(cursor, list) and isinstance(sval, int) and 0 <= sval < len(cursor):
+            parent_ref, parent_key = cursor, sval
             cursor = cursor[sval]
-        elif stype == "index" and isinstance(cursor, dict) and sval in cursor:
+        elif stype == "index" and isinstance(cursor, dict) and isinstance(sval, str) and sval in cursor:
+            parent_ref, parent_key = cursor, sval
             cursor = cursor[sval]
         else:
             return
 
     last = path_steps[-1]
     if not isinstance(last, dict):
+        if top_attr_key is not None:
+            container[top_attr_key] = _redact_tf_marked_subtree(container[top_attr_key])
         return
     ltype = last.get("type")
-    lval = last.get("value")
-    if ltype == "get_attr" and isinstance(cursor, dict) and lval in cursor:
-        if cursor[lval] not in (None, ""):
-            cursor[lval] = REDACTED_VALUE
+    ok_last, lval = _unwrap_tf_step_value(last.get("value"))
+    if not ok_last or lval is None:
+        if parent_ref is not None and parent_key is not None:
+            parent_ref[parent_key] = _redact_tf_marked_subtree(cursor)
+        elif top_attr_key is not None:
+            container[top_attr_key] = _redact_tf_marked_subtree(container[top_attr_key])
+        return
+
+    if ltype == "get_attr" and isinstance(cursor, dict) and isinstance(lval, str) and lval in cursor:
+        cursor[lval] = _redact_tf_marked_subtree(cursor[lval])
     elif ltype == "index" and isinstance(cursor, list) and isinstance(lval, int) and 0 <= lval < len(cursor):
-        if cursor[lval] not in (None, ""):
-            cursor[lval] = REDACTED_VALUE
-    elif ltype == "index" and isinstance(cursor, dict) and lval in cursor:
-        if cursor[lval] not in (None, ""):
-            cursor[lval] = REDACTED_VALUE
+        cursor[lval] = _redact_tf_marked_subtree(cursor[lval])
+    elif ltype == "index" and isinstance(cursor, dict) and isinstance(lval, str) and lval in cursor:
+        cursor[lval] = _redact_tf_marked_subtree(cursor[lval])
 
 
 _SENSITIVE_TF_RESOURCE_ATTRS: dict[str, set[str]] = {
@@ -1445,7 +1793,7 @@ def redact_parsed_state_resource(
                 clean_instances.append(inst)
                 continue
             inst_copy = dict(inst)
-            sens_marks = inst_copy.get("sensitive_attributes") or []
+            sens_marks = inst_copy.pop("sensitive_attributes", None) or []
             for attr_field in ("attributes", "key_attributes"):
                 attrs = inst_copy.get(attr_field)
                 if isinstance(attrs, dict):
@@ -1523,15 +1871,122 @@ def redact_parsed_state_data(
     return copied
 
 
-_EXTENDED_LOG_ASSIGNMENT_RE = re.compile(
-    r'((?:[a-z0-9_]*?(?:password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|passphrase|kubeconfig|credential)[a-z0-9_]*))'
-    r'(\s*(?:=|:)\s*["\']?)(\[REDACTED\]|\*\*\*REDACTED\*\*\*|[^\s,;&"\'}\]]+)',
-    flags=re.IGNORECASE,
+_COMMON_NON_SECRET_WORDS: frozenset[str] = frozenset(
+    {
+        "admin",
+        "administrator",
+        "root",
+        "user",
+        "operator",
+        "viewer",
+        "default",
+        "password",
+        "secret",
+        "token",
+        "local",
+        "localhost",
+        "true",
+        "false",
+        "null",
+        "none",
+        "production",
+        "staging",
+        "development",
+        "kubernetes",
+        "kube-system",
+        "ubuntu",
+        "centos",
+        "debian",
+        "alpine",
+        "postgres",
+        "postgresql",
+        "redis",
+        "azure",
+        "aws",
+        "gcp",
+        "ibmcloud",
+    }
+)
+
+_HEURISTIC_LOG_KEY_PATTERN = (
+    r'(?:[a-z0-9_]*?(?:password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|passphrase|kubeconfig|credential)[a-z0-9_]*)'
 )
 
 
+def _redact_key_assignments_in_text(text: str, key_regex: str, *, ignore_case: bool = False) -> str:
+    """Idempotently redact quoted (including internal whitespace) and unquoted ``key = value`` / ``key: value`` spans."""
+    flags = re.IGNORECASE if ignore_case else 0
+    dq_re = re.compile(rf'({key_regex})(\s*(?:=|:)\s*)"([^"\r\n]*)"', flags=flags)
+    sq_re = re.compile(rf"({key_regex})(\s*(?:=|:)\s*)'([^'\r\n]*)'", flags=flags)
+    uq_re = re.compile(
+        rf'({key_regex})(\s*(?:=|:)\s*)(?!["\'])(\[REDACTED\]|\*\*\*REDACTED\*\*\*|[^\s,;&"\'}}\]]+)',
+        flags=flags,
+    )
+
+    text = dq_re.sub(
+        lambda m: m.group(0) if m.group(3) == "" else f'{m.group(1)}{m.group(2)}"{REDACTED_VALUE}"',
+        text,
+    )
+    text = sq_re.sub(
+        lambda m: m.group(0) if m.group(3) == "" else f"{m.group(1)}{m.group(2)}'{REDACTED_VALUE}'",
+        text,
+    )
+    text = uq_re.sub(rf"\1\2{REDACTED_VALUE}", text)
+    return text
+
+
+def _is_safe_secret_literal_for_log_scrub(val: str) -> bool:
+    """Return True if *val* is specific/long enough to scrub as a standalone secret without corrupting prose."""
+    s = val.strip()
+    if len(s) < 8 or s in (REDACTED_VALUE, "***REDACTED***"):
+        return False
+    if s.lower() in _COMMON_NON_SECRET_WORDS:
+        return False
+    if s.isdigit():
+        return False
+    if s.isalpha() and (len(s) < 16 or s.islower() or s.isupper()):
+        return False
+    return True
+
+
+def _add_secret_candidate_forms(candidates: set[str], value: Any) -> None:
+    """Collect safe string, JSON-leaf, file-line, and JSON-escaped forms of *value*."""
+    if isinstance(value, str):
+        s = value.strip()
+        if _is_safe_secret_literal_for_log_scrub(s):
+            candidates.add(s)
+            escaped = json.dumps(s)[1:-1]
+            if escaped != s and _is_safe_secret_literal_for_log_scrub(escaped):
+                candidates.add(escaped)
+        if "\n" in s:
+            for line in s.splitlines():
+                ln = line.strip()
+                if ln.startswith("-----BEGIN") or ln.startswith("-----END"):
+                    continue
+                if len(ln) >= 12 and _is_safe_secret_literal_for_log_scrub(ln):
+                    candidates.add(ln)
+    elif isinstance(value, dict):
+        serialized = json.dumps(value, sort_keys=True)
+        if _is_safe_secret_literal_for_log_scrub(serialized):
+            candidates.add(serialized)
+        for v in value.values():
+            _add_secret_candidate_forms(candidates, v)
+    elif isinstance(value, list):
+        for item in value:
+            _add_secret_candidate_forms(candidates, item)
+
+
+def _replace_secret_literal_bounded(text: str, secret_str: str) -> str:
+    """Replace *secret_str* in *text* honoring identifier boundaries so substrings inside words stay intact."""
+    if not secret_str or secret_str not in text:
+        return text
+    left = r"(?<![A-Za-z0-9_])" if re.match(r"^[A-Za-z0-9_]", secret_str[0]) else ""
+    right = r"(?![A-Za-z0-9_])" if re.match(r"^[A-Za-z0-9_]", secret_str[-1]) else ""
+    return re.sub(f"{left}{re.escape(secret_str)}{right}", REDACTED_VALUE, text)
+
+
 def _collect_known_project_secret_values(db: Session, project_id: int) -> list[str]:
-    """Collect concrete secret strings associated with *project_id* for log scrubbing."""
+    """Collect concrete secret strings (value, JSON-wrapped, file, and template secrets) for log scrubbing."""
     candidates: set[str] = set()
     rows = db.query(ProjectSecret).filter(ProjectSecret.project_id == project_id).all()
     if isinstance(rows, list):
@@ -1544,8 +1999,18 @@ def _collect_known_project_secret_values(db: Session, project_id: int) -> list[s
                     if extract_credential_template_ref(raw) is not None:
                         continue
                     dec = decode_secret_value(raw)
-                    if isinstance(dec, str) and len(dec.strip()) >= 4 and dec.strip() != REDACTED_VALUE:
-                        candidates.add(dec.strip())
+                    _add_secret_candidate_forms(candidates, dec)
+                except Exception:
+                    continue
+            elif row.secret_type == "file" and row.file_content_encrypted:
+                try:
+                    dec_b64 = decrypt_value(row.file_content_encrypted)
+                    if dec_b64:
+                        raw_bytes = base64.b64decode(dec_b64)
+                        file_text = raw_bytes.decode("utf-8", errors="ignore")
+                        _add_secret_candidate_forms(candidates, file_text)
+                        if len(dec_b64.strip()) >= 16:
+                            candidates.add(dec_b64.strip())
                 except Exception:
                     continue
 
@@ -1563,8 +2028,8 @@ def _collect_known_project_secret_values(db: Session, project_id: int) -> list[s
         ):
             try:
                 val, is_sec = CredentialTemplateService.resolve_source_field(tpl, sf)
-                if is_sec and isinstance(val, str) and len(val.strip()) >= 4:
-                    candidates.add(val.strip())
+                if is_sec:
+                    _add_secret_candidate_forms(candidates, val)
             except Exception:
                 continue
 
@@ -1576,27 +2041,34 @@ def redact_log_text_for_project(
     db: Session | None,
     project_id: int | None,
     text: str | None,
+    *,
+    include_known_values: bool = True,
+    _project_cache: dict[int, tuple[set[str], list[str]]] | None = None,
 ) -> str | None:
     """Idempotently scrub secret patterns, schema-sensitive assignments, and known project secrets from logs/errors."""
     if not text or not isinstance(text, str):
         return text
 
     redacted = scrub_secrets(text)
-    redacted = _EXTENDED_LOG_ASSIGNMENT_RE.sub(rf"\1\2{REDACTED_VALUE}", redacted)
+    redacted = _redact_key_assignments_in_text(redacted, _HEURISTIC_LOG_KEY_PATTERN, ignore_case=True)
 
     if db is not None and isinstance(project_id, int):
-        proj_top, _, _ = collect_project_module_schemas(db, project_id)
+        if _project_cache is not None and project_id in _project_cache:
+            proj_top, known_vals = _project_cache[project_id]
+        else:
+            proj_top, _, _ = collect_project_module_schemas(db, project_id)
+            known_vals = _collect_known_project_secret_values(db, project_id) if include_known_values else []
+            if _project_cache is not None:
+                _project_cache[project_id] = (proj_top, known_vals)
+
         for sname in sorted(proj_top):
             if not sname or not re.match(r"^[A-Za-z0-9_.-]+$", sname):
                 continue
-            pat = re.compile(
-                rf'("{re.escape(sname)}"|\'{re.escape(sname)}\'|\b{re.escape(sname)})'
-                rf'(\s*(?:=|:)\s*["\']?)(\[REDACTED\]|\*\*\*REDACTED\*\*\*|[^\s,;&"\'}}\]]+)'
-            )
-            redacted = pat.sub(rf"\1\2{REDACTED_VALUE}", redacted)
+            key_expr = rf'(?:""{re.escape(sname)}""|"{re.escape(sname)}"|\'{re.escape(sname)}\'|\b{re.escape(sname)})'
+            redacted = _redact_key_assignments_in_text(redacted, key_expr, ignore_case=False)
 
-        for secret_str in _collect_known_project_secret_values(db, project_id):
-            if secret_str in redacted:
-                redacted = redacted.replace(secret_str, REDACTED_VALUE)
+        if include_known_values:
+            for secret_str in known_vals:
+                redacted = _replace_secret_literal_bounded(redacted, secret_str)
 
     return redacted
