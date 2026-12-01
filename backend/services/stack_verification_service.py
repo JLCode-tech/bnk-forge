@@ -276,25 +276,39 @@ def compute_contiguous_verification_stage(
     return stage
 
 
-def _has_valid_cwc_expiry(expiry_date: Any, expiry_days: Any) -> tuple[bool, bool]:
-    """Return (has_valid_expiry, is_explicitly_expired)."""
+def _has_valid_cwc_expiry(
+    expiry_date: Any,
+    expiry_days: Any,
+    *,
+    verified_at: datetime | None = None,
+    now: datetime | None = None,
+) -> tuple[bool, bool]:
+    """Return (has_valid_expiry, is_explicitly_expired), checking date and day bounds independently."""
+    ref_now = now or datetime.now(UTC)
+    has_any = False
+
+    if isinstance(expiry_date, str) and expiry_date.strip():
+        has_any = True
+        parsed = _parse_iso(expiry_date.strip())
+        if parsed is None or parsed < ref_now:
+            return False, True
+    elif expiry_date is not None and not isinstance(expiry_date, str):
+        return False, True
+
     if expiry_days is not None:
+        if isinstance(expiry_days, bool):
+            return False, True
         try:
             days_int = int(expiry_days)
-            if days_int < 0:
-                return False, True
-            return True, False
         except (ValueError, TypeError):
-            pass
-    if isinstance(expiry_date, str) and expiry_date.strip():
-        parsed = _parse_iso(expiry_date.strip())
-        if parsed is not None:
-            if parsed < datetime.now(UTC):
-                return False, True
-            return True, False
-        # Non-empty vendor date format (e.g. "2027-12-31" or "Dec 31, 2027")
-        return True, False
-    return False, False
+            return False, True
+        has_any = True
+        if days_int < 0:
+            return False, True
+        if verified_at is not None and (verified_at + timedelta(days=days_int)) < ref_now:
+            return False, True
+
+    return has_any, False
 
 
 def evaluate_cwc_status_payload(
@@ -938,15 +952,20 @@ def compute_modules_verification_state(
         if cwc_meta.get("verified") is True:
             exp_date = cwc_meta.get("license_expiry_date")
             exp_days = cwc_meta.get("license_expiry_days")
-            if exp_date is None and exp_days is not None and ver_dt is not None:
-                try:
-                    if ver_dt + timedelta(days=int(exp_days)) < datetime.now(UTC):
-                        return False, True, {"license_state": cwc_meta.get("license_state"), "expired": True}
-                except (ValueError, TypeError):
-                    pass
-            has_exp, is_exp = _has_valid_cwc_expiry(exp_date, exp_days)
+            has_exp, is_exp = _has_valid_cwc_expiry(
+                exp_date,
+                exp_days,
+                verified_at=ver_dt,
+            )
             if is_exp or (not has_exp and not cwc_meta.get("digital_asset_id")):
-                return False, bool(is_exp), {"license_state": cwc_meta.get("license_state")}
+                return (
+                    False,
+                    bool(is_exp),
+                    {
+                        "license_state": cwc_meta.get("license_state"),
+                        **({"expired": True} if is_exp else {}),
+                    },
+                )
             return (
                 True,
                 False,
@@ -1521,12 +1540,19 @@ def sync_cluster_verification_to_stacks(
             is_receipt=is_receipt,
             response_kind=response_kind,
         )
-        meta["cwc_license_verification"] = sanitize_verification_summary(
+        sanitized_eval = sanitize_verification_summary(
             {
                 **evaluated,
                 "verified_at": now_iso,
             }
         )
+        if evaluated.get("response_kind") == "receipt":
+            meta["cwc_receipt_status"] = sanitized_eval
+            existing_cwc = meta.get("cwc_license_verification")
+            if not (isinstance(existing_cwc, dict) and existing_cwc.get("verified") is True):
+                meta["cwc_license_verification"] = sanitized_eval
+        else:
+            meta["cwc_license_verification"] = sanitized_eval
         cluster.meta_data = meta
         flag_modified(cluster, "meta_data")
 

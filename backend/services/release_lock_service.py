@@ -170,6 +170,7 @@ def resolve_deployable_release(
     selector: str | None = None,
     deployable_release_id: int | None = None,
     strict: bool = False,
+    allow_inactive_lifecycle: bool = False,
 ) -> BnkDeployableRelease | None:
     """Resolve a selector or explicit ID against active BnkDeployableRelease rows."""
     if deployable_release_id is not None:
@@ -178,11 +179,12 @@ def resolve_deployable_release(
             if strict:
                 raise NotFoundError("bnk_deployable_release", deployable_release_id)
             return None
-        reason = inactive_deployable_reason(rel)
-        if reason:
-            if strict:
-                raise BadRequestError(reason, code="STACK_DEPLOY_ERROR")
-            return None
+        if not allow_inactive_lifecycle:
+            reason = inactive_deployable_reason(rel)
+            if reason:
+                if strict:
+                    raise BadRequestError(reason, code="STACK_DEPLOY_ERROR")
+                return None
         return rel
 
     sel = (selector or "").strip()
@@ -440,7 +442,7 @@ def stamp_linked_cluster_release_on_verified_bnk(
     has_verified_evidence = bool(stack.bnk_ready)
     if not has_verified_evidence and module is not None:
         role = classify_stack_module_role(module)
-        if role in {"bnk_prereqs", "cne_install"}:
+        if role == "cne_install" and "failed" not in str(module.status or "").lower():
             has_verified_evidence = True
 
     if not has_verified_evidence:
@@ -828,10 +830,10 @@ def refresh_stack_release_lock(
     *,
     bnk_manifest_version: str | None = None,
     deployable_release_id: int | None = None,
-    skip_blueprint_inactive_check: bool = False,
+    allow_inactive_lifecycle: bool = False,
 ) -> StackInstance:
     """Explicitly re-resolve and update a stack's release lock, resetting downstream gates."""
-    if not skip_blueprint_inactive_check:
+    if not allow_inactive_lifecycle:
         inactive_reason = inactive_stack_reason(db, stack, deployable_release_id)
         if inactive_reason:
             raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
@@ -842,7 +844,12 @@ def refresh_stack_release_lock(
         else None
     )
     if deployable_release_id is not None:
-        rel = resolve_deployable_release(db, deployable_release_id=deployable_release_id, strict=True)
+        rel = resolve_deployable_release(
+            db,
+            deployable_release_id=deployable_release_id,
+            strict=True,
+            allow_inactive_lifecycle=allow_inactive_lifecycle,
+        )
     else:
         query_selector = effective_selector or stack.release_selector or extract_stack_bnk_selector(db, stack)
         rel = resolve_deployable_release(db, selector=query_selector, strict=True)
@@ -944,12 +951,12 @@ def sync_linked_stacks_for_cluster_upgrade(
         db.flush()
         return
 
-    if phase == "completed" and target_release_id is not None:
+    if phase in {"completed", "complete"} and target_release_id is not None:
         for stack in linked_stacks:
             refresh_stack_release_lock(
                 db,
                 stack,
                 deployable_release_id=int(target_release_id),
-                skip_blueprint_inactive_check=True,
+                allow_inactive_lifecycle=True,
             )
         db.flush()

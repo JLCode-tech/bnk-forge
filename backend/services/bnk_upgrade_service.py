@@ -322,14 +322,19 @@ def resolve_upgrade_target_release(db: Session | None, target_version: str | Non
         rel = resolve_deployable_release(db, selector=sel, strict=False)
         if rel is None:
             from models.bnk_deployable_release import BnkDeployableRelease
+            from utils.catalog_lifecycle import inactive_deployable_reason
 
-            # Also match against non-FLO chart versions inside components_json
-            active_rows = (
-                db.query(BnkDeployableRelease)
-                .filter(BnkDeployableRelease.is_active.is_(True))
-                .order_by(BnkDeployableRelease.id.desc())
-                .all()
-            )
+            # Also match against non-FLO chart versions inside components_json on fully active rows
+            active_rows = [
+                r
+                for r in (
+                    db.query(BnkDeployableRelease)
+                    .filter(BnkDeployableRelease.is_active.is_(True))
+                    .order_by(BnkDeployableRelease.id.desc())
+                    .all()
+                )
+                if inactive_deployable_reason(r) is None
+            ]
             sel_clean = sel.lstrip("v")
             for cand in active_rows:
                 c_map = extract_bom_chart_versions(cand)
@@ -779,12 +784,17 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
                 from models.bnk_deployable_release import BnkDeployableRelease
                 from models.bnk_release import BnkRelease
                 from services.bnk_compatibility_service import BnkCompatibilityService
+                from utils.catalog_lifecycle import inactive_deployable_reason
 
-                dep_rows = (
-                    db.query(BnkDeployableRelease)
-                    .filter(BnkDeployableRelease.is_active.is_(True))
-                    .all()
-                )
+                dep_rows = [
+                    r
+                    for r in (
+                        db.query(BnkDeployableRelease)
+                        .filter(BnkDeployableRelease.is_active.is_(True))
+                        .all()
+                    )
+                    if inactive_deployable_reason(r) is None
+                ]
                 if dep_rows:
                     rel_by_id = {
                         r.id: r

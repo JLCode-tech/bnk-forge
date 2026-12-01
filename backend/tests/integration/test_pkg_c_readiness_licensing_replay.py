@@ -883,7 +883,13 @@ class TestPackageCReadinessLicensingReplayE2E:
             "routes.licensing._try_operator_dispatch",
             side_effect=[
                 {"success": True},
-                {"success": True, "license_state": "Verification Complete", "digital_asset_id": "asset-bnk-778", "license_expiry_days": 90},
+                {
+                    "success": True,
+                    "license_state": "Verification Complete",
+                    "digital_asset_id": "asset-bnk-778",
+                    "license_expiry_date": (datetime.now(UTC) + timedelta(days=30)).isoformat(),
+                    "license_expiry_days": 30,
+                },
             ],
         ):
             op_proven = client.post(
@@ -896,11 +902,26 @@ class TestPackageCReadinessLicensingReplayE2E:
         assert (vpc_stack.bnk_ready, vpc_stack.licensed) == (False, False)
         assert (gated_stack.bnk_ready, gated_stack.licensed) == (False, False)
 
-        # FG-09: expired cached CWC verification evaluates as unverified at reconcile time.
+        # OBS-1: subsequent POST /receipt records cwc_receipt_status without clobbering active /status proof.
+        with (
+            patch("services.kubernetes_service.KubernetesService.load_kubeconfig", return_value=MagicMock()),
+            patch("services.qkview_service._cwc_request", return_value={"message": "telemetry receipt ack"}),
+        ):
+            rcpt_after_status = client.post(
+                f"/api/licensing/{cluster.id}/receipt", headers=admin_headers, json={"manifest": "signed-manifest-v3"}
+            )
+        assert rcpt_after_status.status_code == 200
+        db.refresh(cluster)
+        assert cluster.meta_data["cwc_receipt_status"]["receipt_accepted"] is True
+        assert cluster.meta_data["cwc_license_verification"]["verified"] is True
+        assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is True
+
+        # FG-09: dual-field cached CWC record (both license_expiry_date and license_expiry_days present) expires at reconcile time.
         stale_meta = dict(cluster.meta_data or {})
         stale_cwc = dict(stale_meta["cwc_license_verification"])
-        stale_cwc["license_expiry_date"] = "2020-01-01T00:00:00Z"
-        stale_cwc["license_expiry_days"] = None
+        stale_cwc["verified_at"] = (datetime.now(UTC) - timedelta(days=45)).isoformat()
+        stale_cwc["license_expiry_date"] = (datetime.now(UTC) - timedelta(days=15)).isoformat()
+        stale_cwc["license_expiry_days"] = 30
         stale_meta["cwc_license_verification"] = stale_cwc
         cluster.meta_data = stale_meta
         db.commit()
@@ -1166,6 +1187,17 @@ class TestPackageCReadinessLicensingReplayE2E:
                 "cluster": {"name_output": "cluster_name", "kubeconfig_output": "kubeconfig"},
             },
         )
+        _seed_lib_module(
+            db,
+            path="bnk/cnt-cneinstall",
+            engine_type="container",
+            module_source_kind="artifact",
+            outputs_metadata=[{"name": "cneinstance_uid"}, {"name": "reconciliation_revision"}],
+            pack_manifest={
+                "schema_version": 1,
+                "image": "registry.example.invalid/bnk-cneinstall@sha256:" + ("b" * 64),
+            },
+        )
         bp = _seed_blueprint_release(
             db,
             "pkgc-engines",
@@ -1174,6 +1206,7 @@ class TestPackageCReadinessLicensingReplayE2E:
                 [
                     {"id": "cli_eks", "module": "aws/cli-eks"},
                     {"id": "cnt_prereqs", "module": "bnk/cnt-prereqs", "depends_on": ["cli_eks"]},
+                    {"id": "cnt_cne", "module": "bnk/cnt-cneinstall", "depends_on": ["cnt_prereqs"]},
                 ],
                 optional_inputs=[
                     {"name": "bnk_manifest_version", "type": "string", "default": "2.4", "source": "user", "description": "bnk"}
@@ -1275,9 +1308,37 @@ class TestPackageCReadinessLicensingReplayE2E:
                 patch.object(container_tasks, "get_db_context", side_effect=lambda: contextlib.nullcontext(db)),
                 patch.object(container_tasks, "_build_engine_and_ctx", return_value=(ok_engine, fake_ctx)),
                 patch("tasks.cluster_scan_task.enqueue_cluster_scan"),
+                patch("tasks._tofu_helpers._trigger_next_stack_module"),
             ):
                 ok_res = container_tasks.run_container_apply.run(ok_cnt_task.id, cnt_mod.id)
             assert ok_res["success"] is True
+
+            # OBS-2: bnk_prereqs apply alone enriches lock archive_sha256 without stamping cluster.deployable_release_id.
+            db.refresh(eks_cluster)
+            assert eks_cluster.deployable_release_id is None
+
+            cne_mod = mods["bnk/cnt-cneinstall"]
+            cne_mod.status = "applying"
+            cne_task = Task(task_type="apply", status="queued", project_id=pid, module_id=cne_mod.id)
+            db.add(cne_task)
+            db.commit()
+
+            cne_engine = MagicMock()
+            cne_engine.apply.return_value = SimpleNamespace(
+                success=True,
+                outputs={"cneinstance_uid": "uid-cnt-1", "reconciliation_revision": "rev-cnt-1"},
+                error_message=None,
+                error_suggestion=None,
+                duration_seconds=0.1,
+            )
+            cne_ctx = SimpleNamespace(path="bnk/cnt-cneinstall", workspace_path=ws_dir)
+            with (
+                patch.object(container_tasks, "get_db_context", side_effect=lambda: contextlib.nullcontext(db)),
+                patch.object(container_tasks, "_build_engine_and_ctx", return_value=(cne_engine, cne_ctx)),
+                patch("tasks.cluster_scan_task.enqueue_cluster_scan"),
+            ):
+                cne_res = container_tasks.run_container_apply.run(cne_task.id, cne_mod.id)
+            assert cne_res["success"] is True
 
         db.refresh(eks_cluster)
         assert eks_cluster.deployable_release_id == rel.id
@@ -1449,10 +1510,21 @@ class TestPackageCReadinessLicensingReplayE2E:
         cluster.deployable_release_id = rel_241.id
         db.commit()
 
-        # 3. Upgrade with "latest" resolves to 2.5.0 BOM chart versions, stamps cluster, and refreshes linked stack lock.
+        # 3. OBS-3: new plan rejects inactive BnkRelease; mid-upgrade catalog toggle still completes & syncs linked stack lock.
+        rel_250.bnk_release.is_active = False
+        db.commit()
+        with patch("services.bnk_upgrade_service.ClusterScanner.scan", return_value=scan_snapshot):
+            inactive_plan = svc.create_upgrade(cluster.id, target_version="2.5.0-4.100.0-0.0.2", user="testadmin")
+        assert inactive_plan.status == BnkUpgradeStatus.FAILED and "inactive" in (inactive_plan.error_message or "").lower()
+        rel_250.bnk_release.is_active = True
+        db.commit()
+
         with patch("services.bnk_upgrade_service.ClusterScanner.scan", return_value=scan_snapshot):
             upg_latest = svc.create_upgrade(cluster.id, target_version="latest", user="testadmin")
         assert upg_latest.status == BnkUpgradeStatus.READY
+
+        rel_250.bnk_release.is_active = False
+        db.commit()
 
         upgraded_calls: list[tuple[str, str]] = []
 

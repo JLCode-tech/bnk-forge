@@ -31,6 +31,64 @@ from services.bnk_upgrade_service import (
 )
 
 
+def _find_inactive_upgrade_target_reason(
+    db: Session | None,
+    target_version: str | None,
+    resolved_release: Any = None,
+) -> str | None:
+    """Return an inactive catalog reason when target_version resolves only to inactive BnkDeployableRelease/ReleaseSource/BnkRelease rows."""
+    from utils.catalog_lifecycle import inactive_deployable_reason
+
+    if resolved_release is not None:
+        return inactive_deployable_reason(resolved_release)
+
+    if not isinstance(db, Session) or not target_version or not target_version.strip():
+        return None
+
+    from models.bnk_deployable_release import BnkDeployableRelease
+    from models.bnk_release import BnkRelease
+    from utils.release_identity import release_line
+
+    sel = target_version.strip()
+    sel_clean = sel.lstrip("v")
+    all_deps = db.query(BnkDeployableRelease).order_by(BnkDeployableRelease.id.desc()).all()
+    matched_deps: list[BnkDeployableRelease] = []
+    for row in all_deps:
+        mv_clean = (row.bnk_manifest_version or "").strip().lstrip("v")
+        flo_clean = (row.flo_version or "").strip().lstrip("v")
+        c_map = extract_bom_chart_versions(row)
+        if (
+            (row.name or "").lower() == sel.lower()
+            or (mv_clean and mv_clean.lower() == sel_clean.lower())
+            or (mv_clean and release_line(mv_clean) == sel_clean)
+            or (flo_clean and flo_clean == sel_clean)
+            or any(v.lstrip("v") == sel_clean for v in c_map.values())
+        ):
+            matched_deps.append(row)
+
+    if matched_deps:
+        reasons = [inactive_deployable_reason(r) for r in matched_deps]
+        if all(r is not None for r in reasons):
+            return reasons[0]
+        return None
+
+    bnk_rows = db.query(BnkRelease).all()
+    matched_bnk = [
+        r
+        for r in bnk_rows
+        if (r.manifest_version or "").strip().lstrip("v") == sel_clean
+        or (
+            isinstance(r.flo_version_prefix, str)
+            and r.flo_version_prefix.strip()
+            and sel_clean.startswith(r.flo_version_prefix.strip().lstrip("v"))
+        )
+    ]
+    if matched_bnk and all(not r.is_active for r in matched_bnk):
+        return "BNK release is inactive"
+
+    return None
+
+
 class BnkUpgradePlanMixin:
     """
     Mixin providing upgrade pre-checks and plan generation.
@@ -59,6 +117,18 @@ class BnkUpgradePlanMixin:
         rel = resolved_release if resolved_release is not None else getattr(self, "_active_resolved_release", None)
         if rel is None and (db is not None or is_unpinned_track_selector(target_version)):
             rel = resolve_upgrade_target_release(db, target_version)
+
+        inactive_reason = _find_inactive_upgrade_target_reason(db, target_version, rel)
+        if inactive_reason:
+            checks.append(
+                {
+                    "name": "release_catalog_active",
+                    "label": "Release Catalog Active",
+                    "status": "fail",
+                    "detail": inactive_reason,
+                    "critical": True,
+                }
+            )
 
         effective_target_version = target_version
         if rel is not None:
@@ -431,6 +501,10 @@ class BnkUpgradePlanMixin:
         rel = resolved_release if resolved_release is not None else getattr(self, "_active_resolved_release", None)
         if rel is None and (db is not None or is_unpinned_track_selector(target_version)):
             rel = resolve_upgrade_target_release(db, target_version)
+
+        inactive_reason = _find_inactive_upgrade_target_reason(db, target_version, rel)
+        if inactive_reason:
+            raise ValueError(inactive_reason)
 
         resolved_chart_version = target_version
         bom_charts: dict[str, str] = {}

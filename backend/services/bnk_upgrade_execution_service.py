@@ -258,12 +258,19 @@ class BnkUpgradeExecutionMixin:
                 cluster_row = raw_db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
                 if cluster_row is not None:
                     cluster_row.deployable_release_id = int(resolved_rel_id)
-                sync_linked_stacks_for_cluster_upgrade(
-                    raw_db,
-                    cluster_id,
-                    phase="completed",
-                    target_release_id=int(resolved_rel_id),
-                )
+                try:
+                    sync_linked_stacks_for_cluster_upgrade(
+                        raw_db,
+                        cluster_id,
+                        phase="completed",
+                        target_release_id=int(resolved_rel_id),
+                    )
+                except Exception as sync_exc:
+                    logger.warning(
+                        "Post-upgrade stack release-lock sync skipped for cluster %s: %s",
+                        cluster_id,
+                        sync_exc,
+                    )
 
         now = datetime.now(UTC)
         duration = _elapsed_seconds(now, upgrade.started_at)
