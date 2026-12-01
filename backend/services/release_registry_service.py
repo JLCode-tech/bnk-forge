@@ -183,7 +183,9 @@ class ReleaseRegistryService:
             "latest_note": BnkCompatibilityService.get_release_note(self.db, latest_in_track),
         }
 
-    def sync_bnk_releases_from_entries(self, entries: list[dict]) -> dict[str, int]:
+    def sync_bnk_releases_from_entries(
+        self, entries: list[dict], *, oci_tag: str | None = None
+    ) -> dict[str, int]:
         """Ensure active BnkRelease rows exist for parsed OCI manifest entries."""
         created = 0
         updated = 0
@@ -194,6 +196,16 @@ class ReleaseRegistryService:
             if not mv or not flo:
                 continue
             base_ver = BnkCompatibilityService.strip_build_suffix(mv) or mv
+            effective_mv = (
+                oci_tag
+                if (
+                    oci_tag
+                    and len(entries) == 1
+                    and BnkCompatibilityService.strip_build_suffix(oci_tag) == base_ver
+                    and "ehf" not in oci_tag.lower()
+                )
+                else mv
+            )
             compat = BnkCompatibilityService.get_track_compatibility(self.db, base_ver)
             ga_label = f"BNK {base_ver} GA"
             flo_prefix = "-".join(flo.split(".")[:3]) if "-" in flo else ".".join(flo.split(".")[:2])
@@ -214,19 +226,19 @@ class ReleaseRegistryService:
                         flo_version_prefix=flo_prefix,
                         flo_version_min=flo,
                         flo_version_max=None,
-                        manifest_version=mv,
+                        manifest_version=effective_mv,
                         min_k8s=compat.get("k8s_min"),
                         max_k8s=compat.get("k8s_max"),
                         source_type=ReleaseSourceType.OCI,
-                        notes=f"Synced from FAR OCI manifest {mv} (FLO {flo})",
+                        notes=f"Synced from FAR OCI manifest {effective_mv} (FLO {flo})",
                         is_active=True,
                     )
                 )
                 created += 1
             else:
                 changed = False
-                if existing.manifest_version != mv:
-                    existing.manifest_version = mv
+                if existing.manifest_version != effective_mv:
+                    existing.manifest_version = effective_mv
                     changed = True
                 if not existing.flo_version_prefix:
                     existing.flo_version_prefix = flo_prefix

@@ -279,6 +279,8 @@ class BnkDeployableReleaseService:
                 .filter(
                     (BnkRelease.manifest_version == "2.4.1-3.2850.1-0.0.9")
                     | (BnkRelease.flo_version_min == "2.30.1")
+                    | BnkRelease.notes.contains("2.4.1-3.2850.1-0.0.9")
+                    | BnkRelease.notes.contains("v2.30.1-0.0.8")
                 )
                 .all()
             )
@@ -288,6 +290,15 @@ class BnkDeployableReleaseService:
                     repaired += 1
                 if rel_row.flo_version_min == "2.30.1":
                     rel_row.flo_version_min = "2.30.0-0.11"
+                    repaired += 1
+                if rel_row.notes and (
+                    "2.4.1-3.2850.1-0.0.9" in rel_row.notes
+                    or "v2.30.1-0.0.8" in rel_row.notes
+                ):
+                    rel_row.notes = (
+                        "CloudDocs BNK 2.4.1 GA release notes + verified FAR OCI manifest "
+                        "2.4.1-3.3175.0-0.0.527 and FLO v2.30.0-0.11.4."
+                    )
                     repaired += 1
         except Exception:
             pass

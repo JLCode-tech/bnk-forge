@@ -147,6 +147,7 @@ class ImportedBlueprintProjectCreateResponse(BaseModel):
     project_id: int
     project_name: str
     blueprint_release_id: int
+    stack_instance_id: int | None = None
     module_count: int
     created_module_ids: list[int]
     message: str

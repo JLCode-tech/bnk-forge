@@ -632,3 +632,47 @@ def test_sync_git_source_auto_import_falls_back_to_discovered_for_invalid_manife
     assert rel.release_state == "discovered"
     assert rel.is_active is False
     assert rel.validation_state == "invalid"
+
+
+def test_sync_git_source_deactivates_orphaned_releases_on_branch_switch(db):
+    source = _source(db, branch="release/2.4.1", git_ref="release/2.4.1")
+    service = BlueprintSyncService(db)
+
+    old_manifest = _manifest(version="0.5.0")
+    old_manifest["blueprint"]["id"] = "aws-eks-bnk241-traffic"
+
+    with (
+        patch.object(service, "_clone_repository", return_value="/tmp/repo"),
+        patch.object(service, "_find_blueprint_manifests", return_value=["blueprints/old/forge-blueprint.json"]),
+        patch.object(service, "_load_manifest", return_value=old_manifest),
+        patch("os.path.exists", return_value=False),
+    ):
+        service.sync_git_source(source, auto_import=True)
+
+    # Switch branch to release/2.4 where aws-eks-bnk241-traffic was replaced by aws-eks-bnk-traffic.
+    source.branch = "release/2.4"
+    source.git_ref = "release/2.4"
+    new_manifest = _manifest(version="0.6.0")
+    new_manifest["blueprint"]["id"] = "aws-eks-bnk-traffic"
+
+    with (
+        patch.object(service, "_clone_repository", return_value="/tmp/repo"),
+        patch.object(service, "_find_blueprint_manifests", return_value=["blueprints/new/forge-blueprint.json"]),
+        patch.object(service, "_load_manifest", return_value=new_manifest),
+        patch("os.path.exists", return_value=False),
+    ):
+        service.sync_git_source(source, auto_import=True)
+
+    old_rel = (
+        db.query(BlueprintRelease)
+        .filter(BlueprintRelease.blueprint_id == "aws-eks-bnk241-traffic")
+        .one()
+    )
+    new_rel = (
+        db.query(BlueprintRelease)
+        .filter(BlueprintRelease.blueprint_id == "aws-eks-bnk-traffic")
+        .one()
+    )
+    assert old_rel.is_active is False
+    assert "absent from synced ref release/2.4" in (old_rel.state_reason or "")
+    assert new_rel.is_active is True

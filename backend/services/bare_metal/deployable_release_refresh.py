@@ -136,6 +136,7 @@ class DeployableReleaseRefreshService:
         is_active: bool = True,
         overrides: dict | None = None,
         source_id: int | None = None,
+        oci_tag: str | None = None,
     ) -> dict[str, int]:
         """Parse manifest_yaml and upsert each release entry.
 
@@ -152,6 +153,9 @@ class DeployableReleaseRefreshService:
             source_id: When set, stamps source_id and last_synced on every
                 upserted row. Default None preserves existing ADR-478 behaviour
                 (no provenance stamping).
+            oci_tag: Optional full FAR OCI tag pulled (e.g. ``2.4.3-3.3175.0-0.0.671``)
+                so build-suffixed seeded rows reconcile cleanly against the
+                canonical ``releases[0].version`` inside the chart YAML.
 
         Returns:
             ``{"inserted": N, "updated": N, "skipped": N}``
@@ -161,7 +165,11 @@ class DeployableReleaseRefreshService:
 
         for entry in entries:
             result = self._upsert_entry(
-                entry, is_active=is_active, overrides=overrides or {}, source_id=source_id
+                entry,
+                is_active=is_active,
+                overrides=overrides or {},
+                source_id=source_id,
+                oci_tag=oci_tag,
             )
             if result == "inserted":
                 inserted += 1
@@ -186,7 +194,13 @@ class DeployableReleaseRefreshService:
     # ------------------------------------------------------------------
 
     def _upsert_entry(
-        self, entry: dict, *, is_active: bool, overrides: dict, source_id: int | None = None
+        self,
+        entry: dict,
+        *,
+        is_active: bool,
+        overrides: dict,
+        source_id: int | None = None,
+        oci_tag: str | None = None,
     ) -> str:
         """Upsert a single parsed manifest entry.
 
@@ -197,7 +211,19 @@ class DeployableReleaseRefreshService:
         When source_id is provided, stamps source_id and last_synced on the row
         for both INSERT and UPDATE paths.
         """
-        manifest_version: str = entry["manifest_version"]
+        raw_mv: str = entry["manifest_version"]
+        base_ver = BnkCompatibilityService.strip_build_suffix(raw_mv) or raw_mv.split("-")[0]
+        manifest_version = (
+            oci_tag
+            if (
+                oci_tag
+                and BnkCompatibilityService.strip_build_suffix(oci_tag) == base_ver
+                and "ehf" not in raw_mv.lower()
+                and "ehf" not in oci_tag.lower()
+            )
+            else raw_mv
+        )
+        candidate_name = overrides.get("name") or _derive_name(manifest_version)
         component_versions: dict[str, str] = entry["component_versions"]
 
         flo_version = component_versions.get(_FLO_CHART_NAME, "")
@@ -211,9 +237,15 @@ class DeployableReleaseRefreshService:
 
         existing = (
             self.db.query(BnkDeployableRelease)
-            .filter(BnkDeployableRelease.bnk_manifest_version == manifest_version)
+            .filter(BnkDeployableRelease.bnk_manifest_version.in_({manifest_version, raw_mv, base_ver}))
             .first()
         )
+        if existing is None and "ehf" not in raw_mv.lower():
+            for row in self.db.query(BnkDeployableRelease).all():
+                row_mv = row.bnk_manifest_version or ""
+                if "ehf" not in row_mv.lower() and BnkCompatibilityService.strip_build_suffix(row_mv) == base_ver:
+                    existing = row
+                    break
 
         if existing:
             # UPDATE — refresh BNK-layer versions; preserve all host-substrate
@@ -222,11 +254,14 @@ class DeployableReleaseRefreshService:
             existing.is_active = is_active
             existing.source_type = ReleaseSourceType.OCI
             existing.full_manifest = component_versions
-            # Backfill bnk_release_id if it was previously unresolved.
-            if existing.bnk_release_id is None:
-                existing.bnk_release_id = self._resolve_bnk_release_id(
-                    flo_version, manifest_version=manifest_version
-                )
+            if oci_tag and manifest_version == oci_tag:
+                existing.bnk_manifest_version = manifest_version
+            # Resolve or refresh bnk_release_id (e.g. re-link bnk-2.4.3 to BNK 2.4.3 GA).
+            resolved_rel_id = self._resolve_bnk_release_id(
+                flo_version, manifest_version=manifest_version
+            )
+            if resolved_rel_id is not None:
+                existing.bnk_release_id = resolved_rel_id
             if source_id is not None:
                 existing.source_id = source_id
                 existing.last_synced = datetime.now(UTC)
@@ -236,9 +271,8 @@ class DeployableReleaseRefreshService:
         bnk_release_id = self._resolve_bnk_release_id(
             flo_version, manifest_version=manifest_version
         )
-        base_ver = manifest_version.split("-")[0]
         compat = BnkCompatibilityService.get_track_compatibility(self.db, base_ver)
-        name = overrides.get("name") or _derive_name(manifest_version)
+        name = candidate_name
         display_name = (
             overrides.get("display_name")
             or f"BNK {base_ver} (OCI)"

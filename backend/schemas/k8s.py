@@ -399,6 +399,8 @@ class ClusterScanEnvelope(BaseModel):
     enabled_prerequisites: list[str] = Field(default_factory=list)
     scan_metadata: dict[str, Any]
     platform_context: dict[str, Any] | None = None
+    eks_readiness: dict[str, Any] | None = None
+    release_currency: dict[str, Any] | None = None
 
 
 # =============================================================================
