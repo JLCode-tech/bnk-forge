@@ -35,6 +35,7 @@ from models import ModuleSource, ProjectModule
 from services.defaults_service import check_required_configured
 from services.git_auth_service import GitAuthService
 from services.infrastructure_access_service import normalize_infrastructure_access_outputs
+from services.module_tree_digest import verify_module_tree
 
 logger = logging.getLogger(__name__)
 
@@ -875,7 +876,9 @@ class OpenTofuRuntime:
 
         try:
             # Clone module source (pass ModuleSource for auth token)
-            self._clone_module_source(lib_module.git_source, work_dir, lib_module.source, project=module.project)
+            self._clone_module_source(
+                lib_module.git_source, work_dir, lib_module.source, project=module.project, lib_module=lib_module
+            )
 
             # Prepare project secrets (writes files, returns value mappings)
             # Pass module path to filter secrets to only those targeting this module
@@ -1038,10 +1041,12 @@ class OpenTofuRuntime:
                         ref="",
                         module_source=lib_module.source,
                     )
-                    self._copy_source_from_shared_repo(lib_module.git_source, blueprint_repo, work_dir)
+                    self._copy_source_from_shared_repo(
+                        lib_module.git_source, blueprint_repo, work_dir, lib_module=lib_module
+                    )
                 else:
                     self._clone_module_source(
-                        lib_module.git_source, work_dir, lib_module.source, project=module.project
+                        lib_module.git_source, work_dir, lib_module.source, project=module.project, lib_module=lib_module
                     )
             else:
                 logger.info("Using existing non-catalog source in workspace: %s", work_dir)
@@ -1165,7 +1170,9 @@ class OpenTofuRuntime:
             logger.error(f"Failed to prepare persistent workspace: {e}")
             raise
 
-    def _clone_module_source(self, git_source: str, work_dir: str, module_source: ModuleSource = None, project=None):
+    def _clone_module_source(
+        self, git_source: str, work_dir: str, module_source: ModuleSource = None, project=None, lib_module=None
+    ):
         """
         Clone module source to workspace.
 
@@ -1248,6 +1255,9 @@ class OpenTofuRuntime:
                     f"Module subpath '{subpath}' does not exist in repository. "
                     f"Available paths: {os.listdir(clone_temp)}"
                 )
+
+            # GAP E3: fail closed before any byte reaches the workspace if the tree drifted.
+            verify_module_tree(lib_module, src_path)
 
             # Copy contents to work_dir
             for item in os.listdir(src_path):
@@ -1418,7 +1428,7 @@ class OpenTofuRuntime:
         module_clone_dir = os.path.join(clone_root, subpath)
         _scan(module_clone_dir, work_dir)
 
-    def _copy_source_from_shared_repo(self, git_source: str, repo_path: str, work_dir: str) -> None:
+    def _copy_source_from_shared_repo(self, git_source: str, repo_path: str, work_dir: str, lib_module=None) -> None:
         """Copy module source subpath from shared blueprint repo into workspace."""
         from services.workspace_manager import WorkspaceManager
 
@@ -1431,6 +1441,7 @@ class OpenTofuRuntime:
                 f"Available paths: {os.listdir(repo_path)}"
             )
 
+        verify_module_tree(lib_module, src_path)
         for item in os.listdir(src_path):
             src = os.path.join(src_path, item)
             dst = os.path.join(work_dir, item)

@@ -83,6 +83,9 @@ class ModuleLibrary(Base):
     # a legacy (pre-D-033) row that may be grandfather-updated in place exactly once.
     # is_latest is recomputed per (module_source_id, path) after every sync.
     content_sha256 = Column(String(64), nullable=True)
+    # GAP E3: SHA-256 over the synced module directory (sorted relative paths + bytes);
+    # verified against the materialized workspace source before every run. NULL = legacy.
+    tree_sha256 = Column(String(64), nullable=True)
     is_latest = Column(Boolean, nullable=False, default=True, server_default="true")
 
     # Metadata — readme deferred (can be 1-100KB)
