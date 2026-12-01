@@ -149,6 +149,7 @@ def update_variable_defaults(
     if isinstance(existing_defs, dict) and existing_defs:
         extract_and_persist_secrets(
             db,
+            validate_special_credentials=False,
             project_id=project_id,
             variables=existing_defs,
             sensitive_top_names=proj_top,
@@ -524,6 +525,7 @@ def update_project_variables(
         )
         extract_and_persist_secrets(
             db,
+            validate_special_credentials=False,
             project_id=project_id,
             variables=legacy_source,
             sensitive_top_names=proj_top,

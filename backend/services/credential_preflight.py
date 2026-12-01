@@ -23,40 +23,51 @@ from services.credential_normalization import (
     validate_credential,
 )
 
+UNRESOLVABLE = "unresolvable"
+
 
 def resolve_special_secret(
     db: Session, project_id: int, name: str, *, module=None, stack_variables: dict | None = None
 ) -> tuple[str | None, str | None]:
     """Return ``(value, source)`` for ``name``; ``(None, None)`` when nothing resolves."""
     from services.defaults_service import get_default
-    from services.secret_containment import decode_secret_value
+    from services.secret_containment import TEMPLATE_REF_SECRET_TYPE
     from services.secrets_service import SecretsService
 
     svc = SecretsService(db)
     lib = getattr(module, "library_module", None)
-    matched = svc._select_secrets_for_module(
-        project_id,
-        module_path=getattr(lib, "path", None) if module is not None else None,
-        path_in_project=getattr(module, "path_in_project", None),
-    )
-    for _spec, secret in reversed(matched):
-        if name not in ((secret.target_variable_name or "").strip(), (secret.name or "").strip()):
-            continue
+    module_path = getattr(lib, "path", None) if module is not None else None
+    path_in_project = getattr(module, "path_in_project", None)
+    matched = svc._select_secrets_for_module(project_id, module_path=module_path, path_in_project=path_in_project)
+    # PKG-E-R2-04: mirror SecretsService.get_secrets_for_execution exactly — forward pass, value
+    # secrets keyed by var_key override file secrets, unresolvable rows fail closed.
+    resolved: tuple[Any, str] | None = None
+    explicit_value = False
+    for _spec, secret in matched:
+        var_key = (secret.target_variable_name or secret.name or "").strip()
         try:
             if secret.secret_type == "file":
-                content = svc.get_decrypted_file_content(secret)
+                file_key = var_key if var_key in SPECIAL_CREDENTIAL_NAMES else (secret.name or "").strip()
+                if file_key != name or explicit_value:
+                    continue
+                content = svc._resolve_file_secret_for_execution(project_id, secret)
                 try:
                     value: Any = normalize_special_credential_upload(name, secret.filename, content)
                 except CredentialFormatError:
                     value = content.decode("utf-8", errors="replace")
-            elif secret.secret_type == "value":
-                value = decode_secret_value(svc.get_decrypted_value(secret))
+            elif secret.secret_type in ("value", TEMPLATE_REF_SECRET_TYPE) and var_key == name:
+                explicit_value = True
+                value = svc._resolve_value_secret_for_execution(
+                    project_id, secret, module_path=module_path, path_in_project=path_in_project
+                )
             else:
                 continue
         except Exception:
+            resolved = (None, UNRESOLVABLE)
             continue
-        if isinstance(value, str) and value.strip():
-            return value, "project"
+        resolved = (value, "project")
+    if resolved is not None and (resolved[1] == UNRESOLVABLE or (isinstance(resolved[0], str) and resolved[0].strip())):
+        return resolved
 
     for scope in (stack_variables or {}, *[v for v in (stack_variables or {}).values() if isinstance(v, dict)]):
         candidate = scope.get(name)
@@ -96,23 +107,29 @@ def special_credential_problems(
 ) -> list[dict]:
     """Missing-required or structurally invalid special credentials across ``modules``."""
     problems: dict[str, dict] = {}
-    targets = [m for m in modules or [] if getattr(m, "enabled", True)] or [None]
-    for module in targets:
+    enabled = [m for m in modules or [] if getattr(m, "enabled", True)]
+    checks: list[tuple[Any, str, bool]] = []
+    declared_anywhere: set[str] = set()
+    for module in enabled:
         mod_required, declared = module_special_names(getattr(module, "library_module", None))
-        must = set(required) | mod_required
-        for name in sorted(must | declared):
-            if name in problems:
-                continue
-            value, source = resolve_special_secret(
-                db, project_id, name, module=module, stack_variables=stack_variables
-            )
-            if source is None:
-                if name in must:
-                    problems[name] = {"name": name, "source": None, "validation_error": "Secret value is missing"}
-                continue
-            ok, error = validate_credential(name, value)
-            if not ok:
-                problems[name] = {"name": name, "source": source, "validation_error": error}
+        declared_anywhere |= declared
+        checks += [(module, name, name in mod_required or name in required) for name in sorted(declared)]
+    # PKG-E-R2-04: stack-level requirements apply to the modules declaring them; unscoped only if none do.
+    checks += [(None, name, True) for name in sorted(set(required) - declared_anywhere)]
+    for module, name, must in checks:
+        if name in problems:
+            continue
+        value, source = resolve_special_secret(db, project_id, name, module=module, stack_variables=stack_variables)
+        if source is None:
+            if must:
+                problems[name] = {"name": name, "source": None, "validation_error": "Secret value is missing"}
+            continue
+        if source == UNRESOLVABLE:
+            problems[name] = {"name": name, "source": source, "validation_error": "Secret could not be resolved"}
+            continue
+        ok, error = validate_credential(name, value)
+        if not ok:
+            problems[name] = {"name": name, "source": source, "validation_error": error}
     return list(problems.values())
 
 

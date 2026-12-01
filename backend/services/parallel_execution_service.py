@@ -233,6 +233,10 @@ class ParallelExecutionService:
             reason = inactive_stack_reason(self.db, stack)
             if reason:
                 raise BadRequestError(reason, code="STACK_CATALOG_INACTIVE")
+            from services.credential_preflight import raise_for_problems
+            from services.stack_deployment_service import StackDeploymentService
+
+            raise_for_problems(StackDeploymentService(self.db).special_secret_preflight(stack))
         from services.credential_preflight import assert_module_credentials
 
         for module in project.project_modules:

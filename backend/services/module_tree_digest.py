@@ -50,8 +50,25 @@ def compute_tree_sha256(directory: str) -> str:
     return digest.hexdigest()
 
 
-def assert_tree_contained(directory: str) -> None:
-    """Fail closed on any file/dir symlink that is absolute or resolves outside ``directory``."""
+def assert_tree_contained(directory: str, *, repo_root: str | None = None) -> None:
+    """Fail closed on any file/dir symlink that is absolute or resolves outside ``directory``.
+
+    PKG-E-R2-02: the module directory itself, and every path segment between
+    ``repo_root`` and it, must be a real directory inside ``repo_root`` too.
+    """
+    if os.path.islink(directory):
+        raise ModuleTreeDigestError("Module source directory is a symlink; refusing to execute.")
+    if repo_root is not None:
+        root_abs, dir_abs = os.path.abspath(repo_root), os.path.abspath(directory)
+        if not _within(dir_abs, root_abs):
+            raise ModuleTreeDigestError("Module source directory escapes its repository; refusing to execute.")
+        current = root_abs
+        for part in os.path.relpath(dir_abs, root_abs).split(os.sep):
+            current = os.path.join(current, part)
+            if part not in ("", ".") and os.path.islink(current):
+                raise ModuleTreeDigestError("Module source path crosses a symlink; refusing to execute.")
+        if not _within(os.path.realpath(directory), os.path.realpath(repo_root)):
+            raise ModuleTreeDigestError("Module source directory resolves outside its repository.")
     root_real = os.path.realpath(directory)
     for root, dirs, files in os.walk(directory):
         for name in dirs + files:
@@ -78,7 +95,16 @@ def _label(lib_module) -> str:
     return f"{getattr(lib_module, 'path', None) or getattr(lib_module, 'name', '?')}@{getattr(lib_module, 'version', None)}"
 
 
-def verify_module_tree(lib_module, source_dir: str) -> None:
+def tree_digests(repo_root: str, module_dir: str) -> dict:
+    """Contained module tree digest + digests of the ../sibling trees it co-fetches."""
+    assert_tree_contained(module_dir, repo_root=repo_root)
+    return {
+        "tree_sha256": compute_tree_sha256(module_dir),
+        "sibling_tree_digests": compute_sibling_digests(repo_root, module_dir) or None,
+    }
+
+
+def verify_module_tree(lib_module, source_dir: str, *, repo_root: str | None = None) -> None:
     """Fail closed unless ``source_dir`` is contained and matches the row's recorded tree digest.
 
     PKG-E-01: rows migrated by v2_164 carry no digest yet. They are never wedged
@@ -88,11 +114,13 @@ def verify_module_tree(lib_module, source_dir: str) -> None:
     """
     if lib_module is None:
         return
-    assert_tree_contained(source_dir)
+    assert_tree_contained(source_dir, repo_root=repo_root)
     expected = getattr(lib_module, "tree_sha256", None)
     if not expected:
         if requires_tree_digest(lib_module) and getattr(lib_module, "is_latest", False):
-            lib_module.tree_sha256 = compute_tree_sha256(source_dir)
+            # PKG-E-R2-01: record tree AND sibling digests atomically before any co-fetch.
+            for key, digest in tree_digests(repo_root or source_dir, source_dir).items():
+                setattr(lib_module, key, digest)
             logger.warning("Backfilled source tree digest for grandfathered module %s", _label(lib_module))
         return
     actual = compute_tree_sha256(source_dir)
@@ -132,7 +160,7 @@ def sibling_allowed(lib_module, repo_root: str, sibling_dir: str) -> bool:
     (unrecorded siblings are skipped; a recorded-but-drifted sibling fails closed).
     Legacy rows without any recorded digest keep the pre-v2_164 behaviour.
     """
-    assert_tree_contained(sibling_dir)
+    assert_tree_contained(sibling_dir, repo_root=repo_root)
     if lib_module is None or not getattr(lib_module, "tree_sha256", None):
         return True
     rel = os.path.relpath(os.path.realpath(sibling_dir), os.path.realpath(repo_root)).replace(os.sep, "/")

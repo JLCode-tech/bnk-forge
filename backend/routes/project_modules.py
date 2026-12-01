@@ -501,6 +501,9 @@ def rerun_module(module_id: int, user: User = Depends(require_module_owner), db:
     from utils.catalog_lifecycle import assert_module_catalog_active
 
     assert_module_catalog_active(module)
+    from services.credential_preflight import assert_module_credentials
+
+    assert_module_credentials(module)  # PKG-E-R2-04: before outputs are cleared or tasks dispatched
     # Reset module state
     module.status = "not_initialized"
     module.deployment_error = None

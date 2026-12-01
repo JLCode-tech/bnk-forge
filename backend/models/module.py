@@ -156,6 +156,7 @@ _IMMUTABLE_MODULE_VERSION_FIELDS = {
     "tags",
     "content_sha256",
     "tree_sha256",  # PKG-E-11: frozen once recorded; only the one-time NULL -> digest backfill is allowed
+    "sibling_tree_digests",  # PKG-E-R2-05: same one-time NULL -> digests backfill rule
 }
 
 
@@ -202,7 +203,7 @@ def _enforce_module_version_structural_immutability(_mapper, connection, target:
             ).scalar()
             if deleted == added:
                 continue
-        if field_name == "tree_sha256" and deleted is None:
+        if field_name in ("tree_sha256", "sibling_tree_digests") and deleted is None:
             continue
         changed_immutable_fields.append(field_name)
     if changed_immutable_fields:

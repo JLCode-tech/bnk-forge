@@ -30,16 +30,12 @@ from services.module_metadata import (
     infer_deploy_model_from_pack_manifest,
     normalize_pack_manifest_for_catalog,
 )
-from services.module_tree_digest import compute_sibling_digests, compute_tree_sha256
+from services.module_tree_digest import tree_digests
 
 
 def _tree_digests(repo_root: str, module_path: str) -> dict:
-    """GAP E3: module tree digest + digests of the ../sibling trees it co-fetches."""
-    module_dir = os.path.join(repo_root, module_path) if module_path else repo_root
-    return {
-        "tree_sha256": compute_tree_sha256(module_dir),
-        "sibling_tree_digests": compute_sibling_digests(repo_root, module_dir) or None,
-    }
+    """GAP E3: contained module tree digest + digests of the ../sibling trees it co-fetches."""
+    return tree_digests(repo_root, os.path.join(repo_root, module_path) if module_path else repo_root)
 from services.module_version_query import recompute_is_latest
 from utils.catalog_lifecycle import operator_removed
 from utils.catalog_versioning import canonical_json_sha256, version_sort_key
@@ -1131,9 +1127,17 @@ class ModuleSyncService:
                     # GAP E3: same manifest/version but different files -- never silently re-point.
                     logger.warning("Module %s@%s source tree changed without a version bump", module_path, incoming_version)
                     return 'conflict'
+                recorded_siblings = existing.sibling_tree_digests
+                if digests and existing.tree_sha256 and recorded_siblings is not None and (
+                    recorded_siblings != digests.get("sibling_tree_digests")
+                ):
+                    # PKG-E-R2-05: a co-fetched ../sibling drifted without a version bump.
+                    return 'conflict'
                 if tree_sha256 and not existing.tree_sha256:
                     for key, digest in digests.items():
                         setattr(existing, key, digest)
+                elif tree_sha256 == existing.tree_sha256 and recorded_siblings is None:
+                    existing.sibling_tree_digests = digests.get("sibling_tree_digests")
                 if not existing.is_active:
                     # Only byte-identical content may reactivate a rediscovered row.
                     existing.is_active = True

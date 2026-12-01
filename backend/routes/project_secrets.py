@@ -410,6 +410,7 @@ def update_stack_variable_secret(
         sec_name, target_mod, target_var = build_scoped_secret_identity((data.name,), module_scope=scope)
         upsert_encrypted_project_secret(
             db,
+            validate_special_credentials=False,
             project_id=project_id,
             name=sec_name,
             raw_value=legacy_val,

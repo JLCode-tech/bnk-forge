@@ -724,15 +724,30 @@ def upsert_encrypted_project_secret(
     target_module_path: str | None = None,
     target_variable_name: str | None = None,
     description: str | None = None,
+    validate_special_credentials: bool = True,
 ) -> ProjectSecret:
-    """Idempotently create, reactivate, or update an encrypted value ProjectSecret."""
+    """Idempotently create, reactivate, or update an encrypted value ProjectSecret.
+
+    ``validate_special_credentials=False`` is reserved for internal at-rest migration of
+    legacy plaintext (remediation, pre-edit legacy moves): jwt_token / cne_pull_secret are
+    canonicalized leniently so historical expired values are encrypted out of JSON rather
+    than crashing; deploy preflight still fails closed on them.
+    """
     if isinstance(raw_value, str) and raw_value.strip() == REDACTED_VALUE:
         raise BadRequestError("Cannot store redaction marker '[REDACTED]' as a secret value")
 
-    from services.credential_normalization import normalize_special_credential, special_credential_name
+    from services.credential_normalization import (
+        normalize_runtime_credential,
+        normalize_special_credential,
+        special_credential_name,
+    )
 
     # PKG-E-04: every variable/module/stack secret write shares the fail-closed normalizer.
-    raw_value = normalize_special_credential(special_credential_name(name, target_variable_name), raw_value)
+    special = special_credential_name(name, target_variable_name)
+    if validate_special_credentials:
+        raw_value = normalize_special_credential(special, raw_value)
+    elif special is not None:
+        raw_value = normalize_runtime_credential(special, raw_value)
     encoded = encode_secret_value(raw_value)
     encrypted = encrypt_value(encoded)
 
@@ -1098,6 +1113,7 @@ def extract_and_persist_secrets(
     validate_redacted_placeholders: bool = False,
     sync_omitted_managed_secrets: bool = False,
     credential_template_inherited_fields: dict[str, str] | None = None,
+    validate_special_credentials: bool = True,
 ) -> tuple[dict[str, Any], list[tuple[str, str | None, str]]]:
     """Route sensitive values in *variables* to ``ProjectSecret`` and return stripped dict."""
     if variables is None or not isinstance(variables, dict):
@@ -1189,6 +1205,7 @@ def extract_and_persist_secrets(
                 raw_value=val,
                 target_module_path=target_mod,
                 target_variable_name=target_var,
+                validate_special_credentials=validate_special_credentials,
             )
         retained_secret_names.add(sec_name)
         persisted_refs.append((sec_name, target_mod, target_var))

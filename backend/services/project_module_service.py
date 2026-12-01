@@ -385,6 +385,7 @@ class ProjectModuleService(BaseService):
             if module.variables and isinstance(module.variables, dict):
                 sanitized_base, _ = extract_and_persist_secrets(
                     self.db,
+                    validate_special_credentials=False,
                     project_id=module.project_id,
                     variables=module.variables,
                     module_scope=module.path_in_project,
@@ -398,6 +399,7 @@ class ProjectModuleService(BaseService):
             if module.variable_overrides and isinstance(module.variable_overrides, dict):
                 extract_and_persist_secrets(
                     self.db,
+                    validate_special_credentials=False,
                     project_id=module.project_id,
                     variables=module.variable_overrides,
                     module_scope=module.path_in_project,

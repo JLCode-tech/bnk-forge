@@ -166,6 +166,7 @@ def _remediate_json_mapping(
             if persist:
                 upsert_encrypted_project_secret(
                     db,
+                    validate_special_credentials=False,
                     project_id=project_id,
                     name=sec_name,
                     raw_value=val,
@@ -217,6 +218,7 @@ def _remediate_json_mapping(
             if persist:
                 upsert_encrypted_project_secret(
                     db,
+                    validate_special_credentials=False,
                     project_id=project_id,
                     name=sec_name,
                     raw_value=val,
@@ -775,6 +777,7 @@ def remediate_plaintext_secrets(
                 if isinstance(raw_mvars, dict) and raw_mvars:
                     clean_mvars, mrefs = extract_and_persist_secrets(
                         db,
+                        validate_special_credentials=False,
                         project_id=0,
                         variables=raw_mvars,
                         sensitive_top_names=prereq_top | cat_top,
@@ -823,6 +826,7 @@ def remediate_plaintext_secrets(
         if isinstance(tpl.variable_templates, dict) and tpl.variable_templates:
             clean_vt, vt_refs = extract_and_persist_secrets(
                 db,
+                validate_special_credentials=False,
                 project_id=0,
                 variables=tpl.variable_templates,
                 sensitive_top_names=all_tpl_top,
@@ -869,6 +873,7 @@ def remediate_plaintext_secrets(
         "templates_scanned": len(templates),
         "projects_with_findings": len(projects_with_findings),
         "secrets_to_migrate" if dry_run else "secrets_migrated": secrets_migrated_count,
+        "secrets_migrated_count": secrets_migrated_count,  # stable key for both modes
         "columns_to_scrub" if dry_run else "columns_scrubbed": columns_scrubbed_count,
         "conflicts_detected": len(conflicts),
         "quarantined_conflicts": quarantined_count,

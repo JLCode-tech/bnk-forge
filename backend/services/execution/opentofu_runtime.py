@@ -252,7 +252,7 @@ _FORGE_SIBLINGS_DIR = ".forge_siblings"
 _CATALOG_ITEMS_FILE = ".forge_catalog_items"
 
 
-def _copy_module_tree(src_path: str, work_dir: str) -> None:
+def _copy_module_tree(src_path: str, work_dir: str, repo_root: str | None = None) -> None:
     """Copy module source into ``work_dir`` without ever dereferencing symlinks (PKG-E-02).
 
     Top-level items copied by the previous refresh are recorded in
@@ -262,6 +262,9 @@ def _copy_module_tree(src_path: str, work_dir: str) -> None:
     """
     import json
 
+    from services.module_tree_digest import assert_tree_contained
+
+    assert_tree_contained(src_path, repo_root=repo_root)
     manifest = os.path.join(work_dir, _CATALOG_ITEMS_FILE)
     if os.path.isfile(manifest):
         with open(manifest) as fh:
@@ -1054,7 +1057,7 @@ class OpenTofuRuntime:
                         blueprint_repo = catalog_path
                     src_path = os.path.join(blueprint_repo, builtin_subpath)
                     if os.path.isdir(src_path):
-                        _copy_module_tree(src_path, work_dir)
+                        _copy_module_tree(src_path, work_dir, repo_root=blueprint_repo)
                         logger.info(
                             "Copied builtin module source from %s to workspace %s",
                             src_path,
@@ -1288,10 +1291,10 @@ class OpenTofuRuntime:
                 )
 
             # GAP E3: fail closed before any byte reaches the workspace if the tree drifted.
-            verify_module_tree(lib_module, src_path)
+            verify_module_tree(lib_module, src_path, repo_root=clone_temp)
 
             # Copy contents to work_dir (symlinks preserved, never dereferenced)
-            _copy_module_tree(src_path, work_dir)
+            _copy_module_tree(src_path, work_dir, repo_root=clone_temp)
 
             # #322: co-fetch sibling modules referenced via relative `source = "../..."`.
             # The isolated workspace only copies `subpath`; relative parent references
@@ -1470,8 +1473,8 @@ class OpenTofuRuntime:
                 f"Available paths: {os.listdir(repo_path)}"
             )
 
-        verify_module_tree(lib_module, src_path)
-        _copy_module_tree(src_path, work_dir)
+        verify_module_tree(lib_module, src_path, repo_root=repo_path)
+        _copy_module_tree(src_path, work_dir, repo_root=repo_path)
 
         logger.info("Copied module source from shared blueprint repo: %s", repo_path)
 

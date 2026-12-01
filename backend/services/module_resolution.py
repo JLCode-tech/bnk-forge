@@ -23,6 +23,7 @@ last-wins map build cannot diverge again. `_MAP_ORDER` is the exact reverse of
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 
@@ -210,7 +211,10 @@ def _verified_digest(row: ModuleLibrary) -> tuple | None:
         key = (row.content_sha256, row.tarball_sha256)
         return key if any(key) else None
     # git_catalog: content_sha256 covers only the pack manifest; the source tree must be hashed too.
-    return (row.content_sha256, row.tree_sha256) if row.content_sha256 and row.tree_sha256 else None
+    if not (row.content_sha256 and row.tree_sha256):
+        return None
+    siblings = json.dumps(row.sibling_tree_digests or {}, sort_keys=True)  # PKG-E-R2-05
+    return (row.content_sha256, row.tree_sha256, siblings)
 
 
 def _single_verified(rows: list[ModuleLibrary], label: str) -> ModuleLibrary:
