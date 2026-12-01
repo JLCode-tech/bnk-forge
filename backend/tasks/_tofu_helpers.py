@@ -223,6 +223,8 @@ def _trigger_next_project_module(completed_module: ProjectModule, db) -> None:
     applied or with an in-flight task. The completed module's run_handle is
     propagated so the whole run shares one handle.
     """
+    from core.errors import BadRequestError
+
     try:
         predecessor_task = (
             db.query(TaskModel)
@@ -237,9 +239,13 @@ def _trigger_next_project_module(completed_module: ProjectModule, db) -> None:
 
         from services.parallel_execution_service import ParallelExecutionService
 
+        # _dispatch_first_wave preflights every runnable row before dirtying
+        # the session, so the caller's entity-lock release cannot commit ghosts.
         ParallelExecutionService(db)._dispatch_first_wave(
             completed_module.project_id, run_handle=run_handle
         )
+    except BadRequestError as exc:
+        logger.warning("Project auto-chain skipped after module %s: %s", completed_module.id, exc)
     except Exception as e:
         logger.warning(
             f"Failed to trigger next project module after {completed_module.id}: {e}"

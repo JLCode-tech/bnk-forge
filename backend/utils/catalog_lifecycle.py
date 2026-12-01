@@ -112,6 +112,20 @@ def inactive_stack_reason(db: Session, stack, deployable_release_id: int | None 
     return None
 
 
+def allow_auto_apply(module) -> bool:
+    """An init may finish after retirement; skip apply without an orphan task."""
+    import logging
+
+    from core.errors import BadRequestError
+
+    try:
+        assert_module_catalog_active(module)
+    except BadRequestError as exc:
+        logging.getLogger(__name__).warning("Auto-apply skipped for module %s: %s", module.id, exc)
+        return False
+    return True
+
+
 def assert_module_catalog_active(module) -> None:
     """Gate execution, never destruction; history remains readable."""
     from core.errors import BadRequestError

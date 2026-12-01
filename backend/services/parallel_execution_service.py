@@ -221,18 +221,20 @@ class ParallelExecutionService:
 
         from core.errors import BadRequestError
         from models.enums import ModuleStatus, StackInstanceStatus
+        from services.workspace_manager import WorkspaceManager
         from utils.catalog_lifecycle import assert_module_catalog_active, inactive_stack_reason
 
+        preflight_workspace = WorkspaceManager(self.db)
         for stack in project.stack_instances:
             if stack.status == StackInstanceStatus.DESTROYED or not any(
-                module.enabled and module.status != ModuleStatus.APPLIED for module in stack.modules
+                module.enabled and (module.status != ModuleStatus.APPLIED or preflight_workspace.vars_changed(module)) for module in stack.modules
             ):
                 continue
             reason = inactive_stack_reason(self.db, stack)
             if reason:
                 raise BadRequestError(reason, code="STACK_CATALOG_INACTIVE")
         for module in project.project_modules:
-            if module.enabled and module.status != ModuleStatus.APPLIED:
+            if module.enabled and (module.status != ModuleStatus.APPLIED or preflight_workspace.vars_changed(module)):
                 assert_module_catalog_active(module)
         # Get execution plan
         plan = self.get_execution_plan(project_id)
@@ -625,6 +627,13 @@ class ParallelExecutionService:
             return None
 
         workspace = WorkspaceManager(self.db)
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        # Validate the entire wave before publishing ANY broker message. A later
+        # rejection must not roll back task IDs already sent for an earlier row.
+        for module in modules:
+            if module.enabled and (module.status != ModuleStatus.APPLIED or workspace.vars_changed(module)):
+                assert_module_catalog_active(module)
         first_task_id: str | None = None
 
         modules_by_id = {m.id: m for m in modules}
@@ -665,6 +674,7 @@ class ParallelExecutionService:
             if not deps_ready:
                 continue
 
+            assert_module_catalog_active(module)
             if module.status == ModuleStatus.NOT_INITIALIZED:
                 task = TaskModel(
                     task_type="init",
