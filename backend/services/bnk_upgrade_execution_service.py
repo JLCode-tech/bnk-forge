@@ -107,6 +107,14 @@ class BnkUpgradeExecutionMixin:
 
         # ENG-006: per-step commits are preserved for crash recovery.
         # Each commit is preceded by a fence-protected UPDATE when lock is held.
+        from sqlalchemy.orm import Session
+
+        from services.release_lock_service import sync_linked_stacks_for_cluster_upgrade
+
+        raw_db_start = getattr(self, "db", None)
+        if isinstance(raw_db_start, Session):
+            sync_linked_stacks_for_cluster_upgrade(raw_db_start, upgrade.cluster_id, phase="start")
+
         self._write_upgrade(
             upgrade, lock,
             status=BnkUpgradeStatus.IN_PROGRESS,
@@ -250,6 +258,12 @@ class BnkUpgradeExecutionMixin:
                 cluster_row = raw_db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
                 if cluster_row is not None:
                     cluster_row.deployable_release_id = int(resolved_rel_id)
+                sync_linked_stacks_for_cluster_upgrade(
+                    raw_db,
+                    cluster_id,
+                    phase="completed",
+                    target_release_id=int(resolved_rel_id),
+                )
 
         now = datetime.now(UTC)
         duration = _elapsed_seconds(now, upgrade.started_at)

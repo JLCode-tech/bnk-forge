@@ -1110,9 +1110,13 @@ class ProjectModuleService(BaseService):
         assert_module_catalog_active(module)
         assert_module_credentials(module)
         if module.stack_instance is not None:
-            from services.release_lock_service import ensure_stack_release_lock
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
 
             ensure_stack_release_lock(self.db, module.stack_instance)
+            assert_stack_cluster_release_aligned(self.db, module.stack_instance)
         project = module.project
 
         # Validate
@@ -1165,9 +1169,13 @@ class ProjectModuleService(BaseService):
         assert_module_catalog_active(module)
         assert_module_credentials(module)
         if module.stack_instance is not None:
-            from services.release_lock_service import ensure_stack_release_lock
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
 
             ensure_stack_release_lock(self.db, module.stack_instance)
+            assert_stack_cluster_release_aligned(self.db, module.stack_instance)
         project = module.project
 
         # Validate
@@ -1666,9 +1674,13 @@ class ProjectModuleService(BaseService):
         assert_module_catalog_active(module)
         assert_module_credentials(module)
         if module.stack_instance is not None:
-            from services.release_lock_service import ensure_stack_release_lock
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
 
             ensure_stack_release_lock(self.db, module.stack_instance)
+            assert_stack_cluster_release_aligned(self.db, module.stack_instance)
         # A disabled module is not runnable by ANY path (issue #527). This one
         # does not go through _validate_for_operation the way submit_plan and
         # submit_apply do, so without this check the endpoint the UI's Deploy
@@ -1735,9 +1747,13 @@ class ProjectModuleService(BaseService):
         assert_module_catalog_active(module)
         assert_module_credentials(module)
         if module.stack_instance is not None:
-            from services.release_lock_service import ensure_stack_release_lock
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
 
             ensure_stack_release_lock(self.db, module.stack_instance)
+            assert_stack_cluster_release_aligned(self.db, module.stack_instance)
 
         if not module.enabled:
             raise BadRequestError("Module is disabled — enable it before retrying")

@@ -264,7 +264,7 @@ async def get_license_status_endpoint(
             )
         response = {**result, "operator_dispatch": True}
         cache.set(cache_key, response, ttl_seconds=120)
-        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=response)
+        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=response, response_kind="status")
         db.commit()
         return response
 
@@ -279,7 +279,7 @@ async def get_license_status_endpoint(
             allow_create_pod=create_client_pod or force,
         )
         if response.get("success") or response.get("installed") is False:
-            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=response)
+            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=response, response_kind="status")
             db.commit()
         return response
     except QKViewError as e:
@@ -369,15 +369,21 @@ async def activate_license_endpoint(
         payload={"jwt": request.jwt},
     )
     if result is not None:
-        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result)
-        db.commit()
         if not result.get("success"):
+            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, response_kind="mutation")
+            db.commit()
             raise HTTPException(
                 status_code=502,
                 detail=result.get("error_message", "Failed to activate license"),
             )
         invalidate_license_status(cluster_id)
         cache.delete(f"license:report:{cluster_id}")
+        status_res = await _try_operator_dispatch(db, cluster_id, "cwc_license_status")
+        if isinstance(status_res, dict) and status_res.get("success"):
+            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=status_res, response_kind="status")
+        else:
+            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, response_kind="mutation")
+        db.commit()
         return {**result, "operator_dispatch": True}
 
     # Legacy fallback
@@ -442,15 +448,21 @@ async def renew_license_endpoint(
         timeout=timeout,
     )
     if result is not None:
-        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result)
-        db.commit()
         if not result.get("success"):
+            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, response_kind="mutation")
+            db.commit()
             raise HTTPException(
                 status_code=502,
                 detail=result.get("error_message", "Failed to renew license"),
             )
         invalidate_license_status(cluster_id)
         cache.delete(f"license:report:{cluster_id}")
+        status_res = await _try_operator_dispatch(db, cluster_id, "cwc_license_status")
+        if isinstance(status_res, dict) and status_res.get("success"):
+            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=status_res, response_kind="status")
+        else:
+            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, response_kind="mutation")
+        db.commit()
         return {**result, "operator_dispatch": True}
 
     # Legacy fallback
@@ -507,7 +519,9 @@ async def post_license_receipt_endpoint(
         payload={"manifest": request.manifest},
     )
     if result is not None:
-        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, is_receipt=True)
+        sync_cluster_verification_to_stacks(
+            db, cluster_id, cwc_payload=result, is_receipt=True, response_kind="receipt"
+        )
         db.commit()
         if not result.get("success"):
             raise HTTPException(

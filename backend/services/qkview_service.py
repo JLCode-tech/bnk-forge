@@ -1736,7 +1736,9 @@ def get_license_status(
             cache.set(cache_key, response, ttl_seconds=120)
             from services.stack_verification_service import sync_cluster_verification_to_stacks
 
-            sync_cluster_verification_to_stacks(getattr(k8s_service, "db", None), cluster_id, cwc_payload=response)
+            sync_cluster_verification_to_stacks(
+                getattr(k8s_service, "db", None), cluster_id, cwc_payload=response, response_kind="status"
+            )
             return response
         raise
     normalized = _normalize_cwc_status(result if isinstance(result, dict) else {})
@@ -1744,7 +1746,9 @@ def get_license_status(
     cache.set(cache_key, response, ttl_seconds=120)
     from services.stack_verification_service import sync_cluster_verification_to_stacks
 
-    sync_cluster_verification_to_stacks(getattr(k8s_service, "db", None), cluster_id, cwc_payload=response)
+    sync_cluster_verification_to_stacks(
+        getattr(k8s_service, "db", None), cluster_id, cwc_payload=response, response_kind="status"
+    )
     return response
 
 
@@ -1877,6 +1881,7 @@ def activate_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: 
             "license_expiry_date": post.get("license_expiry_date"),
             "license_expiry_days": post.get("license_expiry_days"),
         },
+        response_kind="mutation",
     )
     return response
 
@@ -1909,12 +1914,20 @@ def post_license_receipt(k8s_service: KubernetesService, cluster_id: int, manife
             "cwc_response": result,
         }
         sync_cluster_verification_to_stacks(
-            getattr(k8s_service, "db", None), cluster_id, cwc_payload=failure_resp, is_receipt=True
+            getattr(k8s_service, "db", None),
+            cluster_id,
+            cwc_payload=failure_resp,
+            is_receipt=True,
+            response_kind="receipt",
         )
         return failure_resp
     success_resp = {"success": True, **result}
     sync_cluster_verification_to_stacks(
-        getattr(k8s_service, "db", None), cluster_id, cwc_payload=success_resp, is_receipt=True
+        getattr(k8s_service, "db", None),
+        cluster_id,
+        cwc_payload=success_resp,
+        is_receipt=True,
+        response_kind="receipt",
     )
     return success_resp
 
@@ -2418,7 +2431,9 @@ def switch_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: st
         }
         from services.stack_verification_service import sync_cluster_verification_to_stacks
 
-        sync_cluster_verification_to_stacks(getattr(k8s_service, "db", None), cluster_id, cwc_payload=fail_switch)
+        sync_cluster_verification_to_stacks(
+            getattr(k8s_service, "db", None), cluster_id, cwc_payload=fail_switch, response_kind="mutation"
+        )
         return fail_switch
 
     # Step 7: Persist the validated JWT to cpcl-config-cm (only after CWC confirmed it)
@@ -2454,6 +2469,7 @@ def switch_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: st
             "license_expiry_date": normalized_post.get("license_expiry_date"),
             "license_expiry_days": normalized_post.get("license_expiry_days"),
         },
+        response_kind="mutation",
     )
     return ok_switch
 
@@ -2654,7 +2670,9 @@ def force_renew_license(k8s_service: KubernetesService, cluster_id: int, jwt_dat
         }
         from services.stack_verification_service import sync_cluster_verification_to_stacks
 
-        sync_cluster_verification_to_stacks(getattr(k8s_service, "db", None), cluster_id, cwc_payload=fail_renew)
+        sync_cluster_verification_to_stacks(
+            getattr(k8s_service, "db", None), cluster_id, cwc_payload=fail_renew, response_kind="mutation"
+        )
         return fail_renew
 
     # Step 9: Persist the validated JWT — only after CWC confirmed acceptance
@@ -2689,6 +2707,7 @@ def force_renew_license(k8s_service: KubernetesService, cluster_id: int, jwt_dat
             "license_expiry_date": normalized_post.get("license_expiry_date"),
             "license_expiry_days": normalized_post.get("license_expiry_days"),
         },
+        response_kind="mutation",
     )
     return ok_renew
 

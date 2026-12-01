@@ -234,10 +234,14 @@ class ParallelExecutionService:
             if reason:
                 raise BadRequestError(reason, code="STACK_CATALOG_INACTIVE")
             from services.credential_preflight import raise_for_problems
-            from services.release_lock_service import ensure_stack_release_lock
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
             from services.stack_deployment_service import StackDeploymentService
 
             ensure_stack_release_lock(self.db, stack)
+            assert_stack_cluster_release_aligned(self.db, stack)
             raise_for_problems(StackDeploymentService(self.db).special_secret_preflight(stack))
         from services.credential_preflight import assert_module_credentials
 

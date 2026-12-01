@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -13,7 +13,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from models import KubernetesCluster, ProjectModule, StackInstance
 from models.enums import ModuleStatus, StackInstanceStatus
-from services.release_lock_service import unwrap_output_value
+from services.release_lock_service import get_declared_variable_names, unwrap_output_value
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,9 @@ ALLOWED_LICENSE_STATES: frozenset[str] = frozenset(
 )
 ALLOWED_HEAL_STATUSES: frozenset[str] = frozenset(
     {"healthy", "healed", "degraded", "unreachable", "unknown"}
+)
+BNK_LIFECYCLE_ROLES: frozenset[str] = frozenset(
+    {"bnk_prereqs", "cne_install", "ready_gate", "license_gate"}
 )
 
 _FORBIDDEN_SUMMARY_KEY_TOKENS: tuple[str, ...] = (
@@ -32,7 +35,10 @@ _FORBIDDEN_SUMMARY_KEY_TOKENS: tuple[str, ...] = (
     "kubeconfig",
     "private_key",
     "client_key",
+    "client-key-data",
+    "client-certificate-data",
     "certificate_authority",
+    "certificate-authority-data",
     "raw_cwc_response",
     "authfile",
 )
@@ -42,7 +48,35 @@ _SAFE_SUMMARY_KEYS: frozenset[str] = frozenset(
         "jwt_invalidated_at",
     }
 )
-_JWT_SHAPE_RE = re.compile(r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+_JWT_EMBEDDED_RE = re.compile(r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}")
+
+
+def _as_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _is_kubeconfig_mapping(data: dict[str, Any]) -> bool:
+    if "clusters" in data and "users" in data:
+        return True
+    lowered_keys = {str(k).lower() for k in data.keys()}
+    if lowered_keys & {"client-key-data", "client-certificate-data", "certificate-authority-data"}:
+        return True
+    users = data.get("users")
+    if isinstance(users, list):
+        for entry in users:
+            if isinstance(entry, dict) and isinstance(entry.get("user"), dict):
+                user_keys = {str(k).lower() for k in entry["user"].keys()}
+                if user_keys & {"token", "client-key-data", "client-certificate-data", "password"}:
+                    return True
+    return False
 
 
 def _collect_declared_output_names(lib_module: Any) -> set[str]:
@@ -116,15 +150,26 @@ def classify_stack_module_role(module: ProjectModule) -> str:
     if "license_applied" in all_outputs or "license-apply" in slug:
         return "license_apply"
 
-    if "prerequisites_ready" in all_outputs or any(
-        tok in slug for tok in ("bnk-prereq", "install-bnk-prereqs")
+    declared_vars = get_declared_variable_names(lib)
+
+    if (
+        "prerequisites_ready" in all_outputs
+        or "resolved_tag" in all_outputs
+        or "locked_resolved_tag" in declared_vars
+        or any(tok in slug for tok in ("bnk-prereq", "install-bnk-prereqs"))
+        or ("bnk" in slug and "prereq" in slug)
     ):
         return "bnk_prereqs"
 
     if (
         "cneinstance_uid" in all_outputs
         or "cneinstance_generation" in all_outputs
-        or any(tok in slug for tok in ("cneinstall", "bnk/cneinstance", "bnk-cneinstance"))
+        or "reconciliation_revision" in all_outputs
+        or "resolved_bnk_tag" in declared_vars
+        or any(
+            tok in slug
+            for tok in ("cneinstall", "bnk/cneinstance", "bnk-cneinstance", "cne-install", "cne-direct")
+        )
     ):
         return "cne_install"
 
@@ -165,8 +210,10 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
 
 
 def sanitize_verification_summary(value: Any) -> Any:
-    """Recursively scrub secrets, JWTs, PEMs, or kubeconfigs from verification_summary."""
+    """Recursively scrub secrets, embedded JWTs, PEMs, or YAML/JSON kubeconfigs from verification_summary."""
     if isinstance(value, dict):
+        if _is_kubeconfig_mapping(value):
+            return "[REDACTED]"
         out: dict[str, Any] = {}
         for k, v in value.items():
             key_str = str(k)
@@ -181,12 +228,31 @@ def sanitize_verification_summary(value: Any) -> Any:
         return [sanitize_verification_summary(item) for item in value]
     if isinstance(value, str):
         stripped = value.strip()
+        low = stripped.lower()
         if (
-            _JWT_SHAPE_RE.match(stripped)
-            or "-----BEGIN " in stripped
+            "-----BEGIN " in stripped
             or ("apiVersion:" in stripped and "clusters:" in stripped and "users:" in stripped)
+            or any(
+                tok in low
+                for tok in (
+                    "client-key-data",
+                    "client-certificate-data",
+                    "certificate-authority-data",
+                )
+            )
         ):
             return "[REDACTED]"
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict) and _is_kubeconfig_mapping(parsed):
+                    return "[REDACTED]"
+            except Exception:
+                pass
+        if _JWT_EMBEDDED_RE.fullmatch(stripped):
+            return "[REDACTED]"
+        if _JWT_EMBEDDED_RE.search(value):
+            return _JWT_EMBEDDED_RE.sub("[REDACTED]", value)
         return value
     return value
 
@@ -231,63 +297,125 @@ def _has_valid_cwc_expiry(expiry_date: Any, expiry_days: Any) -> tuple[bool, boo
     return False, False
 
 
-def evaluate_cwc_status_payload(payload: dict[str, Any] | None, *, is_receipt: bool = False) -> dict[str, Any]:
-    """Evaluate a CWC /status, activate_license, or post_license_receipt payload per D-017."""
-    if not isinstance(payload, dict) or payload.get("success") is False:
-        err_state = str((payload or {}).get("license_state_post") or (payload or {}).get("license_state") or "")
-        return {
-            "verified": False,
-            "source": "cwc_receipt" if is_receipt else "cwc_status",
-            "license_state": err_state or None,
-            "failed": bool((payload or {}).get("error_message") or "fail" in err_state.lower()),
-        }
+def evaluate_cwc_status_payload(
+    payload: dict[str, Any] | None,
+    *,
+    is_receipt: bool = False,
+    response_kind: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate a CWC /status, mutation, or /receipt payload per D-017.
 
-    if is_receipt:
+    ``response_kind`` distinguishes:
+      - ``"status"``: authoritative ``GET /status`` payload
+      - ``"mutation"``: ``POST /reactivate`` or renew payload; only sets ``verified=True``
+        when post-call ``GET /status`` proof (``license_state_post``) is present
+      - ``"receipt"``: ``POST /receipt`` acknowledgement; NEVER sets ``verified=True``
+    """
+    kind = "receipt" if (is_receipt or response_kind == "receipt") else (response_kind or "mutation")
+
+    if kind == "receipt":
+        if not isinstance(payload, dict) or payload.get("success") is False:
+            err_state = str((payload or {}).get("license_state") or "").strip()
+            return {
+                "verified": False,
+                "receipt_accepted": False,
+                "response_kind": "receipt",
+                "source": "cwc_receipt",
+                "license_state": err_state or None,
+                "failed": True,
+            }
         raw_only_empty = not {
             k: v for k, v in payload.items() if k not in {"success", "operator_dispatch"}
         } or payload.get("raw") == ""
         if raw_only_empty:
-            return {"verified": False, "source": "cwc_receipt", "failed": True}
+            return {
+                "verified": False,
+                "receipt_accepted": False,
+                "response_kind": "receipt",
+                "source": "cwc_receipt",
+                "failed": True,
+            }
         embedded_state = str(
             payload.get("license_state")
             or ((payload.get("LicenseStatus") or {}).get("State") if isinstance(payload.get("LicenseStatus"), dict) else "")
             or ""
         ).strip()
-        if embedded_state and embedded_state.lower() not in ALLOWED_LICENSE_STATES and "accept" not in embedded_state.lower():
-            if "fail" in embedded_state.lower() or "reject" in embedded_state.lower():
-                return {"verified": False, "source": "cwc_receipt", "license_state": embedded_state, "failed": True}
+        if embedded_state and ("fail" in embedded_state.lower() or "reject" in embedded_state.lower()):
+            return {
+                "verified": False,
+                "receipt_accepted": False,
+                "response_kind": "receipt",
+                "source": "cwc_receipt",
+                "license_state": embedded_state,
+                "failed": True,
+            }
         return {
-            "verified": True,
-            "source": "cwc_receipt",
-            "license_state": embedded_state or "Verification Complete",
+            "verified": False,
             "receipt_accepted": True,
+            "response_kind": "receipt",
+            "source": "cwc_receipt",
+            "license_state": embedded_state or None,
             "failed": False,
         }
 
-    # Normalize raw Status/InitialRegistrationStatus if un-normalized payload was returned (e.g. operator_dispatch)
-    normalized = payload
-    if "license_state" not in payload and "license_state_post" not in payload and any(
-        k in payload for k in ("Status", "InitialRegistrationStatus", "SwitchLicenseStatus", "LicenseStatus")
-    ):
-        from services.qkview_service import _normalize_cwc_status
+    if not isinstance(payload, dict) or payload.get("success") is False:
+        err_state = str((payload or {}).get("license_state_post") or (payload or {}).get("license_state") or "").strip()
+        return {
+            "verified": False,
+            "response_kind": kind,
+            "source": f"cwc_{kind}",
+            "license_state": err_state or None,
+            "failed": bool((payload or {}).get("error_message") or "fail" in err_state.lower()),
+        }
 
-        normalized = {**payload, **_normalize_cwc_status(payload)}
+    if kind == "mutation":
+        post_state_raw = payload.get("license_state_post")
+        if not isinstance(post_state_raw, str) or not post_state_raw.strip():
+            raw_state = str(payload.get("license_state") or "").strip()
+            return {
+                "verified": False,
+                "response_kind": "mutation",
+                "source": "cwc_mutation",
+                "pending_status_check": True,
+                "license_state": raw_state or None,
+                "failed": bool("fail" in raw_state.lower()),
+            }
+        state = post_state_raw.strip()
+        asset_id = str(payload.get("digital_asset_id_post") or "").strip()
+        expiry_date = payload.get("license_expiry_date")
+        expiry_days = payload.get("license_expiry_days")
+    else:
+        normalized = payload
+        if "license_state" not in payload and "license_state_post" not in payload and any(
+            k in payload for k in ("Status", "InitialRegistrationStatus", "SwitchLicenseStatus", "LicenseStatus")
+        ):
+            from services.qkview_service import _normalize_cwc_status
 
-    state = str(normalized.get("license_state_post") or normalized.get("license_state") or "").strip()
-    asset_id = str(normalized.get("digital_asset_id_post") or normalized.get("digital_asset_id") or "").strip()
-    expiry_date = normalized.get("license_expiry_date")
-    expiry_days = normalized.get("license_expiry_days")
+            normalized = {**payload, **_normalize_cwc_status(payload)}
+        state = str(normalized.get("license_state") or normalized.get("license_state_post") or "").strip()
+        asset_id = str(normalized.get("digital_asset_id") or normalized.get("digital_asset_id_post") or "").strip()
+        expiry_date = normalized.get("license_expiry_date")
+        expiry_days = normalized.get("license_expiry_days")
 
     has_expiry, is_expired = _has_valid_cwc_expiry(expiry_date, expiry_days)
     state_ok = state.lower() in ALLOWED_LICENSE_STATES
     proof_ok = state_ok and not is_expired and (bool(asset_id) or has_expiry)
 
+    parsed_days: int | None = None
+    if expiry_days is not None and not isinstance(expiry_days, bool):
+        try:
+            parsed_days = int(expiry_days)
+        except (ValueError, TypeError):
+            parsed_days = None
+
     return {
         "verified": proof_ok,
+        "response_kind": kind,
         "source": "cwc_status",
         "license_state": state or None,
         "digital_asset_id": asset_id or None,
         "license_expiry_date": str(expiry_date).strip() if isinstance(expiry_date, str) and expiry_date.strip() else None,
+        "license_expiry_days": parsed_days,
         "failed": bool(not proof_ok and ("fail" in state.lower() or is_expired)),
     }
 
@@ -379,11 +507,181 @@ def _load_cluster_scan(db: Session, cluster: KubernetesCluster) -> tuple[dict[st
     return None, scan_dt
 
 
+def bind_cluster_to_module_stack(
+    db: Session | None,
+    cluster: KubernetesCluster | None,
+    module: ProjectModule | None,
+    *,
+    claim_source_module: bool = False,
+) -> None:
+    """Persist deterministic module/stack provenance on KubernetesCluster.meta_data."""
+    if cluster is None or module is None:
+        return
+    meta = dict(cluster.meta_data) if isinstance(cluster.meta_data, dict) else {}
+    changed = False
+
+    if claim_source_module and module.id is not None and meta.get("source_module_id") is None:
+        meta["source_module_id"] = int(module.id)
+        changed = True
+
+    sid = _as_int(getattr(module, "stack_instance_id", None))
+    if sid is not None:
+        src_mid = _as_int(meta.get("source_module_id"))
+        if meta.get("source_stack_instance_id") is None and (
+            claim_source_module or (module.id is not None and src_mid == int(module.id))
+        ):
+            meta["source_stack_instance_id"] = sid
+            changed = True
+        raw_assoc = meta.get("associated_stack_instance_ids")
+        assoc: list[int] = []
+        if isinstance(raw_assoc, list):
+            for item in raw_assoc:
+                parsed_id = _as_int(item)
+                if parsed_id is not None and parsed_id not in assoc:
+                    assoc.append(parsed_id)
+        src_sid = _as_int(meta.get("source_stack_instance_id"))
+        if src_sid is not None and src_sid not in assoc:
+            assoc.append(src_sid)
+        if sid not in assoc:
+            assoc.append(sid)
+        if raw_assoc != assoc:
+            meta["associated_stack_instance_ids"] = assoc
+            changed = True
+
+    if changed:
+        cluster.meta_data = meta
+        flag_modified(cluster, "meta_data")
+        if isinstance(db, Session):
+            db.flush()
+
+
+def _iter_reference_dicts(
+    stack_variables: dict[str, Any] | None,
+    enabled_modules: list[ProjectModule],
+) -> list[dict[str, Any]]:
+    dicts: list[dict[str, Any]] = []
+    if isinstance(stack_variables, dict):
+        dicts.append(stack_variables)
+        for v in stack_variables.values():
+            if isinstance(v, dict):
+                dicts.append(v)
+    for m in enabled_modules:
+        if isinstance(m.variable_overrides, dict):
+            dicts.append(m.variable_overrides)
+        if isinstance(m.variables, dict):
+            dicts.append(m.variables)
+        if isinstance(m.outputs, dict):
+            dicts.append({k: unwrap_output_value(v) for k, v in m.outputs.items()})
+    return dicts
+
+
+def resolve_stack_linked_cluster(
+    db: Session,
+    *,
+    project_id: int | None,
+    stack_id: int | None = None,
+    stack_variables: dict[str, Any] | None = None,
+    modules: list[ProjectModule] | None = None,
+) -> KubernetesCluster | None:
+    """Resolve a stack's linked KubernetesCluster strictly via deterministic provenance or reference."""
+    if project_id is None:
+        return None
+    clusters = (
+        db.query(KubernetesCluster)
+        .filter(KubernetesCluster.project_id == project_id)
+        .order_by(KubernetesCluster.id.asc())
+        .all()
+    )
+    if not clusters:
+        return None
+
+    if modules is None and stack_id is not None:
+        modules = (
+            db.query(ProjectModule)
+            .filter(ProjectModule.stack_instance_id == stack_id)
+            .order_by(ProjectModule.deployment_order.asc(), ProjectModule.id.asc())
+            .all()
+        )
+    enabled_modules = [m for m in (modules or []) if getattr(m, "enabled", True)]
+    enabled_mod_ids = {int(m.id) for m in enabled_modules if getattr(m, "id", None) is not None}
+
+    # (a) Deterministic provenance in cluster.meta_data
+    prov_matches: dict[int, KubernetesCluster] = {}
+    for c in clusters:
+        if c.id is None:
+            continue
+        cmeta = c.meta_data if isinstance(c.meta_data, dict) else {}
+        src_sid = _as_int(cmeta.get("source_stack_instance_id"))
+        raw_assoc = cmeta.get("associated_stack_instance_ids")
+        assoc_sids = (
+            {pid for x in raw_assoc if (pid := _as_int(x)) is not None}
+            if isinstance(raw_assoc, list)
+            else set()
+        )
+        src_mid = _as_int(cmeta.get("source_module_id"))
+        if (stack_id is not None and (src_sid == stack_id or stack_id in assoc_sids)) or (
+            src_mid is not None and src_mid in enabled_mod_ids
+        ):
+            prov_matches[int(c.id)] = c
+
+    if len(prov_matches) == 1:
+        return next(iter(prov_matches.values()))
+    if len(prov_matches) > 1:
+        return None
+
+    # (b) Explicit module/stack cluster_id, kubernetes_cluster_id, eks_cluster_name, or cluster_name
+    by_id = {int(c.id): c for c in clusters if c.id is not None}
+    ref_matches: dict[int, KubernetesCluster] = {}
+    for ref_dict in _iter_reference_dicts(stack_variables, enabled_modules):
+        for id_key in ("kubernetes_cluster_id", "cluster_id"):
+            cid = _as_int(ref_dict.get(id_key))
+            if cid is not None and cid in by_id:
+                ref_matches[cid] = by_id[cid]
+        for name_key in ("eks_cluster_name", "cluster_name"):
+            cname = ref_dict.get(name_key)
+            if isinstance(cname, str) and cname.strip():
+                name_hits = [c for c in clusters if c.name == cname.strip() and c.id is not None]
+                if len(name_hits) == 1:
+                    ref_matches[int(name_hits[0].id)] = name_hits[0]
+
+    if len(ref_matches) == 1:
+        return next(iter(ref_matches.values()))
+    return None
+
+
+def find_stacks_linked_to_cluster(db: Session, cluster: KubernetesCluster | None) -> list[StackInstance]:
+    """Return non-destroyed StackInstance rows deterministically linked to ``cluster``."""
+    if cluster is None or cluster.project_id is None or cluster.id is None:
+        return []
+    stacks = (
+        db.query(StackInstance)
+        .filter(
+            StackInstance.project_id == cluster.project_id,
+            StackInstance.status != StackInstanceStatus.DESTROYED,
+        )
+        .order_by(StackInstance.id.asc())
+        .all()
+    )
+    linked: list[StackInstance] = []
+    for stack in stacks:
+        resolved = resolve_stack_linked_cluster(
+            db,
+            project_id=stack.project_id,
+            stack_id=stack.id,
+            stack_variables=stack.variables if isinstance(stack.variables, dict) else None,
+        )
+        if resolved is not None and resolved.id == cluster.id:
+            linked.append(stack)
+    return linked
+
+
 def compute_modules_verification_state(
     db: Session,
     *,
     project_id: int,
     modules: list[ProjectModule],
+    stack_id: int | None = None,
+    stack_variables: dict[str, Any] | None = None,
     prior_summary: dict[str, Any] | None = None,
     release_lock_revision: str | None = None,
     is_destroying_or_destroyed: bool = False,
@@ -396,6 +694,7 @@ def compute_modules_verification_state(
             "release_lock_generation",
             "release_lock_revision",
             "release_refresh_revision",
+            "refreshed_against_cluster_release_id",
             "config_invalidated_at",
             "jwt_invalidated_at",
         )
@@ -405,7 +704,9 @@ def compute_modules_verification_state(
         preserved_meta["release_lock_revision"] = release_lock_revision
 
     enabled_modules = [m for m in modules if getattr(m, "enabled", True)]
-    traffic_gates = [m for m in enabled_modules if classify_stack_module_role(m) == "traffic_gate"]
+    module_roles = [classify_stack_module_role(m) for m in enabled_modules]
+    has_bnk_role = any(role in BNK_LIFECYCLE_ROLES for role in module_roles)
+    traffic_gates = [m for m, r in zip(enabled_modules, module_roles, strict=False) if r == "traffic_gate"]
 
     if is_destroying_or_destroyed:
         preserved_meta.pop("config_invalidated_at", None)
@@ -416,8 +717,8 @@ def compute_modules_verification_state(
                 "verification_stage": "unverified",
                 "stages": {
                     "infrastructure_created": {"status": "pending"},
-                    "bnk_ready": {"status": "pending"},
-                    "licensed": {"status": "pending"},
+                    "bnk_ready": {"status": "pending" if (has_bnk_role or not enabled_modules) else "not_applicable"},
+                    "licensed": {"status": "pending" if (has_bnk_role or not enabled_modules) else "not_applicable"},
                     "traffic_verified": {"status": "pending" if traffic_gates else "not_applicable"},
                 },
                 "updated_at": datetime.now(UTC).isoformat(),
@@ -433,17 +734,18 @@ def compute_modules_verification_state(
         }
 
     gate_roles = {"ready_gate", "license_gate", "traffic_gate"}
-    infra_modules = [m for m in enabled_modules if classify_stack_module_role(m) not in gate_roles]
-    ready_gates = [m for m in enabled_modules if classify_stack_module_role(m) == "ready_gate"]
-    license_gates = [m for m in enabled_modules if classify_stack_module_role(m) == "license_gate"]
+    infra_modules = [m for m, r in zip(enabled_modules, module_roles, strict=False) if r not in gate_roles]
+    ready_gates = [m for m, r in zip(enabled_modules, module_roles, strict=False) if r == "ready_gate"]
+    license_gates = [m for m, r in zip(enabled_modules, module_roles, strict=False) if r == "license_gate"]
+    cne_modules = [m for m, r in zip(enabled_modules, module_roles, strict=False) if r == "cne_install"]
 
-    clusters = (
-        db.query(KubernetesCluster)
-        .filter(KubernetesCluster.project_id == project_id)
-        .order_by(KubernetesCluster.id.asc())
-        .all()
+    linked_cluster = resolve_stack_linked_cluster(
+        db,
+        project_id=project_id,
+        stack_id=stack_id,
+        stack_variables=stack_variables,
+        modules=enabled_modules,
     )
-    linked_cluster = clusters[0] if len(clusters) == 1 else None
 
     # 1. infrastructure_created
     if infra_modules:
@@ -524,13 +826,19 @@ def compute_modules_verification_state(
         return False
 
     # 2. bnk_ready
-    bnk_ready = False
+    raw_bnk_ready = False
     effective_reconciliation_revision = expected_cne_rev
-    bnk_stage_info: dict[str, Any] = {"status": "pending", "source": "none"}
+    bnk_stage_info: dict[str, Any] = {
+        "status": "pending" if has_bnk_role else "not_applicable",
+        "source": "none",
+    }
     if heal_status:
         bnk_stage_info["heal_status"] = heal_status
 
-    if ready_gates:
+    if not has_bnk_role:
+        if heal_status in {"degraded", "unreachable"}:
+            bnk_stage_info["status"] = "degraded"
+    elif ready_gates:
         failed_rg = [m for m in ready_gates if "failed" in str(m.status or "").lower()]
         applied_rg = [m for m in ready_gates if m.status == ModuleStatus.APPLIED]
         if failed_rg:
@@ -582,7 +890,7 @@ def compute_modules_verification_state(
                     all_rg_ok = False
 
             if all_rg_ok:
-                bnk_ready = True
+                raw_bnk_ready = True
                 bnk_stage_info.update({"status": "verified", **latest_receipt_meta})
             else:
                 bnk_stage_info["status"] = (
@@ -591,13 +899,14 @@ def compute_modules_verification_state(
                     else ("pending" if any_stale else "failed")
                 )
     else:
-        if linked_cluster is not None:
+        has_applied_cne = bool(cne_modules) and all(m.status == ModuleStatus.APPLIED for m in cne_modules)
+        if has_applied_cne and infrastructure_created and linked_cluster is not None:
             scan_data, scan_dt = _load_cluster_scan(db, linked_cluster)
             scan_fresh = config_inv_dt is None or (scan_dt is not None and scan_dt >= config_inv_dt)
             if scan_fresh and scan_data is not None:
                 scan_ok, scan_degraded, scan_details = _evaluate_scan_readiness(scan_data)
-                if scan_ok and (infrastructure_created or not infra_modules):
-                    bnk_ready = True
+                if scan_ok:
+                    raw_bnk_ready = True
                     bnk_stage_info.update({"status": "verified", **scan_details})
                 elif scan_degraded or heal_status in {"degraded", "unreachable"}:
                     bnk_stage_info.update({"status": "degraded", **scan_details})
@@ -606,9 +915,14 @@ def compute_modules_verification_state(
         elif heal_status in {"degraded", "unreachable"}:
             bnk_stage_info["status"] = "degraded"
 
+    bnk_ready = bool(raw_bnk_ready and infrastructure_created)
+
     # 3. licensed
-    licensed = False
-    license_stage_info: dict[str, Any] = {"status": "pending", "source": "none"}
+    raw_licensed = False
+    license_stage_info: dict[str, Any] = {
+        "status": "pending" if has_bnk_role else "not_applicable",
+        "source": "none",
+    }
 
     def _check_cluster_cwc() -> tuple[bool, bool, dict[str, Any]]:
         if linked_cluster is None or not isinstance(linked_cluster.meta_data, dict):
@@ -622,6 +936,17 @@ def compute_modules_verification_state(
         if jwt_inv_dt is not None and (ver_dt is None or ver_dt <= jwt_inv_dt):
             return False, False, {"invalidated_reason": "jwt_token_rotated"}
         if cwc_meta.get("verified") is True:
+            exp_date = cwc_meta.get("license_expiry_date")
+            exp_days = cwc_meta.get("license_expiry_days")
+            if exp_date is None and exp_days is not None and ver_dt is not None:
+                try:
+                    if ver_dt + timedelta(days=int(exp_days)) < datetime.now(UTC):
+                        return False, True, {"license_state": cwc_meta.get("license_state"), "expired": True}
+                except (ValueError, TypeError):
+                    pass
+            has_exp, is_exp = _has_valid_cwc_expiry(exp_date, exp_days)
+            if is_exp or (not has_exp and not cwc_meta.get("digital_asset_id")):
+                return False, bool(is_exp), {"license_state": cwc_meta.get("license_state")}
             return (
                 True,
                 False,
@@ -629,12 +954,14 @@ def compute_modules_verification_state(
                     "source": cwc_meta.get("source") or "cwc_status",
                     "license_state": cwc_meta.get("license_state"),
                     "digital_asset_id": cwc_meta.get("digital_asset_id"),
-                    "license_expiry_date": cwc_meta.get("license_expiry_date"),
+                    "license_expiry_date": exp_date,
                 },
             )
         return False, bool(cwc_meta.get("failed")), {"license_state": cwc_meta.get("license_state")}
 
-    if license_gates:
+    if not has_bnk_role:
+        pass
+    elif license_gates:
         failed_lg = [m for m in license_gates if "failed" in str(m.status or "").lower()]
         applied_lg = [m for m in license_gates if m.status == ModuleStatus.APPLIED]
         if failed_lg:
@@ -694,32 +1021,29 @@ def compute_modules_verification_state(
                     all_lg_ok = False
 
             if all_lg_ok:
-                licensed = True
+                raw_licensed = True
                 license_stage_info.update({"status": "verified", **lg_meta})
-                preserved_meta.pop("jwt_invalidated_at", None)
-            elif lg_jwt_stale_only and not lg_stale:
-                cwc_ok, cwc_failed, cwc_details = _check_cluster_cwc()
-                if cwc_ok:
-                    licensed = True
-                    license_stage_info.update({"status": "verified", **cwc_details})
+                if bnk_ready:
                     preserved_meta.pop("jwt_invalidated_at", None)
-                else:
-                    license_stage_info.update(
-                        {"status": "failed" if cwc_failed else "pending", "invalidated_reason": "jwt_token_rotated"}
-                    )
+            elif lg_jwt_stale_only and not lg_stale:
+                license_stage_info.update({"status": "pending", "invalidated_reason": "jwt_token_rotated"})
             else:
                 license_stage_info["status"] = "pending" if lg_stale else "failed"
     else:
         cwc_ok, cwc_failed, cwc_details = _check_cluster_cwc()
-        if cwc_ok:
-            licensed = True
+        if cwc_ok and bnk_ready:
+            raw_licensed = True
             license_stage_info.update({"status": "verified", **cwc_details})
             preserved_meta.pop("jwt_invalidated_at", None)
+        elif cwc_ok and not bnk_ready:
+            license_stage_info.update({"status": "pending", "awaiting_stage": "bnk_ready"})
         else:
             license_stage_info.update({"status": "failed" if cwc_failed else "pending", **cwc_details})
 
+    licensed = bool(raw_licensed and bnk_ready)
+
     # 4. traffic_verified
-    traffic_verified = False
+    raw_traffic_verified = False
     if not traffic_gates:
         traffic_stage_info: dict[str, Any] = {"status": "not_applicable", "source": "none"}
     else:
@@ -776,13 +1100,23 @@ def compute_modules_verification_state(
                     all_tg_ok = False
 
             if all_tg_ok:
-                traffic_verified = True
+                raw_traffic_verified = True
                 traffic_stage_info.update({"status": "verified", **tg_meta})
             else:
                 traffic_stage_info["status"] = "pending" if tg_stale else "failed"
 
+    traffic_verified = bool(
+        raw_traffic_verified
+        and (licensed if license_stage_info.get("status") != "not_applicable" else bnk_ready)
+    )
+
     # Clear config_invalidated_at once all applicable stages have caught up
-    if infrastructure_created and bnk_ready and (licensed or not license_gates) and (traffic_verified or not traffic_gates):
+    if (
+        infrastructure_created
+        and (bnk_ready or bnk_stage_info.get("status") == "not_applicable")
+        and (licensed or not license_gates)
+        and (traffic_verified or not traffic_gates)
+    ):
         preserved_meta.pop("config_invalidated_at", None)
 
     verification_stage = compute_contiguous_verification_stage(
@@ -820,6 +1154,189 @@ def compute_modules_verification_state(
     }
 
 
+def compute_stack_verification_snapshot(
+    db: Session,
+    stack: StackInstance,
+    *,
+    modules: list[ProjectModule] | None = None,
+    is_destroying_or_destroyed: bool | None = None,
+) -> dict[str, Any]:
+    """Pure read-only verification snapshot for a StackInstance (zero ORM mutations or flushes)."""
+    if modules is None:
+        modules = (
+            db.query(ProjectModule)
+            .filter(ProjectModule.stack_instance_id == stack.id)
+            .order_by(ProjectModule.deployment_order.asc(), ProjectModule.id.asc())
+            .all()
+        )
+    if is_destroying_or_destroyed is None:
+        is_destroying_or_destroyed = stack.status in (
+            StackInstanceStatus.DESTROYING,
+            StackInstanceStatus.DESTROYED,
+        ) or (bool(modules) and all(m.status == ModuleStatus.DESTROYED for m in modules))
+
+    return compute_modules_verification_state(
+        db,
+        project_id=stack.project_id,
+        modules=modules,
+        stack_id=stack.id,
+        stack_variables=stack.variables if isinstance(stack.variables, dict) else None,
+        prior_summary=stack.verification_summary if isinstance(stack.verification_summary, dict) else None,
+        release_lock_revision=stack.release_lock_revision,
+        is_destroying_or_destroyed=is_destroying_or_destroyed,
+    )
+
+
+def _aggregate_stage_status(stage_statuses: list[str]) -> str:
+    applicable = [s for s in stage_statuses if s != "not_applicable"]
+    if not applicable:
+        return "not_applicable"
+    if any(s == "failed" for s in applicable):
+        return "failed"
+    if any(s == "degraded" for s in applicable):
+        return "degraded"
+    if all(s == "verified" for s in applicable):
+        return "verified"
+    return "pending"
+
+
+def compute_multi_stack_run_verification_snapshot(
+    db: Session,
+    *,
+    project_id: int,
+    run_modules: list[ProjectModule],
+    action: str | None = None,
+) -> dict[str, Any]:
+    """Pure read-only conjunction of verification snapshots across all participating stacks."""
+    stack_ids = sorted({int(m.stack_instance_id) for m in run_modules if m.stack_instance_id is not None})
+    target_stacks = [s for sid in stack_ids if (s := db.get(StackInstance, sid)) is not None]
+
+    if not target_stacks:
+        if action == "destroy":
+            return compute_modules_verification_state(
+                db,
+                project_id=project_id,
+                modules=run_modules,
+                is_destroying_or_destroyed=True,
+            )
+        all_proj_modules = (
+            db.query(ProjectModule)
+            .filter(ProjectModule.project_id == project_id)
+            .order_by(ProjectModule.deployment_order.asc(), ProjectModule.id.asc())
+            .all()
+        )
+        return compute_modules_verification_state(
+            db,
+            project_id=project_id,
+            modules=all_proj_modules or run_modules,
+        )
+
+    is_destroy = action == "destroy"
+    stack_snapshots: list[tuple[StackInstance, dict[str, Any]]] = [
+        (stack, compute_stack_verification_snapshot(db, stack, is_destroying_or_destroyed=True if is_destroy else None))
+        for stack in target_stacks
+    ]
+
+    per_stack_map: dict[str, Any] = {}
+    for stack, snap in stack_snapshots:
+        snap_sum = snap["verification_summary"] if isinstance(snap.get("verification_summary"), dict) else {}
+        per_stack_map[str(stack.id)] = {
+            "stack_id": stack.id,
+            "stack_name": stack.name,
+            "infrastructure_created": snap["infrastructure_created"],
+            "bnk_ready": snap["bnk_ready"],
+            "licensed": snap["licensed"],
+            "traffic_verified": snap["traffic_verified"],
+            "verification_stage": snap["verification_stage"],
+            "allocated_vip": snap_sum.get("allocated_vip"),
+            "reconciliation_revision": snap_sum.get("reconciliation_revision"),
+            "stages": snap_sum.get("stages"),
+        }
+
+    if is_destroy:
+        summary = sanitize_verification_summary(
+            {
+                "verification_stage": "unverified",
+                "stages": {
+                    "infrastructure_created": {"status": "pending"},
+                    "bnk_ready": {"status": "pending"},
+                    "licensed": {"status": "pending"},
+                    "traffic_verified": {"status": "not_applicable"},
+                },
+                "stacks": per_stack_map,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        return {
+            "infrastructure_created": False,
+            "bnk_ready": False,
+            "licensed": False,
+            "traffic_verified": False,
+            "verification_stage": "unverified",
+            "verification_summary": summary,
+        }
+
+    snaps = [snap for _, snap in stack_snapshots]
+    infrastructure_created = bool(snaps) and all(s["infrastructure_created"] for s in snaps)
+
+    def _stage_stat(snap: dict[str, Any], stage_key: str) -> str:
+        stages = (snap.get("verification_summary") or {}).get("stages") or {}
+        return str((stages.get(stage_key) or {}).get("status") or "pending")
+
+    bnk_applicable = [s for s in snaps if _stage_stat(s, "bnk_ready") != "not_applicable"]
+    lic_applicable = [s for s in snaps if _stage_stat(s, "licensed") != "not_applicable"]
+    traf_applicable = [s for s in snaps if _stage_stat(s, "traffic_verified") != "not_applicable"]
+
+    bnk_ready = bool(infrastructure_created and bnk_applicable and all(s["bnk_ready"] for s in bnk_applicable))
+    licensed = bool(bnk_ready and lic_applicable and all(s["licensed"] for s in lic_applicable))
+    upstream_for_traffic = licensed if lic_applicable else bnk_ready
+    traffic_verified = bool(upstream_for_traffic and traf_applicable and all(s["traffic_verified"] for s in traf_applicable))
+
+    verification_stage = compute_contiguous_verification_stage(
+        infrastructure_created=infrastructure_created,
+        bnk_ready=bnk_ready,
+        licensed=licensed,
+        traffic_verified=traffic_verified,
+    )
+
+    if len(snaps) == 1:
+        base_summary = dict(snaps[0]["verification_summary"])
+        base_summary["verification_stage"] = verification_stage
+        base_summary["stacks"] = per_stack_map
+        sanitized_summary = sanitize_verification_summary(base_summary)
+    else:
+        sanitized_summary = sanitize_verification_summary(
+            {
+                "verification_stage": verification_stage,
+                "stages": {
+                    "infrastructure_created": {
+                        "status": _aggregate_stage_status([_stage_stat(s, "infrastructure_created") for s in snaps])
+                    },
+                    "bnk_ready": {
+                        "status": _aggregate_stage_status([_stage_stat(s, "bnk_ready") for s in snaps])
+                    },
+                    "licensed": {
+                        "status": _aggregate_stage_status([_stage_stat(s, "licensed") for s in snaps])
+                    },
+                    "traffic_verified": {
+                        "status": _aggregate_stage_status([_stage_stat(s, "traffic_verified") for s in snaps])
+                    },
+                },
+                "stacks": per_stack_map,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    return {
+        "infrastructure_created": infrastructure_created,
+        "bnk_ready": bnk_ready,
+        "licensed": licensed,
+        "traffic_verified": traffic_verified,
+        "verification_stage": verification_stage,
+        "verification_summary": sanitized_summary,
+    }
+
+
 def reconcile_stack_verification(
     db: Session,
     stack: StackInstance,
@@ -835,18 +1352,10 @@ def reconcile_stack_verification(
             .order_by(ProjectModule.deployment_order.asc(), ProjectModule.id.asc())
             .all()
         )
-    if is_destroying_or_destroyed is None:
-        is_destroying_or_destroyed = stack.status in (
-            StackInstanceStatus.DESTROYING,
-            StackInstanceStatus.DESTROYED,
-        ) or (bool(modules) and all(m.status == ModuleStatus.DESTROYED for m in modules))
-
-    state = compute_modules_verification_state(
+    state = compute_stack_verification_snapshot(
         db,
-        project_id=stack.project_id,
+        stack,
         modules=modules,
-        prior_summary=stack.verification_summary if isinstance(stack.verification_summary, dict) else None,
-        release_lock_revision=stack.release_lock_revision,
         is_destroying_or_destroyed=is_destroying_or_destroyed,
     )
     stack.infrastructure_created = state["infrastructure_created"]
@@ -855,6 +1364,22 @@ def reconcile_stack_verification(
     stack.traffic_verified = state["traffic_verified"]
     stack.verification_stage = state["verification_stage"]
     stack.verification_summary = state["verification_summary"]
+
+    if stack.bnk_ready and stack.deployable_release_id is not None:
+        linked_cluster = resolve_stack_linked_cluster(
+            db,
+            project_id=stack.project_id,
+            stack_id=stack.id,
+            stack_variables=stack.variables if isinstance(stack.variables, dict) else None,
+            modules=modules,
+        )
+        if linked_cluster is not None:
+            linked_cluster.deployable_release_id = stack.deployable_release_id
+            if isinstance(stack.verification_summary, dict) and "refreshed_against_cluster_release_id" in stack.verification_summary:
+                cleaned_sum = dict(stack.verification_summary)
+                cleaned_sum.pop("refreshed_against_cluster_release_id", None)
+                stack.verification_summary = cleaned_sum
+
     flag_modified(stack, "verification_summary")
     db.flush()
     return state
@@ -976,6 +1501,7 @@ def sync_cluster_verification_to_stacks(
     *,
     cwc_payload: dict[str, Any] | None = None,
     is_receipt: bool = False,
+    response_kind: str | None = None,
     scan_result: dict[str, Any] | None = None,
 ) -> None:
     """Propagate authoritative cluster scan or D-017 CWC license verification to linked StackInstances."""
@@ -990,7 +1516,11 @@ def sync_cluster_verification_to_stacks(
     now_iso = datetime.now(UTC).isoformat()
 
     if cwc_payload is not None:
-        evaluated = evaluate_cwc_status_payload(cwc_payload, is_receipt=is_receipt)
+        evaluated = evaluate_cwc_status_payload(
+            cwc_payload,
+            is_receipt=is_receipt,
+            response_kind=response_kind,
+        )
         meta["cwc_license_verification"] = sanitize_verification_summary(
             {
                 **evaluated,
@@ -1014,14 +1544,6 @@ def sync_cluster_verification_to_stacks(
             cluster.meta_data = meta
             flag_modified(cluster, "meta_data")
 
-    stacks = (
-        db.query(StackInstance)
-        .filter(
-            StackInstance.project_id == cluster.project_id,
-            StackInstance.status != StackInstanceStatus.DESTROYED,
-        )
-        .all()
-    )
-    for stack in stacks:
+    for stack in find_stacks_linked_to_cluster(db, cluster):
         reconcile_stack_verification(db, stack)
     db.flush()

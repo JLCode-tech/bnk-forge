@@ -442,8 +442,9 @@ def run_post_apply_cluster_and_lock_hooks(
     from services.release_lock_service import (
         capture_post_apply_lock_outputs,
         ensure_stack_release_lock,
-        stamp_project_cluster_release,
+        stamp_linked_cluster_release_on_verified_bnk,
     )
+    from services.stack_verification_service import bind_cluster_to_module_stack
     from tasks.cluster_scan_task import enqueue_cluster_scan
 
     effective_outputs = outputs if isinstance(outputs, dict) and outputs else (module.outputs or {})
@@ -533,20 +534,23 @@ def run_post_apply_cluster_and_lock_hooks(
             logger.warning("Post-apply container cluster auto-registration failed (non-fatal): %s", exc)
             db.rollback()
 
-    # Stamp KubernetesCluster.deployable_release_id from linked StackInstance release lock
+    if registered_cluster is not None:
+        try:
+            bind_cluster_to_module_stack(db, registered_cluster, module, claim_source_module=False)
+            db.commit()
+        except Exception as exc:
+            logger.warning("Post-apply cluster-stack provenance bind skipped (non-fatal): %s", exc)
+
+    # Stamp KubernetesCluster.deployable_release_id strictly on verified BNK evidence
     try:
         if module.stack_instance_id is not None:
             stack = db.get(StackInstance, module.stack_instance_id)
             if stack is not None:
                 ensure_stack_release_lock(db, stack)
-                if stack.deployable_release_id is not None:
-                    if registered_cluster is not None:
-                        if registered_cluster.deployable_release_id is None:
-                            registered_cluster.deployable_release_id = stack.deployable_release_id
-                            db.commit()
-                    else:
-                        stamp_project_cluster_release(db, module.project_id, stack.deployable_release_id)
-                        db.commit()
+                if stamp_linked_cluster_release_on_verified_bnk(
+                    db, stack, module=module, target_cluster=registered_cluster
+                ):
+                    db.commit()
     except Exception as exc:
         logger.warning("Post-apply deployable_release_id stamping skipped (non-fatal): %s", exc)
 

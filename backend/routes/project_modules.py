@@ -535,9 +535,13 @@ def rerun_module(module_id: int, user: User = Depends(require_module_owner), db:
 
     assert_module_credentials(module)  # PKG-E-R2-04: before outputs are cleared or tasks dispatched
     if module.stack_instance is not None:
-        from services.release_lock_service import ensure_stack_release_lock
+        from services.release_lock_service import (
+            assert_stack_cluster_release_aligned,
+            ensure_stack_release_lock,
+        )
 
         ensure_stack_release_lock(db, module.stack_instance)
+        assert_stack_cluster_release_aligned(db, module.stack_instance)
     # Reset module state
     module.status = "not_initialized"
     module.deployment_error = None

@@ -1271,10 +1271,18 @@ class StackDeploymentService:
         if stack_instance.status == StackInstanceStatus.DESTROYING:
             return False, "Stack is currently being destroyed. Wait for destroy to complete."
 
-        from services.release_lock_service import ensure_stack_release_lock
+        from services.release_lock_service import (
+            ReleaseLockConflictError,
+            assert_stack_cluster_release_aligned,
+            ensure_stack_release_lock,
+        )
         from services.stack_verification_service import reconcile_stack_verification
 
         ensure_stack_release_lock(self.db, stack_instance)
+        try:
+            assert_stack_cluster_release_aligned(self.db, stack_instance)
+        except ReleaseLockConflictError as exc:
+            return False, str(exc)
 
         # S18-001: Allow redeploy of deployed stacks — modules already exist,
         # just let run_deploy() handle the incremental apply via vars_changed()

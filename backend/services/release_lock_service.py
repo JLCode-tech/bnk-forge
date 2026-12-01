@@ -37,6 +37,7 @@ LOCK_INPUT_KEYS: frozenset[str] = frozenset(
 _FLOATING_SELECTORS: frozenset[str] = frozenset({"latest", "auto", "default"})
 _MINOR_SELECTOR_RE = re.compile(r"^(?:release/)?v?(\d+\.\d+)(?:\.x)?$", re.IGNORECASE)
 _PATCH_SELECTOR_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+_CONCRETE_MANIFEST_VER_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
 _LOCK_REV_GEN_RE = re.compile(r"^rlock-(\d+)-")
 
 
@@ -87,6 +88,16 @@ def is_concrete_build_tag(selector: str | None) -> bool:
         and _SEMVER_TAG_RE.match(cleaned) is not None
         and not re.match(r"^v?\d+\.\d+\.\d+-ehf-\d+$", cleaned, re.IGNORECASE)
     )
+
+
+def is_concrete_manifest_version(selector: str | None) -> bool:
+    """Return True when selector has at least X.Y.Z semver (optionally with build/tag suffix)."""
+    if not selector:
+        return False
+    cleaned = str(selector).strip()
+    if not cleaned or cleaned.lower() in _FLOATING_SELECTORS or _MINOR_SELECTOR_RE.match(cleaned):
+        return False
+    return _CONCRETE_MANIFEST_VER_RE.match(cleaned) is not None
 
 
 def compute_canonical_bom_sha256(bom: dict[str, Any] | str | None) -> str | None:
@@ -378,7 +389,8 @@ def extract_stack_bnk_selector(db: Session, stack: StackInstance) -> str | None:
                     if mval:
                         return mval
             has_bnk_lock_consumer = any(
-                bool(get_declared_variable_names(pm.library_module) & LOCK_INPUT_KEYS) for pm in modules
+                bool(get_declared_variable_names(pm.library_module) & (LOCK_INPUT_KEYS | {"bnk_manifest_version"}))
+                for pm in modules
             )
             if has_bnk_lock_consumer and isinstance(manifest.get("bnk_version"), str) and manifest["bnk_version"].strip():
                 return manifest["bnk_version"].strip()
@@ -408,27 +420,93 @@ def extract_stack_bnk_selector(db: Session, stack: StackInstance) -> str | None:
     return None
 
 
-def stamp_project_cluster_release(
+def stamp_linked_cluster_release_on_verified_bnk(
     db: Session,
-    project_id: int | None,
-    deployable_release_id: int | None,
+    stack: StackInstance | None,
     *,
-    overwrite: bool = False,
-) -> None:
-    """Stamp deployable_release_id onto unambiguous linked project cluster(s)."""
-    if project_id is None or deployable_release_id is None:
-        return
-    clusters = (
-        db.query(KubernetesCluster)
-        .filter(KubernetesCluster.project_id == project_id)
-        .order_by(KubernetesCluster.id.asc())
-        .all()
+    module: ProjectModule | None = None,
+    target_cluster: KubernetesCluster | None = None,
+    overwrite: bool = True,
+) -> bool:
+    """Stamp cluster.deployable_release_id strictly on stack's linked cluster upon verified BNK evidence."""
+    if stack is None or stack.deployable_release_id is None:
+        return False
+
+    from services.stack_verification_service import (
+        classify_stack_module_role,
+        resolve_stack_linked_cluster,
     )
-    if len(clusters) == 1:
-        cluster = clusters[0]
-        if overwrite or cluster.deployable_release_id is None:
-            cluster.deployable_release_id = deployable_release_id
-            db.flush()
+
+    has_verified_evidence = bool(stack.bnk_ready)
+    if not has_verified_evidence and module is not None:
+        role = classify_stack_module_role(module)
+        if role in {"bnk_prereqs", "cne_install"}:
+            has_verified_evidence = True
+
+    if not has_verified_evidence:
+        return False
+
+    cluster = target_cluster
+    if cluster is not None:
+        resolved = resolve_stack_linked_cluster(
+            db,
+            project_id=stack.project_id,
+            stack_id=stack.id,
+            stack_variables=stack.variables if isinstance(stack.variables, dict) else None,
+        )
+        if resolved is not None and resolved.id != cluster.id:
+            return False
+    else:
+        cluster = resolve_stack_linked_cluster(
+            db,
+            project_id=stack.project_id,
+            stack_id=stack.id,
+            stack_variables=stack.variables if isinstance(stack.variables, dict) else None,
+        )
+
+    if cluster is None:
+        return False
+
+    if overwrite or cluster.deployable_release_id is None:
+        cluster.deployable_release_id = stack.deployable_release_id
+        if isinstance(stack.verification_summary, dict) and "refreshed_against_cluster_release_id" in stack.verification_summary:
+            cleaned = dict(stack.verification_summary)
+            cleaned.pop("refreshed_against_cluster_release_id", None)
+            stack.verification_summary = cleaned
+            flag_modified(stack, "verification_summary")
+        db.flush()
+        return True
+    return False
+
+
+def assert_stack_cluster_release_aligned(db: Session, stack: StackInstance | None) -> None:
+    """Fail closed if a stack's frozen release lock mismatches its linked cluster's active release."""
+    if stack is None or stack.deployable_release_id is None:
+        return
+
+    from services.stack_verification_service import resolve_stack_linked_cluster
+
+    linked_cluster = resolve_stack_linked_cluster(
+        db,
+        project_id=stack.project_id,
+        stack_id=stack.id,
+        stack_variables=stack.variables if isinstance(stack.variables, dict) else None,
+    )
+    if linked_cluster is None or linked_cluster.deployable_release_id is None:
+        return
+    if linked_cluster.deployable_release_id == stack.deployable_release_id:
+        return
+
+    summary = stack.verification_summary if isinstance(stack.verification_summary, dict) else {}
+    if summary.get("refreshed_against_cluster_release_id") == linked_cluster.deployable_release_id:
+        return
+
+    raise ReleaseLockConflictError(
+        f"Stack '{stack.name}' release lock (deployable_release_id={stack.deployable_release_id}, "
+        f"tag='{stack.locked_resolved_tag}') mismatches linked cluster '{linked_cluster.name}' "
+        f"(deployable_release_id={linked_cluster.deployable_release_id}). "
+        "Refresh the stack release lock before deploying or retrying."
+    )
 
 
 def is_stack_locked(stack: StackInstance) -> bool:
@@ -489,7 +567,6 @@ def ensure_stack_release_lock(
     if deployable_release_id is not None:
         if is_stack_locked(stack):
             if stack.deployable_release_id == deployable_release_id and stack.locked_resolved_tag:
-                stamp_project_cluster_release(db, stack.project_id, stack.deployable_release_id)
                 return False
             refresh_stack_release_lock(db, stack, deployable_release_id=deployable_release_id)
             return True
@@ -497,12 +574,10 @@ def ensure_stack_release_lock(
         assert rel is not None
         selector = extract_stack_bnk_selector(db, stack) or rel.bnk_manifest_version
         _apply_release_to_stack(stack, rel, selector=selector, generation=1, is_refresh=False)
-        stamp_project_cluster_release(db, stack.project_id, rel.id)
         db.flush()
         return True
 
     if is_stack_locked(stack):
-        stamp_project_cluster_release(db, stack.project_id, stack.deployable_release_id)
         return False
 
     selector = stack.release_selector or extract_stack_bnk_selector(db, stack)
@@ -513,7 +588,6 @@ def ensure_stack_release_lock(
     rel = resolve_deployable_release(db, selector=selector, strict=False)
     if rel is not None:
         _apply_release_to_stack(stack, rel, selector=selector, generation=1, is_refresh=False)
-        stamp_project_cluster_release(db, stack.project_id, rel.id)
         db.flush()
         return True
 
@@ -552,6 +626,7 @@ def capture_post_apply_lock_outputs(
     unwrapped = {k: unwrap_output_value(v) for k, v in outputs.items()}
     lock_output_keys = {
         "resolved_tag",
+        "manifest_version",
         "manifest_digest",
         "archive_sha256",
         "bom_json",
@@ -559,13 +634,11 @@ def capture_post_apply_lock_outputs(
         "release_lock_revision",
     }
     if not (set(unwrapped.keys()) & lock_output_keys):
-        if module.stack_instance_id:
-            stack_existing = db.get(StackInstance, module.stack_instance_id)
-            if stack_existing and stack_existing.deployable_release_id:
-                stamp_project_cluster_release(db, module.project_id, stack_existing.deployable_release_id)
         return
 
     emitted_tag = str(unwrapped.get("resolved_tag") or "").strip() or None
+    raw_mv = str(unwrapped.get("manifest_version") or "").strip() or None
+    concrete_mv = raw_mv.lstrip("v") if (raw_mv and is_concrete_manifest_version(raw_mv)) else None
     emitted_digest = str(unwrapped.get("manifest_digest") or "").strip() or None
     emitted_archive = str(unwrapped.get("archive_sha256") or "").strip() or None
     emitted_bom_sha = str(unwrapped.get("bom_sha256") or "").strip() or None
@@ -588,6 +661,18 @@ def capture_post_apply_lock_outputs(
                 f"Module '{module.path_in_project}' emitted resolved_tag '{emitted_tag}' "
                 f"contradicting frozen locked_resolved_tag '{stack.locked_resolved_tag}'"
             )
+        if stack.locked_resolved_tag and concrete_mv:
+            locked_clean = stack.locked_resolved_tag.strip().lstrip("v")
+            mv_ok = (
+                (concrete_mv == locked_clean)
+                if "-" in concrete_mv
+                else (concrete_mv == locked_clean.split("-", 1)[0])
+            )
+            if not mv_ok:
+                raise ReleaseLockConflictError(
+                    f"Module '{module.path_in_project}' emitted manifest_version '{raw_mv}' "
+                    f"contradicting frozen locked_resolved_tag '{stack.locked_resolved_tag}'"
+                )
         if (
             stack.locked_manifest_digest
             and emitted_digest
@@ -598,9 +683,10 @@ def capture_post_apply_lock_outputs(
                 f"contradicting frozen locked_manifest_digest '{stack.locked_manifest_digest}'"
             )
 
+        effective_backfill_tag = emitted_tag or concrete_mv
         changed = False
-        if emitted_tag and not stack.locked_resolved_tag:
-            stack.locked_resolved_tag = emitted_tag
+        if effective_backfill_tag and not stack.locked_resolved_tag:
+            stack.locked_resolved_tag = effective_backfill_tag
             changed = True
         if emitted_digest and not stack.locked_manifest_digest:
             stack.locked_manifest_digest = emitted_digest
@@ -612,7 +698,7 @@ def capture_post_apply_lock_outputs(
             stack.locked_bom_sha256 = emitted_bom_sha
             changed = True
 
-        lookup_tag = stack.locked_resolved_tag or emitted_tag
+        lookup_tag = stack.locked_resolved_tag or effective_backfill_tag
         if stack.deployable_release_id is None and lookup_tag:
             matched_rel = resolve_deployable_release(db, selector=lookup_tag, strict=False)
             if matched_rel is not None and (matched_rel.bnk_manifest_version or "").lstrip("v") == lookup_tag.lstrip("v"):
@@ -652,13 +738,7 @@ def capture_post_apply_lock_outputs(
             db.flush()
 
         if stack.deployable_release_id is not None:
-            stamp_project_cluster_release(db, module.project_id, stack.deployable_release_id, overwrite=True)
-            return
-
-    if emitted_tag:
-        matched_rel = resolve_deployable_release(db, selector=emitted_tag, strict=False)
-        if matched_rel is not None:
-            stamp_project_cluster_release(db, module.project_id, matched_rel.id)
+            stamp_linked_cluster_release_on_verified_bnk(db, stack, module=module, overwrite=True)
 
 
 def inject_release_lock_variables(
@@ -670,7 +750,11 @@ def inject_release_lock_variables(
     """Hydrate frozen StackInstance release-lock inputs strictly for declared schema keys."""
     declared = get_declared_variable_names(lib_module)
     target_keys = declared & LOCK_INPUT_KEYS
-    if not target_keys:
+    selector_only_override = (
+        "bnk_manifest_version" in declared
+        and not (declared & {"locked_resolved_tag", "resolved_bnk_tag"})
+    )
+    if not target_keys and not selector_only_override:
         return
 
     stack = getattr(module, "stack_instance", None)
@@ -695,6 +779,9 @@ def inject_release_lock_variables(
         val = candidates.get(key)
         if isinstance(val, str) and val.strip():
             variables[key] = val
+
+    if selector_only_override and isinstance(stack.locked_resolved_tag, str) and stack.locked_resolved_tag.strip():
+        variables["bnk_manifest_version"] = stack.locked_resolved_tag.strip()
 
 
 def _update_selector_across_stack(
@@ -741,11 +828,13 @@ def refresh_stack_release_lock(
     *,
     bnk_manifest_version: str | None = None,
     deployable_release_id: int | None = None,
+    skip_blueprint_inactive_check: bool = False,
 ) -> StackInstance:
     """Explicitly re-resolve and update a stack's release lock, resetting downstream gates."""
-    inactive_reason = inactive_stack_reason(db, stack, deployable_release_id)
-    if inactive_reason:
-        raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
+    if not skip_blueprint_inactive_check:
+        inactive_reason = inactive_stack_reason(db, stack, deployable_release_id)
+        if inactive_reason:
+            raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
 
     effective_selector = (
         bnk_manifest_version.strip()
@@ -759,14 +848,24 @@ def refresh_stack_release_lock(
         rel = resolve_deployable_release(db, selector=query_selector, strict=True)
     assert rel is not None
 
+    next_selector = effective_selector or stack.release_selector or rel.bnk_manifest_version
     if effective_selector:
         _update_selector_across_stack(db, stack, effective_selector)
+    elif deployable_release_id is not None and stack.release_selector:
+        existing_sel = stack.release_selector.strip()
+        minor_match = _MINOR_SELECTOR_RE.match(existing_sel)
+        if minor_match and BnkCompatibilityService.extract_minor_track(rel.bnk_manifest_version) != minor_match.group(1):
+            next_selector = rel.bnk_manifest_version
+            _update_selector_across_stack(db, stack, rel.bnk_manifest_version)
+        elif not is_unpinned_track_selector(existing_sel) and existing_sel.lstrip("v") != (rel.bnk_manifest_version or "").lstrip("v"):
+            next_selector = rel.bnk_manifest_version
+            _update_selector_across_stack(db, stack, rel.bnk_manifest_version)
 
     next_gen = _next_lock_generation(stack)
     _apply_release_to_stack(
         stack,
         rel,
-        selector=effective_selector or stack.release_selector or rel.bnk_manifest_version,
+        selector=next_selector,
         generation=next_gen,
         is_refresh=True,
     )
@@ -774,7 +873,26 @@ def refresh_stack_release_lock(
     from services.stack_verification_service import (
         classify_stack_module_role,
         invalidate_stack_verification_for_lock_refresh,
+        resolve_stack_linked_cluster,
     )
+
+    linked_cluster = resolve_stack_linked_cluster(
+        db,
+        project_id=stack.project_id,
+        stack_id=stack.id,
+        stack_variables=stack.variables if isinstance(stack.variables, dict) else None,
+    )
+    summary = dict(stack.verification_summary) if isinstance(stack.verification_summary, dict) else {}
+    if (
+        linked_cluster is not None
+        and linked_cluster.deployable_release_id is not None
+        and linked_cluster.deployable_release_id != rel.id
+    ):
+        summary["refreshed_against_cluster_release_id"] = linked_cluster.deployable_release_id
+    else:
+        summary.pop("refreshed_against_cluster_release_id", None)
+    stack.verification_summary = summary
+    flag_modified(stack, "verification_summary")
 
     # Reset gate modules from applied -> initialized so subsequent deploy re-executes
     # all readiness/license/traffic gates, while applied infra/release modules re-run
@@ -795,3 +913,43 @@ def refresh_stack_release_lock(
     invalidate_stack_verification_for_lock_refresh(db, stack)
     db.flush()
     return stack
+
+
+def sync_linked_stacks_for_cluster_upgrade(
+    db: Session | None,
+    cluster_id: int | None,
+    *,
+    phase: str,
+    target_release_id: int | None = None,
+) -> None:
+    """Synchronize linked StackInstances when a cluster BNK upgrade starts or completes."""
+    if not isinstance(db, Session) or not isinstance(cluster_id, int):
+        return
+    cluster = db.get(KubernetesCluster, cluster_id)
+    if cluster is None:
+        return
+
+    from services.stack_verification_service import (
+        find_stacks_linked_to_cluster,
+        invalidate_stack_verification_for_config_change,
+    )
+
+    linked_stacks = find_stacks_linked_to_cluster(db, cluster)
+    if not linked_stacks:
+        return
+
+    if phase == "start":
+        for stack in linked_stacks:
+            invalidate_stack_verification_for_config_change(db, stack)
+        db.flush()
+        return
+
+    if phase == "completed" and target_release_id is not None:
+        for stack in linked_stacks:
+            refresh_stack_release_lock(
+                db,
+                stack,
+                deployable_release_id=int(target_release_id),
+                skip_blueprint_inactive_check=True,
+            )
+        db.flush()

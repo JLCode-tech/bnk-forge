@@ -10,7 +10,14 @@ from database import get_db
 from models import ModuleLibrary, Project, ProjectModule, StackInstance, User
 from models import Task as TaskModel
 from models.enums import StackInstanceStatus, TaskStatus
-from routes.auth import get_username_from_request, require_project_owner, require_viewer
+from routes.auth import (
+    check_project_read_access,
+    get_username_from_request,
+    is_project_readable,
+    require_project_owner,
+    require_project_read_access,
+    require_viewer,
+)
 from schemas.projects import DeployAllRequest, DestroyAllRequest
 from services.dependency_graph_service import DependencyGraphService
 
@@ -70,7 +77,7 @@ router = APIRouter(prefix="/api/projects", tags=["project-orchestration"])
 # P2-3: Parallel Execution Endpoints
 # ============================================================
 
-@router.get("/{project_id}/execution-plan", dependencies=[Depends(require_viewer)])
+@router.get("/{project_id}/execution-plan", dependencies=[Depends(require_project_read_access)])
 def get_execution_plan(project_id: int, db: Session = Depends(get_db)):
     """
     Get execution plan showing how modules will be grouped into layers.
@@ -259,7 +266,7 @@ def destroy_all_modules(
     return result
 
 
-@router.get("/{project_id}/orchestration/{run_handle}", dependencies=[Depends(require_viewer)])
+@router.get("/{project_id}/orchestration/{run_handle}", dependencies=[Depends(require_project_read_access)])
 def get_run_progress(
     project_id: int,
     run_handle: str,
@@ -483,50 +490,15 @@ def get_run_progress(
         current_layer = total_layers - 1 if total_layers > 0 else 0
 
     from services.stack_verification_service import (
-        compute_modules_verification_state,
-        reconcile_stack_verification,
-        reset_stack_verification_on_destroy,
+        compute_multi_stack_run_verification_snapshot,
     )
 
-    stack_ids = sorted({m.stack_instance_id for m in modules if m.stack_instance_id is not None})
-    target_stack: StackInstance | None = None
-    if stack_ids:
-        target_stack = db.get(StackInstance, stack_ids[0])
-    else:
-        target_stack = (
-            db.query(StackInstance)
-            .filter(StackInstance.project_id == project_id)
-            .order_by(StackInstance.id.desc())
-            .first()
-        )
-
-    if action == "destroy":
-        if target_stack is not None and overall_status == "completed":
-            reset_stack_verification_on_destroy(db, target_stack)
-            db.commit()
-        ver_state = compute_modules_verification_state(
-            db,
-            project_id=project_id,
-            modules=modules,
-            prior_summary=target_stack.verification_summary if target_stack and isinstance(target_stack.verification_summary, dict) else None,
-            release_lock_revision=target_stack.release_lock_revision if target_stack else None,
-            is_destroying_or_destroyed=True,
-        )
-    elif target_stack is not None:
-        ver_state = reconcile_stack_verification(db, target_stack)
-        db.commit()
-    else:
-        all_proj_modules = (
-            db.query(ProjectModule)
-            .options(joinedload(ProjectModule.library_module))
-            .filter(ProjectModule.project_id == project_id)
-            .all()
-        )
-        ver_state = compute_modules_verification_state(
-            db,
-            project_id=project_id,
-            modules=all_proj_modules or modules,
-        )
+    ver_state = compute_multi_stack_run_verification_snapshot(
+        db,
+        project_id=project_id,
+        run_modules=modules,
+        action=action,
+    )
 
     return RunProgress(
         run_handle=run_handle,
@@ -561,14 +533,15 @@ def get_run_progress(
 #       The parallel_executions table was dropped in migration v2_119.
 #       Use GET /{project_id}/orchestration/{run_handle} instead.
 
-@router.get("/modules/all", dependencies=[Depends(require_viewer)])
+@router.get("/modules/all")
 @handle_route_errors("get all modules")
 def get_all_modules(
     page: int = 1,
     page_size: int = 50,
     project_id: int | None = None,
     status: str | None = None,
-    db: Session = Depends(get_db)
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
 ):
     """
     Get all modules across all projects with pagination (PERF-018).
@@ -598,9 +571,21 @@ def get_all_modules(
         )
     )
 
-    # Apply filters
+    # Apply filters + project read-access isolation
     if project_id:
+        project_obj = get_or_404(db, Project, id=project_id)
+        check_project_read_access(user, project_obj)
         query = query.filter(ProjectModule.project_id == project_id)
+    else:
+        readable_pids = [
+            p_id
+            for p_id, p_uid, p_vis in db.query(Project.id, Project.user_id, Project.visibility).all()
+            if is_project_readable(user, p_id, p_uid, p_vis)
+        ]
+        if not readable_pids:
+            query = query.filter(ProjectModule.project_id.in_([-1]))
+        else:
+            query = query.filter(ProjectModule.project_id.in_(readable_pids))
     if status:
         query = query.filter(ProjectModule.status == status)
 

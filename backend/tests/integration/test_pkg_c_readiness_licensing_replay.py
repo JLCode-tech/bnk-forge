@@ -285,9 +285,23 @@ class TestPackageCReadinessLicensingReplayE2E:
         assert after_infra["verification_summary"]["stages"]["bnk_ready"]["status"] == "degraded"
         assert after_infra["verification_summary"]["stages"]["bnk_ready"]["heal_status"] == "degraded"
 
-        # Apply ready-gate with JSON-string readiness_receipt (+ poison secret fields to verify scrubbing).
+        # Apply ready-gate with JSON-string readiness_receipt (+ embedded token & JSON kubeconfig inputs to check scrubbing).
         leaked_jwt = synthetic_jwt()
         leaked_kc = _portable_kubeconfig("leak-check")
+        leaked_kc_json = json.dumps(
+            {
+                "apiVersion": "v1",
+                "clusters": [{"name": "c", "cluster": {"server": "https://k8s.invalid"}}],
+                "users": [{"name": "u", "user": {"client-key-data": _b64("KEY"), "token": leaked_jwt}}],
+            }
+        )
+        from services.stack_verification_service import sanitize_verification_summary
+
+        scrubbed_probe = sanitize_verification_summary(
+            {"auth_note": f"Bearer {leaked_jwt}", "kc_blob": leaked_kc_json}
+        )
+        assert scrubbed_probe == {"auth_note": "Bearer [REDACTED]", "kc_blob": "[REDACTED]"}
+
         rg = mods["bnk/eks-cluster-cneinstance-ready-gate"]
         rg.status = ModuleStatus.APPLIED
         rg.last_deployed_at = t0 + timedelta(seconds=1)
@@ -302,11 +316,10 @@ class TestPackageCReadinessLicensingReplayE2E:
                     "generation": 4,
                     "observed_generation": 4,
                     "reconciliation_revision": "rev-101",
-                    "namespace": "f5-bnk",
-                    "name": "cne-main",
+                    "namespace": f"f5-bnk Bearer {leaked_jwt}",
+                    "name": leaked_kc_json,
                     "jwt_token": leaked_jwt,
                     "kubeconfig_raw": leaked_kc,
-                    "note": leaked_jwt,
                 }
             ),
         }
@@ -322,7 +335,9 @@ class TestPackageCReadinessLicensingReplayE2E:
         serialized_summary = json.dumps(after_ready["verification_summary"])
         assert leaked_jwt not in serialized_summary
         assert "certificate-authority-data" not in serialized_summary
+        assert "client-key-data" not in serialized_summary
         assert "jwt_token" not in serialized_summary
+        assert after_ready["verification_summary"]["stages"]["bnk_ready"]["name"] == "[REDACTED]"
 
         # Apply license-activation-gate -> licensed=True, verification_stage="licensed".
         lg = mods["bnk/eks-cluster-license-activation-gate"]
@@ -393,7 +408,58 @@ class TestPackageCReadinessLicensingReplayE2E:
             run_prog["verification_stage"],
         ) == (True, True, True, True, "traffic_verified")
 
-        # Stack WITHOUT a traffic-verify module reports traffic_verified=False & status="not_applicable".
+        # FG-05 & FG-06: private project read isolation, pure read-only GET, and multi-stack RunProgress conjunction.
+        owner_u = create_user(db, username="pkgc_owner_r2", email="pkgc_owner_r2@example.invalid", password="Password123!", role="operator")
+        other_u = create_user(db, username="pkgc_other_r2", email="pkgc_other_r2@example.invalid", password="Password123!", role="operator")
+        proj_obj = db.get(Project, pid)
+        proj_obj.user_id = owner_u.id
+        proj_obj.visibility = "private"
+        second_stack = StackInstance(name="pkgc-second-bnk", project_id=pid, status=StackInstanceStatus.DEPLOYING)
+        db.add(second_stack)
+        db.flush()
+        s2_cne = ProjectModule(
+            project_id=pid,
+            module_library_id=mods["bnk/eks-cluster-cneinstall"].module_library_id,
+            path_in_project="modules/s2-cne",
+            status=ModuleStatus.APPLIED,
+            outputs={"reconciliation_revision": "rev-s2"},
+            stack_instance_id=second_stack.id,
+            enabled=True,
+        )
+        s2_rg = ProjectModule(
+            project_id=pid,
+            module_library_id=rg.module_library_id,
+            path_in_project="modules/s2-ready-gate",
+            status=ModuleStatus.INITIALIZED,
+            stack_instance_id=second_stack.id,
+            enabled=True,
+        )
+        db.add_all([s2_cne, s2_rg])
+        db.flush()
+        for sm in (s2_cne, s2_rg):
+            db.add(Task(task_type="apply", status="completed", project_id=pid, module_id=sm.id, run_handle=run_handle))
+        db.commit()
+
+        other_hdrs = {"Authorization": f"Bearer {create_access_token(data={'sub': other_u.username, 'role': other_u.role})}"}
+        owner_hdrs = {"Authorization": f"Bearer {create_access_token(data={'sub': owner_u.username, 'role': owner_u.role})}"}
+        assert client.get(f"/api/projects/{pid}/orchestration/{run_handle}", headers=other_hdrs).status_code == 403
+        assert client.get(f"/api/projects/{pid}/execution-plan", headers=other_hdrs).status_code == 403
+
+        # Read-only GET computes multi-stack conjunction without mutating second_stack's persisted row.
+        assert second_stack.infrastructure_created is False and second_stack.verification_stage == "unverified"
+        conj = client.get(f"/api/projects/{pid}/orchestration/{run_handle}", headers=owner_hdrs).json()
+        assert (
+            conj["infrastructure_created"],
+            conj["bnk_ready"],
+            conj["licensed"],
+            conj["traffic_verified"],
+            conj["verification_stage"],
+        ) == (True, False, False, False, "infrastructure_created")
+        assert set(conj["verification_summary"]["stacks"].keys()) == {str(sid), str(second_stack.id)}
+        db.refresh(second_stack)
+        assert second_stack.infrastructure_created is False and second_stack.verification_stage == "unverified"
+
+        # Stack WITHOUT a BNK/traffic module reports bnk_ready/licensed/traffic_verified as False & "not_applicable".
         _seed_lib_module(db, path="aws/eks-only")
         no_traffic_rel = _seed_blueprint_release(
             db,
@@ -423,6 +489,8 @@ class TestPackageCReadinessLicensingReplayE2E:
             nt_detail["traffic_verified"],
             nt_detail["verification_stage"],
         ) == (True, False, False, False, "infrastructure_created")
+        assert nt_detail["verification_summary"]["stages"]["bnk_ready"]["status"] == "not_applicable"
+        assert nt_detail["verification_summary"]["stages"]["licensed"]["status"] == "not_applicable"
         assert nt_detail["verification_summary"]["stages"]["traffic_verified"]["status"] == "not_applicable"
 
         # Destroying stack resets all 4 verification flags to False and verification_stage="unverified".
@@ -537,7 +605,9 @@ class TestPackageCReadinessLicensingReplayE2E:
         d_stale = client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()
         assert d_stale["bnk_ready"] is False
         assert d_stale["licensed"] is False
+        assert d_stale["traffic_verified"] is False
         assert d_stale["verification_stage"] == "infrastructure_created"
+        assert d_stale["verification_summary"]["stages"]["traffic_verified"]["status"] == "verified"
 
         # Align receipts to rev-B -> all 4 verified, then mutate module variables -> invalidates downstream gates.
         mods["bnk/g-cneinstance-ready-gate"].outputs = {
@@ -603,10 +673,52 @@ class TestPackageCReadinessLicensingReplayE2E:
         pid, sid = created["project_id"], created["stack_instance_id"]
         cne_mod = db.query(ProjectModule).filter(ProjectModule.stack_instance_id == sid).one()
         cne_mod.status = ModuleStatus.APPLIED
-        cne_mod.outputs = {"deployed": True}
+        cne_mod.outputs = {"deployed": True, "cluster_name": "pkgc-cwc-cluster"}
         cluster = make_k8s_cluster(name="pkgc-cwc-cluster", project=db.get(Project, pid), cloud_provider="aws")
+
+        # FG-02 sibling stacks in same project: (a) VPC-only infra stack, (b) BNK stack with pending ready_gate.
+        vpc_lib = _seed_lib_module(db, path="aws/vpc-sibling")
+        rg_lib = _seed_lib_module(db, path="bnk/sibling-cneinstance-ready-gate", outputs_metadata=[{"name": "readiness_receipt"}])
+        vpc_stack = StackInstance(name="sibling-vpc", project_id=pid, status=StackInstanceStatus.DEPLOYED)
+        gated_stack = StackInstance(
+            name="sibling-gated",
+            project_id=pid,
+            status=StackInstanceStatus.DEPLOYING,
+            variables={"cluster_name": "pkgc-cwc-cluster"},
+        )
+        db.add_all([vpc_stack, gated_stack])
+        db.flush()
+        db.add_all(
+            [
+                ProjectModule(
+                    project_id=pid,
+                    module_library_id=vpc_lib.id,
+                    path_in_project="modules/sib-vpc",
+                    status=ModuleStatus.APPLIED,
+                    stack_instance_id=vpc_stack.id,
+                    enabled=True,
+                ),
+                ProjectModule(
+                    project_id=pid,
+                    module_library_id=cne_mod.module_library_id,
+                    path_in_project="modules/sib-cne",
+                    status=ModuleStatus.APPLIED,
+                    stack_instance_id=gated_stack.id,
+                    enabled=True,
+                ),
+                ProjectModule(
+                    project_id=pid,
+                    module_library_id=rg_lib.id,
+                    path_in_project="modules/sib-rg",
+                    status=ModuleStatus.INITIALIZED,
+                    stack_instance_id=gated_stack.id,
+                    enabled=True,
+                ),
+            ]
+        )
         db.commit()
         StackDeploymentService(db).update_stack_progress(db.get(StackInstance, sid))
+        StackDeploymentService(db).update_stack_progress(vpc_stack)
 
         # 1. Cluster scan with healthy controller + TMM pods promotes bnk_ready=True (never licensed).
         healthy_raw_fetch = {
@@ -739,15 +851,67 @@ class TestPackageCReadinessLicensingReplayE2E:
         assert after_rot["verification_stage"] == "bnk_ready"
         assert after_rot["verification_summary"]["stages"]["licensed"]["status"] == "pending"
 
-        # 5. Re-verifying via post_license_receipt restores licensed=True; deleting jwt_token invalidates again.
+        # 5. FG-01/FG-02/FG-09: receipt POST ack NEVER promotes licensed; operator mutation without /status proof
+        # stays unverified; verified /status promotes only linked BNK-ready stack; expired cached CWC ages out.
         with (
             patch("services.kubernetes_service.KubernetesService.load_kubeconfig", return_value=MagicMock()),
-            patch("services.qkview_service._cwc_request", return_value={"LicenseStatus": {"State": "Verification Complete"}}),
+            patch("services.qkview_service._cwc_request", return_value={"message": "manifest accepted"}),
         ):
             ok_rcpt = client.post(
                 f"/api/licensing/{cluster.id}/receipt", headers=admin_headers, json={"manifest": "signed-manifest-v2"}
             )
         assert ok_rcpt.status_code == 200, ok_rcpt.text
+        db.refresh(cluster)
+        assert cluster.meta_data["cwc_license_verification"]["verified"] is False
+        assert cluster.meta_data["cwc_license_verification"]["receipt_accepted"] is True
+        assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is False
+
+        with patch(
+            "routes.licensing._try_operator_dispatch",
+            side_effect=[
+                {"success": True, "license_state": "Active", "digital_asset_id": "raw-echo"},
+                None,
+            ],
+        ):
+            op_unproven = client.post(
+                f"/api/licensing/{cluster.id}/activate", headers=admin_headers, json={"jwt": jwt_2}
+            )
+        assert op_unproven.status_code == 200
+        assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is False
+
+        with patch(
+            "routes.licensing._try_operator_dispatch",
+            side_effect=[
+                {"success": True},
+                {"success": True, "license_state": "Verification Complete", "digital_asset_id": "asset-bnk-778", "license_expiry_days": 90},
+            ],
+        ):
+            op_proven = client.post(
+                f"/api/licensing/{cluster.id}/activate", headers=admin_headers, json={"jwt": jwt_2}
+            )
+        assert op_proven.status_code == 200
+        assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is True
+        db.refresh(vpc_stack)
+        db.refresh(gated_stack)
+        assert (vpc_stack.bnk_ready, vpc_stack.licensed) == (False, False)
+        assert (gated_stack.bnk_ready, gated_stack.licensed) == (False, False)
+
+        # FG-09: expired cached CWC verification evaluates as unverified at reconcile time.
+        stale_meta = dict(cluster.meta_data or {})
+        stale_cwc = dict(stale_meta["cwc_license_verification"])
+        stale_cwc["license_expiry_date"] = "2020-01-01T00:00:00Z"
+        stale_cwc["license_expiry_days"] = None
+        stale_meta["cwc_license_verification"] = stale_cwc
+        cluster.meta_data = stale_meta
+        db.commit()
+        StackDeploymentService(db).update_stack_progress(db.get(StackInstance, sid))
+        assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is False
+
+        with patch(
+            "routes.licensing._try_operator_dispatch",
+            return_value={"success": True, "license_state": "Active", "digital_asset_id": "asset-bnk-779", "license_expiry_days": 90},
+        ):
+            assert client.get(f"/api/licensing/{cluster.id}/status?force=true", headers=admin_headers).status_code == 200
         assert client.get(f"/api/stacks/projects/{pid}/stacks/{sid}", headers=admin_headers).json()["licensed"] is True
 
         del_resp = client.delete(f"/api/projects/{pid}/secrets/{jwt_sec_id}", headers=admin_headers)
@@ -802,6 +966,13 @@ class TestPackageCReadinessLicensingReplayE2E:
                 {"name": "manifest_digest", "type": "string"},
             ],
         )
+        _seed_lib_module(
+            db,
+            path="bnk/eks-cluster-install-bnk-prereqs-legacy",
+            version="1.2.0",
+            variables_schema=[{"name": "bnk_manifest_version", "type": "string", "default": "2.4"}],
+            outputs_metadata=[{"name": "manifest_version"}],
+        )
         _seed_lib_module(db, path="bnk/l-cneinstance-ready-gate", outputs_metadata=[{"name": "readiness_receipt"}])
 
         rel = _seed_blueprint_release(
@@ -811,7 +982,8 @@ class TestPackageCReadinessLicensingReplayE2E:
                 "pkgc-lock",
                 [
                     {"id": "vpc", "module": "aws/l-vpc"},
-                    {"id": "prereqs", "module": "bnk/bnk-prerequisites", "version": "1.4.0", "depends_on": ["vpc"], "inputs": {"bnk_manifest_version": "${bnk_manifest_version}"}},
+                    {"id": "prereqs_120", "module": "bnk/eks-cluster-install-bnk-prereqs-legacy", "version": "1.2.0", "depends_on": ["vpc"], "inputs": {"bnk_manifest_version": "${bnk_manifest_version}"}},
+                    {"id": "prereqs", "module": "bnk/bnk-prerequisites", "version": "1.4.0", "depends_on": ["prereqs_120"], "inputs": {"bnk_manifest_version": "${bnk_manifest_version}"}},
                     {"id": "cne", "module": "bnk/l-cneinstall", "version": "1.5.0", "depends_on": ["prereqs"]},
                     {"id": "ready", "module": "bnk/l-cneinstance-ready-gate", "depends_on": ["cne"]},
                 ],
@@ -859,6 +1031,9 @@ class TestPackageCReadinessLicensingReplayE2E:
         t0 = datetime.now(UTC)
         mods["aws/l-vpc"].status = ModuleStatus.APPLIED
         mods["aws/l-vpc"].last_deployed_at = t0
+        mods["bnk/eks-cluster-install-bnk-prereqs-legacy"].status = ModuleStatus.APPLIED
+        mods["bnk/eks-cluster-install-bnk-prereqs-legacy"].last_deployed_at = t0
+        mods["bnk/eks-cluster-install-bnk-prereqs-legacy"].outputs = {"manifest_version": "2.4.3"}
         mods["bnk/bnk-prerequisites"].status = ModuleStatus.APPLIED
         mods["bnk/bnk-prerequisites"].last_deployed_at = t0
         mods["bnk/bnk-prerequisites"].outputs = {
@@ -878,11 +1053,15 @@ class TestPackageCReadinessLicensingReplayE2E:
         db.commit()
         StackDeploymentService(db).update_stack_progress(db.get(StackInstance, sid))
 
-        # Schema-scoped variable_assembler hydration check:
+        # Schema-scoped variable_assembler hydration check (including FG-03 selector-only 1.2.0 module):
         vpc_vars = build_variables(db, mods["aws/l-vpc"])
+        prereq_120_vars = build_variables(db, mods["bnk/eks-cluster-install-bnk-prereqs-legacy"])
         prereq_vars = build_variables(db, mods["bnk/bnk-prerequisites"])
         cne_vars = build_variables(db, mods["bnk/l-cneinstall"])
         assert not (set(vpc_vars.keys()) & {"locked_resolved_tag", "release_lock_revision", "resolved_bnk_tag"})
+        assert prereq_120_vars["bnk_manifest_version"] == "2.4.3-3.2900.1-0.0.4"
+        assert "locked_resolved_tag" not in prereq_120_vars
+        assert prereq_vars["bnk_manifest_version"] == "2.4"
         assert prereq_vars["locked_resolved_tag"] == "2.4.3-3.2900.1-0.0.4"
         assert prereq_vars["locked_manifest_digest"] == "sha256:1111aaaa"
         assert prereq_vars["locked_archive_sha256"] == "sha256:archive777"
@@ -892,7 +1071,15 @@ class TestPackageCReadinessLicensingReplayE2E:
         assert cne_vars["release_lock_revision"] == rev_1
         assert "locked_resolved_tag" not in cne_vars
 
-        # Contradicting prereq resolved_tag fails closed!
+        # Contradicting prereq resolved_tag or concrete manifest_version fails closed!
+        mods["bnk/eks-cluster-install-bnk-prereqs-legacy"].outputs = {"manifest_version": "2.4.99-3.9999.1-0.0.9"}
+        db.commit()
+        StackDeploymentService(db).update_stack_progress(db.get(StackInstance, sid))
+        db.refresh(mods["bnk/eks-cluster-install-bnk-prereqs-legacy"])
+        assert mods["bnk/eks-cluster-install-bnk-prereqs-legacy"].status == ModuleStatus.APPLY_FAILED
+        mods["bnk/eks-cluster-install-bnk-prereqs-legacy"].status = ModuleStatus.APPLIED
+        mods["bnk/eks-cluster-install-bnk-prereqs-legacy"].deployment_error = None
+        mods["bnk/eks-cluster-install-bnk-prereqs-legacy"].outputs = {"manifest_version": "2.4.3-3.2900.1-0.0.4"}
         mods["bnk/bnk-prerequisites"].outputs = {"resolved_tag": "2.4.99-3.9999.1-0.0.9"}
         db.commit()
         StackDeploymentService(db).update_stack_progress(db.get(StackInstance, sid))
@@ -1032,10 +1219,12 @@ class TestPackageCReadinessLicensingReplayE2E:
         assert cli_out["success"] is True
 
         eks_cluster = db.query(KubernetesCluster).filter_by(project_id=pid, name="cli-eks-01").one()
-        assert eks_cluster.deployable_release_id == rel.id
+        assert eks_cluster.meta_data.get("source_stack_instance_id") == sid
+        # FG-08: infrastructure-only EKS apply MUST NOT stamp deployable_release_id before BNK installs.
+        assert eks_cluster.deployable_release_id is None
 
         # 2. Container task apply fails closed when prereq module emits a contradicting resolved_tag,
-        # then succeeds + registers container cluster + stamps deployable_release_id when tag matches!
+        # then succeeds + updates cli-eks-01 kubeconfig + stamps deployable_release_id when tag matches!
         cnt_mod = mods["bnk/cnt-prereqs"]
         with tempfile.TemporaryDirectory(prefix="pkgc-cnt-") as ws_dir:
             cnt_mod.status = "applying"
@@ -1060,7 +1249,9 @@ class TestPackageCReadinessLicensingReplayE2E:
                 bad_res = container_tasks.run_container_apply.run(bad_cnt_task.id, cnt_mod.id)
             assert bad_res["success"] is False
             db.refresh(cnt_mod)
+            db.refresh(eks_cluster)
             assert cnt_mod.status == "apply_failed"
+            assert eks_cluster.deployable_release_id is None
             assert db.get(StackInstance, sid).status == StackInstanceStatus.FAILED
 
             ok_cnt_task = Task(task_type="apply", status="queued", project_id=pid, module_id=cnt_mod.id)
@@ -1073,8 +1264,8 @@ class TestPackageCReadinessLicensingReplayE2E:
                 outputs={
                     "resolved_tag": "2.4.3-3.2900.1-0.0.4",
                     "archive_sha256": "sha256:cntarch",
-                    "cluster_name": "cnt-cluster-02",
-                    "kubeconfig": _portable_kubeconfig("cnt-cluster-02"),
+                    "cluster_name": "cli-eks-01",
+                    "kubeconfig": _portable_kubeconfig("cli-eks-01"),
                 },
                 error_message=None,
                 error_suggestion=None,
@@ -1088,8 +1279,8 @@ class TestPackageCReadinessLicensingReplayE2E:
                 ok_res = container_tasks.run_container_apply.run(ok_cnt_task.id, cnt_mod.id)
             assert ok_res["success"] is True
 
-        cnt_cluster = db.query(KubernetesCluster).filter_by(project_id=pid, name="cnt-cluster-02").one()
-        assert cnt_cluster.deployable_release_id == rel.id
+        db.refresh(eks_cluster)
+        assert eks_cluster.deployable_release_id == rel.id
         stack_final = db.get(StackInstance, sid)
         assert stack_final.locked_archive_sha256 == "sha256:cntarch"
         assert stack_final.infrastructure_created is True
@@ -1126,6 +1317,62 @@ class TestPackageCReadinessLicensingReplayE2E:
         )
         cluster = make_k8s_cluster(name="pkgc-upg-cluster", project=proj)
         cluster.deployable_release_id = rel_241.id
+
+        # FG-07: bind a deployed BNK stack locked to 2.4.1 onto cluster to verify upgrade start/finish sync & mismatch guard.
+        upg_cne_lib = _seed_lib_module(
+            db,
+            path="bnk/upg-cneinstall",
+            variables_schema=[{"name": "bnk_manifest_version", "type": "string", "default": "2.4"}],
+            outputs_metadata=[{"name": "reconciliation_revision"}],
+        )
+        upg_rg_lib = _seed_lib_module(db, path="bnk/upg-cneinstance-ready-gate", outputs_metadata=[{"name": "readiness_receipt"}])
+        upg_bp = _seed_blueprint_release(
+            db,
+            "pkgc-upg-bp",
+            _bp_manifest("pkgc-upg-bp", [{"id": "cne", "module": "bnk/upg-cneinstall"}, {"id": "rg", "module": "bnk/upg-cneinstance-ready-gate", "depends_on": ["cne"]}]),
+        )
+        linked_stack = StackInstance(
+            name="pkgc-upg-stack",
+            project_id=proj.id,
+            blueprint_release_id=upg_bp["id"],
+            status=StackInstanceStatus.DEPLOYED,
+            variables={"bnk_manifest_version": "2.4", "cluster_name": "pkgc-upg-cluster"},
+        )
+        db.add(linked_stack)
+        db.flush()
+        cluster.meta_data = {"source_stack_instance_id": linked_stack.id, "associated_stack_instance_ids": [linked_stack.id]}
+        t_upg = datetime.now(UTC) - timedelta(seconds=5)
+        db.add_all(
+            [
+                ProjectModule(
+                    project_id=proj.id,
+                    module_library_id=upg_cne_lib.id,
+                    path_in_project="modules/upg-cne",
+                    status=ModuleStatus.APPLIED,
+                    outputs={"reconciliation_revision": "rev-u1"},
+                    last_deployed_at=t_upg,
+                    stack_instance_id=linked_stack.id,
+                    enabled=True,
+                ),
+                ProjectModule(
+                    project_id=proj.id,
+                    module_library_id=upg_rg_lib.id,
+                    path_in_project="modules/upg-rg",
+                    status=ModuleStatus.APPLIED,
+                    outputs={"bnk_ready": True, "readiness_receipt": {"stage": "bnk_ready", "verified": True, "reconciliation_revision": "rev-u1"}},
+                    last_deployed_at=t_upg + timedelta(seconds=1),
+                    stack_instance_id=linked_stack.id,
+                    enabled=True,
+                ),
+            ]
+        )
+        db.flush()
+        from services.release_lock_service import ensure_stack_release_lock
+        from services.stack_verification_service import reconcile_stack_verification
+
+        ensure_stack_release_lock(db, linked_stack, deployable_release_id=rel_241.id)
+        reconcile_stack_verification(db, linked_stack)
+        assert linked_stack.bnk_ready is True and linked_stack.deployable_release_id == rel_241.id
         db.commit()
 
         dyn_info = get_known_version_info("v2.45.0-0.1.0", db=db)
@@ -1189,9 +1436,20 @@ class TestPackageCReadinessLicensingReplayE2E:
             failed_upg = svc.execute_upgrade(upg_24.id)
         assert failed_upg.status == BnkUpgradeStatus.FAILED
         db.refresh(cluster)
+        db.refresh(linked_stack)
         assert cluster.deployable_release_id == rel_241.id
+        assert linked_stack.bnk_ready is False
+        assert linked_stack.deployable_release_id == rel_241.id
 
-        # 3. Upgrade with "latest" resolves to 2.5.0 BOM chart versions and stamps cluster.deployable_release_id on completion.
+        # FG-07 mismatch guard: out-of-sync cluster.deployable_release_id blocks unrefreshed stack deploy.
+        cluster.deployable_release_id = rel_243.id
+        db.flush()
+        ok_mis, msg_mis = StackDeploymentService(db).deploy_stack(linked_stack)
+        assert ok_mis is False and "mismatches linked cluster" in msg_mis
+        cluster.deployable_release_id = rel_241.id
+        db.commit()
+
+        # 3. Upgrade with "latest" resolves to 2.5.0 BOM chart versions, stamps cluster, and refreshes linked stack lock.
         with patch("services.bnk_upgrade_service.ClusterScanner.scan", return_value=scan_snapshot):
             upg_latest = svc.create_upgrade(cluster.id, target_version="latest", user="testadmin")
         assert upg_latest.status == BnkUpgradeStatus.READY
@@ -1215,4 +1473,8 @@ class TestPackageCReadinessLicensingReplayE2E:
         assert completed_upg.status == BnkUpgradeStatus.COMPLETED
         assert upgraded_calls == [("flo", "v2.45.0-0.1.0"), ("f5-dssm", "v1.20.0")]
         db.refresh(cluster)
+        db.refresh(linked_stack)
         assert cluster.deployable_release_id == rel_250.id
+        assert linked_stack.deployable_release_id == rel_250.id
+        assert linked_stack.locked_resolved_tag == "2.5.0-4.100.0-0.0.2"
+        assert linked_stack.release_lock_revision.startswith("rlock-2-")

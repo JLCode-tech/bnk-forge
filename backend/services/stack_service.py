@@ -1210,9 +1210,13 @@ class StackService(BaseService):
         if deployable_release_id is not None:
             self._stamp_host_release(stack, deployable_release_id)
 
-        from services.release_lock_service import ensure_stack_release_lock
+        from services.release_lock_service import (
+            assert_stack_cluster_release_aligned,
+            ensure_stack_release_lock,
+        )
 
         ensure_stack_release_lock(self.db, stack, deployable_release_id=deployable_release_id)
+        assert_stack_cluster_release_aligned(self.db, stack)
 
         try:
             deployment_service = StackDeploymentService(self.db)
@@ -1281,9 +1285,13 @@ class StackService(BaseService):
         if deployable_release_id is not None:
             self._stamp_host_release(stack, deployable_release_id)
 
-        from services.release_lock_service import ensure_stack_release_lock
+        from services.release_lock_service import (
+            assert_stack_cluster_release_aligned,
+            ensure_stack_release_lock,
+        )
 
         ensure_stack_release_lock(self.db, stack, deployable_release_id=deployable_release_id)
+        assert_stack_cluster_release_aligned(self.db, stack)
 
         # Re-sync stack-supplied shared defaults before every run to keep retry/resume
         # flows truthful when stack variables are module-scoped (e.g., user_ip).
