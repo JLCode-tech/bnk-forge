@@ -6,7 +6,6 @@ Handles encryption, storage, and runtime mounting/injection.
 """
 
 import base64
-import json
 import logging
 import os
 from datetime import UTC, datetime
@@ -17,6 +16,12 @@ from sqlalchemy.orm import Session
 
 from core.encryption import decrypt_value, encrypt_value
 from models import ProjectSecret
+from services.credential_normalization import (
+    SPECIAL_CREDENTIAL_NAMES,
+    normalize_runtime_credential,
+    normalize_special_credential,
+    normalize_special_credential_upload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +55,23 @@ CLOUD_CREDENTIAL_TEMPLATE_VARS: frozenset[str] = frozenset(
         "aws_session_token",
     }
 )
+
+
+def _special_credential_name(name: str | None, target_variable_name: str | None) -> str | None:
+    """The special BNK credential a secret feeds (its target variable wins over its name)."""
+    for candidate in (target_variable_name, name):
+        if candidate in SPECIAL_CREDENTIAL_NAMES:
+            return candidate
+    return None
+
+
+def _normalize_special_file_content(
+    name: str | None, target_variable_name: str | None, filename: str | None, content: bytes
+) -> bytes:
+    special = _special_credential_name(name, target_variable_name)
+    if special is None:
+        return content
+    return normalize_special_credential_upload(special, filename, content).encode("utf-8")
 
 
 class SecretsService:
@@ -191,7 +213,7 @@ class SecretsService:
         and updated instead of inserting a new row (avoids unique constraint
         violation on the project_id+name index).
         """
-        content = await file.read()
+        content = _normalize_special_file_content(name, target_variable_name, file.filename, await file.read())
         content_b64 = base64.b64encode(content).decode("utf-8")
         encrypted_content = encrypt_value(content_b64)
 
@@ -236,6 +258,7 @@ class SecretsService:
                 return existing_active
             raise BadRequestError("Cannot store redaction marker '[REDACTED]' as a secret value")
 
+        value = normalize_special_credential(_special_credential_name(name, target_variable_name), value)
         return self._upsert_secret(
             project_id,
             name,
@@ -269,7 +292,8 @@ class SecretsService:
             raise ValueError("Secret is not a file secret")
 
         if file:
-            content = await file.read()
+            effective_target = secret.target_variable_name if target_variable_name is None else target_variable_name
+            content = _normalize_special_file_content(secret.name, effective_target, file.filename, await file.read())
             content_b64 = base64.b64encode(content).decode("utf-8")
             secret.file_content_encrypted = encrypt_value(content_b64)
             secret.filename = file.filename
@@ -313,6 +337,8 @@ class SecretsService:
             isinstance(value, str) and value.strip() == REDACTED_VALUE
         )
         if has_concrete_value:
+            effective_target = secret.target_variable_name if target_variable_name is None else target_variable_name
+            value = normalize_special_credential(_special_credential_name(secret.name, effective_target), value)
             secret.secret_type = "value"
             secret.value_encrypted = encrypt_value(encode_secret_value(value))
             secret.is_active = True
@@ -390,44 +416,8 @@ class SecretsService:
 
     @staticmethod
     def _normalize_inline_secret_value(var_name: str, raw_value: str) -> str:
-        """Normalize inline string secrets for known BNK variables.
-
-        - ``cne_pull_secret``: if the value is raw JSON (starts with ``{``),
-          either unwrap ``{"cne_pull_secret": ...}`` or base64-encode the JSON
-          so both OpenTofu ``base64decode(var.cne_pull_secret)`` and
-          ``KubernetesEngine._helm_registry_login`` succeed.
-        - ``jwt_token``: strip surrounding whitespace and unwrap JSON objects
-          containing ``jwt_token`` / ``jwt`` / ``token`` if present.
-        """
-        if not isinstance(raw_value, str):
-            return raw_value
-        if var_name == "cne_pull_secret":
-            stripped = raw_value.strip()
-            if stripped.startswith("{"):
-                try:
-                    parsed = json.loads(stripped)
-                    if isinstance(parsed, dict) and isinstance(parsed.get("cne_pull_secret"), str):
-                        inner = parsed["cne_pull_secret"].strip()
-                        if inner.startswith("{"):
-                            return base64.b64encode(inner.encode("utf-8")).decode("utf-8")
-                        return "".join(inner.split())
-                except Exception:
-                    pass
-                return base64.b64encode(stripped.encode("utf-8")).decode("utf-8")
-            return "".join(stripped.split())
-        if var_name == "jwt_token":
-            stripped = raw_value.strip()
-            if stripped.startswith("{"):
-                try:
-                    parsed = json.loads(stripped)
-                    if isinstance(parsed, dict):
-                        for k in ("jwt_token", "jwt", "token"):
-                            if isinstance(parsed.get(k), str) and parsed[k].strip():
-                                return parsed[k].strip()
-                except Exception:
-                    pass
-            return stripped
-        return raw_value
+        """Canonicalize inline BNK credentials (cne_pull_secret / jwt_token) at execution time."""
+        return normalize_runtime_credential(var_name, raw_value)
 
     def _select_secrets_for_module(
         self,

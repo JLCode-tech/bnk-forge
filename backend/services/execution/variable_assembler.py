@@ -1537,6 +1537,31 @@ def _get_raw_encoding_vars(module) -> set:
     return raw_vars
 
 
+def _mapping_sensitivity(db: Session, module) -> tuple[set[str], set[str]]:
+    """(secret-bearing source names, declared sensitive target names) for R4-01 mapping checks."""
+    from models import ProjectSecret
+    from services.credential_normalization import SPECIAL_CREDENTIAL_NAMES
+    from services.secret_containment import collect_sensitive_schema_info
+    from services.secrets_service import CLOUD_CREDENTIAL_TEMPLATE_VARS
+    from utils.security import is_sensitive_key
+
+    lib = getattr(module, "library_module", None)
+    schema = getattr(lib, "variables_schema", None) or []
+    declared = {v.get("name") for v in schema if isinstance(v, dict) and isinstance(v.get("name"), str)}
+    schema_sensitive, _nested = collect_sensitive_schema_info(
+        variables_schema=schema, inputs_metadata=getattr(lib, "inputs_metadata", None)
+    )
+    secret_names: set[str] = set(SPECIAL_CREDENTIAL_NAMES) | set(CLOUD_CREDENTIAL_TEMPLATE_VARS) | schema_sensitive
+    for row in (
+        db.query(ProjectSecret)
+        .filter(ProjectSecret.project_id == module.project_id, ProjectSecret.is_active.is_(True))
+        .all()
+    ):
+        secret_names.update((getattr(row, "name", None), getattr(row, "target_variable_name", None)))
+    sources = {n for n in secret_names if isinstance(n, str)}
+    return sources, {n for n in declared if n in schema_sensitive or is_sensitive_key(n)}
+
+
 def apply_variable_mappings(db: Session, module, variables: dict[str, Any]) -> dict[str, Any]:
     """
     Apply variable mappings to rename/transform variables.
@@ -1569,6 +1594,8 @@ def apply_variable_mappings(db: Session, module, variables: dict[str, Any]) -> d
 
     # S23-001: Collect variables that must never be transformed
     raw_vars = _get_raw_encoding_vars(module)
+    sensitive_sources, sensitive_targets = _mapping_sensitivity(db, module)
+    from utils.security import is_sensitive_key
 
     mapped_vars: dict[str, Any] = {}
     sources_to_delete: set = set()  # S15-035: Collect for deferred deletion
@@ -1580,6 +1607,19 @@ def apply_variable_mappings(db: Session, module, variables: dict[str, Any]) -> d
         transform = mapping.transform_type
 
         if source_name in variables:
+            # R4-01: a secret (template_ref-bound credential, ProjectSecret, or sensitive input)
+            # may only be renamed into a declared sensitive variable -- never steered into an
+            # undeclared or non-sensitive one where it would leave the secret boundary.
+            source_is_secret = source_name in sensitive_sources or is_sensitive_key(source_name)
+            if source_name != target_name and source_is_secret and target_name not in sensitive_targets:
+                logger.warning(
+                    "Refusing variable mapping %s -> %s for module %s: sensitive source cannot target an "
+                    "undeclared or non-sensitive variable",
+                    source_name,
+                    target_name,
+                    module.id,
+                )
+                continue
             original_value = variables[source_name]
 
             # S23-001: Skip transform for encoding="raw" variables
@@ -1596,10 +1636,7 @@ def apply_variable_mappings(db: Session, module, variables: dict[str, Any]) -> d
             mapped_vars[target_name] = transformed_value
             applied_count += 1
 
-            logger.debug(
-                f"Mapped variable: {source_name} → {target_name} "
-                f"(transform: {transform}, value: {original_value} → {transformed_value})"
-            )
+            logger.debug("Mapped variable: %s -> %s (transform: %s)", source_name, target_name, transform)
 
             # S15-035: Collect sources to delete AFTER all mappings are processed
             if source_name != target_name:

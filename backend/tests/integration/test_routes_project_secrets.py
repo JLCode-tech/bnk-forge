@@ -5,6 +5,7 @@ Covers: create value secret, list, delete, RBAC enforcement.
 Uses FastAPI TestClient with real SQLite DB + encryption.
 """
 
+import base64
 import json
 import tarfile
 from io import BytesIO
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from models import ModuleLibrary, StackTemplate
+from tests.factories import synthetic_jwt, synthetic_pull_secret
 
 
 class TestSecretCreate:
@@ -51,7 +53,7 @@ class TestSpecialSecretImport:
         response = client.post(
             f"/api/projects/{sample_project.id}/secrets/import",
             data={"secret_name": "jwt_token"},
-            files={"file": ("license.jwt", b"header.payload.signature", "text/plain")},
+            files={"file": ("license.jwt", synthetic_jwt().encode(), "text/plain")},
             headers=admin_headers,
         )
         assert response.status_code == 200, response.text
@@ -60,7 +62,7 @@ class TestSpecialSecretImport:
         assert payload["secret"]["name"] == "jwt_token"
 
     def test_import_cne_pull_secret_json_file(self, client, admin_headers, sample_user, sample_project):
-        docker_cfg = b'{"auths":{"repo.f5.com":{"auth":"dGVzdDo="}}}'
+        docker_cfg = base64.b64decode(synthetic_pull_secret())
         response = client.post(
             f"/api/projects/{sample_project.id}/secrets/import",
             data={"secret_name": "cne_pull_secret"},
@@ -98,7 +100,7 @@ class TestSpecialSecretImport:
             invalid_info.size = len(invalid_payload)
             tar.addfile(invalid_info, BytesIO(invalid_payload))
 
-            valid_payload = b'{"auths":{"repo.f5.com":{"auth":"dGVzdDo="}}}'
+            valid_payload = base64.b64decode(synthetic_pull_secret())
             valid_info = tarfile.TarInfo(name="cne_pull_64.json")
             valid_info.size = len(valid_payload)
             tar.addfile(valid_info, BytesIO(valid_payload))
@@ -179,7 +181,7 @@ class TestSpecialSecretImport:
         assert payload["secret"]["name"] == "cne_pull_secret"
 
     def test_import_cne_pull_secret_tgz_with_nested_wrapped_payload(self, client, admin_headers, sample_user, sample_project):
-        b64_payload = "eyJhdXRocyI6eyJyZXBvLmY1LmNvbSI6eyJhdXRoIjoiZEdWemREbz0ifX19"
+        b64_payload = synthetic_pull_secret()
         wrapped_json = (
             '{"metadata":{"name":"far"},"secrets":{"cne_pull_64.json":"' + b64_payload + '"}}'
         ).encode("utf-8")

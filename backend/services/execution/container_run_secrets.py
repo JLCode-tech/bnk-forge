@@ -183,11 +183,16 @@ def persist_cne_pull_secret(db: Session, project_id: int, authfile_b64: str) -> 
         logger.info("Updated cne_pull_secret for project %s", project_id)
         return existing
 
-    return service.create_value_secret(
-        project_id=project_id,
-        name=CNE_PULL_SECRET_NAME,
-        value=authfile_b64,
-        description="Image-pull credential (base64 dockerconfigjson) for container-engine runs.",
+    # The merged authfile is assembled by the supply-chain builder (not operator input),
+    # so it is stored as-is rather than re-run through operator credential preflight.
+    return service._upsert_secret(
+        project_id,
+        CNE_PULL_SECRET_NAME,
+        {
+            "secret_type": "value",
+            "value_encrypted": encrypt_value(authfile_b64),
+            "description": "Image-pull credential (base64 dockerconfigjson) for container-engine runs.",
+        },
     )
 
 

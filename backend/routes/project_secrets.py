@@ -4,11 +4,7 @@ Project Secrets API Routes
 Endpoints for managing project-level secrets (files and values).
 """
 
-import base64
-import io
-import json
 import logging
-import tarfile
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
@@ -23,6 +19,7 @@ from routes.auth import (
     require_project_owner,
     require_project_read_access,
 )
+from services.credential_normalization import SPECIAL_CREDENTIAL_NAMES, normalize_special_credential_upload
 from services.secret_containment import (
     REDACTED_VALUE,
     _has_active_secret_for_path,
@@ -37,10 +34,6 @@ from services.stack_deployment_service import StackDeploymentService
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-SPECIAL_SECRET_NAME_MAP = {
-    "cne_pull_secret": "cne_pull_secret",
-    "jwt_token": "jwt_token",
-}
 
 
 def _invalidate_secrets_cache(project_id: int):
@@ -78,273 +71,6 @@ class SecretResponse(BaseModel):
     created_at: str | None
     updated_at: str | None
     last_used_at: str | None
-
-
-def _validate_jwt_token(value: str) -> tuple[bool, str | None]:
-    token = (value or "").strip()
-    if not token:
-        return False, "JWT token is empty"
-    if token.count(".") != 2:
-        return False, "JWT must have three dot-separated segments"
-    return True, None
-
-
-def _validate_cne_pull_secret(value: str) -> tuple[bool, str | None]:
-    try:
-        decoded = base64.b64decode(value.strip()).decode("utf-8")
-    except Exception as exc:
-        return False, f"cne_pull_secret is not valid base64: {exc}"
-
-    try:
-        parsed = json.loads(decoded)
-    except Exception as exc:
-        return False, f"cne_pull_secret decoded content is not valid JSON: {exc}"
-
-    auths = parsed.get("auths") if isinstance(parsed, dict) else None
-    if not isinstance(auths, dict):
-        return False, "cne_pull_secret JSON must contain an 'auths' object"
-
-    host_entry = auths.get("repo.f5.com")
-    if not isinstance(host_entry, dict):
-        return False, "cne_pull_secret auths must include repo.f5.com"
-    if not host_entry.get("auth"):
-        return False, "cne_pull_secret auths.repo.f5.com.auth is missing"
-    return True, None
-
-
-def _extract_jwt_from_text(raw_text: str) -> str:
-    text = (raw_text or "").strip()
-    if not text:
-        raise BadRequestError("Uploaded JWT payload is empty", code="INVALID_JWT_UPLOAD")
-
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            for key in ("jwt_token", "jwt", "token"):
-                candidate = parsed.get(key)
-                if isinstance(candidate, str) and candidate.strip():
-                    text = candidate.strip()
-                    break
-    except Exception:
-        pass
-
-    ok, error = _validate_jwt_token(text)
-    if not ok:
-        raise BadRequestError(
-            f"Invalid JWT upload: {error}",
-            code="INVALID_JWT_UPLOAD",
-        )
-    return text
-
-
-def _extract_cne_pull_secret_from_text(raw_text: str) -> str:
-    text = (raw_text or "").strip()
-    if not text:
-        raise BadRequestError("Uploaded FAR payload is empty", code="INVALID_FAR_UPLOAD")
-
-    def _try_as_docker_json_string(candidate: str) -> str | None:
-        try:
-            parsed_candidate = json.loads(candidate)
-            if isinstance(parsed_candidate, dict) and isinstance(parsed_candidate.get("auths"), dict):
-                canonical = json.dumps(parsed_candidate, separators=(",", ":"))
-                b64_candidate = base64.b64encode(canonical.encode("utf-8")).decode("utf-8")
-                ok_candidate, _ = _validate_cne_pull_secret(b64_candidate)
-                if ok_candidate:
-                    return b64_candidate
-        except Exception:
-            return None
-        return None
-
-    def _try_as_base64_string(candidate: str) -> str | None:
-        ok_candidate, _ = _validate_cne_pull_secret(candidate)
-        return candidate if ok_candidate else None
-
-    def _try_as_gcp_service_account_key(candidate: str) -> str | None:
-        """Convert a GCP service account JSON key into dockerconfigjson for repo.f5.com.
-
-        FAR credentials from F5 are distributed as GCP service account keys
-        (JSON with type field set to service_account).  The Kubernetes Secret
-        needs a dockerconfigjson whose auths.repo.f5.com.auth value is
-        base64(_json_key:<sa-key-json>).
-        """
-        try:
-            parsed_sa = json.loads(candidate)
-            if not isinstance(parsed_sa, dict):
-                return None
-            if parsed_sa.get("type") != "service_account":
-                return None
-            auth_value = base64.b64encode(("_json_key:" + candidate).encode("utf-8")).decode("utf-8")
-            docker_config = {"auths": {"repo.f5.com": {"auth": auth_value}}}
-            canonical = json.dumps(docker_config, separators=(",", ":"))
-            b64 = base64.b64encode(canonical.encode("utf-8")).decode("utf-8")
-            ok, _ = _validate_cne_pull_secret(b64)
-            return b64 if ok else None
-        except Exception:
-            return None
-
-    def _try_b64_decode_then_sa(candidate: str) -> str | None:
-        """If *candidate* is base64-encoded text, decode it and check if the
-        decoded content is a GCP service account key or docker config JSON."""
-        try:
-            decoded = base64.b64decode(candidate).decode("utf-8")
-        except Exception:
-            return None
-        # Decoded is docker config directly?
-        result = _try_as_docker_json_string(decoded)
-        if result:
-            return result
-        # Decoded is a GCP SA key?
-        result = _try_as_gcp_service_account_key(decoded)
-        if result:
-            return result
-        return None
-
-    def _collect_string_candidates(value: object) -> list[str]:
-        out: list[str] = []
-        if isinstance(value, str):
-            s = value.strip()
-            if s:
-                out.append(s)
-                if "=" in s:
-                    # Handle env-style lines, e.g. CNE_PULL_SECRET=...
-                    out.append(s.split("=", 1)[1].strip().strip('"').strip("'"))
-        elif isinstance(value, dict):
-            for v in value.values():
-                out.extend(_collect_string_candidates(v))
-        elif isinstance(value, list):
-            for v in value:
-                out.extend(_collect_string_candidates(v))
-        return out
-
-    # If plain JSON docker config, canonicalize and base64-encode.
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            # Already a valid docker config with auths?
-            if isinstance(parsed.get("auths"), dict):
-                canonical = json.dumps(parsed, separators=(",", ":"))
-                b64 = base64.b64encode(canonical.encode("utf-8")).decode("utf-8")
-                ok, error = _validate_cne_pull_secret(b64)
-                if not ok:
-                    raise BadRequestError(f"Invalid FAR upload: {error}", code="INVALID_FAR_UPLOAD")
-                return b64
-
-            # GCP service account key? Convert to dockerconfigjson.
-            sa_result = _try_as_gcp_service_account_key(text)
-            if sa_result:
-                return sa_result
-
-            for key in ("cne_pull_secret", ".dockerconfigjson"):
-                nested = parsed.get(key)
-                if isinstance(nested, str) and nested.strip():
-                    return _extract_cne_pull_secret_from_text(nested)
-
-            data_obj = parsed.get("data")
-            if isinstance(data_obj, dict):
-                nested = data_obj.get(".dockerconfigjson")
-                if isinstance(nested, str) and nested.strip():
-                    return _extract_cne_pull_secret_from_text(nested)
-
-            # Broad fallback: scan any embedded string values for docker JSON/base64 payloads.
-            for candidate in _collect_string_candidates(parsed):
-                for tryf in (
-                    _try_as_docker_json_string,
-                    _try_as_gcp_service_account_key,
-                    _try_as_base64_string,
-                    _try_b64_decode_then_sa,
-                ):
-                    normalized = tryf(candidate)
-                    if normalized:
-                        return normalized
-    except BadRequestError:
-        raise
-    except Exception:
-        pass
-
-    # Text fallback: try raw text as base64 containing a SA key or docker config.
-    b64_result = _try_b64_decode_then_sa(text)
-    if b64_result:
-        return b64_result
-
-    # Text fallback: try to detect payload hidden in line/value wrappers.
-    for candidate in _collect_string_candidates(text):
-        for tryf in (
-            _try_as_docker_json_string,
-            _try_as_gcp_service_account_key,
-            _try_as_base64_string,
-            _try_b64_decode_then_sa,
-        ):
-            normalized = tryf(candidate)
-            if normalized:
-                return normalized
-
-    # Fallback: treat as base64 docker config.
-    ok, error = _validate_cne_pull_secret(text)
-    if not ok:
-        raise BadRequestError(
-            f"Invalid FAR upload: {error}",
-            code="INVALID_FAR_UPLOAD",
-        )
-    return text
-
-
-def _extract_texts_from_tarball(content: bytes) -> list[str]:
-    try:
-        with tarfile.open(fileobj=io.BytesIO(content), mode="r:*") as tar:
-            members = [m for m in tar.getmembers() if m.isfile()]
-            if not members:
-                raise BadRequestError("Uploaded FAR archive contains no files", code="INVALID_FAR_UPLOAD")
-
-            preferred = sorted(
-                members,
-                key=lambda m: (
-                    0 if "cne" in m.name.lower() or "pull" in m.name.lower() else 1,
-                    0 if m.name.lower().endswith((".json", ".txt")) else 1,
-                    -m.size,
-                ),
-            )
-            texts: list[str] = []
-            for member in preferred:
-                f = tar.extractfile(member)
-                if not f:
-                    continue
-                data = f.read()
-                if data:
-                    texts.append(data.decode("utf-8", errors="ignore"))
-            if texts:
-                return texts
-    except BadRequestError:
-        raise
-    except Exception as exc:
-        raise BadRequestError(
-            f"Failed to parse FAR archive: {exc}",
-            code="INVALID_FAR_UPLOAD",
-        ) from exc
-
-    raise BadRequestError("Unable to read FAR content from archive", code="INVALID_FAR_UPLOAD")
-
-
-def _normalize_special_secret_upload(secret_name: str, filename: str | None, content: bytes) -> str:
-    name = secret_name.strip().lower()
-    filename_lower = (filename or "").strip().lower()
-    raw_text = content.decode("utf-8", errors="ignore")
-
-    if name == "jwt_token":
-        return _extract_jwt_from_text(raw_text)
-
-    if name == "cne_pull_secret":
-        if filename_lower.endswith((".tgz", ".tar.gz", ".tar")):
-            errors: list[str] = []
-            for candidate in _extract_texts_from_tarball(content):
-                try:
-                    return _extract_cne_pull_secret_from_text(candidate)
-                except BadRequestError as exc:
-                    errors.append(str(exc))
-            message = errors[0] if errors else "Unable to read FAR content from archive"
-            raise BadRequestError(message, code="INVALID_FAR_UPLOAD")
-        return _extract_cne_pull_secret_from_text(raw_text)
-
-    raise BadRequestError(f"Unsupported special secret '{secret_name}'", code="INVALID_SECRET_KIND")
 
 
 # --- List Secrets ---
@@ -455,8 +181,8 @@ async def import_special_secret(
     - cne_pull_secret: accepts .tgz/.tar/.json/.txt payloads and normalizes to base64 docker config
     - jwt_token: accepts .jwt/.txt/.json payloads and extracts token
     """
-    normalized_secret = SPECIAL_SECRET_NAME_MAP.get(secret_name.strip().lower())
-    if not normalized_secret:
+    normalized_secret = secret_name.strip().lower()
+    if normalized_secret not in SPECIAL_CREDENTIAL_NAMES:
         raise BadRequestError(
             "Unsupported secret_name. Use cne_pull_secret or jwt_token.",
             code="INVALID_SECRET_KIND",
@@ -469,7 +195,7 @@ async def import_special_secret(
     import asyncio
 
     def _upsert_special_secret():
-        normalized_value = _normalize_special_secret_upload(normalized_secret, file.filename, content)
+        normalized_value = normalize_special_credential_upload(normalized_secret, file.filename, content)
 
         service = SecretsService(db)
         existing = service.get_secret_by_name(project_id, normalized_secret)

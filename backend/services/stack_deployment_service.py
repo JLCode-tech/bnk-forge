@@ -10,10 +10,8 @@ the outermost callers. The service manages multi-step deployment state that
 needs intermediate commits for progress tracking.
 """
 
-import base64
 import json
 import logging
-import time
 from datetime import UTC, datetime
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -25,6 +23,7 @@ from kubernetes.client import ApiClient
 from sqlalchemy.orm import Session, joinedload
 
 from models import (
+    BlueprintRelease,
     KubernetesCluster,
     ModuleLibrary,
     Project,
@@ -34,10 +33,11 @@ from models import (
     StackTemplate,
 )
 from models.enums import ModuleStatus, StackInstanceStatus
+from services.credential_normalization import SPECIAL_CREDENTIAL_NAMES, validate_credential
 from services.defaults_service import get_default
 from services.kubernetes_service import KubernetesService
 from services.platform_context_service import PlatformContextService
-from services.secret_containment import collect_sensitive_schema_info, extract_and_persist_secrets
+from services.secret_containment import collect_sensitive_schema_info, decode_secret_value, extract_and_persist_secrets
 from services.secrets_service import SecretsService
 from services.stack_service import StackService
 from services.workspace_manager import WorkspaceManager
@@ -381,68 +381,6 @@ class StackDeploymentService:
 
         return None, None
 
-    @staticmethod
-    def _validate_jwt_token(value: str | None) -> tuple[bool, str | None]:
-        if not value or not value.strip():
-            return False, "JWT token is empty"
-        token = value.strip()
-        if token.count(".") != 2:
-            return False, "JWT must have three dot-separated segments"
-        try:
-            payload_b64 = token.split(".")[1]
-            padded = payload_b64 + "=" * (-len(payload_b64) % 4)
-            payload_obj = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-            if isinstance(payload_obj, dict) and isinstance(payload_obj.get("exp"), (int, float)):
-                if float(payload_obj["exp"]) <= time.time():
-                    return False, "JWT license token is expired (exp claim is in the past)"
-        except Exception:
-            pass
-        return True, None
-
-    @staticmethod
-    def _validate_cne_pull_secret(value: str | None) -> tuple[bool, str | None]:
-        if not value or not value.strip():
-            return False, "cne_pull_secret is empty"
-
-        raw = value.strip()
-        parsed: object = None
-        if raw.startswith("{"):
-            try:
-                parsed = json.loads(raw)
-            except Exception as exc:
-                return False, f"cne_pull_secret is not valid JSON: {exc}"
-        else:
-            try:
-                padded = raw + "=" * (-len(raw) % 4)
-                decoded = base64.b64decode(padded).decode("utf-8")
-            except Exception as exc:
-                return False, f"cne_pull_secret is not valid base64: {exc}"
-
-            try:
-                parsed = json.loads(decoded)
-            except Exception as exc:
-                return False, f"cne_pull_secret decoded content is not valid JSON: {exc}"
-
-        if not isinstance(parsed, dict):
-            return False, "cne_pull_secret must decode to a JSON object"
-
-        # Format A: GCP Service Account JSON (raw or base64)
-        if parsed.get("type") == "service_account" and parsed.get("private_key"):
-            return True, None
-
-        # Format B: Docker config JSON (`{"auths": {"repo.f5.com": {"auth": ...}}}`)
-        auths = parsed.get("auths")
-        if not isinstance(auths, dict):
-            return False, "cne_pull_secret JSON must contain an 'auths' object or be a GCP service_account key"
-
-        host_entry = auths.get("repo.f5.com")
-        if not isinstance(host_entry, dict):
-            return False, "cne_pull_secret auths must include repo.f5.com"
-        if not host_entry.get("auth") and not (host_entry.get("username") and host_entry.get("password")):
-            return False, "cne_pull_secret auths.repo.f5.com.auth is missing"
-
-        return True, None
-
     def _validate_secret_content(
         self,
         *,
@@ -458,14 +396,56 @@ class StackDeploymentService:
         if source is None:
             return False, "Secret value is missing", None
 
-        if secret_name == "jwt_token":
-            ok, error = self._validate_jwt_token(value)
-        elif secret_name == "cne_pull_secret":
-            ok, error = self._validate_cne_pull_secret(value)
-        else:
-            ok, error = True, None
-
+        ok, error = validate_credential(secret_name, decode_secret_value(value) if isinstance(value, str) else value)
         return ok, error, source
+
+    def special_secret_preflight(self, stack_instance: StackInstance) -> list[dict]:
+        """Structural preflight of required/declared BNK credentials for ANY stack.
+
+        Runs for template-less (imported blueprint-release) stacks too: the
+        required set comes from the template or release-manifest
+        project_secret prerequisites, plus any special credential a stack
+        module declares. Resolved values are decrypted and validated before any
+        task is dispatched. Structural only -- never contacts CWC/FAR and never
+        records a licensed state.
+        """
+        if stack_instance.template is not None:
+            prerequisites = stack_instance.template.prerequisites or []
+        else:
+            release = (
+                self.db.get(BlueprintRelease, stack_instance.blueprint_release_id)
+                if stack_instance.blueprint_release_id
+                else None
+            )
+            prerequisites = ((release.manifest or {}).get("prerequisites") if release else None) or []
+        required = {
+            p["name"]
+            for p in prerequisites
+            if isinstance(p, dict) and p.get("type") == "project_secret" and p.get("name") in SPECIAL_CREDENTIAL_NAMES
+        }
+        declared = {
+            var.get("name")
+            for module in stack_instance.modules or []
+            if module.library_module is not None
+            for var in (module.library_module.variables_schema or [])
+            if isinstance(var, dict) and var.get("name") in SPECIAL_CREDENTIAL_NAMES
+        }
+        problems: list[dict] = []
+        for name in sorted(required | declared):
+            ok, error, source = self._validate_secret_content(
+                secret_name=name, project_id=stack_instance.project_id, stack_variables=stack_instance.variables
+            )
+            if source is None and name not in required:
+                continue
+            if not ok:
+                problems.append({"name": name, "source": source, "validation_error": error})
+        return problems
+
+    @staticmethod
+    def special_secret_preflight_message(problems: list[dict]) -> str:
+        return "Required credential preflight failed: " + "; ".join(
+            f"{p['name']}: {p['validation_error']}" for p in problems
+        )
 
     def validate_required_secrets(
         self,
@@ -1366,6 +1346,10 @@ class StackDeploymentService:
                     )
                     parts.append(f"Cluster preflight blockers: {blocker_messages}")
                 return False, " ".join(parts)
+        else:
+            problems = self.special_secret_preflight(stack_instance)
+            if problems:
+                return False, self.special_secret_preflight_message(problems)
 
         # Reload with relationships
         self.db.refresh(stack_instance)
