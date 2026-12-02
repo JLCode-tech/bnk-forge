@@ -402,6 +402,64 @@ class CredentialTemplateService:
             raise NotFoundError("template", template_id)
         return template
 
+    def get_template_or_404(self, template_id: int) -> CloudCredentialTemplate:
+        """Fetch a CloudCredentialTemplate by ID or raise NotFoundError (404)."""
+        template = self.db.query(CloudCredentialTemplate).filter(CloudCredentialTemplate.id == template_id).first()
+        if not template:
+            raise NotFoundError("credential_template", template_id)
+        return template
+
+    @staticmethod
+    def resolve_source_field(template: CloudCredentialTemplate, source_field: str) -> tuple[Any, bool]:
+        """Resolve a blueprint/module ``credential_template`` input ``source_field``.
+
+        Returns ``(value, is_secret)`` where ``is_secret=True`` signals the caller
+        must route the value into encrypted ``ProjectSecret`` storage and never
+        persist it in plaintext JSON columns.
+        """
+        from core.encryption import decrypt_value_or_none
+
+        provider = (template.provider or "").strip().lower()
+        field = (source_field or "").strip()
+
+        if provider == "ibm":
+            if field == "ibmcloud_resource_group":
+                return template.ibmcloud_resource_group, False
+            if field in ("region", "ibmcloud_cluster_region", "ibmcloud_region"):
+                return template.region, False
+            if field == "ibmcloud_api_key" and template.ibmcloud_api_key_encrypted:
+                return decrypt_value_or_none(template.ibmcloud_api_key_encrypted), True
+
+        elif provider == "aws":
+            if field in ("region", "aws_region"):
+                return template.region, False
+            if field == "aws_profile":
+                return template.aws_profile, False
+            if field == "aws_access_key_id":
+                return template.aws_access_key_id, False
+            if field == "aws_secret_access_key" and template.aws_secret_access_key_encrypted:
+                return decrypt_value_or_none(template.aws_secret_access_key_encrypted), True
+            if field == "aws_session_token" and template.aws_session_token_encrypted:
+                return decrypt_value_or_none(template.aws_session_token_encrypted), True
+
+        elif provider == "azure":
+            if field == "azure_subscription_id":
+                return template.azure_subscription_id, False
+            if field == "azure_tenant_id":
+                return template.azure_tenant_id, False
+            if field == "azure_client_id":
+                return template.azure_client_id, False
+            if field == "azure_client_secret" and template.azure_client_secret_encrypted:
+                return decrypt_value_or_none(template.azure_client_secret_encrypted), True
+
+        elif provider == "gcp":
+            if field == "gcp_project_id":
+                return template.gcp_project_id, False
+            if field in ("gcp_credentials", "gcp_service_account_json") and template.gcp_credentials_encrypted:
+                return decrypt_value_or_none(template.gcp_credentials_encrypted), True
+
+        return None, False
+
     def _create_audit_log(
         self, action: str, template: CloudCredentialTemplate, status: str, details: dict = None, request=None
     ):

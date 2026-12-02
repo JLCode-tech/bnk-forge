@@ -157,7 +157,10 @@ def register_roks_cluster(db: Session, module: ProjectModule) -> KubernetesClust
             existing.kubeconfig_encrypted = kubeconfig_encrypted
             if kubeconfig_context:
                 existing.context = kubeconfig_context
-            db.flush()
+        from services.stack_verification_service import bind_cluster_to_module_stack
+
+        bind_cluster_to_module_stack(db, existing, module, claim_source_module=False)
+        db.flush()
         logger.info(f"Cluster {cluster_name} already registered (id={existing.id}), skipping")
         return existing
 
@@ -179,6 +182,9 @@ def register_roks_cluster(db: Session, module: ProjectModule) -> KubernetesClust
             "cluster_crn": outputs.get("openshift_cluster_crn"),
         },
     )
+    from services.stack_verification_service import bind_cluster_to_module_stack
+
+    bind_cluster_to_module_stack(db, cluster, module, claim_source_module=True)
     PlatformContextService.apply_cluster_context(cluster)
     db.add(cluster)
     db.flush()

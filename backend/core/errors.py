@@ -389,6 +389,67 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
     return JSONResponse(status_code=exc.status_code, content=format_error_response(error, request))
 
 
+def _sanitize_validation_input(value: Any, *, force_redact: bool = False) -> Any:
+    """Redact sensitive or variable-map inputs inside FastAPI 422 validation errors."""
+    from utils.security import is_sensitive_key
+
+    if force_redact:
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {
+            str(k): (
+                "[REDACTED]"
+                if isinstance(k, str) and is_sensitive_key(k)
+                else _sanitize_validation_input(v)
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_validation_input(item) for item in value]
+    if isinstance(value, str):
+        return scrub_secrets(value)
+    return value
+
+
+async def request_validation_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Sanitize FastAPI RequestValidationError payloads so raw secrets are never echoed."""
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.exceptions import RequestValidationError
+
+    from utils.security import is_sensitive_key
+
+    if not isinstance(exc, RequestValidationError):
+        return await general_exception_handler(request, exc)
+
+    raw_errors = jsonable_encoder(exc.errors())
+    sanitized_errors: list[dict[str, Any]] = []
+    redact_loc_containers = {"variable_overrides", "variables", "defaults", "value"}
+
+    for item in raw_errors:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if isinstance(entry.get("msg"), str):
+            entry["msg"] = scrub_secrets(entry["msg"])
+        loc = entry.get("loc") or ()
+        loc_strs = [str(part) for part in loc if isinstance(part, str)]
+        loc_has_sensitive = any(
+            is_sensitive_key(part) or part in redact_loc_containers for part in loc_strs
+        )
+        if "input" in entry:
+            entry["input"] = _sanitize_validation_input(
+                entry["input"], force_redact=loc_has_sensitive
+            )
+        if isinstance(entry.get("ctx"), dict) and "error" in entry["ctx"]:
+            ctx_copy = dict(entry["ctx"])
+            if isinstance(ctx_copy["error"], str):
+                ctx_copy["error"] = scrub_secrets(ctx_copy["error"])
+            entry["ctx"] = ctx_copy
+        sanitized_errors.append(entry)
+
+    return JSONResponse(status_code=422, content={"detail": sanitized_errors})
+
+
 async def general_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Handler for unexpected exceptions"""
     try:

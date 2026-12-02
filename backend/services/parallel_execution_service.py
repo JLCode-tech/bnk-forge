@@ -219,6 +219,36 @@ class ParallelExecutionService:
         if not project:
             raise ValueError(f"Project {project_id} not found")
 
+        from core.errors import BadRequestError
+        from models.enums import ModuleStatus, StackInstanceStatus
+        from services.workspace_manager import WorkspaceManager
+        from utils.catalog_lifecycle import assert_module_catalog_active, inactive_stack_reason
+
+        preflight_workspace = WorkspaceManager(self.db)
+        for stack in project.stack_instances:
+            if stack.status == StackInstanceStatus.DESTROYED or not any(
+                module.enabled and (module.status != ModuleStatus.APPLIED or preflight_workspace.vars_changed(module)) for module in stack.modules
+            ):
+                continue
+            reason = inactive_stack_reason(self.db, stack)
+            if reason:
+                raise BadRequestError(reason, code="STACK_CATALOG_INACTIVE")
+            from services.credential_preflight import raise_for_problems
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
+            from services.stack_deployment_service import StackDeploymentService
+
+            ensure_stack_release_lock(self.db, stack)
+            assert_stack_cluster_release_aligned(self.db, stack)
+            raise_for_problems(StackDeploymentService(self.db).special_secret_preflight(stack))
+        from services.credential_preflight import assert_module_credentials
+
+        for module in project.project_modules:
+            if module.enabled and (module.status != ModuleStatus.APPLIED or preflight_workspace.vars_changed(module)):
+                assert_module_catalog_active(module)
+                assert_module_credentials(module)
         # Get execution plan
         plan = self.get_execution_plan(project_id)
 
@@ -248,6 +278,12 @@ class ParallelExecutionService:
             # downstream modules — so we don't need a separate orchestrator task
             # walking layers.
             first_task_id = self._dispatch_first_wave(project_id, run_handle=run_handle)
+
+            from services.stack_verification_service import reconcile_stack_verification
+
+            for stack in project.stack_instances:
+                if stack.status != StackInstanceStatus.DESTROYED:
+                    reconcile_stack_verification(self.db, stack)
 
             logger.info(
                 f"Started chain-based deployment for project {project_id}: "
@@ -610,6 +646,13 @@ class ParallelExecutionService:
             return None
 
         workspace = WorkspaceManager(self.db)
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        # Validate the entire wave before publishing ANY broker message. A later
+        # rejection must not roll back task IDs already sent for an earlier row.
+        for module in modules:
+            if module.enabled and (module.status != ModuleStatus.APPLIED or workspace.vars_changed(module)):
+                assert_module_catalog_active(module)
         first_task_id: str | None = None
 
         modules_by_id = {m.id: m for m in modules}
@@ -650,6 +693,7 @@ class ParallelExecutionService:
             if not deps_ready:
                 continue
 
+            assert_module_catalog_active(module)
             if module.status == ModuleStatus.NOT_INITIALIZED:
                 task = TaskModel(
                     task_type="init",
@@ -783,14 +827,23 @@ class ParallelExecutionService:
                 if isinstance(pv, dict):
                     project_vars = pv.get('variable_defaults', pv) if 'variable_defaults' in pv else pv
 
-            # Merge all available variable sources
-            all_available = {**project_vars, **user_vars}
+            # Merge all available variable sources (including encrypted ProjectSecret presence)
+            from services.secret_containment import active_secret_presence_for_project
+
+            present_secret_vars, _ = active_secret_presence_for_project(
+                self.db,
+                module.project_id,
+                module_path=lib_module.path,
+                path_in_project=module.path_in_project,
+            )
+            secret_markers = dict.fromkeys(present_secret_vars, True)
+            all_available = {**project_vars, **user_vars, **secret_markers}
 
             module_missing = []
             for inp in required_inputs:
                 source = inp.get("source", "user")
-                # Skip auto-wired (from dependency outputs) and project-sourced vars
-                if source in ("module", "project"):
+                # Skip auto-wired and context-resolved variable sources
+                if source in ("module", "project", "credential_template", "cluster", "project_secret", "auto", "host"):
                     continue
                 # Skip if it has a default value
                 if inp.get("default") is not None:

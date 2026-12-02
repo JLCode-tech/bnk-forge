@@ -35,6 +35,7 @@ from models import ModuleSource, ProjectModule
 from services.defaults_service import check_required_configured
 from services.git_auth_service import GitAuthService
 from services.infrastructure_access_service import normalize_infrastructure_access_outputs
+from services.module_tree_digest import sibling_allowed, verify_module_tree
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +249,48 @@ _RELATIVE_SOURCE_RE = re.compile(r'\bsource\s*=\s*["\'](\.\.?/[^"\']*)["\']')
 # co-fetched siblings under work_dir makes them execution-isolated and auto-cleaned
 # with the workspace (no out-of-tree /tmp or /app/workspaces leak/clobber).
 _FORGE_SIBLINGS_DIR = ".forge_siblings"
+_CATALOG_ITEMS_FILE = ".forge_catalog_items"
+
+
+def _copy_module_tree(src_path: str, work_dir: str, repo_root: str | None = None) -> None:
+    """Copy module source into ``work_dir`` without ever dereferencing symlinks (PKG-E-02).
+
+    Top-level items copied by the previous refresh are recorded in
+    ``.forge_catalog_items`` and removed first, so stale non-``.tf`` catalog
+    artifacts never linger in a persistent workspace. ``.terraform`` and state
+    files are never touched.
+    """
+    import json
+
+    from services.module_tree_digest import assert_tree_contained
+
+    assert_tree_contained(src_path, repo_root=repo_root)
+    manifest = os.path.join(work_dir, _CATALOG_ITEMS_FILE)
+    if os.path.isfile(manifest):
+        with open(manifest) as fh:
+            previous = json.load(fh)
+        for item in previous if isinstance(previous, list) else []:
+            stale = os.path.join(work_dir, str(item))
+            if os.path.dirname(str(item)) or item in (".terraform", _CATALOG_ITEMS_FILE) or ".tfstate" in str(item):
+                continue
+            if os.path.isdir(stale) and not os.path.islink(stale):
+                shutil.rmtree(stale)
+            elif os.path.lexists(stale):
+                os.remove(stale)
+    items = sorted(os.listdir(src_path))
+    for item in items:
+        src, dst = os.path.join(src_path, item), os.path.join(work_dir, item)
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            shutil.rmtree(dst)
+        elif os.path.lexists(dst):
+            os.remove(dst)
+        if os.path.isdir(src) and not os.path.islink(src):
+            shutil.copytree(src, dst, symlinks=True)
+        else:
+            shutil.copy2(src, dst, follow_symlinks=False)
+    if items:
+        with open(manifest, "w") as fh:
+            json.dump(items, fh)
 
 
 def _is_within(parent: str, child: str) -> bool:
@@ -875,7 +918,9 @@ class OpenTofuRuntime:
 
         try:
             # Clone module source (pass ModuleSource for auth token)
-            self._clone_module_source(lib_module.git_source, work_dir, lib_module.source, project=module.project)
+            self._clone_module_source(
+                lib_module.git_source, work_dir, lib_module.source, project=module.project, lib_module=lib_module
+            )
 
             # Prepare project secrets (writes files, returns value mappings)
             # Pass module path to filter secrets to only those targeting this module
@@ -1012,15 +1057,7 @@ class OpenTofuRuntime:
                         blueprint_repo = catalog_path
                     src_path = os.path.join(blueprint_repo, builtin_subpath)
                     if os.path.isdir(src_path):
-                        for item in os.listdir(src_path):
-                            s = os.path.join(src_path, item)
-                            d = os.path.join(work_dir, item)
-                            if os.path.isdir(s):
-                                if os.path.exists(d):
-                                    shutil.rmtree(d)
-                                shutil.copytree(s, d)
-                            else:
-                                shutil.copy2(s, d)
+                        _copy_module_tree(src_path, work_dir, repo_root=blueprint_repo)
                         logger.info(
                             "Copied builtin module source from %s to workspace %s",
                             src_path,
@@ -1038,10 +1075,12 @@ class OpenTofuRuntime:
                         ref="",
                         module_source=lib_module.source,
                     )
-                    self._copy_source_from_shared_repo(lib_module.git_source, blueprint_repo, work_dir)
+                    self._copy_source_from_shared_repo(
+                        lib_module.git_source, blueprint_repo, work_dir, lib_module=lib_module
+                    )
                 else:
                     self._clone_module_source(
-                        lib_module.git_source, work_dir, lib_module.source, project=module.project
+                        lib_module.git_source, work_dir, lib_module.source, project=module.project, lib_module=lib_module
                     )
             else:
                 logger.info("Using existing non-catalog source in workspace: %s", work_dir)
@@ -1165,7 +1204,9 @@ class OpenTofuRuntime:
             logger.error(f"Failed to prepare persistent workspace: {e}")
             raise
 
-    def _clone_module_source(self, git_source: str, work_dir: str, module_source: ModuleSource = None, project=None):
+    def _clone_module_source(
+        self, git_source: str, work_dir: str, module_source: ModuleSource = None, project=None, lib_module=None
+    ):
         """
         Clone module source to workspace.
 
@@ -1249,16 +1290,11 @@ class OpenTofuRuntime:
                     f"Available paths: {os.listdir(clone_temp)}"
                 )
 
-            # Copy contents to work_dir
-            for item in os.listdir(src_path):
-                src = os.path.join(src_path, item)
-                dst = os.path.join(work_dir, item)
-                if os.path.isdir(src):
-                    if os.path.exists(dst):
-                        shutil.rmtree(dst)  # Remove existing before copytree
-                    shutil.copytree(src, dst)
-                else:
-                    shutil.copy2(src, dst)
+            # GAP E3: fail closed before any byte reaches the workspace if the tree drifted.
+            verify_module_tree(lib_module, src_path, repo_root=clone_temp)
+
+            # Copy contents to work_dir (symlinks preserved, never dereferenced)
+            _copy_module_tree(src_path, work_dir, repo_root=clone_temp)
 
             # #322: co-fetch sibling modules referenced via relative `source = "../..."`.
             # The isolated workspace only copies `subpath`; relative parent references
@@ -1269,6 +1305,7 @@ class OpenTofuRuntime:
                     subpath=subpath,
                     work_dir=work_dir,
                     project=project,
+                    lib_module=lib_module,
                 )
 
             logger.info(f"Cloned module to {work_dir}")
@@ -1277,7 +1314,9 @@ class OpenTofuRuntime:
             cleanup_env()
             shutil.rmtree(clone_temp, ignore_errors=True)
 
-    def _cofetch_relative_siblings(self, clone_root: str, subpath: str, work_dir: str, project=None) -> None:
+    def _cofetch_relative_siblings(
+        self, clone_root: str, subpath: str, work_dir: str, project=None, lib_module=None
+    ) -> None:
         """Co-fetch sibling modules referenced via relative ``source = "../..."``.
 
         #322: An isolated per-module workspace only copies ``subpath`` out of the clone.
@@ -1395,13 +1434,16 @@ class OpenTofuRuntime:
                 # their original relative reference still resolves there.
                 if _is_within(subpath_clone_abs, target_clone):
                     continue
+                # PKG-E-02: siblings must be symlink-contained and match their recorded digest.
+                if target_clone not in copied and not sibling_allowed(lib_module, clone_root_abs, target_clone):
+                    continue
 
                 already_copied = target_clone in copied
                 sentinel = _sentinel_name_for(target_clone)
                 dst_dir = os.path.join(siblings_root, sentinel)
                 if not already_copied:
                     os.makedirs(siblings_root, exist_ok=True)
-                    shutil.copytree(target_clone, dst_dir)
+                    shutil.copytree(target_clone, dst_dir, symlinks=True)
                     _inject_forge_kubeconfig_into_sibling(dst_dir, project)
 
                 # Rewrite the referencing .tf files so the relative source points at
@@ -1418,7 +1460,7 @@ class OpenTofuRuntime:
         module_clone_dir = os.path.join(clone_root, subpath)
         _scan(module_clone_dir, work_dir)
 
-    def _copy_source_from_shared_repo(self, git_source: str, repo_path: str, work_dir: str) -> None:
+    def _copy_source_from_shared_repo(self, git_source: str, repo_path: str, work_dir: str, lib_module=None) -> None:
         """Copy module source subpath from shared blueprint repo into workspace."""
         from services.workspace_manager import WorkspaceManager
 
@@ -1431,15 +1473,8 @@ class OpenTofuRuntime:
                 f"Available paths: {os.listdir(repo_path)}"
             )
 
-        for item in os.listdir(src_path):
-            src = os.path.join(src_path, item)
-            dst = os.path.join(work_dir, item)
-            if os.path.isdir(src):
-                if os.path.exists(dst):
-                    shutil.rmtree(dst)
-                shutil.copytree(src, dst)
-            else:
-                shutil.copy2(src, dst)
+        verify_module_tree(lib_module, src_path, repo_root=repo_path)
+        _copy_module_tree(src_path, work_dir, repo_root=repo_path)
 
         logger.info("Copied module source from shared blueprint repo: %s", repo_path)
 

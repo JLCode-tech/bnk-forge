@@ -1702,7 +1702,8 @@ security-audit:
 	@echo ""
 	@echo "--- JavaScript: frontend-v2 (prod deps, HIGH+) ---"
 	# GHSA-mrhx-c7xc-m3w5: zod <4.6.6 has no 3.x fix (zod 4.x is a breaking major upgrade).
-	@cd frontend-v2 && (npm audit --omit=dev --json || true) | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); const ignore=new Set(["GHSA-mrhx-c7xc-m3w5"]); const bad=Object.entries(d.vulnerabilities||{}).filter(([,v])=>["high","critical"].includes(v.severity)&&!(v.via||[]).every(x=>typeof x==="object"&&x.url&&[...ignore].some(id=>x.url.endsWith(id)))); if(bad.length){console.error("Unignored HIGH/CRITICAL prod vulnerabilities:",bad.map(([k])=>k));process.exit(1);} console.log("0 unignored high/critical vulnerabilities (deferred: GHSA-mrhx-c7xc-m3w5)");'
+	# GHSA-x8j4-g9rr-8j87 (+ moderate GHSA-7m2v-44vx-v55w, GHSA-wrjc-x8rr-h8h6, GHSA-337j-9hxr-rhxg): react-router has no 6.x fix; client-side createBrowserRouter SPA only (no SSR); v7 major upgrade tracked separately.
+	@cd frontend-v2 && (npm audit --omit=dev --json || true) | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); const ignore=new Set(["GHSA-mrhx-c7xc-m3w5","GHSA-x8j4-g9rr-8j87","GHSA-7m2v-44vx-v55w","GHSA-wrjc-x8rr-h8h6","GHSA-337j-9hxr-rhxg"]); const bad=Object.entries(d.vulnerabilities||{}).filter(([,v])=>["high","critical"].includes(v.severity)&&!(v.via||[]).every(x=>typeof x==="object"&&x.url&&[...ignore].some(id=>x.url.endsWith(id)))); if(bad.length){console.error("Unignored HIGH/CRITICAL prod vulnerabilities:",bad.map(([k])=>k));process.exit(1);} console.log("0 unignored high/critical vulnerabilities (deferred: GHSA-mrhx-c7xc-m3w5, react-router GHSA-x8j4-g9rr-8j87 et al.)");'
 	@echo "--- JavaScript: frontend-v2 (dev deps, CRITICAL only) ---"
 	@cd frontend-v2 && npm audit --audit-level=critical
 	@echo ""

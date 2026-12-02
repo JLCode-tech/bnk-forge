@@ -165,6 +165,8 @@ def _finalize_destroy(db: Session, entry_kind: str, entity_id: int) -> None:
     completed_at = datetime.now(UTC)
 
     try:
+        from services.stack_verification_service import reset_stack_verification_on_destroy
+
         if entry_kind == "stack":
             stack = db.query(StackInstance).filter(StackInstance.id == entity_id).first()
             if not stack:
@@ -181,6 +183,7 @@ def _finalize_destroy(db: Session, entry_kind: str, entity_id: int) -> None:
             stack.deployed_modules = []
             stack.status = "destroyed"
             stack.completed_at = completed_at
+            reset_stack_verification_on_destroy(db, stack)
 
             db.commit()
             logger.info(
@@ -190,7 +193,11 @@ def _finalize_destroy(db: Session, entry_kind: str, entity_id: int) -> None:
 
         else:
             # project-entry: do NOT delete module records
-            # No PE record to update (table dropped in v2_119)
+            # Reset stack verification flags across project stacks whose modules were destroyed
+            for stack in db.query(StackInstance).filter(StackInstance.project_id == entity_id).all():
+                stack.status = "destroyed"
+                stack.completed_at = completed_at
+                reset_stack_verification_on_destroy(db, stack)
             db.commit()
             logger.info("_finalize_destroy: project %s destroy complete", entity_id)
 

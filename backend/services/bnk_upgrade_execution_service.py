@@ -26,7 +26,17 @@ from services.bnk_upgrade_service import (
     STEP_HEALTH_GATE,
     STEP_HELM_UPGRADE,
     STEP_MANIFEST_APPLY,
+    extract_chart_version_for_step,
+    is_unpinned_track_selector,
+    resolve_upgrade_target_release,
 )
+
+
+def _elapsed_seconds(now: datetime, started: datetime | None) -> float | None:
+    if started is None:
+        return None
+    s = started.replace(tzinfo=UTC) if started.tzinfo is None else started
+    return (now - s).total_seconds()
 
 
 class BnkUpgradeExecutionMixin:
@@ -97,6 +107,14 @@ class BnkUpgradeExecutionMixin:
 
         # ENG-006: per-step commits are preserved for crash recovery.
         # Each commit is preceded by a fence-protected UPDATE when lock is held.
+        from sqlalchemy.orm import Session
+
+        from services.release_lock_service import sync_linked_stacks_for_cluster_upgrade
+
+        raw_db_start = getattr(self, "db", None)
+        if isinstance(raw_db_start, Session):
+            sync_linked_stacks_for_cluster_upgrade(raw_db_start, upgrade.cluster_id, phase="start")
+
         self._write_upgrade(
             upgrade, lock,
             status=BnkUpgradeStatus.IN_PROGRESS,
@@ -194,8 +212,7 @@ class BnkUpgradeExecutionMixin:
                 step_result["completed_at"] = datetime.now(UTC).isoformat()
 
                 now = datetime.now(UTC)
-                started = upgrade.started_at
-                duration = (now - started).total_seconds() if started else None
+                duration = _elapsed_seconds(now, upgrade.started_at)
                 results = list(upgrade.step_results or [])
                 results.append(step_result)
                 write_fields: dict = dict(
@@ -217,10 +234,46 @@ class BnkUpgradeExecutionMixin:
             results.append(step_result)
             self._write_upgrade(upgrade, lock, step_results=results)
 
-        # All steps completed
+        # All steps completed — stamp KubernetesCluster.deployable_release_id ONLY now
+        from sqlalchemy.orm import Session
+
+        raw_db = getattr(self, "db", None)
+        if isinstance(raw_db, Session):
+            resolved_rel_id = next(
+                (
+                    s.get("resolved_deployable_release_id")
+                    for s in plan
+                    if isinstance(s, dict) and s.get("resolved_deployable_release_id") is not None
+                ),
+                None,
+            )
+            if resolved_rel_id is None and upgrade.to_version:
+                try:
+                    matched_rel = resolve_upgrade_target_release(raw_db, upgrade.to_version)
+                    if matched_rel is not None:
+                        resolved_rel_id = getattr(matched_rel, "id", None)
+                except Exception:
+                    resolved_rel_id = None
+            if resolved_rel_id is not None:
+                cluster_row = raw_db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+                if cluster_row is not None:
+                    cluster_row.deployable_release_id = int(resolved_rel_id)
+                try:
+                    sync_linked_stacks_for_cluster_upgrade(
+                        raw_db,
+                        cluster_id,
+                        phase="completed",
+                        target_release_id=int(resolved_rel_id),
+                    )
+                except Exception as sync_exc:
+                    logger.warning(
+                        "Post-upgrade stack release-lock sync skipped for cluster %s: %s",
+                        cluster_id,
+                        sync_exc,
+                    )
+
         now = datetime.now(UTC)
-        started = upgrade.started_at
-        duration = (now - started).total_seconds() if started else None
+        duration = _elapsed_seconds(now, upgrade.started_at)
         write_fields = dict(status=BnkUpgradeStatus.COMPLETED, completed_at=now)
         if duration is not None:
             write_fields["duration_seconds"] = duration
@@ -255,6 +308,25 @@ class BnkUpgradeExecutionMixin:
                 "so airgapped registries are honoured."
             )
         version = step.get("version")
+        if not version or is_unpinned_track_selector(version):
+            from sqlalchemy.orm import Session
+
+            raw_db = getattr(self, "db", None)
+            rel_id = step.get("resolved_deployable_release_id")
+            if isinstance(raw_db, Session) and rel_id is not None:
+                from models.bnk_deployable_release import BnkDeployableRelease
+
+                rel_obj = raw_db.get(BnkDeployableRelease, int(rel_id))
+                if rel_obj is not None:
+                    version = extract_chart_version_for_step(
+                        rel_obj,
+                        chart_ref=chart,
+                        release_name=release_name,
+                    )
+            if not version or is_unpinned_track_selector(version):
+                raise ValueError(
+                    f"Helm upgrade step requires an exact pinned chart version, got {version!r}"
+                )
         timeout = str(step.get("timeout", 600)) + "s"
 
         emit(f"  Helm upgrading {release_name} in {namespace} to {version}")
@@ -684,8 +756,7 @@ class BnkUpgradeExecutionMixin:
             flo = bnk.get("flo", {})
 
             now = datetime.now(UTC)
-            started = upgrade.started_at
-            duration = (now - started).total_seconds() if started else None
+            duration = _elapsed_seconds(now, upgrade.started_at)
             write_fields: dict = dict(
                 status=BnkUpgradeStatus.ROLLED_BACK,
                 completed_at=now,
@@ -707,8 +778,7 @@ class BnkUpgradeExecutionMixin:
 
         except Exception as e:
             now = datetime.now(UTC)
-            started = upgrade.started_at
-            duration = (now - started).total_seconds() if started else None
+            duration = _elapsed_seconds(now, upgrade.started_at)
             write_fields = dict(
                 status=BnkUpgradeStatus.FAILED,
                 error_message=f"Rollback failed: {e}",

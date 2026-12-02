@@ -39,6 +39,7 @@ from services.project_service import update_project_counts
 from tasks._task_lookup import fetch_task_or_raise
 from tasks._tofu_helpers import (
     CallbackTask,
+    _duration_secs,
     _mark_task_failed,
     _notify_task_started,
     _publish_task_completion,
@@ -175,8 +176,25 @@ def _build_engine_and_ctx(
     library_module = module.library_module
     module_path = library_module.path if library_module else module.path_in_project
     # Effective form inputs for {{inputs.*}} templating: base variables overlaid
-    # with variable_overrides (where blueprint-resolved form values are stored).
+    # with variable_overrides (where blueprint-resolved form values are stored),
+    # plus decrypted ProjectSecret values scoped to this module.
     effective_variables = {**(module.variables or {}), **(module.variable_overrides or {})}
+    if isinstance(getattr(project, "id", None), int):
+        from services.secret_containment import SecretResolutionError, merge_hydrated_secrets
+        from services.secrets_service import SecretsService
+
+        try:
+            hydrated_secrets = SecretsService(db).get_secrets_for_execution(
+                project.id,
+                module_path=module_path,
+                path_in_project=getattr(module, "path_in_project", None),
+            )
+            if hydrated_secrets:
+                merge_hydrated_secrets(effective_variables, hydrated_secrets)
+        except SecretResolutionError:
+            raise
+        except Exception as sec_exc:
+            logger.debug("Container task value-secret hydration skipped: %s", sec_exc)
     # Inputs a pack declares `source: "module"` are resolved from the dependency's
     # outputs, the same way every other engine resolves them. Without this the
     # declaration is inert on this path — stored, never applied — and the step runs
@@ -231,6 +249,9 @@ def _build_engine_and_ctx(
                 ", ".join(overridden),
             )
         effective_variables = {**wired, **effective_variables}
+        from services.release_lock_service import inject_release_lock_variables
+
+        inject_release_lock_variables(db, module, library_module, effective_variables)
     # Declared project secrets → workspace files (#442). After the form inputs
     # are known (paths may template {{inputs.*}}), before the engine runs, so a
     # missing secret fails fast naming it rather than surfacing as an opaque CLI
@@ -508,7 +529,7 @@ def run_container_init(self, task_db_id: int, module_id: int, auto_apply: bool =
                     fields = {"status": "init_failed", "deployment_error": result.error_message}
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **fields)
                 update_project_counts(db, module.project_id)
                 db.commit()
@@ -579,7 +600,7 @@ def run_container_plan(self, task_db_id: int, module_id: int, **kwargs):
                 )
                 task.status = "completed"
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, status="planned", deployment_error=None)
                 update_project_counts(db, module.project_id)
                 db.commit()
@@ -650,18 +671,44 @@ def run_container_apply(self, task_db_id: int, module_id: int, **kwargs):
                     fields = {"status": "apply_failed", "deployment_error": (result.error_message or "")[:2000]}
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **fields)
                 update_project_counts(db, module.project_id)
                 db.commit()
+
+                apply_succeeded = bool(result.success)
+                if apply_succeeded:
+                    from services.release_lock_service import ReleaseLockConflictError
+                    from tasks._tofu_helpers import run_post_apply_cluster_and_lock_hooks
+
+                    try:
+                        run_post_apply_cluster_and_lock_hooks(
+                            db,
+                            module,
+                            result.outputs or {},
+                            task=task,
+                            workspace_path=ctx.workspace_path,
+                        )
+                    except ReleaseLockConflictError as lock_exc:
+                        apply_succeeded = False
+                        task.exit_code = 1
+                        task.status = "failed"
+                        task.error = str(lock_exc)
+                        set_locked_module_fields(
+                            db,
+                            module,
+                            lock,
+                            status="apply_failed",
+                            deployment_error=str(lock_exc)[:2000],
+                        )
+                        update_project_counts(db, module.project_id)
+                        db.commit()
+
                 create_deployment_record(db, task, module, "apply", task.logs)
                 _update_stack_status_if_needed(module, db)
 
-            if result.success:
-                _maybe_register_container_cluster(db, module, ctx.workspace_path)
-
             return {
-                "success": result.success,
+                "success": apply_succeeded,
                 "exit_code": task.exit_code,
                 "outputs": result.outputs,
                 "duration_seconds": result.duration_seconds,
@@ -785,7 +832,7 @@ def run_container_action(self, task_db_id: int, module_id: int, action: str, act
                     task.error = result.error_message or f"Action '{action}' failed"
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 # Deliberately NO module.status change: the module stays 'applied'.
                 db.commit()
                 create_deployment_record(db, task, module, f"action:{action}"[:50], task.logs)
@@ -861,7 +908,7 @@ def run_container_destroy(self, task_db_id: int, module_id: int, **kwargs):
                     fields = {"status": "destroy_failed", "deployment_error": (result.error_message or "")[:2000]}
 
                 task.completed_at = datetime.now(UTC)
-                task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+                task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
                 set_locked_module_fields(db, module, lock, **fields)
                 update_project_counts(db, module.project_id)
                 db.commit()

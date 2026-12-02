@@ -5,6 +5,7 @@ import pytest
 from core.errors import BadRequestError
 from services.blueprint_catalog_service import BlueprintCatalogService
 from services.imported_blueprint_service import ImportedBlueprintService
+from tests.factories import synthetic_jwt
 
 
 def _source_data(**overrides):
@@ -154,7 +155,7 @@ def test_create_project_from_release_creates_modules_and_dependencies(db, make_m
         "variables": {
             "ibmcloud_api_key": "secret",
             "ibmcloud_cluster_region": "us-south",
-            "jwt_token": "jwt-value",
+            "jwt_token": synthetic_jwt(),
         },
     })()
 
@@ -174,7 +175,13 @@ def test_create_project_from_release_creates_modules_and_dependencies(db, make_m
     modules_by_path = {module.path_in_project.split("/")[-2] + "/" + module.path_in_project.split("/")[-1]: module for module in modules}
     cluster_module = modules_by_path["modules/cluster"]
     license_module = modules_by_path["modules/license"]
-    assert cluster_module.variable_overrides["ibmcloud_api_key"] == "secret"
+    assert "ibmcloud_api_key" not in (cluster_module.variable_overrides or {})
+    from services.secrets_service import SecretsService
+
+    exec_secrets = SecretsService(db).get_secrets_for_execution(
+        result["project_id"], path_in_project=cluster_module.path_in_project
+    )
+    assert exec_secrets["ibmcloud_api_key"] == "secret"
     assert license_module.deployment_order > cluster_module.deployment_order
 
 
@@ -272,7 +279,7 @@ def test_create_project_from_release_applies_blueprint_defaults_and_interpolatio
         "variables": {
             "ibmcloud_api_key": "secret",
             "ibmcloud_cluster_region": "us-south",
-            "jwt_token": "jwt-value",
+            "jwt_token": synthetic_jwt(),
         },
     })()
 
@@ -342,7 +349,7 @@ def test_create_project_from_release_applies_explicit_ibm_input_source_mappings(
         "color": "#2563eb",
         "icon": "",
         "variables": {
-            "jwt_token": "jwt-value",
+            "jwt_token": synthetic_jwt(),
         },
     })()
 
@@ -355,7 +362,13 @@ def test_create_project_from_release_applies_explicit_ibm_input_source_mappings(
     )
 
     assert cluster_module is not None
-    assert cluster_module.variable_overrides["ibmcloud_api_key"] == "template-secret"
+    assert "ibmcloud_api_key" not in (cluster_module.variable_overrides or {})
+    from services.secrets_service import SecretsService
+
+    exec_secrets = SecretsService(db).get_secrets_for_execution(
+        result["project_id"], path_in_project=cluster_module.path_in_project
+    )
+    assert exec_secrets["ibmcloud_api_key"] == "template-secret"
     assert cluster_module.variable_overrides["ibmcloud_cluster_region"] == "us-south"
     assert cluster_module.variable_overrides["ibmcloud_resource_group"] == "platform-rg"
 
@@ -570,7 +583,7 @@ def test_create_project_from_release_inherits_ibm_values_from_credential_templat
         "color": "#2563eb",
         "icon": "",
         "variables": {
-            "jwt_token": "jwt-value",
+            "jwt_token": synthetic_jwt(),
         },
     })()
 
@@ -583,7 +596,13 @@ def test_create_project_from_release_inherits_ibm_values_from_credential_templat
 
     assert cluster_module is not None
     assert cluster_module.variable_overrides["ibmcloud_cluster_region"] == "eu-de"
-    assert cluster_module.variable_overrides["ibmcloud_api_key"] == "template-secret"
+    assert "ibmcloud_api_key" not in (cluster_module.variable_overrides or {})
+    from services.secrets_service import SecretsService
+
+    exec_secrets = SecretsService(db).get_secrets_for_execution(
+        result["project_id"], path_in_project=cluster_module.path_in_project
+    )
+    assert exec_secrets["ibmcloud_api_key"] == "template-secret"
     assert cluster_module.variable_overrides["ibmcloud_resource_group"] == "platform-rg"
     assert cluster_module.variable_overrides["openshift_cluster_name"] == "tf-openshift-abc123"
 
@@ -648,7 +667,7 @@ def test_create_project_from_release_preserves_manifest_dependencies(db, make_mo
 
     request = _minimal_request(
         name="deps-preserved-project",
-        variables={"ibmcloud_api_key": "secret", "ibmcloud_cluster_region": "us-south", "jwt_token": "jwt-value"},
+        variables={"ibmcloud_api_key": "secret", "ibmcloud_cluster_region": "us-south", "jwt_token": synthetic_jwt()},
     )
 
     result = ImportedBlueprintService(db).create_project_from_release(release["id"], request)
@@ -876,7 +895,7 @@ def test_create_project_from_release_creates_stack_instance_with_all_modules(db,
     release = _make_release(db, _release_manifest())
     request = _minimal_request(
         name="stack-instance-test",
-        variables={"ibmcloud_api_key": "secret", "ibmcloud_cluster_region": "us-south", "jwt_token": "jwt-value"},
+        variables={"ibmcloud_api_key": "secret", "ibmcloud_cluster_region": "us-south", "jwt_token": synthetic_jwt()},
     )
 
     result = ImportedBlueprintService(db).create_project_from_release(release["id"], request)
@@ -1037,7 +1056,7 @@ def test_create_project_from_release_creates_stack_instance_with_all_modules(db,
     release = _make_release(db, _release_manifest())
     request = _minimal_request(
         name="stack-instance-test",
-        variables={"ibmcloud_api_key": "secret", "ibmcloud_cluster_region": "us-south", "jwt_token": "jwt-value"},
+        variables={"ibmcloud_api_key": "secret", "ibmcloud_cluster_region": "us-south", "jwt_token": synthetic_jwt()},
     )
 
     result = ImportedBlueprintService(db).create_project_from_release(release["id"], request)
@@ -1521,7 +1540,7 @@ def test_add_release_to_project_succeeds_when_cluster_present(db, make_module_li
         "prerequisites": [{"type": "kubernetes_cluster", "description": "A registered K8s cluster"}],
     }
     release = _make_release(db, manifest)
-    request = _add_to_project_request(variables={"jwt_token": "jwt-val"})
+    request = _add_to_project_request(variables={"jwt_token": synthetic_jwt()})
 
     result = ImportedBlueprintService(db).add_release_to_project(release["id"], project.id, request)
     assert result["success"] is True

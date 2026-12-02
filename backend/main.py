@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, Request
 from fastapi import HTTPException as FastAPIHTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -25,8 +26,9 @@ from core.errors import (
     app_error_handler,
     general_exception_handler,
     http_exception_handler,
+    request_validation_exception_handler,
 )
-from core.logging_config import configure_logging
+from core.logging_config import configure_logging, install_uvicorn_token_scrub_filter
 from core.maintenance import clear_maintenance_mode
 from core.maintenance_middleware import MaintenanceMiddleware
 
@@ -146,6 +148,7 @@ async def lifespan(app: FastAPI):
     )
 
     # Startup
+    install_uvicorn_token_scrub_filter()
     logger.info("=" * 60)
     logger.info("BNK-Forge Startup")
     logger.info("=" * 60)
@@ -352,11 +355,23 @@ from core.auth_middleware import AuthMiddleware
 
 app.add_middleware(AuthMiddleware)
 
+
+@app.middleware("http")
+async def _enable_schema_aware_module_validation(request: Request, call_next):
+    from routes.project_modules import _HTTP_SCHEMA_AWARE_VALIDATION
+
+    tok = _HTTP_SCHEMA_AWARE_VALIDATION.set(True)
+    try:
+        return await call_next(request)
+    finally:
+        _HTTP_SCHEMA_AWARE_VALIDATION.reset(tok)
+
 # Register shutdown with atexit as backup
 atexit.register(lambda: scheduler.shutdown() if scheduler.running else None)
 
 # Register global error handlers
 app.add_exception_handler(AppError, app_error_handler)
+app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
 app.add_exception_handler(FastAPIHTTPException, http_exception_handler)
 app.add_exception_handler(Exception, general_exception_handler)
 
@@ -394,7 +409,7 @@ app.include_router(cloud_auth_router)
 app.include_router(state_viewer_router)  # State file viewer - fixed for v2
 app.include_router(notifications_router)
 app.include_router(notifications_ws_router)  # WebSocket — no JWT auth (WS has no Request headers)
-app.include_router(tasks_ws_router)  # WebSocket — registered first (no JWT auth, WS has no Request headers)
+app.include_router(tasks_ws_router)  # WebSocket — registered before tasks_router; enforces token & project scope auth
 app.include_router(tasks_router)
 app.include_router(drift_router)  # Drift detection v2 - uses OpenTofuRuntime
 app.include_router(system_public_router)  # Health endpoint — no auth (Docker healthcheck)

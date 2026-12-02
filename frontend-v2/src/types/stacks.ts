@@ -162,7 +162,8 @@ export interface StackPreview {
 export interface StackInstance {
   id: number;
   project_id: number;
-  template_id: number;
+  template_id: number | null;
+  blueprint_release_id?: number | null;
   template_slug?: string | null;
   name: string;
   status: string; // "pending", "deploying", "deployed", "failed", "destroying", "destroyed"
@@ -170,6 +171,20 @@ export interface StackInstance {
   deployed_modules: number[];
   current_step: number;
   total_steps?: number;
+  infrastructure_created?: boolean;
+  bnk_ready?: boolean;
+  licensed?: boolean;
+  traffic_verified?: boolean;
+  verification_stage?: string;
+  verification_summary?: Record<string, JsonValue> | null;
+  deployable_release_id?: number | null;
+  release_selector?: string | null;
+  locked_resolved_tag?: string | null;
+  locked_manifest_digest?: string | null;
+  locked_archive_sha256?: string | null;
+  locked_bom_sha256?: string | null;
+  release_lock_revision?: string | null;
+  release_locked_at?: string | null;
   started_at?: string;
   completed_at?: string;
   error_message?: string;
@@ -257,6 +272,20 @@ export interface StackStatus {
   total_steps: number;
   modules: StackModuleStatus[];
   progress_percentage?: number;
+  infrastructure_created?: boolean;
+  bnk_ready?: boolean;
+  licensed?: boolean;
+  traffic_verified?: boolean;
+  verification_stage?: string;
+  verification_summary?: Record<string, JsonValue> | null;
+  deployable_release_id?: number | null;
+  release_selector?: string | null;
+  locked_resolved_tag?: string | null;
+  locked_manifest_digest?: string | null;
+  locked_archive_sha256?: string | null;
+  locked_bom_sha256?: string | null;
+  release_lock_revision?: string | null;
+  release_locked_at?: string | null;
   started_at?: string;
   completed_at?: string;
   error_message?: string;

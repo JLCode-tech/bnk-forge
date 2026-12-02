@@ -30,7 +30,14 @@ from services.module_metadata import (
     infer_deploy_model_from_pack_manifest,
     normalize_pack_manifest_for_catalog,
 )
+from services.module_tree_digest import tree_digests
+
+
+def _tree_digests(repo_root: str, module_path: str) -> dict:
+    """GAP E3: contained module tree digest + digests of the ../sibling trees it co-fetches."""
+    return tree_digests(repo_root, os.path.join(repo_root, module_path) if module_path else repo_root)
 from services.module_version_query import recompute_is_latest
+from utils.catalog_lifecycle import operator_removed
 from utils.catalog_versioning import canonical_json_sha256, version_sort_key
 
 logger = logging.getLogger(__name__)
@@ -140,6 +147,7 @@ class ModuleSyncService:
         try:
             # Clone repository
             temp_dir = self._clone_repository(source)
+            self._sync_repo_root = temp_dir
             logger.info(f"Cloned repository to: {temp_dir}")
             BnkCompatibilityService.ingest_from_directory(
                 self.db, temp_dir, source_name=source_name
@@ -167,7 +175,8 @@ class ModuleSyncService:
                         continue
 
                     try:
-                        outcome = self._import_pack_module(source, module_info, module_path)
+                        with self.db.begin_nested():
+                            outcome = self._import_pack_module(source, module_info, module_path)
                         if outcome == 'created':
                             results['modules_created'] += 1
                         elif outcome == 'updated':
@@ -188,7 +197,6 @@ class ModuleSyncService:
                         # version unique constraint from a concurrent sync)
                         # leaves the session aborted — roll back so the
                         # remaining modules and the final status commit succeed.
-                        self.db.rollback()
                         self._append_pack_error(
                             results=results,
                             module_path=module_path,
@@ -196,15 +204,21 @@ class ModuleSyncService:
                             error=e,
                         )
 
-                stale_count, pinned_warnings = self._inactivate_stale_manifest_modules(
-                    source_id=source.id,
-                    discovered_pack_paths=set(pack_paths),
-                )
+                stale_count, pinned_warnings = (0, [])
+                if not results['errors']:
+                    stale_count, pinned_warnings = self._inactivate_stale_manifest_modules(
+                        source_id=source.id,
+                        discovered_pack_paths=set(pack_paths),
+                    )
                 results['stale_modules_inactivated'] = stale_count
                 # Prominent, per-module, naming the projects (#91). A distinct
                 # key, not folded into 'errors': the sync SUCCEEDED; this is a
                 # consequence the operator must see, not a failure.
                 results['pinned_versions_inactivated'] = pinned_warnings
+            elif self.db.query(ModuleLibrary.id).filter(
+                ModuleLibrary.module_source_id == source.id, ModuleLibrary.content_sha256.isnot(None)
+            ).first() is not None:
+                results['errors'].append('Manifest-backed catalog discovery is empty; Terraform fallback blocked')
             else:
                 # Legacy fallback: only when no manifests exist in source.
                 modules = self._find_terraform_modules(temp_dir)
@@ -228,8 +242,13 @@ class ModuleSyncService:
                         logger.error(error_msg)
                         results['errors'].append(error_msg)
 
+            if results['modules_found'] == 0 and self.db.query(ModuleLibrary.id).filter(
+                ModuleLibrary.module_source_id == source.id
+            ).first() is not None:
+                results['errors'].append('Empty discovery for a non-empty module catalog; retirement skipped')
             # Update source metadata
-            source.sync_status = 'success'
+            source.sync_status = 'failed' if results['errors'] else 'success'
+            source.sync_error = '; '.join(results['errors'][:3]) if results['errors'] else None
             source.last_synced_at = func.now()
             source.module_count = self._count_active_modules_for_source(source.id)
             self.db.commit()
@@ -278,6 +297,7 @@ class ModuleSyncService:
             raise
 
         finally:
+            self._sync_repo_root = None
             # Clean up temp directory
             if temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -999,6 +1019,8 @@ class ModuleSyncService:
             existing.source_path = module_path
             existing.source_version = source.git_ref or source.branch
             existing.git_source = git_source
+            for key, digest in _tree_digests(repo_path, module_path).items():
+                setattr(existing, key, digest)
             self.db.commit()
             logger.info(f"Updated module: {module_info['name']}")
             return False
@@ -1031,7 +1053,8 @@ class ModuleSyncService:
                 source_path=module_path,
                 source_version=source.git_ref or source.branch,
                 is_official=False,
-                is_active=True
+                is_active=True,
+                **_tree_digests(repo_path, module_path),
             )
             self.db.add(new_module)
             self.db.commit()
@@ -1058,6 +1081,11 @@ class ModuleSyncService:
         git_source = self._build_git_source(source, module_path)
         source_version = source.git_ref or source.branch
         incoming_version = module_info.get('version')
+        repo_root = getattr(self, '_sync_repo_root', None)
+        digests = _tree_digests(repo_root, module_path) if repo_root else {}
+        tree_sha256 = digests.get("tree_sha256")
+        if operator_removed(self.db, "module", (source.id, module_path, incoming_version)):
+            return 'skipped'
 
         existing = self.db.query(ModuleLibrary).filter(
             ModuleLibrary.module_source_id == source.id,
@@ -1093,13 +1121,28 @@ class ModuleSyncService:
 
             content_sha = self._module_content_sha256(module_info)
             if existing.content_sha256 is not None:
+                if existing.content_sha256 != content_sha:
+                    return 'conflict'
+                if tree_sha256 and existing.tree_sha256 and existing.tree_sha256 != tree_sha256:
+                    # GAP E3: same manifest/version but different files -- never silently re-point.
+                    logger.warning("Module %s@%s source tree changed without a version bump", module_path, incoming_version)
+                    return 'conflict'
+                recorded_siblings = existing.sibling_tree_digests
+                if digests and existing.tree_sha256 and recorded_siblings is not None and (
+                    recorded_siblings != digests.get("sibling_tree_digests")
+                ):
+                    # PKG-E-R2-05: a co-fetched ../sibling drifted without a version bump.
+                    return 'conflict'
+                if tree_sha256 and not existing.tree_sha256:
+                    for key, digest in digests.items():
+                        setattr(existing, key, digest)
+                elif tree_sha256 == existing.tree_sha256 and recorded_siblings is None:
+                    existing.sibling_tree_digests = digests.get("sibling_tree_digests")
                 if not existing.is_active:
-                    # The row's path is present in the repo again — reactivate it
-                    # (its immutable content IS this version) regardless of the
-                    # content comparison below; a conflict is still reported.
+                    # Only byte-identical content may reactivate a rediscovered row.
                     existing.is_active = True
                     recompute_is_latest(self.db, source.id, existing.path or module_path)
-                    self.db.commit()
+                    self.db.flush()
                 if existing.content_sha256 == content_sha:
                     return 'unchanged'
                 logger.warning(
@@ -1142,9 +1185,11 @@ class ModuleSyncService:
             existing.is_active = True
             # Grandfather transition: setting the hash freezes this row (D-033).
             existing.content_sha256 = content_sha
+            for key, digest in digests.items():
+                setattr(existing, key, digest)
 
             recompute_is_latest(self.db, source.id, existing.path or module_path)
-            self.db.commit()
+            self.db.flush()
             logger.info(f"Updated pack module: {module_info.get('name')}")
             return 'updated'
 
@@ -1193,11 +1238,12 @@ class ModuleSyncService:
             is_official=False,
             is_active=True,
             content_sha256=content_sha,
+            **digests,
         )
         self.db.add(new_module)
         self.db.flush()
         recompute_is_latest(self.db, source.id, new_module.path or module_path)
-        self.db.commit()
+        self.db.flush()
         logger.info(f"Created pack module: {new_module.name}")
         return 'created'
 
@@ -1262,6 +1308,8 @@ class ModuleSyncService:
         """
         from models import Project, ProjectModule
 
+        if not discovered_pack_paths:
+            return 0, []
         stale_count = 0
         source_rows = self.db.query(ModuleLibrary).filter(
             ModuleLibrary.module_source_id == source_id,

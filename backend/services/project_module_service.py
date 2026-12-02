@@ -22,10 +22,21 @@ from core.errors import BadRequestError, ConflictError, InternalError, NotFoundE
 from models import Deployment, ModuleLibrary, Project, ProjectModule
 from models.enums import ModuleStatus
 from services.base_service import BaseService
+from services.credential_preflight import assert_module_credentials
 from services.infrastructure_access_service import normalize_module_outputs_in_place
 from services.module_capabilities import serialize_engine_metadata
 from services.module_version_query import available_module_versions
 from services.project_service import detect_module_dependencies, update_project_counts
+from services.secret_containment import (
+    REDACTED_VALUE,
+    active_secret_presence_for_project,
+    collect_module_effective_sensitivity,
+    collect_sensitive_output_names,
+    extract_and_persist_secrets,
+    record_module_sensitive_provenance,
+    redact_log_text_for_project,
+    redact_variables_dict,
+)
 from services.variable_parser import VariableValidator
 from utils.dependency_graph import (
     CircularDependencyError,
@@ -33,7 +44,7 @@ from utils.dependency_graph import (
     get_dependency_graph,
     validate_dependencies,
 )
-from utils.security import validate_action_inputs
+from utils.security import is_sensitive_input, validate_action_inputs
 
 logger = logging.getLogger(__name__)
 
@@ -43,23 +54,37 @@ def _module_variables_from_library(library_module: ModuleLibrary | None) -> list
     if not library_module:
         return []
 
-    if library_module.inputs_metadata:
+    if library_module.inputs_metadata and (
+        library_module.inputs_metadata.get("required") or library_module.inputs_metadata.get("optional")
+    ):
         variables: list[dict] = []
         for required, group_name in ((True, "required"), (False, "optional")):
             for item in library_module.inputs_metadata.get(group_name, []) or []:
+                if not isinstance(item, dict):
+                    continue
                 variables.append({
                     "name": item.get("name"),
                     "type": item.get("type", "string"),
                     "description": item.get("description", ""),
                     "required": required,
-                    "sensitive": item.get("sensitive", False),
-                    "default": item.get("default"),
+                    "sensitive": bool(is_sensitive_input(item)),
+                    "default": REDACTED_VALUE if is_sensitive_input(item) and item.get("default") not in (None, "") else item.get("default"),
                     "source": item.get("source"),
                 })
         return variables
 
     if library_module.variables_schema and isinstance(library_module.variables_schema, list):
-        return library_module.variables_schema
+        sanitized_schema: list[dict] = []
+        for item in library_module.variables_schema:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            if is_sensitive_input(entry):
+                entry["sensitive"] = True
+                if entry.get("default") not in (None, ""):
+                    entry["default"] = REDACTED_VALUE
+            sanitized_schema.append(entry)
+        return sanitized_schema
 
     return []
 
@@ -80,7 +105,7 @@ class ProjectModuleService(BaseService):
 
     def validate_variables(self, module_library_id: int, variables: dict) -> dict:
         """
-        Validate variable values against a module's schema.
+        Validate variable values against a module's schema (D-032 source-aware).
 
         Returns dict with keys: success, errors, warnings, validated.
         """
@@ -90,8 +115,34 @@ class ProjectModuleService(BaseService):
         if not module:
             raise NotFoundError("module", module_library_id)
 
+        context_sources = self._non_user_var_names(module)
+
         variables_schema = module.variables_schema
         if not variables_schema or not isinstance(variables_schema, list):
+            if module.inputs_metadata and (
+                module.inputs_metadata.get("required") or module.inputs_metadata.get("optional")
+            ):
+                filtered_vars = {k: v for k, v in variables.items() if k not in context_sources}
+                is_valid, errors = VariableValidator.validate_user_variables(
+                    filtered_vars, module.inputs_metadata
+                )
+                schema_var_names = {
+                    item["name"]
+                    for grp in ("required", "optional")
+                    for item in (module.inputs_metadata.get(grp) or [])
+                    if isinstance(item, dict) and item.get("name")
+                }
+                warnings = [
+                    f"Variable '{var_name}' is not defined in module schema"
+                    for var_name in variables.keys()
+                    if var_name not in schema_var_names
+                ]
+                return {
+                    "success": is_valid,
+                    "errors": errors,
+                    "warnings": warnings,
+                    "validated": True,
+                }
             return {
                 "success": True,
                 "errors": [],
@@ -99,10 +150,30 @@ class ProjectModuleService(BaseService):
                 "validated": False,
             }
 
-        is_valid, errors = VariableValidator.validate_variables(variables, variables_schema)
+        filtered_schema = [
+            v
+            for v in variables_schema
+            if isinstance(v, dict)
+            and v.get("name") not in context_sources
+            and v.get("source") in (None, "", "user")
+        ]
+        filtered_vars = {
+            k: v
+            for k, v in variables.items()
+            if k not in context_sources or (v is not None and v != "")
+        }
+        # Only require user-sourced vars while still type-checking any explicitly supplied value
+        type_checked_schema = [
+            {**v, "required": False}
+            if (v.get("name") in context_sources or v.get("source") not in (None, "", "user"))
+            else v
+            for v in variables_schema
+            if isinstance(v, dict) and v.get("name")
+        ]
+        is_valid, errors = VariableValidator.validate_variables(filtered_vars, type_checked_schema or filtered_schema)
 
         warnings = []
-        schema_var_names = {v["name"] for v in variables_schema}
+        schema_var_names = {v["name"] for v in variables_schema if isinstance(v, dict) and v.get("name")}
         for var_name in variables.keys():
             if var_name not in schema_var_names:
                 warnings.append(f"Variable '{var_name}' is not defined in module schema")
@@ -135,6 +206,9 @@ class ProjectModuleService(BaseService):
                     ModuleLibrary.path,
                     ModuleLibrary.version,
                     ModuleLibrary.module_source_id,
+                    ModuleLibrary.variables_schema,
+                    ModuleLibrary.inputs_metadata,
+                    ModuleLibrary.outputs_metadata,
                 )
             )
             .filter(ProjectModule.project_id == project_id)
@@ -156,6 +230,9 @@ class ProjectModuleService(BaseService):
         deployment_order: int = 0,
         enabled: bool = True,
         context_resolved_var_names: set[str] | None = None,
+        extra_sensitive_var_names: set[str] | None = None,
+        dedupe_secrets_against_project: bool = False,
+        credential_template_inherited_fields: dict[str, str] | None = None,
     ) -> dict:
         """Add a module from the library to a project."""
         self.get_project(project_id)
@@ -165,6 +242,8 @@ class ProjectModuleService(BaseService):
         ).first()
         if not library_module:
             raise NotFoundError("module", module_library_id)
+        if not library_module.is_active or (library_module.source is not None and not library_module.source.is_active):
+            raise BadRequestError("Module or module source is inactive", code="MODULE_CATALOG_INACTIVE")
 
         # Check for duplicate path
         existing = self.db.query(ProjectModule).filter(
@@ -180,11 +259,50 @@ class ProjectModuleService(BaseService):
         # Invalid overrides must be rejected at add time so they don't persist
         # until apply time when the module is later enabled.
         warnings = []
+        effective_skip_names = set(context_resolved_var_names or set()) | self._non_user_var_names(library_module)
+        present_sec_top, _ = active_secret_presence_for_project(
+            self.db,
+            project_id,
+            module_path=library_module.path,
+            path_in_project=path_in_project,
+        )
+        effective_skip_names |= present_sec_top
+
         if variable_overrides:
             warnings = self._validate_module_variables(
-                library_module, variable_overrides,
-                context_resolved_var_names=context_resolved_var_names,
+                library_module,
+                variable_overrides,
+                context_resolved_var_names=effective_skip_names,
             )
+
+        from services.secret_containment import collect_add_module_effective_sensitivity
+
+        if extra_sensitive_var_names:
+            record_module_sensitive_provenance(
+                self.db,
+                project_id,
+                module_scope=path_in_project,
+                sensitive_names=set(extra_sensitive_var_names),
+            )
+        mod_top, mod_nested = collect_add_module_effective_sensitivity(
+            self.db,
+            project_id,
+            library_module,
+            path_in_project,
+            extra_sensitive_var_names=extra_sensitive_var_names,
+        )
+
+        sanitized_overrides, _ = extract_and_persist_secrets(
+            self.db,
+            project_id=project_id,
+            variables=variable_overrides or {},
+            module_scope=path_in_project,
+            sensitive_top_names=mod_top,
+            sensitive_nested_paths=mod_nested,
+            dedupe_against_project_global=dedupe_secrets_against_project,
+            validate_redacted_placeholders=True,
+            credential_template_inherited_fields=credential_template_inherited_fields,
+        )
 
         # Detect auto-dependencies
         existing_modules = (
@@ -215,7 +333,7 @@ class ProjectModuleService(BaseService):
             project_id=project_id,
             module_library_id=module_library_id,
             path_in_project=path_in_project,
-            variable_overrides=variable_overrides or {},
+            variable_overrides=sanitized_overrides,
             deployment_order=deployment_order,
             dependencies=auto_dependencies,
             status="not_initialized",
@@ -261,19 +379,74 @@ class ProjectModuleService(BaseService):
         warnings = []
         if variable_overrides is not None:
             library_module = module.library_module
-            if library_module and library_module.variables_schema:
-                is_valid, errors = VariableValidator.validate_variables(
-                    variable_overrides, library_module.variables_schema
+            mod_top, mod_nested = collect_module_effective_sensitivity(self.db, module)
+
+            # 1. Migrate legacy base variables FIRST (lower precedence than overrides)
+            if module.variables and isinstance(module.variables, dict):
+                sanitized_base, _ = extract_and_persist_secrets(
+                    self.db,
+                    validate_special_credentials=False,
+                    project_id=module.project_id,
+                    variables=module.variables,
+                    module_scope=module.path_in_project,
+                    sensitive_top_names=mod_top,
+                    sensitive_nested_paths=mod_nested,
                 )
-                if not is_valid:
-                    raise BadRequestError(f"Variable validation failed: {'; '.join(errors)}")
+                module.variables = sanitized_base
 
-                schema_var_names = {v["name"] for v in library_module.variables_schema}
-                for var_name in variable_overrides.keys():
-                    if var_name not in schema_var_names:
-                        warnings.append(f"Variable '{var_name}' is not defined in module schema")
+            # 2. Migrate any legacy plaintext still in existing variable_overrides BEFORE
+            #    handling '[REDACTED]' no-change markers or new override values!
+            if module.variable_overrides and isinstance(module.variable_overrides, dict):
+                extract_and_persist_secrets(
+                    self.db,
+                    validate_special_credentials=False,
+                    project_id=module.project_id,
+                    variables=module.variable_overrides,
+                    module_scope=module.path_in_project,
+                    sensitive_top_names=mod_top,
+                    sensitive_nested_paths=mod_nested,
+                )
 
-            module.variable_overrides = variable_overrides
+            # 3. Validate '[REDACTED]' placeholders against actual active secrets BEFORE
+            #    exempting them from required-variable checks, then validate schema types.
+            skip_names = self._collect_update_context_resolved_names(module)
+            present_after_legacy, _ = active_secret_presence_for_project(
+                self.db,
+                module.project_id,
+                module_path=library_module.path if library_module else None,
+                path_in_project=module.path_in_project,
+            )
+            redacted_keys = {k for k, v in variable_overrides.items() if v == REDACTED_VALUE}
+            orphan_redacted = redacted_keys - present_after_legacy
+            if orphan_redacted:
+                orphan_list = ", ".join(sorted(orphan_redacted))
+                raise BadRequestError(
+                    f"Redaction placeholder '[REDACTED]' submitted for unset secret variable(s): {orphan_list}"
+                )
+
+            validation_payload = {
+                k: v for k, v in variable_overrides.items() if v != REDACTED_VALUE
+            }
+            if library_module:
+                warnings = self._validate_module_variables(
+                    library_module,
+                    validation_payload,
+                    context_resolved_var_names=skip_names | redacted_keys,
+                )
+
+            # 4. Apply new overrides (winning over legacy base), clearing empty/omitted managed secrets.
+            sanitized_overrides, _ = extract_and_persist_secrets(
+                self.db,
+                project_id=module.project_id,
+                variables=variable_overrides,
+                module_scope=module.path_in_project,
+                sensitive_top_names=mod_top,
+                sensitive_nested_paths=mod_nested,
+                clear_empty_secrets=True,
+                validate_redacted_placeholders=True,
+                sync_omitted_managed_secrets=True,
+            )
+            module.variable_overrides = sanitized_overrides
 
         if deployment_order is not None:
             module.deployment_order = deployment_order
@@ -282,6 +455,14 @@ class ProjectModuleService(BaseService):
 
         self.db.flush()
         self.db.refresh(module)
+
+        if module.stack_instance_id and (variable_overrides is not None or enabled is not None):
+            from services.stack_verification_service import invalidate_stack_verification_for_config_change
+
+            if module.stack_instance is not None:
+                invalidate_stack_verification_for_config_change(
+                    self.db, module.stack_instance, changed_module=module
+                )
 
         # When a disabled module is being re-enabled, recompute dependencies and
         # deployment order for the whole project so the dispatch sequencer has an
@@ -302,6 +483,10 @@ class ProjectModuleService(BaseService):
         if warnings:
             response["warnings"] = warnings
         return response
+
+    def update_module_variables(self, module_id: int, variables: dict) -> dict:
+        """Update module variable overrides and invalidate superseded stack verification."""
+        return self.update_module(module_id=module_id, variable_overrides=variables)
 
     def change_module_version(self, module_id: int, target_version: str) -> dict:
         """Re-pin a project module to a different catalog version of its path.
@@ -335,6 +520,8 @@ class ProjectModuleService(BaseService):
         # Scope strictly to the CURRENT row's source: two sources can
         # legitimately catalog the same (path, version) with different
         # content/digests, and a re-pin must never silently jump sources.
+        from services.module_resolution import active_module_source
+
         target = (
             self.db.query(ModuleLibrary)
             .filter(
@@ -342,6 +529,7 @@ class ProjectModuleService(BaseService):
                 ModuleLibrary.version == target_version,
                 ModuleLibrary.module_source_id == current.module_source_id,
                 ModuleLibrary.is_active,
+                active_module_source(),
             )
             .order_by(ModuleLibrary.id.desc())
             .first()
@@ -361,6 +549,13 @@ class ProjectModuleService(BaseService):
         module.module_library_id = target.id
         self.db.flush()
         self.db.refresh(module)
+
+        if module.stack_instance is not None:
+            from services.stack_verification_service import invalidate_stack_verification_for_config_change
+
+            invalidate_stack_verification_for_config_change(
+                self.db, module.stack_instance, changed_module=module
+            )
 
         logger.info(
             "Project module %s re-pinned: %s %s -> %s",
@@ -438,31 +633,73 @@ class ProjectModuleService(BaseService):
             "id": module.id,
             "status": module.status,
             "last_deployed_at": module.last_deployed_at.isoformat() if module.last_deployed_at else None,
-            "deployment_error": module.deployment_error,
+            "deployment_error": redact_log_text_for_project(
+                self.db, module.project_id, module.deployment_error
+            ),
             "stage_detail": module.stage_detail,
             "latest_task_id": latest_task_id,
         }
 
     def get_module_variables(self, module_id: int) -> dict:
-        """Get variables and schema for a project module."""
+        """Get redacted variables and schema metadata for a project module."""
         module = self.get_module(module_id)
-        variables = module.variable_overrides or {}
+        lib = module.library_module
+        raw_variables = {
+            **(module.variables or {}),
+            **(module.variable_overrides or {}),
+        }
 
-        schema = []
-        if module.library_module and module.library_module.variables_schema:
-            platform_vars = {"project_name", "environment", "common_tags"}
-            schema = [
-                v
-                for v in module.library_module.variables_schema
-                if v.get("name") not in platform_vars
-            ]
+        mod_top, mod_nested = collect_module_effective_sensitivity(self.db, module)
+        present_top, present_nested = active_secret_presence_for_project(
+            self.db,
+            module.project_id,
+            module_path=lib.path if lib else None,
+            path_in_project=module.path_in_project,
+            allowed_global_top_names=mod_top,
+        )
+        redacted_variables = redact_variables_dict(
+            raw_variables,
+            sensitive_top_names=mod_top,
+            sensitive_nested_paths=mod_nested,
+            present_secret_top_names=present_top,
+            present_secret_nested_paths=present_nested,
+            inject_present_secrets=True,
+        )
+
+        schema: list[dict] = []
+        platform_vars = {"project_name", "environment", "common_tags"}
+        for v in _module_variables_from_library(lib):
+            v_name = v.get("name")
+            if v_name in platform_vars:
+                continue
+            entry = dict(v)
+            sensitive_flag = bool(
+                is_sensitive_input(entry) or (isinstance(v_name, str) and v_name in mod_top)
+            )
+            entry["sensitive"] = sensitive_flag
+            if sensitive_flag and entry.get("default") not in (None, ""):
+                entry["default"] = REDACTED_VALUE
+            entry["is_set"] = bool(
+                (isinstance(v_name, str) and v_name in present_top)
+                or (isinstance(v_name, str) and redacted_variables.get(v_name) not in (None, ""))
+            )
+            schema.append(entry)
+
+        has_sensitive = bool(
+            mod_top
+            or mod_nested
+            or present_top
+            or present_nested
+            or any(val == REDACTED_VALUE for val in redacted_variables.values())
+        )
 
         return {
             "exists": True,
-            "variables": variables,
+            "variables": redacted_variables,
             "schema": schema,
+            "has_sensitive": has_sensitive,
             "module_id": module.id,
-            "module_name": module.library_module.name if module.library_module else None,
+            "module_name": lib.name if lib else None,
             "path_in_project": module.path_in_project,
         }
 
@@ -823,7 +1060,10 @@ class ProjectModuleService(BaseService):
     def submit_init(self, module_id: int, triggered_by: str = "user") -> dict:
         """Submit an OpenTofu init task for a module."""
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
 
+        assert_module_catalog_active(module)
+        assert_module_credentials(module)
         if not module.library_module:
             raise BadRequestError("Module has no library module associated")
         if not module.library_module.git_source:
@@ -865,6 +1105,18 @@ class ProjectModuleService(BaseService):
         """Submit an engine-aware plan task for a module."""
 
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        assert_module_catalog_active(module)
+        assert_module_credentials(module)
+        if module.stack_instance is not None:
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
+
+            ensure_stack_release_lock(self.db, module.stack_instance)
+            assert_stack_cluster_release_aligned(self.db, module.stack_instance)
         project = module.project
 
         # Validate
@@ -912,6 +1164,18 @@ class ProjectModuleService(BaseService):
                           as-is unless it is invalid/stale, which is detected independently.
         """
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        assert_module_catalog_active(module)
+        assert_module_credentials(module)
+        if module.stack_instance is not None:
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
+
+            ensure_stack_release_lock(self.db, module.stack_instance)
+            assert_stack_cluster_release_aligned(self.db, module.stack_instance)
         project = module.project
 
         # Validate
@@ -948,6 +1212,10 @@ class ProjectModuleService(BaseService):
             self.db, module, to_status="applying",
             task_id=task.id, reason=f"submit_apply by {triggered_by}",
         )
+        if module.stack_instance is not None:
+            from services.stack_verification_service import reconcile_stack_verification
+
+            reconcile_stack_verification(self.db, module.stack_instance)
 
         logger.info(f"Submitted apply task {task.id} (celery: {celery_result.id}) for module {module_id}")
 
@@ -1058,7 +1326,9 @@ class ProjectModuleService(BaseService):
         The module's status is never changed by an action run.
         """
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
 
+        assert_module_catalog_active(module)
         # An action runs the artifact's own image against live infrastructure,
         # so a disabled module must not be actionable either (issue #527).
         if not module.enabled:
@@ -1341,6 +1611,18 @@ class ProjectModuleService(BaseService):
                 logger.error(f"Error cancelling deployment: {e}")
                 raise InternalError(f"Failed to cancel deployment: {str(e)}")
         else:
+            # Id-less tasks were never dispatched; cancel their durable queued
+            # rows as well so teardown is not locked by an orphan submission.
+            for task in cancellable:
+                task.status = "cancelled"
+                task.error = "Undispatched operation cancelled by user"
+                task.completed_at = datetime.now(UTC)
+            if cancellable:
+                self._reset_module_status(module, "Undispatched operation cancelled by user")
+                update_project_counts(self.db, module.project_id)
+                return {"success": True, "message": "Undispatched tasks cancelled",
+                        "tasks_cancelled": len(cancellable), "containers_killed": 0,
+                        "containers_kill_confirmed": True}
             # No active task — reset stuck status if needed
             if module.status in ["initializing", "planning", "applying", "destroying"]:
                 logger.warning(
@@ -1387,7 +1669,18 @@ class ProjectModuleService(BaseService):
         - Already deploying (APPLYING/INITIALIZING/PLANNING): raises BadRequestError.
         """
         module = self.get_module(module_id)
+        from utils.catalog_lifecycle import assert_module_catalog_active
 
+        assert_module_catalog_active(module)
+        assert_module_credentials(module)
+        if module.stack_instance is not None:
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
+
+            ensure_stack_release_lock(self.db, module.stack_instance)
+            assert_stack_cluster_release_aligned(self.db, module.stack_instance)
         # A disabled module is not runnable by ANY path (issue #527). This one
         # does not go through _validate_for_operation the way submit_plan and
         # submit_apply do, so without this check the endpoint the UI's Deploy
@@ -1431,6 +1724,11 @@ class ProjectModuleService(BaseService):
             logger.info(f"Deployment task {task.id} queued for module {module_id}")
             message = "Deployment queued successfully"
 
+        if module.stack_instance is not None:
+            from services.stack_verification_service import reconcile_stack_verification
+
+            reconcile_stack_verification(self.db, module.stack_instance)
+
         return {
             "task_id": task.id,
             "celery_task_id": celery_result.id,
@@ -1443,8 +1741,19 @@ class ProjectModuleService(BaseService):
     def retry_deployment(self, module_id: int, triggered_by: str = "user") -> dict:
         """Retry a failed deployment (init or apply based on failure type)."""
         from models import DeploymentLog
+        from utils.catalog_lifecycle import assert_module_catalog_active
 
         module = self.get_module(module_id)
+        assert_module_catalog_active(module)
+        assert_module_credentials(module)
+        if module.stack_instance is not None:
+            from services.release_lock_service import (
+                assert_stack_cluster_release_aligned,
+                ensure_stack_release_lock,
+            )
+
+            ensure_stack_release_lock(self.db, module.stack_instance)
+            assert_stack_cluster_release_aligned(self.db, module.stack_instance)
 
         if not module.enabled:
             raise BadRequestError("Module is disabled — enable it before retrying")
@@ -1509,6 +1818,10 @@ class ProjectModuleService(BaseService):
             task_id=task.id,
             reason=f"retry_deployment ({retry_task_type}) by {triggered_by}",
         )
+        if module.stack_instance is not None:
+            from services.stack_verification_service import reconcile_stack_verification
+
+            reconcile_stack_verification(self.db, module.stack_instance)
 
         logger.info(f"Deployment retry task {task.id} queued for module {module_id}")
 
@@ -1641,6 +1954,41 @@ class ProjectModuleService(BaseService):
             else {"engine_type": "opentofu"}
         )
 
+        mod_top, mod_nested = collect_module_effective_sensitivity(self.db, m)
+        present_top, present_nested = active_secret_presence_for_project(
+            self.db,
+            m.project_id,
+            module_path=m.library_module.path if m.library_module else None,
+            path_in_project=m.path_in_project,
+            allowed_global_top_names=mod_top,
+        )
+
+        if m.variable_overrides is None and not present_top and not present_nested:
+            redacted_overrides = None
+        else:
+            redacted_overrides = redact_variables_dict(
+                m.variable_overrides or {},
+                sensitive_top_names=mod_top,
+                sensitive_nested_paths=mod_nested,
+                present_secret_top_names=present_top,
+                present_secret_nested_paths=present_nested,
+                inject_present_secrets=True,
+            )
+
+        sensitive_output_names = collect_sensitive_output_names(m.library_module)
+        redacted_outputs = (
+            redact_variables_dict(outputs, sensitive_top_names=sensitive_output_names)
+            if isinstance(outputs, dict)
+            else outputs
+        )
+        has_sensitive = bool(
+            mod_top
+            or mod_nested
+            or present_top
+            or present_nested
+            or (isinstance(redacted_overrides, dict) and any(v == REDACTED_VALUE for v in redacted_overrides.values()))
+        )
+
         return {
             "id": m.id,
             "project_id": m.project_id,
@@ -1653,13 +2001,14 @@ class ProjectModuleService(BaseService):
             "enabled": m.enabled,
             "deployment_order": m.deployment_order,
             "dependencies": m.dependencies or [],
-            "variable_overrides": m.variable_overrides,
+            "variable_overrides": redacted_overrides,
+            "has_sensitive": has_sensitive,
             "last_deployed_at": m.last_deployed_at.isoformat() if m.last_deployed_at else None,
-            "deployment_error": m.deployment_error,
+            "deployment_error": redact_log_text_for_project(self.db, m.project_id, m.deployment_error),
             "stage_detail": m.stage_detail,
             "git_source": m.library_module.git_source if m.library_module else None,
             **engine_metadata,
-            "outputs": outputs,
+            "outputs": redacted_outputs,
             "stack_instance_id": m.stack_instance_id,
             "library_module": {
                 "id": m.library_module.id,
@@ -1679,6 +2028,72 @@ class ProjectModuleService(BaseService):
             else None,
         }
 
+    def _non_user_var_names(self, library_module: ModuleLibrary | None) -> set[str]:
+        """Return variable names resolved by Forge context or upstream modules rather than user input."""
+        if not library_module:
+            return set()
+        names: set[str] = set()
+        if isinstance(library_module.inputs_metadata, dict):
+            for group in ("required", "optional"):
+                for item in library_module.inputs_metadata.get(group) or []:
+                    if isinstance(item, dict) and isinstance(item.get("name"), str):
+                        if item.get("source") not in (None, "", "user"):
+                            names.add(item["name"])
+        if isinstance(library_module.variables_schema, list):
+            for item in library_module.variables_schema:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    if item.get("source") not in (None, "", "user"):
+                        names.add(item["name"])
+        return names
+
+    def _collect_update_context_resolved_names(self, module: ProjectModule) -> set[str]:
+        """Collect all variable names already satisfied by D-032 wiring, project defaults, or secrets."""
+        skip_names = self._non_user_var_names(module.library_module)
+        lib_path = module.library_module.path if module.library_module else None
+
+        present_top, _ = active_secret_presence_for_project(
+            self.db,
+            module.project_id,
+            module_path=lib_path,
+            path_in_project=module.path_in_project,
+        )
+        skip_names |= present_top
+
+        project = self.db.query(Project).filter(Project.id == module.project_id).first()
+        if project and isinstance(project.project_variables, dict):
+            for k, v in project.project_variables.items():
+                if k == "variable_defaults" and isinstance(v, dict):
+                    skip_names |= {dk for dk, dv in v.items() if dv not in (None, "")}
+                elif v not in (None, ""):
+                    skip_names.add(k)
+
+        if module.stack_instance_id:
+            from models.stack import StackInstance
+
+            stack = (
+                self.db.query(StackInstance)
+                .filter(StackInstance.id == module.stack_instance_id)
+                .first()
+            )
+            if stack:
+                if isinstance(stack.variables, dict):
+                    skip_names |= {sk for sk, sv in stack.variables.items() if sv not in (None, "")}
+                release = getattr(stack, "blueprint_release", None)
+                manifest = getattr(release, "manifest", None) if release is not None else None
+                if isinstance(manifest, dict):
+                    bp_inputs = manifest.get("inputs")
+                    if isinstance(bp_inputs, dict):
+                        for grp in ("required", "optional"):
+                            for inp in bp_inputs.get(grp) or []:
+                                if (
+                                    isinstance(inp, dict)
+                                    and isinstance(inp.get("name"), str)
+                                    and inp.get("source") not in (None, "", "user")
+                                ):
+                                    skip_names.add(inp["name"])
+
+        return skip_names
+
     def _validate_module_variables(
         self,
         library_module: ModuleLibrary,
@@ -1691,25 +2106,52 @@ class ProjectModuleService(BaseService):
             library_module: The library module whose schema to validate against.
             variable_overrides: The variable values to validate.
             context_resolved_var_names: Names of variables whose values are resolved
-                by Forge at deploy time (e.g. credential_template, project, project_secret).
-                These are excluded from the strict required-present check so that
-                create-from-release does not reject them as empty at create time.
+                by Forge at deploy time (e.g. module, credential_template, project,
+                project_secret). These are excluded from the strict required-present
+                check so create/update does not reject them when omitted or empty.
         """
+        from services.release_lock_service import LOCK_INPUT_KEYS
+
         warnings = []
         schema_var_names: set[str] = set()
-        skip_names: set[str] = context_resolved_var_names or set()
+        skip_names: set[str] = (
+            (context_resolved_var_names or set())
+            | self._non_user_var_names(library_module)
+            | set(LOCK_INPUT_KEYS)
+        )
 
-        if library_module.inputs_metadata:
-            # Strip context-resolved vars from both the overrides AND the metadata
-            # before handing off to validate_user_variables so it neither sees them
-            # as missing-required nor chokes on an empty-string value.
-            filtered_overrides = {k: v for k, v in variable_overrides.items() if k not in skip_names}
+        has_inputs_metadata = bool(
+            isinstance(library_module.inputs_metadata, dict)
+            and (library_module.inputs_metadata.get("required") or library_module.inputs_metadata.get("optional"))
+        )
+
+        if has_inputs_metadata:
+            # Strip empty context-resolved vars from overrides while type-checking any
+            # non-empty value explicitly supplied, and strip skip_names from required.
+            filtered_overrides = {
+                k: v
+                for k, v in variable_overrides.items()
+                if k not in skip_names or (v is not None and v != "")
+            }
             filtered_metadata: dict[str, list[dict]] = {
-                group: [
-                    inp for inp in (library_module.inputs_metadata.get(group) or [])
-                    if isinstance(inp, dict) and inp.get("name") not in skip_names
+                "required": [
+                    inp
+                    for inp in (library_module.inputs_metadata.get("required") or [])
+                    if isinstance(inp, dict)
+                    and inp.get("name") not in skip_names
+                    and inp.get("source") in (None, "", "user")
+                ],
+                "optional": [
+                    inp
+                    for inp in (library_module.inputs_metadata.get("optional") or [])
+                    if isinstance(inp, dict)
                 ]
-                for group in ("required", "optional")
+                + [
+                    {**inp, "source": "user"}
+                    for inp in (library_module.inputs_metadata.get("required") or [])
+                    if isinstance(inp, dict)
+                    and (inp.get("name") in skip_names or inp.get("source") not in (None, "", "user"))
+                ],
             }
             is_valid, errors = VariableValidator.validate_user_variables(
                 filtered_overrides, filtered_metadata
@@ -1721,11 +2163,17 @@ class ProjectModuleService(BaseService):
                 if isinstance(item, dict) and item.get("name")
             }
         elif library_module.variables_schema:
-            # Strip context-resolved vars from both the overrides AND the schema.
-            filtered_overrides = {k: v for k, v in variable_overrides.items() if k not in skip_names}
+            filtered_overrides = {
+                k: v
+                for k, v in variable_overrides.items()
+                if k not in skip_names or (v is not None and v != "")
+            }
             filtered_schema = [
-                item for item in library_module.variables_schema
-                if isinstance(item, dict) and item.get("name") not in skip_names
+                {**item, "required": False}
+                if (item.get("name") in skip_names or item.get("source") not in (None, "", "user"))
+                else item
+                for item in library_module.variables_schema
+                if isinstance(item, dict) and item.get("name")
             ]
             is_valid, errors = VariableValidator.validate_variables(
                 filtered_overrides, filtered_schema
@@ -1772,6 +2220,9 @@ class ProjectModuleService(BaseService):
         """
         import os
 
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        assert_module_catalog_active(module)
         errors = []
         warnings = []
 

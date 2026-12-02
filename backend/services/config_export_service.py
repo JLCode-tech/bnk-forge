@@ -402,16 +402,33 @@ def export_cluster_config(cluster_id: int, db) -> dict[str, Any]:
     if cluster.project_id:
         project = db.query(Project).filter(Project.id == cluster.project_id).first()
         if project:
+            from services.secret_containment import (
+                collect_module_effective_sensitivity,
+                collect_sensitive_output_names,
+                redact_variables_dict,
+            )
+
             modules = db.query(ProjectModule).filter(
                 ProjectModule.project_id == project.id,
                 ProjectModule.status.in_(["applied", "initialized", "planned"]),
             ).all()
 
             for mod in modules:
+                lib = mod.library_module
+                mod_top, mod_nested = collect_module_effective_sensitivity(db, mod)
+                sens_outputs = collect_sensitive_output_names(lib)
+                merged_vars = {**(mod.variables or {}), **(mod.variable_overrides or {})}
                 module_config[mod.path_in_project] = {
-                    "variables": mod.variables or {},
+                    "variables": redact_variables_dict(
+                        merged_vars,
+                        sensitive_top_names=mod_top,
+                        sensitive_nested_paths=mod_nested,
+                    ),
                     "status": mod.status,
-                    "outputs": mod.outputs or {},
+                    "outputs": redact_variables_dict(
+                        mod.outputs or {},
+                        sensitive_top_names=sens_outputs,
+                    ),
                 }
 
     duration_ms = int((time.monotonic() - start) * 1000)

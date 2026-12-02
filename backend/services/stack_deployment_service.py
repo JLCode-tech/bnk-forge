@@ -10,10 +10,8 @@ the outermost callers. The service manages multi-step deployment state that
 needs intermediate commits for progress tracking.
 """
 
-import base64
 import json
 import logging
-import time
 from datetime import UTC, datetime
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -23,9 +21,9 @@ from uuid import uuid4
 from kubernetes import client
 from kubernetes.client import ApiClient
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy.orm.attributes import flag_modified
 
 from models import (
+    BlueprintRelease,
     KubernetesCluster,
     ModuleLibrary,
     Project,
@@ -35,10 +33,11 @@ from models import (
     StackTemplate,
 )
 from models.enums import ModuleStatus, StackInstanceStatus
+from services.credential_normalization import SPECIAL_CREDENTIAL_NAMES, validate_credential
 from services.defaults_service import get_default
 from services.kubernetes_service import KubernetesService
 from services.platform_context_service import PlatformContextService
-from services.secrets_service import SecretsService
+from services.secret_containment import collect_sensitive_schema_info, decode_secret_value, extract_and_persist_secrets
 from services.stack_service import StackService
 from services.workspace_manager import WorkspaceManager
 
@@ -206,12 +205,26 @@ class StackDeploymentService:
                 module_path=module_path,
                 module_vars=module_def.get("variables", {}),
             )
+            mod_top, mod_nested = collect_sensitive_schema_info(
+                variables_schema=library_module.variables_schema,
+                inputs_metadata=library_module.inputs_metadata,
+                template_prerequisites=template.prerequisites,
+            )
+            sanitized_final_vars, _ = extract_and_persist_secrets(
+                self.db,
+                project_id=project.id,
+                variables=final_vars,
+                module_scope=self._stack_module_path(stack_instance, module_path),
+                sensitive_top_names=mod_top,
+                sensitive_nested_paths=mod_nested,
+                dedupe_against_project_global=True,
+            )
 
             project_module = ProjectModule(
                 project_id=project.id,
                 module_library_id=library_module.id,
                 path_in_project=self._stack_module_path(stack_instance, module_path),
-                variable_overrides=final_vars,
+                variable_overrides=sanitized_final_vars,
                 deployment_order=idx,
                 enabled=True,
                 status=ModuleStatus.NOT_INITIALIZED,
@@ -339,95 +352,10 @@ class StackDeploymentService:
         project_id: int,
         stack_variables: dict | None,
     ) -> tuple[str | None, str | None]:
-        """Get secret value with source: project -> stack_variable -> system_default."""
-        secrets_service = SecretsService(self.db)
-        project_secret = secrets_service.get_secret_by_name(project_id, secret_name)
-        if project_secret and project_secret.secret_type == "value":
-            try:
-                value = secrets_service.get_decrypted_value(project_secret)
-            except Exception:
-                value = None
-            if value:
-                return value, "project"
+        """Value + source: value/file/targeted ProjectSecret -> stack variable -> system default."""
+        from services.credential_preflight import resolve_special_secret
 
-        if stack_variables:
-            direct_value = stack_variables.get(secret_name)
-            if isinstance(direct_value, str) and direct_value.strip():
-                return direct_value, "stack_variable"
-            for _module_path, nested in stack_variables.items():
-                if isinstance(nested, dict):
-                    nested_value = nested.get(secret_name)
-                    if isinstance(nested_value, str) and nested_value.strip():
-                        return nested_value, "stack_variable"
-
-        if secret_name == "cne_pull_secret":
-            fallback = get_default(self.db, "bnk.far_pull_secret_default")
-            if isinstance(fallback, str) and fallback.strip():
-                return fallback, "system_default"
-
-        return None, None
-
-    @staticmethod
-    def _validate_jwt_token(value: str | None) -> tuple[bool, str | None]:
-        if not value or not value.strip():
-            return False, "JWT token is empty"
-        token = value.strip()
-        if token.count(".") != 2:
-            return False, "JWT must have three dot-separated segments"
-        try:
-            payload_b64 = token.split(".")[1]
-            padded = payload_b64 + "=" * (-len(payload_b64) % 4)
-            payload_obj = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-            if isinstance(payload_obj, dict) and isinstance(payload_obj.get("exp"), (int, float)):
-                if float(payload_obj["exp"]) <= time.time():
-                    return False, "JWT license token is expired (exp claim is in the past)"
-        except Exception:
-            pass
-        return True, None
-
-    @staticmethod
-    def _validate_cne_pull_secret(value: str | None) -> tuple[bool, str | None]:
-        if not value or not value.strip():
-            return False, "cne_pull_secret is empty"
-
-        raw = value.strip()
-        parsed: object = None
-        if raw.startswith("{"):
-            try:
-                parsed = json.loads(raw)
-            except Exception as exc:
-                return False, f"cne_pull_secret is not valid JSON: {exc}"
-        else:
-            try:
-                padded = raw + "=" * (-len(raw) % 4)
-                decoded = base64.b64decode(padded).decode("utf-8")
-            except Exception as exc:
-                return False, f"cne_pull_secret is not valid base64: {exc}"
-
-            try:
-                parsed = json.loads(decoded)
-            except Exception as exc:
-                return False, f"cne_pull_secret decoded content is not valid JSON: {exc}"
-
-        if not isinstance(parsed, dict):
-            return False, "cne_pull_secret must decode to a JSON object"
-
-        # Format A: GCP Service Account JSON (raw or base64)
-        if parsed.get("type") == "service_account" and parsed.get("private_key"):
-            return True, None
-
-        # Format B: Docker config JSON (`{"auths": {"repo.f5.com": {"auth": ...}}}`)
-        auths = parsed.get("auths")
-        if not isinstance(auths, dict):
-            return False, "cne_pull_secret JSON must contain an 'auths' object or be a GCP service_account key"
-
-        host_entry = auths.get("repo.f5.com")
-        if not isinstance(host_entry, dict):
-            return False, "cne_pull_secret auths must include repo.f5.com"
-        if not host_entry.get("auth") and not (host_entry.get("username") and host_entry.get("password")):
-            return False, "cne_pull_secret auths.repo.f5.com.auth is missing"
-
-        return True, None
+        return resolve_special_secret(self.db, project_id, secret_name, stack_variables=stack_variables)
 
     def _validate_secret_content(
         self,
@@ -444,14 +372,47 @@ class StackDeploymentService:
         if source is None:
             return False, "Secret value is missing", None
 
-        if secret_name == "jwt_token":
-            ok, error = self._validate_jwt_token(value)
-        elif secret_name == "cne_pull_secret":
-            ok, error = self._validate_cne_pull_secret(value)
-        else:
-            ok, error = True, None
-
+        ok, error = validate_credential(secret_name, decode_secret_value(value) if isinstance(value, str) else value)
         return ok, error, source
+
+    def special_secret_preflight(self, stack_instance: StackInstance) -> list[dict]:
+        """Structural preflight of required/declared BNK credentials for ANY stack.
+
+        Required names come from template / release-manifest ``project_secret``
+        prerequisites, release ``inputs.required`` and module-required inputs;
+        every stack module is resolved in its own scope (value, file, targeted
+        and module-scoped secrets). Structural only -- never contacts CWC/FAR and
+        never records a licensed state.
+        """
+        from services.credential_preflight import special_credential_problems
+
+        manifest: dict = {}
+        if stack_instance.template is not None:
+            prerequisites = stack_instance.template.prerequisites or []
+        else:
+            release = (
+                self.db.get(BlueprintRelease, stack_instance.blueprint_release_id)
+                if stack_instance.blueprint_release_id
+                else None
+            )
+            manifest = (release.manifest or {}) if release else {}
+            prerequisites = manifest.get("prerequisites") or []
+        declared_required = [p for p in prerequisites if isinstance(p, dict) and p.get("type") == "project_secret"]
+        declared_required += [i for i in ((manifest.get("inputs") or {}).get("required") or []) if isinstance(i, dict)]
+        required = {i.get("name") for i in declared_required} & SPECIAL_CREDENTIAL_NAMES
+        return special_credential_problems(
+            self.db,
+            stack_instance.project_id,
+            list(stack_instance.modules or []),
+            required=required,
+            stack_variables=stack_instance.variables,
+        )
+
+    @staticmethod
+    def special_secret_preflight_message(problems: list[dict]) -> str:
+        return "Required credential preflight failed: " + "; ".join(
+            f"{p['name']}: {p['validation_error']}" for p in problems
+        )
 
     def validate_required_secrets(
         self,
@@ -1041,23 +1002,30 @@ class StackDeploymentService:
                 # inputs even after stack creation time. Without this, downstream
                 # modules can "forget" shared inputs like user_ip/ecr_registry.
                 if stack_instance.variables:
-                    existing_project_vars = project.project_variables if isinstance(project.project_variables, dict) else {}
-                    project_vars = dict(existing_project_vars)
-                    existing_variable_defaults = project_vars.get("variable_defaults", {})
-                    variable_defaults = dict(existing_variable_defaults) if isinstance(existing_variable_defaults, dict) else {}
-                    for key, value in StackService._extract_stack_variable_defaults(stack_instance.variables).items():
-                        variable_defaults[key] = value
-                    project_vars["variable_defaults"] = variable_defaults
-                    project.project_variables = project_vars
-                    flag_modified(project, "project_variables")
-                    self.db.add(project)
+                    StackService(self.db)._persist_stack_variable_defaults(project, stack_instance.variables)
+
+                mod_top, mod_nested = collect_sensitive_schema_info(
+                    variables_schema=library_module.variables_schema,
+                    inputs_metadata=library_module.inputs_metadata,
+                    template_prerequisites=template.prerequisites,
+                )
+                stack_mod_path = f"stack-{stack_instance.id}/{module_path}"
+                sanitized_final_vars, _ = extract_and_persist_secrets(
+                    self.db,
+                    project_id=project.id,
+                    variables=final_vars,
+                    module_scope=stack_mod_path,
+                    sensitive_top_names=mod_top,
+                    sensitive_nested_paths=mod_nested,
+                    dedupe_against_project_global=True,
+                )
 
                 # Create ProjectModule
                 project_module = ProjectModule(
                     project_id=project.id,
                     module_library_id=library_module.id,
-                    path_in_project=f"stack-{stack_instance.id}/{module_path}",
-                    variable_overrides=final_vars,
+                    path_in_project=stack_mod_path,
+                    variable_overrides=sanitized_final_vars,
                     deployment_order=idx,
                     enabled=True,
                     status=ModuleStatus.NOT_INITIALIZED,
@@ -1288,6 +1256,13 @@ class StackDeploymentService:
         Returns:
             Tuple of (success: bool, message: str)
         """
+        # Block new deploys and redeploys, but retain inactive provenance for history.
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        inactive_reason = inactive_stack_reason(self.db, stack_instance)
+        if inactive_reason:
+            return False, inactive_reason
+
         # Validate stack instance
         if stack_instance.status == StackInstanceStatus.DEPLOYING:
             return False, "Stack is already deploying"
@@ -1296,10 +1271,25 @@ class StackDeploymentService:
         if stack_instance.status == StackInstanceStatus.DESTROYING:
             return False, "Stack is currently being destroyed. Wait for destroy to complete."
 
+        from services.release_lock_service import (
+            ReleaseLockConflictError,
+            assert_stack_cluster_release_aligned,
+            ensure_stack_release_lock,
+        )
+        from services.stack_verification_service import reconcile_stack_verification
+
+        ensure_stack_release_lock(self.db, stack_instance)
+        try:
+            assert_stack_cluster_release_aligned(self.db, stack_instance)
+        except ReleaseLockConflictError as exc:
+            return False, str(exc)
+
         # S18-001: Allow redeploy of deployed stacks — modules already exist,
         # just let run_deploy() handle the incremental apply via vars_changed()
         if stack_instance.status == StackInstanceStatus.DEPLOYED:
             module_count = len(stack_instance.modules)
+            reconcile_stack_verification(self.db, stack_instance)
+            self.db.commit()
             logger.info(
                 f"Stack '{stack_instance.name}' is deployed with {module_count} modules, "
                 f"allowing redeploy (S18-001)"
@@ -1338,6 +1328,9 @@ class StackDeploymentService:
                     )
                     parts.append(f"Cluster preflight blockers: {blocker_messages}")
                 return False, " ".join(parts)
+        problems = self.special_secret_preflight(stack_instance)
+        if problems:
+            return False, self.special_secret_preflight_message(problems)
 
         # Reload with relationships
         self.db.refresh(stack_instance)
@@ -1386,6 +1379,10 @@ class StackDeploymentService:
             self.db.commit()
             return False, "No modules created from template"
 
+        ensure_stack_release_lock(self.db, stack_instance)
+        reconcile_stack_verification(self.db, stack_instance, modules=modules)
+        self.db.commit()
+
         logger.info(
             f"Stack '{stack_instance.name}' ready for deployment with {len(modules)} modules. "
             f"Deploy modules individually via API or use Celery task for automated deployment."
@@ -1415,12 +1412,19 @@ class StackDeploymentService:
             ProjectModule.stack_instance_id == stack_instance.id
         ).all()
 
+        from services.release_lock_service import ReleaseLockConflictError, capture_post_apply_lock_outputs
+        from services.stack_verification_service import (
+            reconcile_stack_verification,
+            reset_stack_verification_on_destroy,
+        )
+
         if not modules:
             # All modules deleted - stack is fully destroyed
             if stack_instance.status == StackInstanceStatus.DESTROYING:
                 stack_instance.status = StackInstanceStatus.DESTROYED
                 stack_instance.completed_at = datetime.now(UTC)
                 stack_instance.deployed_modules = []
+                reset_stack_verification_on_destroy(self.db, stack_instance)
                 logger.info(f"Stack '{stack_instance.name}' destroyed successfully!")
             self.db.commit()
             return
@@ -1481,8 +1485,22 @@ class StackDeploymentService:
                             old_status,
                         )
 
+        # Post-apply prereq lock backfill (fails closed on contradicted resolved_tag / manifest_digest)
+        for m in modules:
+            if m.status == ModuleStatus.APPLIED and m.last_deployed_at is None:
+                m.last_deployed_at = datetime.now(UTC)
+            if m.status == ModuleStatus.APPLIED and isinstance(m.outputs, dict) and m.outputs:
+                try:
+                    capture_post_apply_lock_outputs(self.db, m, m.outputs)
+                except ReleaseLockConflictError as lock_exc:
+                    m.status = ModuleStatus.APPLY_FAILED
+                    m.deployment_error = str(lock_exc)
+
+        enabled_modules = [m for m in modules if m.enabled]
+        effective_total = len(enabled_modules) if enabled_modules else total
+
         # Count statuses for deployment
-        applied = sum(1 for m in modules if m.status == ModuleStatus.APPLIED)
+        applied = sum(1 for m in enabled_modules if m.status == ModuleStatus.APPLIED) if enabled_modules else sum(1 for m in modules if m.status == ModuleStatus.APPLIED)
         failed = sum(1 for m in modules if "failed" in str(m.status).lower())
 
         # Count statuses for destruction
@@ -1503,6 +1521,7 @@ class StackDeploymentService:
             # else: still destroying, no change needed
 
             stack_instance.current_step = destroyed
+            reset_stack_verification_on_destroy(self.db, stack_instance)
             self.db.commit()
             return
 
@@ -1514,6 +1533,7 @@ class StackDeploymentService:
             stack_instance.current_step = destroyed
             stack_instance.completed_at = datetime.now(UTC)
             stack_instance.deployed_modules = []
+            reset_stack_verification_on_destroy(self.db, stack_instance)
             self.db.commit()
             return
 
@@ -1525,7 +1545,7 @@ class StackDeploymentService:
             failed_modules = [m for m in modules if "failed" in str(m.status).lower()]
             stack_instance.error_message = f"Module deployment failed: {failed_modules[0].deployment_error}"
             stack_instance.completed_at = datetime.now(UTC)
-        elif applied == total:
+        elif applied == effective_total:
             stack_instance.status = StackInstanceStatus.DEPLOYED
             stack_instance.completed_at = datetime.now(UTC)
             logger.info(f"Stack '{stack_instance.name}' deployed successfully!")
@@ -1554,6 +1574,7 @@ class StackDeploymentService:
                 stack_instance.status = StackInstanceStatus.PENDING
             # else: all not_initialized or unknown terminal states — leave status as-is
 
+        reconcile_stack_verification(self.db, stack_instance, modules=modules)
         self.db.commit()
 
     def destroy_stack(self, stack_instance: StackInstance) -> tuple[bool, str]:
@@ -1726,11 +1747,14 @@ class StackDeploymentService:
         if modules_to_delete:
             self.db.commit()
 
+        from services.stack_verification_service import reset_stack_verification_on_destroy
+
         if not modules_to_destroy:
             # No modules need actual destruction, stack is done
             logger.info(f"No destroy tasks needed for stack '{stack_instance.name}', deleting stack record")
             stack_instance.deployed_modules = []
             stack_instance.status = StackInstanceStatus.DESTROYED
+            reset_stack_verification_on_destroy(self.db, stack_instance)
             self.db.commit()
             _cleanup_blueprint_workspace_best_effort()
             self.db.delete(stack_instance)
@@ -1742,6 +1766,7 @@ class StackDeploymentService:
         stack_instance.total_steps = len(modules_to_destroy)
         stack_instance.current_step = 0
         stack_instance.deployed_modules = [m.id for m in modules_to_destroy]
+        reset_stack_verification_on_destroy(self.db, stack_instance)
         self.db.commit()
 
         logger.info(f"Starting destruction of stack '{stack_instance.name}' (ID: {stack_instance.id}) with {len(modules_to_destroy)} modules")
@@ -1885,7 +1910,15 @@ class StackDeploymentService:
                 "current_step": 0,
                 "total_steps": 0,
                 "modules": [],
-                "progress_percentage": 0
+                "progress_percentage": 0,
+                "infrastructure_created": bool(stack_instance.infrastructure_created),
+                "bnk_ready": bool(stack_instance.bnk_ready),
+                "licensed": bool(stack_instance.licensed),
+                "traffic_verified": bool(stack_instance.traffic_verified),
+                "verification_stage": stack_instance.verification_stage or "unverified",
+                "verification_summary": stack_instance.verification_summary,
+                "locked_resolved_tag": stack_instance.locked_resolved_tag,
+                "release_lock_revision": stack_instance.release_lock_revision,
             }
 
         # B3: load_only() — status display only needs library_module.name
@@ -1918,7 +1951,15 @@ class StackDeploymentService:
             "progress_percentage": progress_percentage,
             "started_at": stack_instance.started_at.isoformat() if stack_instance.started_at else None,
             "completed_at": stack_instance.completed_at.isoformat() if stack_instance.completed_at else None,
-            "error_message": stack_instance.error_message
+            "error_message": stack_instance.error_message,
+            "infrastructure_created": bool(stack_instance.infrastructure_created),
+            "bnk_ready": bool(stack_instance.bnk_ready),
+            "licensed": bool(stack_instance.licensed),
+            "traffic_verified": bool(stack_instance.traffic_verified),
+            "verification_stage": stack_instance.verification_stage or "unverified",
+            "verification_summary": stack_instance.verification_summary,
+            "locked_resolved_tag": stack_instance.locked_resolved_tag,
+            "release_lock_revision": stack_instance.release_lock_revision,
         }
 
 

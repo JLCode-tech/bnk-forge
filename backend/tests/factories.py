@@ -427,3 +427,30 @@ def BnkUpgradeFactory(
     db.add(upgrade)
     db.flush()
     return upgrade
+
+
+# ---------------------------------------------------------------------------
+# Synthetic BNK credentials (built at runtime so secret scanners never match)
+# ---------------------------------------------------------------------------
+
+
+def _b64url_json(obj: dict) -> str:
+    import base64
+    import json
+
+    return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+
+def synthetic_jwt(**claims) -> str:
+    """Structurally valid 3-segment license JWT (alg header, JSON payload, signature)."""
+    sig = _b64url_json({"sig": f"synthetic-{_next_seq('jwt')}"})
+    return ".".join([_b64url_json({"alg": "RS256", "typ": "JWT"}), _b64url_json({"sub": "bnk", **claims}), sig])
+
+
+def synthetic_pull_secret(host: str = "repo.f5.com") -> str:
+    """Base64 dockerconfigjson with a decodable user:password auth entry."""
+    import base64
+    import json
+
+    auth = base64.b64encode(f"robot:rt-{_next_seq('pull')}".encode()).decode()
+    return base64.b64encode(json.dumps({"auths": {host: {"auth": auth}}}).encode()).decode()
