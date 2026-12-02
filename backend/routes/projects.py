@@ -19,7 +19,13 @@ from database import get_db
 from models import Project, User
 
 # Auth dependencies
-from routes.auth import require_operator, require_project_owner, require_viewer
+from routes.auth import (
+    is_project_readable,
+    require_operator,
+    require_project_owner,
+    require_project_read_access,
+    require_viewer,
+)
 
 # Pydantic schemas
 from schemas.models import ProjectCreate, ProjectUpdate
@@ -48,12 +54,23 @@ router = APIRouter(prefix="/api/projects", tags=["projects"])
 # Route Handlers
 # ============================================================
 
-@router.get("", dependencies=[Depends(require_viewer)], response_model=ProjectListResponse)
+@router.get("", response_model=ProjectListResponse)
 @handle_route_errors("list projects")
-def list_projects(db: Session = Depends(get_db)):
+def list_projects(user: User = Depends(require_viewer), db: Session = Depends(get_db)):
     """List all projects"""
     svc = ProjectService(db)
-    return svc.list_projects()
+    result = svc.list_projects()
+    visible = [
+        item
+        for item in result.get("projects", [])
+        if is_project_readable(
+            user,
+            item["id"],
+            item.get("user_id"),
+            item.get("visibility"),
+        )
+    ]
+    return {"projects": visible, "total": len(visible)}
 
 
 @router.post("", response_model=ProjectMutationResponse)
@@ -68,13 +85,13 @@ def create_project(
     return svc.create_project(project_data, user_id=user.id)
 
 
-@router.get("/active", dependencies=[Depends(require_viewer)], response_model=ActiveProjectResponse)
+@router.get("/active", response_model=ActiveProjectResponse)
 @handle_route_errors("get active project")
-def get_active_project(db: Session = Depends(get_db)):
+def get_active_project(user: User = Depends(require_viewer), db: Session = Depends(get_db)):
     """Get currently active project"""
     project = db.query(Project).filter(Project.is_active).first()
 
-    if not project:
+    if not project or not is_project_readable(user, project.id, project.user_id, project.visibility):
         return {
             "active": False,
             "project": None,
@@ -92,7 +109,7 @@ def get_active_project(db: Session = Depends(get_db)):
     }
 
 
-@router.get("/{project_id}", dependencies=[Depends(require_viewer)], response_model=ProjectDetailResponse)
+@router.get("/{project_id}", dependencies=[Depends(require_project_read_access)], response_model=ProjectDetailResponse)
 @handle_route_errors("get project")
 def get_project(project_id: int, db: Session = Depends(get_db)):
     """Get project details"""

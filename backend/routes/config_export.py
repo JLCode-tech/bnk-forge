@@ -15,10 +15,15 @@ from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from core.errors import BadRequestError, NotFoundError, handle_route_errors
+from core.errors import BadRequestError, ForbiddenError, NotFoundError, handle_route_errors
 from database import get_db
-from models import KubernetesCluster, User
-from routes.auth import require_cluster_owner, require_operator, require_viewer
+from models import KubernetesCluster, Project, User
+from routes.auth import (
+    check_project_read_access,
+    require_cluster_owner,
+    require_operator,
+    require_viewer,
+)
 from schemas.system import ConfigImportRequest
 from services.config_export_service import (
     apply_resources,
@@ -80,10 +85,26 @@ def _build_platform_context_for_cluster_diff(cluster_a: KubernetesCluster, clust
     }
 
 
-@router.get("/clusters/{cluster_id}/bnk/export", dependencies=[Depends(require_viewer)])
+def _verify_cluster_read_access(db: Session, user: User, cluster_id: int) -> None:
+    cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+    if cluster is None:
+        if getattr(user, "request_project_ids", None) is not None:
+            raise NotFoundError("cluster", cluster_id)
+        return
+    if cluster.project_id is not None:
+        project = db.query(Project).filter(Project.id == cluster.project_id).first()
+        if project is None:
+            raise NotFoundError("project", cluster.project_id)
+        check_project_read_access(user, project)
+    elif getattr(user, "request_project_ids", None) is not None:
+        raise ForbiddenError("Token is not authorized to access unattached clusters")
+
+
+@router.get("/clusters/{cluster_id}/bnk/export")
 @handle_route_errors("export cluster config as YAML")
 def export_config_yaml(
     cluster_id: int,
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """
@@ -94,6 +115,7 @@ def export_config_yaml(
     - Gateway API resources
     - Module variables from BNK-Forge
     """
+    _verify_cluster_read_access(db, user, cluster_id)
     try:
         config = export_cluster_config(cluster_id, db)
     except ValueError:
@@ -113,13 +135,15 @@ def export_config_yaml(
     )
 
 
-@router.get("/clusters/{cluster_id}/bnk/export/json", dependencies=[Depends(require_viewer)])
+@router.get("/clusters/{cluster_id}/bnk/export/json")
 @handle_route_errors("export cluster config as JSON")
 def export_config_json(
     cluster_id: int,
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """Export complete BNK configuration from a cluster as JSON."""
+    _verify_cluster_read_access(db, user, cluster_id)
     try:
         config = export_cluster_config(cluster_id, db)
     except ValueError:
@@ -178,10 +202,11 @@ class DiffRequest(BaseModel):
     cluster_b_id: int
 
 
-@router.post("/clusters/bnk/diff", dependencies=[Depends(require_operator)])
+@router.post("/clusters/bnk/diff")
 @handle_route_errors("diff cluster configs")
 def diff_cluster_configs(
     request: DiffRequest,
+    user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
     """
@@ -196,6 +221,9 @@ def diff_cluster_configs(
     cluster_b = db.query(KubernetesCluster).filter(KubernetesCluster.id == request.cluster_b_id).first()
     if not cluster_b:
         raise NotFoundError("cluster", request.cluster_b_id)
+
+    _verify_cluster_read_access(db, user, cluster_a.id)
+    _verify_cluster_read_access(db, user, cluster_b.id)
 
     try:
         config_a = export_cluster_config(request.cluster_a_id, db)

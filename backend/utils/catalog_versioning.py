@@ -679,9 +679,10 @@ def deactivate_orphaned_blueprint_releases(
     blueprint_source_id: int,
     present_blueprint_ids: set[str],
     ref_label: str = "HEAD",
+    discovery_complete: bool = True,
 ) -> list[int]:
-    """Deactivate active BlueprintRelease rows for a source whose blueprint_id is no longer in the synced ref."""
-    if not present_blueprint_ids:
+    """Retire absent identities only after a complete, non-empty upstream discovery."""
+    if not discovery_complete or not present_blueprint_ids:
         return []
     from models import BlueprintRelease
 

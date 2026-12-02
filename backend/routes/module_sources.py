@@ -16,6 +16,7 @@ from core.errors import handle_route_errors
 from database import get_db
 from models import User
 from routes.auth import get_current_user, require_operator, require_viewer
+from schemas.catalog_lifecycle import ModuleActivationRequest, ModuleActivationResponse
 from schemas.catalog_prune import PruneRequest, PruneResponse
 from services.module_source_service import ModuleSourceService
 
@@ -178,6 +179,16 @@ def delete_module_source(source_id: int, db: Session = Depends(get_db)):
 def list_source_modules(source_id: int, db: Session = Depends(get_db)):
     """List all modules from a specific source."""
     return ModuleSourceService(db).list_source_modules(source_id)
+
+
+@router.post("/{source_id}/modules/activate", response_model=ModuleActivationResponse, dependencies=[Depends(require_operator)])
+@handle_route_errors("activate source module")
+def activate_source_module(source_id: int, body: ModuleActivationRequest, db: Session = Depends(get_db)):
+    from services.catalog_lifecycle_service import activate_module
+
+    result = activate_module(db, body, source_id=source_id)
+    db.commit()
+    return result
 
 
 @router.post("/{source_id}/sync", dependencies=[Depends(require_operator)])

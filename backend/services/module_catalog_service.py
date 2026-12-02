@@ -15,6 +15,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from models import ApplicationSetting, ModuleLibrary, ModuleSource
 from services.git_auth_service import GitAuthService
+from services.module_tree_digest import ModuleTreeDigestError, tree_digests
+from utils.catalog_lifecycle import operator_removed, source_identity
 
 # Module catalog cache directory
 MODULE_CATALOG_PATH = os.getenv("MODULE_CATALOG_PATH", "/tmp/bnk-forge-modules")
@@ -40,15 +42,22 @@ def _build_official_source_name(repo_name: str) -> str:
 
 def _ensure_official_module_source(db: Session, *, clean_url: str, repo_name: str, repo_ref: str) -> ModuleSource:
     """Create/reuse canonical ModuleSource row for official module catalog repo."""
-    existing = (
-        db.query(ModuleSource)
-        .filter(
-            ModuleSource.source_type == "git",
-            ModuleSource.url == clean_url,
-            ModuleSource.is_active,
-        )
-        .first()
-    )
+    from types import SimpleNamespace
+
+    identity = source_identity(SimpleNamespace(url=clean_url, git_ref=repo_ref, branch=None))
+    if operator_removed(db, "module_source", identity):
+        from core.errors import BadRequestError
+
+        raise BadRequestError("Module source was removed", code="SOURCE_INACTIVE")
+    existing = next((row for row in db.query(ModuleSource).filter(ModuleSource.source_type == "git").all()
+                     if source_identity(row) == identity), None)
+    if existing is None:
+        from services.blueprint_default_source_service import LEGACY_CATALOG_BRANCHES
+
+        existing = next((row for row in db.query(ModuleSource).filter(ModuleSource.source_type == 'git').all()
+                         if row.name == _build_official_source_name(repo_name)
+                         and source_identity(row)[0] == identity[0]
+                         and (row.git_ref or row.branch or '') in LEGACY_CATALOG_BRANCHES), None)
     if existing:
         existing.branch = repo_ref
         existing.git_ref = repo_ref
@@ -229,6 +238,14 @@ def sync_module_catalog(db: Session, force: bool = False):
     try:
         # Get repository configuration from settings
         repo_config = get_module_repo_config(db)
+        from types import SimpleNamespace
+
+        identity = source_identity(SimpleNamespace(url=repo_config["url"], git_ref=repo_config["ref"], branch=None))
+        existing_source = next((row for row in db.query(ModuleSource).filter(ModuleSource.source_type == "git").all()
+                                if source_identity(row) == identity), None)
+        if operator_removed(db, "module_source", identity) or (existing_source is not None and not existing_source.is_active):
+            stats["skipped_inactive"] = True
+            return stats
         auth_ctx = GitAuthService.resolve_for_module_library_token_setting(db)
         git_env, cleanup_git_env = GitAuthService.build_git_environment(auth_ctx)
 
@@ -360,6 +377,10 @@ def sync_module_catalog(db: Session, force: bool = False):
                 module_def["module_source_id"] = official_source.id
                 module_def["source_path"] = module_def["path"]
                 module_def["source_version"] = repo_config["ref"]
+                try:
+                    module_def.update(tree_digests(repo_path, os.path.join(repo_path, module_def["path"])))
+                except (ModuleTreeDigestError, OSError) as exc:
+                    logger.warning("No tree digest for %s: %s", module_def["path"], exc)
 
                 # Pass cached object to upsert_module.
                 # Primary lookup: by git_source (URL+ref).
@@ -744,6 +765,11 @@ def upsert_module(db: Session, module_def: dict, existing_module: ModuleLibrary 
     Returns:
         "created", "updated", or "skipped" (immutable hashed row left untouched)
     """
+    from utils.catalog_lifecycle import operator_removed
+
+    identity = (module_def.get("module_source_id"), module_def.get("path") or "", module_def.get("version"))
+    if operator_removed(db, "module", identity):
+        return "skipped"
     # Check if module exists if not provided
     if existing_module is None:
         existing_module = db.query(ModuleLibrary).filter(ModuleLibrary.git_source == module_def["git_source"]).first()
@@ -769,6 +795,11 @@ def upsert_module(db: Session, module_def: dict, existing_module: ModuleLibrary 
                 "Skipping official-catalog upsert of immutable hashed module row %s",
                 existing_module.path or existing_module.name,
             )
+            if existing_module.tree_sha256 in (None, module_def.get("tree_sha256")):
+                # PKG-E-01 / R2-01: one-time backfill of tree + sibling digests for v2_164-migrated rows.
+                for key in ("tree_sha256", "sibling_tree_digests"):
+                    if getattr(existing_module, key) is None and module_def.get(key):
+                        setattr(existing_module, key, module_def[key])
             existing_module.last_synced = datetime.now(UTC)
             return "skipped"
         # Update existing module
@@ -863,8 +894,10 @@ def get_catalog_modules(
     Returns:
         List of ModuleLibrary instances
     """
+    from services.module_resolution import active_module_source
+
     query = db.query(ModuleLibrary).filter(
-        ModuleLibrary.is_active,
+        ModuleLibrary.is_active, active_module_source(),
     )
 
     if category:

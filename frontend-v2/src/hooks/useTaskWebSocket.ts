@@ -1,5 +1,6 @@
 import { useEffect, useState, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { STORAGE_KEYS } from "@/lib/storage-keys";
 import type { Task } from "@/types";
 
 interface TaskUpdate {
@@ -58,8 +59,9 @@ export function useTaskWebSocket(enabled = true) {
       // Determine WebSocket URL based on current location
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = `${protocol}//${window.location.host}/api/tasks/ws/tasks`;
+      const token = localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN)?.trim();
 
-      const ws = new WebSocket(wsUrl);
+      const ws = token ? new WebSocket(wsUrl, [`bearer.${token}`]) : new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {

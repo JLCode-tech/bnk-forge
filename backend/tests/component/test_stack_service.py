@@ -442,11 +442,11 @@ class TestSaveProjectAsTemplate:
         make_project_module(project=project, library_module=lib, variables={"cidr": "10.0.0.0/16"})
 
         svc = StackService(db)
-        # The production code does: lm.source_type which doesn't exist on ModuleLibrary.
-        # This is a real code bug discovered by the test — the attribute should check
-        # lm.source.source_type or use getattr. For now, verify it raises AttributeError.
-        with pytest.raises(AttributeError):
-            svc.save_project_as_template(project.id, {"name": "My Custom Stack"})
+        tpl = svc.save_project_as_template(project.id, {"name": "My Custom Stack"})
+        assert tpl.name == "My Custom Stack"
+        assert len(tpl.modules) == 1
+        assert tpl.modules[0]["path"] == "bnk/vpc"
+        assert tpl.modules[0]["variables"] == {"cidr": "10.0.0.0/16"}
 
     def test_no_modules_raises(self, db, make_project):
         project = make_project()

@@ -239,13 +239,15 @@ class ProjectService(BaseService):
         return hasattr(payload, field_name)
 
     def _reject_sso_azure_template(self, template_id: int | None) -> None:
-        """Projects provision through the template, which an Entra ID SSO template cannot do."""
+        """Validate credential_template_id exists and is eligible for provisioning."""
         if not template_id:
             return
         template = self.db.query(CloudCredentialTemplate).filter(
             CloudCredentialTemplate.id == template_id
         ).first()
-        if template and template.provider == "azure" and template.azure_auth_method == "sso":
+        if template is None:
+            raise NotFoundError("credential_template", template_id)
+        if template.provider == "azure" and template.azure_auth_method == "sso":
             raise BadRequestError(
                 f"Credential template '{template.name}' uses Entra ID SSO and cannot provision. "
                 "Use a service-principal Azure template."

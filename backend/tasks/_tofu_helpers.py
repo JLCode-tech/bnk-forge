@@ -119,6 +119,14 @@ def _notify_task_started(task: TaskModel):
     )
 
 
+def _duration_secs(end_dt: datetime | None, start_dt: datetime | None) -> float:
+    if not end_dt or not start_dt:
+        return 0.0
+    e = end_dt.replace(tzinfo=UTC) if end_dt.tzinfo is None else end_dt
+    s = start_dt.replace(tzinfo=UTC) if start_dt.tzinfo is None else start_dt
+    return (e - s).total_seconds()
+
+
 def _mark_task_failed(task: TaskModel, error: str, db,
                       module: ProjectModule | None = None,
                       failed_status: str | None = None,
@@ -143,7 +151,7 @@ def _mark_task_failed(task: TaskModel, error: str, db,
         task.error = str(error)[:2000]
         task.completed_at = datetime.now(UTC)
         if task.started_at:
-            task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
+            task.duration_seconds = _duration_secs(task.completed_at, task.started_at)
 
     if module and failed_status:
         module.status = failed_status
@@ -170,6 +178,14 @@ def _update_stack_status_if_needed(module: ProjectModule, db) -> None:
         # only a manual deploy-all re-trigger advances it. Re-run the project-level
         # dispatcher, which idempotently queues any sibling whose deps are now met.
         if module.status == "applied":
+            if isinstance(module.outputs, dict) and module.outputs:
+                try:
+                    from services.release_lock_service import capture_post_apply_lock_outputs
+
+                    capture_post_apply_lock_outputs(db, module, module.outputs)
+                    db.commit()
+                except Exception as lock_exc:
+                    logger.warning("Post-apply lock capture skipped for stackless module %s: %s", module.id, lock_exc)
             _trigger_next_project_module(module, db)
         return
 
@@ -223,6 +239,8 @@ def _trigger_next_project_module(completed_module: ProjectModule, db) -> None:
     applied or with an in-flight task. The completed module's run_handle is
     propagated so the whole run shares one handle.
     """
+    from core.errors import BadRequestError
+
     try:
         predecessor_task = (
             db.query(TaskModel)
@@ -237,9 +255,13 @@ def _trigger_next_project_module(completed_module: ProjectModule, db) -> None:
 
         from services.parallel_execution_service import ParallelExecutionService
 
+        # _dispatch_first_wave preflights every runnable row before dirtying
+        # the session, so the caller's entity-lock release cannot commit ghosts.
         ParallelExecutionService(db)._dispatch_first_wave(
             completed_module.project_id, run_handle=run_handle
         )
+    except BadRequestError as exc:
+        logger.warning("Project auto-chain skipped after module %s: %s", completed_module.id, exc)
     except Exception as e:
         logger.warning(
             f"Failed to trigger next project module after {completed_module.id}: {e}"
@@ -290,9 +312,14 @@ def _trigger_next_stack_module(stack, completed_module: ProjectModule, db) -> No
                 )
                 continue
 
-            # Skip if already applied, applying, or failed
-            if module.status in ["applied", "applying", "apply_failed", "plan_failed"]:
+            # Skip if already applying or failed; allow applied modules whose inputs changed
+            if module.status in ["applying", "apply_failed", "plan_failed"]:
                 continue
+            if module.status == "applied":
+                from services.workspace_manager import WorkspaceManager
+
+                if not WorkspaceManager(db).vars_changed(module):
+                    continue
 
             # Check if this module depends on the completed module
             if completed_module.id not in (module.dependencies or []):
@@ -307,6 +334,16 @@ def _trigger_next_stack_module(stack, completed_module: ProjectModule, db) -> No
                     break
 
             if all_deps_ready:
+                from core.errors import BadRequestError
+                from utils.catalog_lifecycle import assert_module_catalog_active
+
+                try:
+                    assert_module_catalog_active(module)
+                except BadRequestError as exc:
+                    stack.status = "failed"
+                    stack.error_message = str(exc)
+                    db.commit()
+                    return
                 # S15-008: Check if a task is already queued/in-progress for this module
                 # Prevents double-queueing when two predecessor modules complete simultaneously
                 existing_task = db.query(TaskModel).filter(
@@ -383,6 +420,139 @@ def _trigger_next_stack_module(stack, completed_module: ProjectModule, db) -> No
 
     except Exception as e:
         logger.warning(f"Failed to trigger next stack module: {e}")
+
+
+def run_post_apply_cluster_and_lock_hooks(
+    db,
+    module: ProjectModule,
+    outputs: dict | None,
+    *,
+    task=None,
+    workspace_path: str | None = None,
+) -> None:
+    """Shared post-apply lock capture, cluster auto-registration, and release stamping across engines.
+
+    ``ReleaseLockConflictError`` propagates intentionally so task runners fail closed
+    when a prerequisite module emits a tag/digest contradicting a frozen release lock.
+    Cluster registration itself remains best-effort.
+    """
+    from models import KubernetesCluster, StackInstance
+    from services.cluster_management_service import ClusterManagementService
+    from services.eks_service import matches_eks_output_contract
+    from services.release_lock_service import (
+        capture_post_apply_lock_outputs,
+        ensure_stack_release_lock,
+        stamp_linked_cluster_release_on_verified_bnk,
+    )
+    from services.stack_verification_service import bind_cluster_to_module_stack
+    from tasks.cluster_scan_task import enqueue_cluster_scan
+
+    effective_outputs = outputs if isinstance(outputs, dict) and outputs else (module.outputs or {})
+    if isinstance(effective_outputs, dict) and effective_outputs:
+        capture_post_apply_lock_outputs(db, module, effective_outputs)
+        db.commit()
+
+    registered_cluster: KubernetesCluster | None = None
+    managed_type = ClusterManagementService._classify_managed_cluster_module(module.library_module)
+
+    if managed_type == "eks" or matches_eks_output_contract(effective_outputs):
+        try:
+            from services.eks_service import register_eks_cluster
+
+            registered_cluster = register_eks_cluster(db, module)
+            if task is not None:
+                task.meta_data = task.meta_data or {}
+                task.meta_data["eks_cluster_registered"] = {
+                    "cluster_id": registered_cluster.id,
+                    "cluster_name": registered_cluster.name,
+                    "message": f"EKS cluster '{registered_cluster.name}' registered to Kubernetes page",
+                }
+                task.meta_data["cluster_auto_registered"] = {
+                    "cluster_id": registered_cluster.id,
+                    "cluster_name": registered_cluster.name,
+                }
+            db.commit()
+            enqueue_cluster_scan(int(registered_cluster.id))
+        except Exception as exc:
+            logger.warning("Post-apply EKS cluster auto-registration failed (non-fatal): %s", exc)
+    elif managed_type == "roks":
+        try:
+            from services.roks_service import register_roks_cluster
+
+            registered_cluster = register_roks_cluster(db, module)
+            if task is not None:
+                task.meta_data = task.meta_data or {}
+                task.meta_data["roks_cluster_registered"] = {
+                    "cluster_id": registered_cluster.id,
+                    "cluster_name": registered_cluster.name,
+                    "message": f"ROKS cluster '{registered_cluster.name}' registered to Kubernetes page",
+                }
+            db.commit()
+            enqueue_cluster_scan(int(registered_cluster.id))
+        except Exception as exc:
+            logger.warning("Post-apply ROKS cluster auto-registration skipped/failed (non-fatal): %s", exc)
+
+    try:
+        from services.cluster_auto_registration_service import maybe_auto_register_cluster
+
+        reg_result = maybe_auto_register_cluster(db, module, effective_outputs)
+        if reg_result and reg_result.get("success"):
+            if registered_cluster is None and reg_result.get("cluster_id") is not None:
+                registered_cluster = db.get(KubernetesCluster, int(reg_result["cluster_id"]))
+            if task is not None:
+                task.meta_data = task.meta_data or {}
+                task.meta_data["cluster_auto_registered"] = {
+                    "cluster_id": reg_result.get("cluster_id"),
+                    "cluster_name": reg_result.get("cluster_name"),
+                    "action": reg_result.get("action"),
+                    "message": f"Cluster '{reg_result.get('cluster_name')}' auto-registered",
+                }
+            db.commit()
+            if reg_result.get("cluster_id") is not None:
+                enqueue_cluster_scan(int(reg_result["cluster_id"]))
+    except Exception as exc:
+        logger.warning("Post-apply output-contract cluster auto-registration failed (non-fatal): %s", exc)
+
+    lib_manifest = getattr(getattr(module, "library_module", None), "pack_manifest", None)
+    has_container_cluster_decl = isinstance(lib_manifest, dict) and isinstance(lib_manifest.get("cluster"), dict)
+    if registered_cluster is None and (workspace_path is not None or has_container_cluster_decl):
+        try:
+            from services.cluster_auto_registration_service import maybe_register_container_cluster
+
+            c_cluster = maybe_register_container_cluster(db, module, workspace_path=workspace_path)
+            if c_cluster is not None:
+                registered_cluster = c_cluster
+                if task is not None:
+                    task.meta_data = task.meta_data or {}
+                    task.meta_data["cluster_auto_registered"] = {
+                        "cluster_id": c_cluster.id,
+                        "cluster_name": c_cluster.name,
+                    }
+                db.commit()
+                enqueue_cluster_scan(int(c_cluster.id))
+        except Exception as exc:
+            logger.warning("Post-apply container cluster auto-registration failed (non-fatal): %s", exc)
+            db.rollback()
+
+    if registered_cluster is not None:
+        try:
+            bind_cluster_to_module_stack(db, registered_cluster, module, claim_source_module=False)
+            db.commit()
+        except Exception as exc:
+            logger.warning("Post-apply cluster-stack provenance bind skipped (non-fatal): %s", exc)
+
+    # Stamp KubernetesCluster.deployable_release_id strictly on verified BNK evidence
+    try:
+        if module.stack_instance_id is not None:
+            stack = db.get(StackInstance, module.stack_instance_id)
+            if stack is not None:
+                ensure_stack_release_lock(db, stack)
+                if stamp_linked_cluster_release_on_verified_bnk(
+                    db, stack, module=module, target_cluster=registered_cluster
+                ):
+                    db.commit()
+    except Exception as exc:
+        logger.warning("Post-apply deployable_release_id stamping skipped (non-fatal): %s", exc)
 
 
 def _destroy_scope_for(
@@ -1190,12 +1360,16 @@ def create_deployment_record(db, task: TaskModel, module: ProjectModule, action:
     return deployment
 
 
-def _publish_task_completion(task: TaskModel) -> None:
+def _publish_task_completion(task: TaskModel, db=None) -> None:
     """
-    Publish WebSocket update for task completion/failure.
+    Publish WebSocket update for task completion/failure (with project-aware secret redaction).
     DRY helper to avoid duplicated publish_task_update calls.
     """
+    from services.secret_containment import redact_log_text_for_project, redact_variables_dict
     from services.websocket_service import publish_task_update
+
+    safe_error = redact_log_text_for_project(db, task.project_id, task.error) if task.error else task.error
+    safe_meta = redact_variables_dict(task.meta_data) if isinstance(task.meta_data, dict) else task.meta_data
     publish_task_update(
         task_id=task.id,
         status=task.status,
@@ -1203,9 +1377,9 @@ def _publish_task_completion(task: TaskModel) -> None:
         module_id=task.module_id,
         task_type=task.task_type,
         exit_code=task.exit_code,
-        error=task.error,
+        error=safe_error,
         duration_seconds=task.duration_seconds,
-        metadata=task.meta_data
+        metadata=safe_meta,
     )
 
 
@@ -1230,7 +1404,7 @@ class CallbackTask(Task):
                 # this the WebSocket task_update event never fires when the body set
                 # status='completed' before returning, leaving the UI stuck on
                 # 'applying' until manual refresh.
-                _publish_task_completion(task)
+                _publish_task_completion(task, db=db)
             except Exception as e:
                 logger.error(f"Error updating task success status: {e}")
 
@@ -1250,6 +1424,6 @@ class CallbackTask(Task):
                         task.duration_seconds = (task.completed_at - task.started_at).total_seconds()
                     db.commit()
                 # Always publish, same reason as on_success.
-                _publish_task_completion(task)
+                _publish_task_completion(task, db=db)
             except Exception as e:
                 logger.error(f"Error updating task failure status: {e}")

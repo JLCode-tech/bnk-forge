@@ -47,22 +47,18 @@ def _resolve_inherit_sentinels(module, user_vars: dict[str, Any]) -> dict[str, A
         return user_vars
 
     template = getattr(getattr(module, "project", None), "credential_template", None)
-    if template is None:
+    if template is None or not isinstance(getattr(template, "provider", None), str):
         return user_vars
 
+    from services.credential_template_service import CredentialTemplateService
+
     resolved = dict(user_vars)
-    if template.provider == "ibm":
-        for name, value in list(resolved.items()):
-            if value != INHERIT_FROM_TEMPLATE_SENTINEL:
-                continue
-            if name == "ibmcloud_api_key" and template.ibmcloud_api_key_encrypted:
-                api_key = decrypt_value_or_none(template.ibmcloud_api_key_encrypted)
-                if api_key:
-                    resolved[name] = api_key
-            elif name == "ibmcloud_resource_group" and template.ibmcloud_resource_group:
-                resolved[name] = template.ibmcloud_resource_group
-            elif name in ("region", "ibmcloud_cluster_region", "ibmcloud_region") and template.region:
-                resolved[name] = template.region
+    for name, value in list(resolved.items()):
+        if value != INHERIT_FROM_TEMPLATE_SENTINEL:
+            continue
+        candidate, _is_sec = CredentialTemplateService.resolve_source_field(template, name)
+        if candidate not in (None, ""):
+            resolved[name] = candidate
     return resolved
 
 
@@ -532,6 +528,41 @@ def build_variables(
             if template and template.ibmcloud_resource_group:
                 variables["ibmcloud_resource_group"] = template.ibmcloud_resource_group
 
+    # Layer 1.5: Resolve module-declared credential_template inputs dynamically
+    if isinstance(getattr(project, "credential_template_id", None), int) and lib_module is not None:
+        try:
+            from services.credential_template_service import CredentialTemplateService
+
+            cred_tpl = getattr(project, "credential_template", None)
+            if cred_tpl is None and db is not None:
+                cred_tpl = (
+                    db.query(CloudCredentialTemplate)
+                    .filter(CloudCredentialTemplate.id == project.credential_template_id)
+                    .first()
+                )
+            if cred_tpl is not None and isinstance(getattr(cred_tpl, "provider", None), str):
+                declared_cred_inputs: list[dict[str, Any]] = []
+                in_meta = getattr(lib_module, "inputs_metadata", None)
+                if isinstance(in_meta, dict):
+                    for grp in ("required", "optional"):
+                        for item in in_meta.get(grp) or []:
+                            if isinstance(item, dict) and item.get("source") == "credential_template":
+                                declared_cred_inputs.append(item)
+                v_schema = getattr(lib_module, "variables_schema", None)
+                if isinstance(v_schema, list):
+                    for item in v_schema:
+                        if isinstance(item, dict) and item.get("source") == "credential_template":
+                            declared_cred_inputs.append(item)
+                for item in declared_cred_inputs:
+                    inp_name = item.get("name")
+                    src_field = item.get("source_field") or inp_name
+                    if isinstance(inp_name, str) and isinstance(src_field, str):
+                        val, _is_sec = CredentialTemplateService.resolve_source_field(cred_tpl, src_field)
+                        if val not in (None, ""):
+                            variables.setdefault(inp_name, val)
+        except Exception as cred_exc:
+            logger.debug("Layer 1.5 credential_template resolution skipped: %s", cred_exc)
+
     # Layer 2: Project Variables (user-defined project-wide variables)
     if project.project_variables:
         proj_vars = project.project_variables
@@ -630,15 +661,75 @@ def build_variables(
     if first_cluster is not None:
         _inject_cluster_kubeconfig(variables, lib_module, first_cluster)
 
-    # Layer 6: Project secrets
+    # Layer 5d: Hydrate frozen StackInstance BNK release-lock inputs strictly for
+    # keys declared in lib_module.variables_schema (GAP C2).
+    if db is not None and lib_module is not None:
+        from services.release_lock_service import inject_release_lock_variables
+
+        inject_release_lock_variables(db, module, lib_module, variables)
+
+    # Layer 6: Project secrets (hydrated from DB + caller-prepared file/value secrets)
+    from services.secret_containment import (
+        REDACTED_VALUE,
+        SecretResolutionError,
+        merge_hydrated_secrets,
+    )
+    from services.secrets_service import SecretsService
+
+    # Strip any accidental REDACTED_VALUE round-trip markers before secret hydration
+    for _rk in [k for k, v in variables.items() if v == REDACTED_VALUE]:
+        variables.pop(_rk, None)
+
     if secret_variables:
-        variables.update(secret_variables)
+        merge_hydrated_secrets(variables, secret_variables)
         logger.debug(f"Injected {len(secret_variables)} secret variables (overrides user vars)")
+
+    if db is not None and isinstance(getattr(project, "id", None), int):
+        try:
+            _pip = (
+                getattr(module, "path_in_project", None)
+                if isinstance(getattr(module, "path_in_project", None), str)
+                else None
+            )
+            _mp = (
+                getattr(lib_module, "path", None)
+                if lib_module is not None and isinstance(getattr(lib_module, "path", None), str)
+                else None
+            )
+            _svc6 = SecretsService(db)
+            if not secret_variables:
+                _db_hydrated = _svc6.get_secrets_for_execution(
+                    project.id,
+                    module_path=_mp,
+                    path_in_project=_pip,
+                )
+                if _db_hydrated:
+                    merge_hydrated_secrets(variables, _db_hydrated)
+            else:
+                _db_hydrated = _svc6.get_secrets_for_execution(
+                    project.id,
+                    module_path=_mp,
+                    path_in_project=_pip,
+                )
+                for _hk, _hv in _db_hydrated.items():
+                    if _hk not in secret_variables or isinstance(_hv, (dict, list)):
+                        merge_hydrated_secrets(variables, {_hk: _hv})
+                if _pip:
+                    for _spec, _sec in _svc6._select_secrets_for_module(
+                        project.id, module_path=_mp, path_in_project=_pip
+                    ):
+                        if _spec == 3 and _sec.secret_type == "value":
+                            _vk = _sec.target_variable_name or _sec.name
+                            if _vk and "." not in _vk and _vk in _db_hydrated:
+                                variables[_vk] = _db_hydrated[_vk]
+        except SecretResolutionError:
+            raise
+        except Exception as _hydrate_exc:
+            logger.debug("Layer 6 DB secret hydration skipped: %s", _hydrate_exc)
 
     # Layer 6b: Recover & normalize inline BNK secrets (cne_pull_secret, jwt_token)
     # when a module override left them blank or when a sibling module (e.g.
     # bnk-prereqs) holds the user-supplied value.
-    from services.secrets_service import SecretsService
 
     for _sec_key in ("cne_pull_secret", "jwt_token"):
         _cur_val = variables.get(_sec_key)
@@ -1453,6 +1544,31 @@ def _get_raw_encoding_vars(module) -> set:
     return raw_vars
 
 
+def _mapping_sensitivity(db: Session, module) -> tuple[set[str], set[str]]:
+    """(secret-bearing source names, declared sensitive target names) for R4-01 mapping checks."""
+    from models import ProjectSecret
+    from services.credential_normalization import SPECIAL_CREDENTIAL_NAMES
+    from services.secret_containment import collect_sensitive_schema_info
+    from services.secrets_service import CLOUD_CREDENTIAL_TEMPLATE_VARS
+    from utils.security import is_sensitive_key
+
+    lib = getattr(module, "library_module", None)
+    schema = getattr(lib, "variables_schema", None) or []
+    declared = {v.get("name") for v in schema if isinstance(v, dict) and isinstance(v.get("name"), str)}
+    schema_sensitive, _nested = collect_sensitive_schema_info(
+        variables_schema=schema, inputs_metadata=getattr(lib, "inputs_metadata", None)
+    )
+    secret_names: set[str] = set(SPECIAL_CREDENTIAL_NAMES) | set(CLOUD_CREDENTIAL_TEMPLATE_VARS) | schema_sensitive
+    for row in (
+        db.query(ProjectSecret)
+        .filter(ProjectSecret.project_id == module.project_id, ProjectSecret.is_active.is_(True))
+        .all()
+    ):
+        secret_names.update((getattr(row, "name", None), getattr(row, "target_variable_name", None)))
+    sources = {n for n in secret_names if isinstance(n, str)}
+    return sources, {n for n in declared if n in schema_sensitive or is_sensitive_key(n)}
+
+
 def apply_variable_mappings(db: Session, module, variables: dict[str, Any]) -> dict[str, Any]:
     """
     Apply variable mappings to rename/transform variables.
@@ -1485,6 +1601,8 @@ def apply_variable_mappings(db: Session, module, variables: dict[str, Any]) -> d
 
     # S23-001: Collect variables that must never be transformed
     raw_vars = _get_raw_encoding_vars(module)
+    sensitive_sources, sensitive_targets = _mapping_sensitivity(db, module)
+    from utils.security import is_sensitive_key
 
     mapped_vars: dict[str, Any] = {}
     sources_to_delete: set = set()  # S15-035: Collect for deferred deletion
@@ -1496,6 +1614,19 @@ def apply_variable_mappings(db: Session, module, variables: dict[str, Any]) -> d
         transform = mapping.transform_type
 
         if source_name in variables:
+            # R4-01: a secret (template_ref-bound credential, ProjectSecret, or sensitive input)
+            # may only be renamed into a declared sensitive variable -- never steered into an
+            # undeclared or non-sensitive one where it would leave the secret boundary.
+            source_is_secret = source_name in sensitive_sources or is_sensitive_key(source_name)
+            if source_name != target_name and source_is_secret and target_name not in sensitive_targets:
+                logger.warning(
+                    "Refusing variable mapping %s -> %s for module %s: sensitive source cannot target an "
+                    "undeclared or non-sensitive variable",
+                    source_name,
+                    target_name,
+                    module.id,
+                )
+                continue
             original_value = variables[source_name]
 
             # S23-001: Skip transform for encoding="raw" variables
@@ -1512,10 +1643,7 @@ def apply_variable_mappings(db: Session, module, variables: dict[str, Any]) -> d
             mapped_vars[target_name] = transformed_value
             applied_count += 1
 
-            logger.debug(
-                f"Mapped variable: {source_name} → {target_name} "
-                f"(transform: {transform}, value: {original_value} → {transformed_value})"
-            )
+            logger.debug("Mapped variable: %s -> %s (transform: %s)", source_name, target_name, transform)
 
             # S15-035: Collect sources to delete AFTER all mappings are processed
             if source_name != target_name:

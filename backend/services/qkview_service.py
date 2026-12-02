@@ -1734,11 +1734,21 @@ def get_license_status(
                 "error": err_msg,
             }
             cache.set(cache_key, response, ttl_seconds=120)
+            from services.stack_verification_service import sync_cluster_verification_to_stacks
+
+            sync_cluster_verification_to_stacks(
+                getattr(k8s_service, "db", None), cluster_id, cwc_payload=response, response_kind="status"
+            )
             return response
         raise
     normalized = _normalize_cwc_status(result if isinstance(result, dict) else {})
     response = {"success": True, "installed": True, **normalized}
     cache.set(cache_key, response, ttl_seconds=120)
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
+
+    sync_cluster_verification_to_stacks(
+        getattr(k8s_service, "db", None), cluster_id, cwc_payload=response, response_kind="status"
+    )
     return response
 
 
@@ -1861,6 +1871,18 @@ def activate_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: 
     # next read reflects the new state instead of a stale cached value.
     invalidate_license_status(cluster_id)
     cache.delete(f"license:report:{cluster_id}")
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
+
+    sync_cluster_verification_to_stacks(
+        getattr(k8s_service, "db", None),
+        cluster_id,
+        cwc_payload={
+            **response,
+            "license_expiry_date": post.get("license_expiry_date"),
+            "license_expiry_days": post.get("license_expiry_days"),
+        },
+        response_kind="mutation",
+    )
     return response
 
 
@@ -1880,8 +1902,10 @@ def post_license_receipt(k8s_service: KubernetesService, cluster_id: int, manife
     # A completed receipt POST should return a non-trivial body.  Empty or
     # raw-only response means CWC silently rejected the manifest.
     is_empty = not result or result == {"raw": ""}
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
+
     if is_empty:
-        return {
+        failure_resp = {
             "success": False,
             "error_message": (
                 "CWC returned empty response to POST /receipt. "
@@ -1889,7 +1913,23 @@ def post_license_receipt(k8s_service: KubernetesService, cluster_id: int, manife
             ),
             "cwc_response": result,
         }
-    return {"success": True, **result}
+        sync_cluster_verification_to_stacks(
+            getattr(k8s_service, "db", None),
+            cluster_id,
+            cwc_payload=failure_resp,
+            is_receipt=True,
+            response_kind="receipt",
+        )
+        return failure_resp
+    success_resp = {"success": True, **result}
+    sync_cluster_verification_to_stacks(
+        getattr(k8s_service, "db", None),
+        cluster_id,
+        cwc_payload=success_resp,
+        is_receipt=True,
+        response_kind="receipt",
+    )
+    return success_resp
 
 
 # ---------------------------------------------------------------------------
@@ -2376,7 +2416,7 @@ def switch_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: st
     )
 
     if not accepted:
-        return {
+        fail_switch = {
             "success": False,
             "error_message": _format_switch_failure_message(
                 normalized_pre.get("license_state"),
@@ -2389,6 +2429,12 @@ def switch_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: st
             "activate_result": activate_result,
             "license_status": status_result,
         }
+        from services.stack_verification_service import sync_cluster_verification_to_stacks
+
+        sync_cluster_verification_to_stacks(
+            getattr(k8s_service, "db", None), cluster_id, cwc_payload=fail_switch, response_kind="mutation"
+        )
+        return fail_switch
 
     # Step 7: Persist the validated JWT to cpcl-config-cm (only after CWC confirmed it)
     try:
@@ -2404,7 +2450,7 @@ def switch_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: st
         logger.warning(f"JWT ConfigMap patch failed (non-fatal): {e}")
         steps.append({"step": "patch_jwt_configmap", "status": "warning", "error": str(e)})
 
-    return {
+    ok_switch = {
         "success": True,
         "steps": steps,
         "activate_result": activate_result,
@@ -2413,6 +2459,19 @@ def switch_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: st
         "license_state_post": normalized_post.get("license_state"),
         "digital_asset_id_post": normalized_post.get("digital_asset_id"),
     }
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
+
+    sync_cluster_verification_to_stacks(
+        getattr(k8s_service, "db", None),
+        cluster_id,
+        cwc_payload={
+            **ok_switch,
+            "license_expiry_date": normalized_post.get("license_expiry_date"),
+            "license_expiry_days": normalized_post.get("license_expiry_days"),
+        },
+        response_kind="mutation",
+    )
+    return ok_switch
 
 
 def force_renew_license(k8s_service: KubernetesService, cluster_id: int, jwt_data: str) -> dict[str, Any]:
@@ -2601,7 +2660,7 @@ def force_renew_license(k8s_service: KubernetesService, cluster_id: int, jwt_dat
                 f"(post={normalized_post.get('license_state')!r}). "
                 "JWT may be invalid or for the wrong cluster."
             )
-        return {
+        fail_renew = {
             "success": False,
             "error_message": error_message,
             "license_state_post": normalized_post.get("license_state"),
@@ -2609,6 +2668,12 @@ def force_renew_license(k8s_service: KubernetesService, cluster_id: int, jwt_dat
             "activate_result": activate_result,
             "license_status": status_result,
         }
+        from services.stack_verification_service import sync_cluster_verification_to_stacks
+
+        sync_cluster_verification_to_stacks(
+            getattr(k8s_service, "db", None), cluster_id, cwc_payload=fail_renew, response_kind="mutation"
+        )
+        return fail_renew
 
     # Step 9: Persist the validated JWT — only after CWC confirmed acceptance
     try:
@@ -2624,7 +2689,7 @@ def force_renew_license(k8s_service: KubernetesService, cluster_id: int, jwt_dat
         logger.warning(f"JWT ConfigMap patch failed (non-fatal): {e}")
         steps.append({"step": "patch_jwt_configmap", "status": "warning", "error": str(e)})
 
-    return {
+    ok_renew = {
         "success": True,
         "steps": steps,
         "activate_result": activate_result,
@@ -2632,6 +2697,19 @@ def force_renew_license(k8s_service: KubernetesService, cluster_id: int, jwt_dat
         "license_state_post": normalized_post.get("license_state"),
         "digital_asset_id_post": normalized_post.get("digital_asset_id"),
     }
+    from services.stack_verification_service import sync_cluster_verification_to_stacks
+
+    sync_cluster_verification_to_stacks(
+        getattr(k8s_service, "db", None),
+        cluster_id,
+        cwc_payload={
+            **ok_renew,
+            "license_expiry_date": normalized_post.get("license_expiry_date"),
+            "license_expiry_days": normalized_post.get("license_expiry_days"),
+        },
+        response_kind="mutation",
+    )
+    return ok_renew
 
 
 def renew_license(

@@ -22,9 +22,15 @@ from core.errors import BadRequestError, NotFoundError, handle_route_errors
 from database import get_db
 from models import ModuleLibrary, Project, ProjectModule, User
 from models.enums import ModuleStatus, TaskStatus
-from routes.auth import get_username_from_request, require_module_owner, require_viewer
+from routes.auth import (
+    get_username_from_request,
+    require_module_owner,
+    require_module_read_access,
+    require_project_read_access,
+)
 from schemas.projects import DeploymentOutputResponse
 from services.infrastructure_access_service import normalize_module_outputs_in_place
+from services.secret_containment import redact_log_text_for_project
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +44,7 @@ router = APIRouter(prefix="/api/project-modules", tags=["project-deployments"])
 # Deployment Logs
 # ============================================================================
 
-@router.get("/{module_id}/logs", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/logs", dependencies=[Depends(require_module_read_access)])
 def get_deployment_logs(
     module_id: int,
     limit: int = 1000,
@@ -105,7 +111,7 @@ def get_deployment_logs(
                 {
                     "timestamp": log.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
                     "level": log.level,
-                    "message": log.message
+                    "message": redact_log_text_for_project(db, module.project_id, log.message) or "",
                 }
                 for log in logs
             ]
@@ -140,7 +146,8 @@ def get_deployment_logs(
             ),
         }
 
-    lines = task.logs.splitlines()
+    redacted_task_logs = redact_log_text_for_project(db, module.project_id, task.logs) or ""
+    lines = redacted_task_logs.splitlines()
     if level and level != "all":
         # Task logs are free text; apply a best-effort level filter on the
         # engine's own markers so the parameter keeps meaning on this path.
@@ -177,7 +184,7 @@ def get_deployment_logs(
 # Deployment History
 # ============================================================================
 
-@router.get("/{module_id}/deployments", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/deployments", dependencies=[Depends(require_module_read_access)])
 def get_deployment_history(
     module_id: int,
     action: str | None = Query(None, description="Filter by action: plan, apply, destroy"),
@@ -251,7 +258,7 @@ def get_deployment_history(
 @router.get(
     "/{module_id}/deployments/{deployment_id}/output",
     response_model=DeploymentOutputResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_module_read_access)],
 )
 @handle_route_errors("get deployment output")
 def get_deployment_output(
@@ -292,8 +299,8 @@ def get_deployment_output(
         # to another module must not be readable through this module's path.
         raise NotFoundError("deployment", deployment_id)
 
-    stdout = deployment.stdout or ""
-    stderr = deployment.stderr or ""
+    stdout = redact_log_text_for_project(db, module.project_id, deployment.stdout or "") or ""
+    stderr = redact_log_text_for_project(db, module.project_id, deployment.stderr or "") or ""
 
     # Truncate on BYTES, not characters. len() on a str counts characters, and
     # artifact logs are full of non-ASCII (✓/✗/box-drawing), so a character cap
@@ -325,7 +332,7 @@ def get_deployment_output(
     )
 
 
-@router.get("/project/{project_id}/deployments", dependencies=[Depends(require_viewer)])
+@router.get("/project/{project_id}/deployments", dependencies=[Depends(require_project_read_access)])
 def get_project_deployment_history(
     project_id: int,
     action: str | None = Query(None, description="Filter by action"),
@@ -401,7 +408,7 @@ def get_project_deployment_history(
 # State Management
 # ============================================================================
 
-@router.get("/{module_id}/state-info", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/state-info", dependencies=[Depends(require_module_read_access)])
 def get_module_state_info(module_id: int, db: Session = Depends(get_db)):
     """
     Get state file metadata for a module (existence, lineage, serial number).
@@ -475,7 +482,7 @@ def get_module_state_info(module_id: int, db: Session = Depends(get_db)):
     return result
 
 
-@router.get("/{module_id}/state-resources", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/state-resources", dependencies=[Depends(require_module_read_access)])
 def get_module_state_resources(module_id: int, db: Session = Depends(get_db)):
     """
     Get list of resources managed by a module's state.

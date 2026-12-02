@@ -4,11 +4,8 @@ Project Secrets API Routes
 Endpoints for managing project-level secrets (files and values).
 """
 
-import base64
-import io
-import json
 import logging
-import tarfile
+from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from pydantic import BaseModel
@@ -18,22 +15,31 @@ from core.cache import cache
 from core.errors import BadRequestError, NotFoundError, handle_route_errors
 from database import get_db
 from models import User
-from routes.auth import require_project_owner, require_viewer
+from routes.auth import (
+    require_project_owner,
+    require_project_read_access,
+)
+from services.credential_normalization import SPECIAL_CREDENTIAL_NAMES, normalize_special_credential_upload
+from services.secret_containment import (
+    REDACTED_VALUE,
+    _has_active_secret_for_path,
+    build_scoped_secret_identity,
+    collect_project_module_schemas,
+    deactivate_scoped_secret,
+    upsert_encrypted_project_secret,
+)
 from services.secrets_service import SecretsService
 from services.stack_deployment_service import StackDeploymentService
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-SPECIAL_SECRET_NAME_MAP = {
-    "cne_pull_secret": "cne_pull_secret",
-    "jwt_token": "jwt_token",
-}
 
 
 def _invalidate_secrets_cache(project_id: int):
-    """PERF-013: Invalidate required secrets cache when secrets change."""
+    """PERF-013: Invalidate required secrets and project variable caches when secrets change."""
     cache.delete_pattern(f"project:secrets:required:{project_id}:*")
+    cache.delete(f"project:variables:{project_id}")
 
 
 # Pydantic models for request/response
@@ -67,275 +73,8 @@ class SecretResponse(BaseModel):
     last_used_at: str | None
 
 
-def _validate_jwt_token(value: str) -> tuple[bool, str | None]:
-    token = (value or "").strip()
-    if not token:
-        return False, "JWT token is empty"
-    if token.count(".") != 2:
-        return False, "JWT must have three dot-separated segments"
-    return True, None
-
-
-def _validate_cne_pull_secret(value: str) -> tuple[bool, str | None]:
-    try:
-        decoded = base64.b64decode(value.strip()).decode("utf-8")
-    except Exception as exc:
-        return False, f"cne_pull_secret is not valid base64: {exc}"
-
-    try:
-        parsed = json.loads(decoded)
-    except Exception as exc:
-        return False, f"cne_pull_secret decoded content is not valid JSON: {exc}"
-
-    auths = parsed.get("auths") if isinstance(parsed, dict) else None
-    if not isinstance(auths, dict):
-        return False, "cne_pull_secret JSON must contain an 'auths' object"
-
-    host_entry = auths.get("repo.f5.com")
-    if not isinstance(host_entry, dict):
-        return False, "cne_pull_secret auths must include repo.f5.com"
-    if not host_entry.get("auth"):
-        return False, "cne_pull_secret auths.repo.f5.com.auth is missing"
-    return True, None
-
-
-def _extract_jwt_from_text(raw_text: str) -> str:
-    text = (raw_text or "").strip()
-    if not text:
-        raise BadRequestError("Uploaded JWT payload is empty", code="INVALID_JWT_UPLOAD")
-
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            for key in ("jwt_token", "jwt", "token"):
-                candidate = parsed.get(key)
-                if isinstance(candidate, str) and candidate.strip():
-                    text = candidate.strip()
-                    break
-    except Exception:
-        pass
-
-    ok, error = _validate_jwt_token(text)
-    if not ok:
-        raise BadRequestError(
-            f"Invalid JWT upload: {error}",
-            code="INVALID_JWT_UPLOAD",
-        )
-    return text
-
-
-def _extract_cne_pull_secret_from_text(raw_text: str) -> str:
-    text = (raw_text or "").strip()
-    if not text:
-        raise BadRequestError("Uploaded FAR payload is empty", code="INVALID_FAR_UPLOAD")
-
-    def _try_as_docker_json_string(candidate: str) -> str | None:
-        try:
-            parsed_candidate = json.loads(candidate)
-            if isinstance(parsed_candidate, dict) and isinstance(parsed_candidate.get("auths"), dict):
-                canonical = json.dumps(parsed_candidate, separators=(",", ":"))
-                b64_candidate = base64.b64encode(canonical.encode("utf-8")).decode("utf-8")
-                ok_candidate, _ = _validate_cne_pull_secret(b64_candidate)
-                if ok_candidate:
-                    return b64_candidate
-        except Exception:
-            return None
-        return None
-
-    def _try_as_base64_string(candidate: str) -> str | None:
-        ok_candidate, _ = _validate_cne_pull_secret(candidate)
-        return candidate if ok_candidate else None
-
-    def _try_as_gcp_service_account_key(candidate: str) -> str | None:
-        """Convert a GCP service account JSON key into dockerconfigjson for repo.f5.com.
-
-        FAR credentials from F5 are distributed as GCP service account keys
-        (JSON with type field set to service_account).  The Kubernetes Secret
-        needs a dockerconfigjson whose auths.repo.f5.com.auth value is
-        base64(_json_key:<sa-key-json>).
-        """
-        try:
-            parsed_sa = json.loads(candidate)
-            if not isinstance(parsed_sa, dict):
-                return None
-            if parsed_sa.get("type") != "service_account":
-                return None
-            auth_value = base64.b64encode(("_json_key:" + candidate).encode("utf-8")).decode("utf-8")
-            docker_config = {"auths": {"repo.f5.com": {"auth": auth_value}}}
-            canonical = json.dumps(docker_config, separators=(",", ":"))
-            b64 = base64.b64encode(canonical.encode("utf-8")).decode("utf-8")
-            ok, _ = _validate_cne_pull_secret(b64)
-            return b64 if ok else None
-        except Exception:
-            return None
-
-    def _try_b64_decode_then_sa(candidate: str) -> str | None:
-        """If *candidate* is base64-encoded text, decode it and check if the
-        decoded content is a GCP service account key or docker config JSON."""
-        try:
-            decoded = base64.b64decode(candidate).decode("utf-8")
-        except Exception:
-            return None
-        # Decoded is docker config directly?
-        result = _try_as_docker_json_string(decoded)
-        if result:
-            return result
-        # Decoded is a GCP SA key?
-        result = _try_as_gcp_service_account_key(decoded)
-        if result:
-            return result
-        return None
-
-    def _collect_string_candidates(value: object) -> list[str]:
-        out: list[str] = []
-        if isinstance(value, str):
-            s = value.strip()
-            if s:
-                out.append(s)
-                if "=" in s:
-                    # Handle env-style lines, e.g. CNE_PULL_SECRET=...
-                    out.append(s.split("=", 1)[1].strip().strip('"').strip("'"))
-        elif isinstance(value, dict):
-            for v in value.values():
-                out.extend(_collect_string_candidates(v))
-        elif isinstance(value, list):
-            for v in value:
-                out.extend(_collect_string_candidates(v))
-        return out
-
-    # If plain JSON docker config, canonicalize and base64-encode.
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            # Already a valid docker config with auths?
-            if isinstance(parsed.get("auths"), dict):
-                canonical = json.dumps(parsed, separators=(",", ":"))
-                b64 = base64.b64encode(canonical.encode("utf-8")).decode("utf-8")
-                ok, error = _validate_cne_pull_secret(b64)
-                if not ok:
-                    raise BadRequestError(f"Invalid FAR upload: {error}", code="INVALID_FAR_UPLOAD")
-                return b64
-
-            # GCP service account key? Convert to dockerconfigjson.
-            sa_result = _try_as_gcp_service_account_key(text)
-            if sa_result:
-                return sa_result
-
-            for key in ("cne_pull_secret", ".dockerconfigjson"):
-                nested = parsed.get(key)
-                if isinstance(nested, str) and nested.strip():
-                    return _extract_cne_pull_secret_from_text(nested)
-
-            data_obj = parsed.get("data")
-            if isinstance(data_obj, dict):
-                nested = data_obj.get(".dockerconfigjson")
-                if isinstance(nested, str) and nested.strip():
-                    return _extract_cne_pull_secret_from_text(nested)
-
-            # Broad fallback: scan any embedded string values for docker JSON/base64 payloads.
-            for candidate in _collect_string_candidates(parsed):
-                for tryf in (
-                    _try_as_docker_json_string,
-                    _try_as_gcp_service_account_key,
-                    _try_as_base64_string,
-                    _try_b64_decode_then_sa,
-                ):
-                    normalized = tryf(candidate)
-                    if normalized:
-                        return normalized
-    except BadRequestError:
-        raise
-    except Exception:
-        pass
-
-    # Text fallback: try raw text as base64 containing a SA key or docker config.
-    b64_result = _try_b64_decode_then_sa(text)
-    if b64_result:
-        return b64_result
-
-    # Text fallback: try to detect payload hidden in line/value wrappers.
-    for candidate in _collect_string_candidates(text):
-        for tryf in (
-            _try_as_docker_json_string,
-            _try_as_gcp_service_account_key,
-            _try_as_base64_string,
-            _try_b64_decode_then_sa,
-        ):
-            normalized = tryf(candidate)
-            if normalized:
-                return normalized
-
-    # Fallback: treat as base64 docker config.
-    ok, error = _validate_cne_pull_secret(text)
-    if not ok:
-        raise BadRequestError(
-            f"Invalid FAR upload: {error}",
-            code="INVALID_FAR_UPLOAD",
-        )
-    return text
-
-
-def _extract_texts_from_tarball(content: bytes) -> list[str]:
-    try:
-        with tarfile.open(fileobj=io.BytesIO(content), mode="r:*") as tar:
-            members = [m for m in tar.getmembers() if m.isfile()]
-            if not members:
-                raise BadRequestError("Uploaded FAR archive contains no files", code="INVALID_FAR_UPLOAD")
-
-            preferred = sorted(
-                members,
-                key=lambda m: (
-                    0 if "cne" in m.name.lower() or "pull" in m.name.lower() else 1,
-                    0 if m.name.lower().endswith((".json", ".txt")) else 1,
-                    -m.size,
-                ),
-            )
-            texts: list[str] = []
-            for member in preferred:
-                f = tar.extractfile(member)
-                if not f:
-                    continue
-                data = f.read()
-                if data:
-                    texts.append(data.decode("utf-8", errors="ignore"))
-            if texts:
-                return texts
-    except BadRequestError:
-        raise
-    except Exception as exc:
-        raise BadRequestError(
-            f"Failed to parse FAR archive: {exc}",
-            code="INVALID_FAR_UPLOAD",
-        ) from exc
-
-    raise BadRequestError("Unable to read FAR content from archive", code="INVALID_FAR_UPLOAD")
-
-
-def _normalize_special_secret_upload(secret_name: str, filename: str | None, content: bytes) -> str:
-    name = secret_name.strip().lower()
-    filename_lower = (filename or "").strip().lower()
-    raw_text = content.decode("utf-8", errors="ignore")
-
-    if name == "jwt_token":
-        return _extract_jwt_from_text(raw_text)
-
-    if name == "cne_pull_secret":
-        if filename_lower.endswith((".tgz", ".tar.gz", ".tar")):
-            errors: list[str] = []
-            for candidate in _extract_texts_from_tarball(content):
-                try:
-                    return _extract_cne_pull_secret_from_text(candidate)
-                except BadRequestError as exc:
-                    errors.append(str(exc))
-            message = errors[0] if errors else "Unable to read FAR content from archive"
-            raise BadRequestError(message, code="INVALID_FAR_UPLOAD")
-        return _extract_cne_pull_secret_from_text(raw_text)
-
-    raise BadRequestError(f"Unsupported special secret '{secret_name}'", code="INVALID_SECRET_KIND")
-
-
 # --- List Secrets ---
-@router.get("/api/projects/{project_id}/secrets", dependencies=[Depends(require_viewer)])
+@router.get("/api/projects/{project_id}/secrets", dependencies=[Depends(require_project_read_access)])
 @handle_route_errors("list project secrets")
 def list_project_secrets(project_id: int, db: Session = Depends(get_db)):
     """
@@ -442,8 +181,8 @@ async def import_special_secret(
     - cne_pull_secret: accepts .tgz/.tar/.json/.txt payloads and normalizes to base64 docker config
     - jwt_token: accepts .jwt/.txt/.json payloads and extracts token
     """
-    normalized_secret = SPECIAL_SECRET_NAME_MAP.get(secret_name.strip().lower())
-    if not normalized_secret:
+    normalized_secret = secret_name.strip().lower()
+    if normalized_secret not in SPECIAL_CREDENTIAL_NAMES:
         raise BadRequestError(
             "Unsupported secret_name. Use cne_pull_secret or jwt_token.",
             code="INVALID_SECRET_KIND",
@@ -456,7 +195,7 @@ async def import_special_secret(
     import asyncio
 
     def _upsert_special_secret():
-        normalized_value = _normalize_special_secret_upload(normalized_secret, file.filename, content)
+        normalized_value = normalize_special_credential_upload(normalized_secret, file.filename, content)
 
         service = SecretsService(db)
         existing = service.get_secret_by_name(project_id, normalized_secret)
@@ -607,7 +346,9 @@ def update_stack_variable_secret(
     Finds the active stack instance for this project and updates the
     named variable wherever it appears (flat or nested under a module path).
     """
-    from models import StackInstance
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from models import ProjectSecret, StackInstance
 
     stack = (
         db.query(StackInstance)
@@ -618,29 +359,101 @@ def update_stack_variable_secret(
         .order_by(StackInstance.created_at.desc())
         .first()
     )
-    if not stack or not stack.variables:
+    if not stack:
         raise NotFoundError("stack_instance", "active")
 
-    variables = dict(stack.variables)
-    updated = False
+    variables = dict(stack.variables or {})
+    matched_scopes: list[str | None] = []
+    legacy_values_by_scope: dict[str | None, Any] = {}
+    scrubbed = False
 
-    # Update flat variable
     if data.name in variables and not isinstance(variables[data.name], dict):
-        variables[data.name] = data.value
-        updated = True
+        legacy_val = variables.pop(data.name, None)
+        if legacy_val not in (None, "", REDACTED_VALUE):
+            legacy_values_by_scope[None] = legacy_val
+        matched_scopes.append(None)
+        scrubbed = True
 
-    # Update nested module-path variables
-    for module_path, module_vars in variables.items():
+    for module_path, module_vars in list(variables.items()):
         if isinstance(module_vars, dict) and data.name in module_vars:
             module_vars_copy = dict(module_vars)
-            module_vars_copy[data.name] = data.value
+            legacy_val = module_vars_copy.pop(data.name, None)
+            if legacy_val not in (None, "", REDACTED_VALUE):
+                legacy_values_by_scope[module_path] = legacy_val
             variables[module_path] = module_vars_copy
-            updated = True
+            matched_scopes.append(module_path)
+            scrubbed = True
 
-    if not updated:
+    if not matched_scopes:
+        existing_secrets = (
+            db.query(ProjectSecret)
+            .filter(
+                ProjectSecret.project_id == project_id,
+                ProjectSecret.is_active.is_(True),
+            )
+            .all()
+        )
+        for sec in existing_secrets:
+            if sec.name == data.name or sec.target_variable_name == data.name:
+                matched_scopes.append(sec.target_module_path)
+
+    if not matched_scopes:
+        proj_top, _, _ = collect_project_module_schemas(db, project_id)
+        if data.name in proj_top:
+            matched_scopes.append(None)
+
+    if not matched_scopes:
         raise NotFoundError("stack_variable", data.name)
 
-    stack.variables = variables
+    # First migrate any unmigrated legacy plaintext value before handling '[REDACTED]' or empty clear
+    for scope, legacy_val in legacy_values_by_scope.items():
+        sec_name, target_mod, target_var = build_scoped_secret_identity((data.name,), module_scope=scope)
+        upsert_encrypted_project_secret(
+            db,
+            validate_special_credentials=False,
+            project_id=project_id,
+            name=sec_name,
+            raw_value=legacy_val,
+            target_module_path=target_mod,
+            target_variable_name=target_var,
+        )
+
+    raw_submitted = data.value
+    if isinstance(raw_submitted, str) and raw_submitted.strip() == REDACTED_VALUE:
+        for scope in dict.fromkeys(matched_scopes):
+            if not _has_active_secret_for_path(
+                db,
+                project_id=project_id,
+                var_path=(data.name,),
+                module_scope=scope,
+            ):
+                raise BadRequestError(
+                    f"Redaction placeholder '[REDACTED]' cannot be submitted for unset secret '{data.name}'"
+                )
+    elif raw_submitted is None or (isinstance(raw_submitted, str) and raw_submitted.strip() == ""):
+        for scope in dict.fromkeys(matched_scopes):
+            deactivate_scoped_secret(
+                db,
+                project_id=project_id,
+                var_path=(data.name,),
+                module_scope=scope,
+            )
+    else:
+        for scope in dict.fromkeys(matched_scopes):
+            sec_name, target_mod, target_var = build_scoped_secret_identity((data.name,), module_scope=scope)
+            upsert_encrypted_project_secret(
+                db,
+                project_id=project_id,
+                name=sec_name,
+                raw_value=raw_submitted,
+                target_module_path=target_mod,
+                target_variable_name=target_var,
+            )
+
+    if scrubbed:
+        stack.variables = variables
+        flag_modified(stack, "variables")
+
     db.commit()
     _invalidate_secrets_cache(project_id)
     return {"success": True, "name": data.name}
@@ -660,7 +473,9 @@ def delete_stack_variable_secret(
     Sets the value to empty string rather than deleting the key,
     so the module input structure is preserved.
     """
-    from models import StackInstance
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from models import ProjectSecret, StackInstance
 
     stack = (
         db.query(StackInstance)
@@ -671,36 +486,54 @@ def delete_stack_variable_secret(
         .order_by(StackInstance.created_at.desc())
         .first()
     )
-    if not stack or not stack.variables:
+    if not stack:
         raise NotFoundError("stack_instance", "active")
 
-    variables = dict(stack.variables)
+    variables = dict(stack.variables or {})
     cleared = False
 
-    # Clear flat variable
     if name in variables and not isinstance(variables[name], dict):
-        variables[name] = ""
+        variables.pop(name, None)
         cleared = True
 
-    # Clear nested module-path variables
-    for module_path, module_vars in variables.items():
+    for module_path, module_vars in list(variables.items()):
         if isinstance(module_vars, dict) and name in module_vars:
             module_vars_copy = dict(module_vars)
-            module_vars_copy[name] = ""
+            module_vars_copy.pop(name, None)
             variables[module_path] = module_vars_copy
+            cleared = True
+
+    matching_secrets = (
+        db.query(ProjectSecret)
+        .filter(
+            ProjectSecret.project_id == project_id,
+            ProjectSecret.is_active.is_(True),
+        )
+        .all()
+    )
+    for sec in matching_secrets:
+        if sec.name == name or sec.target_variable_name == name:
+            sec.is_active = False
             cleared = True
 
     if not cleared:
         raise NotFoundError("stack_variable", name)
 
     stack.variables = variables
+    flag_modified(stack, "variables")
+    from services.credential_normalization import special_credential_name
+
+    if special_credential_name(name, name) == "jwt_token":
+        from services.stack_verification_service import invalidate_project_license_verification
+
+        invalidate_project_license_verification(db, project_id)
     db.commit()
     _invalidate_secrets_cache(project_id)
     return {"success": True}
 
 
 # --- Get Required Secrets for Stack ---
-@router.get("/api/projects/{project_id}/secrets/required", dependencies=[Depends(require_viewer)])
+@router.get("/api/projects/{project_id}/secrets/required", dependencies=[Depends(require_project_read_access)])
 @handle_route_errors("get required secrets")
 def get_required_secrets(project_id: int, stack_slug: str | None = None, db: Session = Depends(get_db)):
     """

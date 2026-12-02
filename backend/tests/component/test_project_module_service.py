@@ -244,7 +244,20 @@ class TestAddModule:
 
         assert result["success"] is True
         modules = svc.list_modules(project.id)
-        assert modules["modules"][0]["variable_overrides"]["ibmcloud_api_key"] == "secret"
+        assert modules["modules"][0]["variable_overrides"]["ibmcloud_api_key"] == "[REDACTED]"
+        assert modules["modules"][0]["has_sensitive"] is True
+
+        from models import ProjectModule
+        from services.secrets_service import SecretsService
+
+        pm_row = db.query(ProjectModule).filter(ProjectModule.id == result["module_id"]).first()
+        assert "ibmcloud_api_key" not in (pm_row.variable_overrides or {})
+        assert (
+            SecretsService(db).get_secrets_for_execution(
+                project.id, path_in_project="infra/ibm_roks_single_nic"
+            )["ibmcloud_api_key"]
+            == "secret"
+        )
 
     def test_manifest_inputs_are_returned_from_module_variables_endpoint(
         self,

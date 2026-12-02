@@ -10,9 +10,9 @@ named :class:`ContainerRegistry` per host, and assembles ONE merged
 ``dockerconfigjson`` whose ``auths`` cover all hosts. The merged document is the
 project's ``cne_pull_secret``.
 
-Two no-op supply-chain hooks (:func:`mirror_image`, :func:`verify_signature`)
-mark the call sites where image mirroring and cosign signature verification will
-plug in later — they are pass-through today (no mirror target / cosign policy).
+:func:`mirror_image` is a pass-through hook (no mirror target yet).
+:func:`verify_signature` / :func:`verify_artifact_digest` fail closed on any
+node without an immutable ``sha256`` digest pin (cosign plugs in there later).
 
 This module does DB reads (resolving registries + referenced artifacts) but the
 pure pull-secret assembly (:func:`build_merged_dockerconfigjson`) is a free
@@ -24,9 +24,11 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 
 from sqlalchemy.orm import Session
 
+from core.errors import ConflictError
 from models import ContainerRegistry, ModuleLibrary
 from models.container_registry import DERIVED_TYPES
 from services.container_registry_service import (
@@ -38,6 +40,8 @@ from services.defaults_service import get_default
 logger = logging.getLogger(__name__)
 
 REGISTRY_HOST_ALLOWLIST_KEY = "container.registry_host_allowlist"
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_DIGEST_REF_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 
 
 class SupplyChainPolicyError(Exception):
@@ -59,15 +63,24 @@ def mirror_image(image_ref: str) -> str:
 
 
 def verify_signature(image_ref: str) -> bool:
-    """Verify the cosign signature of ``image_ref``.
+    """Verify ``image_ref`` is an immutable ``repo@sha256:<64-hex>`` reference.
 
-    TODO(supply-chain): no cosign policy / trust root is configured yet. Once a
-    verification policy exists, run ``cosign verify`` against the digest-pinned
-    reference and fail closed on an unsigned / untrusted image. Pass-through for
-    now — always returns True so the call site is wired and behavior is
-    unchanged.
+    TODO(supply-chain): no cosign policy / trust root is configured yet; once one
+    exists, run ``cosign verify`` here too. Until then this is the fail-closed
+    digest-pin integrity gate -- a tag-only or malformed reference never passes.
     """
-    return True
+    return bool(_DIGEST_REF_RE.match(image_ref or ""))
+
+
+def verify_artifact_digest(manifest: dict, label: str) -> None:
+    """Fail closed unless a ``container_image`` node declares a pinned sha256 digest."""
+    block = manifest.get("container_image") if isinstance(manifest, dict) else None
+    digest = (block.get("digest") or "").strip() if isinstance(block, dict) else ""
+    if not _DIGEST_RE.match(digest):
+        raise SupplyChainPolicyError(f"Artifact '{label}' must declare an immutable 'sha256:<64 hex>' digest.")
+    image_ref = _image_ref(block)
+    if not image_ref or not verify_signature(image_ref):
+        raise SupplyChainPolicyError(f"Artifact '{label}' image reference failed digest-pin verification.")
 
 
 # ── Graph walk ───────────────────────────────────────────────────────────────
@@ -84,26 +97,26 @@ def collect_container_image_hosts(db: Session, library_module: ModuleLibrary) ->
     hosts: list[str] = []
     seen: set[str] = set()
 
-    def _add_host(manifest: dict | None) -> None:
+    def _add_host(manifest: dict | None, label: str) -> None:
         if not isinstance(manifest, dict):
             return
         if manifest.get("kind") and manifest.get("kind") != "container_image":
             return
         block = manifest.get("container_image")
-        if not isinstance(block, dict):
+        if manifest.get("kind") != "container_image" and not isinstance(block, dict):
             return
+        verify_artifact_digest(manifest, label)  # PKG-E-08: kind=container_image without a block fails closed
+        assert isinstance(block, dict)
         host = (block.get("registry_host") or "").strip().lower()
         if host and host not in seen:
             seen.add(host)
             hosts.append(host)
-        # Wire the supply-chain hooks against this node's image (no-op today).
         image_ref = _image_ref(block)
         if image_ref:
             mirror_image(image_ref)
-            verify_signature(image_ref)
 
     # Root module.
-    _add_host(getattr(library_module, "pack_manifest", None))
+    _add_host(getattr(library_module, "pack_manifest", None), str(getattr(library_module, "name", "root")))
 
     # Referenced artifacts (one DB lookup per node by name@version).
     graph = getattr(library_module, "artifact_references", None) or {}
@@ -112,8 +125,8 @@ def collect_container_image_hosts(db: Session, library_module: ModuleLibrary) ->
     for node_id in nodes or []:
         if node_id == root_id:
             continue
-        ref_manifest = _resolve_referenced_manifest(db, str(node_id))
-        _add_host(ref_manifest)
+        ref_manifest = _resolve_referenced_manifest(db, str(node_id), library_module)
+        _add_host(ref_manifest, str(node_id))
 
     return hosts
 
@@ -127,14 +140,32 @@ def _image_ref(block: dict) -> str | None:
     return None
 
 
-def _resolve_referenced_manifest(db: Session, node_id: str) -> dict | None:
-    """Resolve a ``name@version`` reference to a ModuleLibrary's pack_manifest."""
+def _resolve_referenced_manifest(db: Session, node_id: str, root_module: ModuleLibrary | None = None) -> dict | None:
+    """Resolve a ``name@version`` reference to an ACTIVE ModuleLibrary's pack_manifest.
+
+    Scoped to active rows from active sources and the pinned version, preferring
+    the root module's own source then the canonical shared source; divergent
+    cross-source content fails closed. An unresolvable reference fails closed.
+    """
+    from services.module_resolution import _row_order, active_module_source, select_source_aware, source_priority_ids
+
     name, _, version = node_id.partition("@")
-    query = db.query(ModuleLibrary).filter(ModuleLibrary.name == name.strip())
-    if version.strip():
-        query = query.filter(ModuleLibrary.version == version.strip())
-    lib = query.first()
-    return getattr(lib, "pack_manifest", None) if lib else None
+    if not name.strip() or not version.strip():
+        raise SupplyChainPolicyError(f"Referenced artifact '{node_id}' must be pinned as name@version.")
+    query = db.query(ModuleLibrary).filter(
+        ModuleLibrary.name == name.strip(),
+        ModuleLibrary.version == version.strip(),
+        ModuleLibrary.is_active.is_(True),
+        active_module_source(),
+    )
+    preferred = source_priority_ids(db, module_source_id=getattr(root_module, "module_source_id", None))
+    try:
+        lib = select_source_aware(query.order_by(*_row_order()).all(), node_id, preferred)
+    except ConflictError as exc:
+        raise SupplyChainPolicyError(exc.message) from exc
+    if lib is None:
+        raise SupplyChainPolicyError(f"Referenced artifact '{node_id}' is not an active catalog module.")
+    return getattr(lib, "pack_manifest", None)
 
 
 # ── Per-host credential resolution + merge ───────────────────────────────────

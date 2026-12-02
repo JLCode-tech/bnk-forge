@@ -7,7 +7,7 @@ from packaging.version import InvalidVersion, Version
 from sqlalchemy.orm import Session
 
 from core.encryption import encrypt_value
-from core.errors import ConflictError, DecryptionError, NotFoundError
+from core.errors import BadRequestError, ConflictError, DecryptionError, NotFoundError
 from models.bnk_deployable_release import BnkDeployableRelease
 from models.release_source import ReleaseSource
 from schemas.release_source import (
@@ -20,6 +20,7 @@ from schemas.release_source import (
     ReleaseSourceUpdate,
 )
 from services.bare_metal.release_source_oci import registry_session  # module-level for patchability
+from utils.release_identity import release_line
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,8 @@ def _is_prerelease(tag: str) -> bool:
     if "-" not in tag:
         return False
     first_post = tag.split("-")[1]
+    if first_post.lower() == "ehf" and len(tag.split("-")) > 2 and tag.split("-")[2].isdigit():
+        return False
     return bool(first_post) and not first_post[0].isdigit()
 
 
@@ -137,10 +140,12 @@ class ReleaseSourceService:
     def delete_source(self, source_id: int) -> None:
         """Delete a release source.
 
-        Catalog rows keep their source_id → NULL via FK ON DELETE SET NULL;
-        no cascade delete of catalog rows is performed.
+        Refuse deletion while catalog rows reference this source: ON DELETE
+        SET NULL would otherwise silently discard their provenance.
         """
         source = self.get_source(source_id)
+        if self.db.query(BnkDeployableRelease.id).filter(BnkDeployableRelease.source_id == source_id).first():
+            raise ConflictError("release_source", "Cannot delete source: catalog releases retain its provenance")
         self.db.delete(source)
         self.db.flush()
 
@@ -163,6 +168,8 @@ class ReleaseSourceService:
         preserved on success or overwritten with "error" on failure.
         """
         source = self.get_source(source_id)
+        if not source.is_active:
+            raise BadRequestError("Release source is inactive", code="SOURCE_INACTIVE")
         source.sync_status = "syncing"
         self.db.flush()
 
@@ -232,7 +239,12 @@ class ReleaseSourceService:
         # Cross-reference existing catalog rows.
         existing_versions: set[str] = {
             row.bnk_manifest_version
-            for row in self.db.query(BnkDeployableRelease.bnk_manifest_version).all()
+            for row in self.db.query(BnkDeployableRelease.bnk_manifest_version).filter(
+                (BnkDeployableRelease.source_id == source_id) | (
+                    BnkDeployableRelease.source_id.is_(None) & BnkDeployableRelease.full_manifest.isnot(None)
+                ),
+                BnkDeployableRelease.is_active.is_(True),
+            ).all()
             if row.bnk_manifest_version
         }
 
@@ -240,7 +252,10 @@ class ReleaseSourceService:
         annotated = [
             ReleaseSourceTag(
                 tag=t,
-                in_catalog=t in existing_versions,
+                in_catalog=(
+                    t in existing_versions
+                    or (t == release_line(t) and any(release_line(v) == t for v in existing_versions))
+                ),
                 prerelease=_is_prerelease(t),
             )
             for t in sorted_tags
@@ -268,6 +283,8 @@ class ReleaseSourceService:
         Returns PullTagsSummary with added / skipped / failed lists.
         """
         source = self.get_source(source_id)
+        if not source.is_active:
+            raise BadRequestError("Release source is inactive", code="SOURCE_INACTIVE")
         source.sync_status = "syncing"
         self.db.flush()
 
@@ -279,7 +296,7 @@ class ReleaseSourceService:
 
         try:
             with registry_session(source) as sess:
-                for tag in tags:
+                for tag in sorted(set(tags)):
                     # Network I/O outside savepoint — a pull failure is recorded in failed[].
                     try:
                         manifest_yaml = sess.pull_manifest_yaml(tag)
@@ -306,7 +323,9 @@ class ReleaseSourceService:
                             result = DeployableReleaseRefreshService(
                                 self.db
                             ).refresh_deployable_releases_from_oci(
-                                manifest_yaml, source_id=source_id, oci_tag=tag
+                                manifest_yaml, source_id=source_id, oci_tag=tag,
+                                oci_digest=(getattr(sess, "last_manifest_digest", None)
+                                            if isinstance(getattr(sess, "last_manifest_digest", None), str) else None),
                             )
                     except Exception as db_exc:
                         logger.warning(

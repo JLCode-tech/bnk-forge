@@ -203,25 +203,6 @@ class TestReleaseRegistryAndPreflight:
         assert curr["latest_in_track"] == "2.4.3"
         assert curr["upgrade_recommended"] is True
 
-    def test_preflight_pull_secret_formats_and_expired_jwt(self):
-        sa = json.dumps({"type": "service_account", "private_key": "pem"})
-        sa_b64 = base64.b64encode(sa.encode("utf-8")).decode("ascii")
-        assert StackDeploymentService._validate_cne_pull_secret(sa) == (True, None)
-        assert StackDeploymentService._validate_cne_pull_secret(sa_b64) == (True, None)
-
-        dcfg = json.dumps({"auths": {"repo.f5.com": {"auth": "dTpw"}}})
-        assert StackDeploymentService._validate_cne_pull_secret(dcfg) == (True, None)
-        assert StackDeploymentService._validate_cne_pull_secret(
-            base64.b64encode(dcfg.encode("utf-8")).decode("ascii")
-        ) == (True, None)
-
-        exp_payload = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) - 60}).encode()).decode().rstrip("=")
-        valid_payload = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 3600}).encode()).decode().rstrip("=")
-        ok_exp, msg_exp = StackDeploymentService._validate_jwt_token(f"hdr.{exp_payload}.sig")
-        assert ok_exp is False
-        assert "expired" in (msg_exp or "").lower()
-        assert StackDeploymentService._validate_jwt_token(f"hdr.{valid_payload}.sig") == (True, None)
-
 
 @pytest.mark.unit
 class TestBrownfieldEksScannerAndLifecycle:

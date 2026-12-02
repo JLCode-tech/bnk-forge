@@ -19,10 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import or_
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 from core.errors import BadRequestError, ForbiddenError, NotFoundError
 from models import (
+    BlueprintRelease,
     ModuleLibrary,
     ProjectModule,
     StackInstance,
@@ -33,6 +34,16 @@ from modules import get_module_registry
 from services.base_service import BaseService
 from services.module_capabilities import serialize_engine_metadata
 from services.module_resolution import _map_order, resolve_module_row
+from services.secret_containment import (
+    active_secret_presence_for_project,
+    collect_catalog_module_sensitivity,
+    collect_module_effective_sensitivity,
+    collect_project_module_schemas,
+    collect_sensitive_schema_info,
+    extract_and_persist_secrets,
+    redact_log_text_for_project,
+    redact_variables_dict,
+)
 from services.workspace_manager import WorkspaceManager
 from utils.security import is_sensitive_input
 
@@ -87,18 +98,35 @@ class StackService(BaseService):
     def _persist_stack_variable_defaults(self, project, variables: dict | None) -> None:
         """Persist stack-derived shared defaults onto project.project_variables.
 
-        Uses explicit JSON dirty-flagging so updates are reliably written even when
-        the JSON payload is semantically similar to previous in-memory state.
+        Routes any sensitive values into encrypted ProjectSecret storage and strips
+        plaintext secrets before writing to project.project_variables.
         """
         if not variables or not isinstance(variables, dict):
             return
 
+        all_top, all_nested, by_path = collect_project_module_schemas(self.db, project.id)
+        sanitized_input, _ = extract_and_persist_secrets(
+            self.db,
+            project_id=project.id,
+            variables=variables,
+            sensitive_top_names=all_top,
+            sensitive_nested_paths=all_nested,
+            module_schemas_by_path=by_path,
+        )
+
         existing_project_vars = project.project_variables if isinstance(project.project_variables, dict) else {}
         project_vars = dict(existing_project_vars)
         existing_variable_defaults = project_vars.get("variable_defaults", {})
-        variable_defaults = dict(existing_variable_defaults) if isinstance(existing_variable_defaults, dict) else {}
+        raw_existing_defaults = dict(existing_variable_defaults) if isinstance(existing_variable_defaults, dict) else {}
+        variable_defaults, _ = extract_and_persist_secrets(
+            self.db,
+            project_id=project.id,
+            variables=raw_existing_defaults,
+            sensitive_top_names=all_top,
+            sensitive_nested_paths=all_nested,
+        )
 
-        for key, value in self._extract_stack_variable_defaults(variables).items():
+        for key, value in self._extract_stack_variable_defaults(sanitized_input).items():
             variable_defaults[key] = value
 
         project_vars["variable_defaults"] = variable_defaults
@@ -168,6 +196,8 @@ class StackService(BaseService):
             if isinstance(module, dict) and isinstance(module.get("path"), str)
         }
 
+        from services.module_resolution import active_module_source
+
         modules_by_path: dict[str, ModuleLibrary] = {}
         if module_paths:
             module_rows = (
@@ -175,6 +205,7 @@ class StackService(BaseService):
                 .filter(
                     ModuleLibrary.path.in_(module_paths),
                     ModuleLibrary.is_active,
+                    active_module_source(),
                 )
                 # D-033: multiple version rows may share a path. Ordering lives in
                 # services.module_resolution so this map cannot drift away from
@@ -197,6 +228,15 @@ class StackService(BaseService):
 
             serialized = dict(module)
             module_path = module.get("path")
+            if isinstance(serialized.get("variables"), dict):
+                cat_top, cat_nested, _ = collect_catalog_module_sensitivity(
+                    self.db, module_path if isinstance(module_path, str) else None
+                )
+                serialized["variables"] = redact_variables_dict(
+                    serialized["variables"],
+                    sensitive_top_names=cat_top,
+                    sensitive_nested_paths=cat_nested,
+                )
             library_module = modules_by_path.get(module_path) if isinstance(module_path, str) else None
             if library_module is not None:
                 serialized.update(serialize_engine_metadata(library_module))
@@ -287,6 +327,28 @@ class StackService(BaseService):
             category=template.category,
             raw_bnk_version=getattr(template, "bnk_version", None),
         )
+        prereq_top, prereq_nested = collect_sensitive_schema_info(
+            template_prerequisites=template.prerequisites
+        )
+        all_mod_top = set(prereq_top)
+        all_mod_nested = set(prereq_nested)
+        for mod_def in template.modules or []:
+            if isinstance(mod_def, dict):
+                mp = mod_def.get("path") or mod_def.get("module")
+                ct, cn, _ = collect_catalog_module_sensitivity(
+                    self.db, mp if isinstance(mp, str) else None
+                )
+                all_mod_top |= ct
+                all_mod_nested |= cn
+        safe_var_templates = (
+            redact_variables_dict(
+                template.variable_templates,
+                sensitive_top_names=all_mod_top,
+                sensitive_nested_paths=all_mod_nested,
+            )
+            if isinstance(template.variable_templates, dict)
+            else template.variable_templates
+        )
         return {
             "id": template.id,
             "name": template.name,
@@ -301,7 +363,7 @@ class StackService(BaseService):
             "estimated_cost": template.estimated_cost,
             "difficulty": template.difficulty,
             "modules": self._serialize_template_modules_with_capabilities(template.modules),
-            "variable_templates": template.variable_templates,
+            "variable_templates": safe_var_templates,
             "prerequisites": template.prerequisites,
             "tags": template.tags,
             "maturity": template.maturity,
@@ -463,7 +525,7 @@ class StackService(BaseService):
                     #    e.g. external_selfip (dialog) vs external_self_ips (catalog list))
                     if ctx_val is None:
                         ctx_val = resolve_dialog_field_default(inp_name, module_path or "", project_ctx)
-                    if ctx_val is not None:
+                    if ctx_val is not None and not input_def["sensitive"]:
                         input_def["default"] = ctx_val if isinstance(ctx_val, str) else str(ctx_val)
 
                 module_required.append(input_def)
@@ -608,13 +670,25 @@ class StackService(BaseService):
         template_modules = []
         for module in modules:
             lm = module.library_module
+            mod_top, mod_nested = collect_module_effective_sensitivity(self.db, module)
+            safe_mod_vars, _ = extract_and_persist_secrets(
+                self.db,
+                project_id=project_id,
+                variables=module.variables or {},
+                sensitive_top_names=mod_top,
+                sensitive_nested_paths=mod_nested,
+                persist=False,
+            )
+            src_type = getattr(lm, "source_type", None) or getattr(
+                getattr(lm, "source", None), "source_type", None
+            )
             template_modules.append(
                 {
-                    "path": lm.source_path if lm.source_type == "git" else lm.path,
+                    "path": lm.source_path if src_type == "git" and lm.source_path else lm.path,
                     "name": lm.name,
                     "required": True,
                     "description": lm.description,
-                    "variables": module.variables or {},
+                    "variables": safe_mod_vars,
                 }
             )
 
@@ -684,9 +758,41 @@ class StackService(BaseService):
         return duplicate
 
     def export_template(self, template_id: int) -> dict:
-        """Export a stack template as JSON."""
+        """Export a stack template as JSON (with defense-in-depth secret redaction)."""
         template = self._get_template_by_id(template_id)
         logger.info(f"Exported template {template_id}")
+        prereq_top, prereq_nested = collect_sensitive_schema_info(
+            template_prerequisites=template.prerequisites
+        )
+        all_mod_top = set(prereq_top)
+        all_mod_nested = set(prereq_nested)
+        exported_modules = []
+        for mod_def in template.modules or []:
+            if isinstance(mod_def, dict) and "variables" in mod_def and isinstance(mod_def["variables"], dict):
+                mod_copy = dict(mod_def)
+                mod_path = mod_def.get("path") or mod_def.get("module")
+                cat_top, cat_nested, _ = collect_catalog_module_sensitivity(
+                    self.db, mod_path if isinstance(mod_path, str) else None
+                )
+                all_mod_top |= cat_top
+                all_mod_nested |= cat_nested
+                mod_copy["variables"] = redact_variables_dict(
+                    mod_def["variables"],
+                    sensitive_top_names=prereq_top | cat_top,
+                    sensitive_nested_paths=prereq_nested | cat_nested,
+                )
+                exported_modules.append(mod_copy)
+            else:
+                exported_modules.append(mod_def)
+        var_templates = (
+            redact_variables_dict(
+                template.variable_templates,
+                sensitive_top_names=all_mod_top,
+                sensitive_nested_paths=all_mod_nested,
+            )
+            if isinstance(template.variable_templates, dict)
+            else template.variable_templates
+        )
         return {
             "name": template.name,
             "description": template.description,
@@ -697,8 +803,8 @@ class StackService(BaseService):
             "estimated_time": template.estimated_time,
             "estimated_cost": template.estimated_cost,
             "difficulty": template.difficulty,
-            "modules": template.modules,
-            "variable_templates": template.variable_templates,
+            "modules": exported_modules if template.modules is not None else None,
+            "variable_templates": var_templates,
             "prerequisites": template.prerequisites,
             "tags": template.tags,
             "version": template.version,
@@ -763,6 +869,63 @@ class StackService(BaseService):
     # Stack Instances
     # ================================================================
 
+    def _collect_template_sensitive_schemas(
+        self, template: StackTemplate | None, blueprint_release_id: int | None = None
+    ) -> tuple[set[str], set[tuple[str, ...]], dict[str, tuple[set[str], set[tuple[str, ...]]]]]:
+        """Collect sensitive schema definitions for a StackTemplate or BlueprintRelease."""
+        top_sensitive: set[str] = set()
+        nested_sensitive: set[tuple[str, ...]] = set()
+        by_path: dict[str, tuple[set[str], set[tuple[str, ...]]]] = {}
+
+        if template is not None:
+            t_top, t_nested = collect_sensitive_schema_info(template_prerequisites=template.prerequisites)
+            top_sensitive |= t_top
+            nested_sensitive |= t_nested
+            for module_def in template.modules or []:
+                if not isinstance(module_def, dict):
+                    continue
+                mod_path = module_def.get("path") or module_def.get("module")
+                if not isinstance(mod_path, str) or not mod_path:
+                    continue
+                lib_mod = resolve_module_row(self.db, mod_path)
+                if lib_mod is not None:
+                    m_top, m_nested = collect_sensitive_schema_info(
+                        variables_schema=lib_mod.variables_schema,
+                        inputs_metadata=lib_mod.inputs_metadata,
+                    )
+                    top_sensitive |= m_top
+                    nested_sensitive |= m_nested
+                    by_path[mod_path] = (m_top, m_nested)
+
+        if blueprint_release_id is not None:
+            release = self.db.query(BlueprintRelease).filter(BlueprintRelease.id == blueprint_release_id).first()
+            if release is not None and isinstance(release.manifest, dict):
+                bp_top, bp_nested = collect_sensitive_schema_info(blueprint_manifest=release.manifest)
+                top_sensitive |= bp_top
+                nested_sensitive |= bp_nested
+
+        return top_sensitive, nested_sensitive, by_path
+
+    def _redact_stack_variables(self, stack: StackInstance) -> dict | None:
+        """Return defense-in-depth redacted stack variables for read responses."""
+        if stack.variables is None:
+            return None
+        proj_top, proj_nested, proj_by_path = collect_project_module_schemas(self.db, stack.project_id)
+        tpl_top, tpl_nested, tpl_by_path = self._collect_template_sensitive_schemas(
+            stack.template, stack.blueprint_release_id
+        )
+        present_top, present_nested = active_secret_presence_for_project(self.db, stack.project_id)
+        merged_by_path = {**tpl_by_path, **proj_by_path}
+        return redact_variables_dict(
+            stack.variables,
+            sensitive_top_names=proj_top | tpl_top,
+            sensitive_nested_paths=proj_nested | tpl_nested,
+            module_schemas_by_path=merged_by_path,
+            present_secret_top_names=present_top,
+            present_secret_nested_paths=present_nested,
+            inject_present_secrets=False,
+        )
+
     def create_instance(
         self, project_id: int, template_id: int, name: str, variables: dict | None = None
     ) -> StackInstance:
@@ -780,12 +943,22 @@ class StackService(BaseService):
         if not template:
             raise NotFoundError("stack_template", template_id)
 
+        top_sensitive, nested_sensitive, by_path = self._collect_template_sensitive_schemas(template)
+        sanitized_variables, _ = extract_and_persist_secrets(
+            self.db,
+            project_id=project_id,
+            variables=variables or {},
+            sensitive_top_names=top_sensitive,
+            sensitive_nested_paths=nested_sensitive,
+            module_schemas_by_path=by_path,
+        )
+
         stack_instance = StackInstance(
             project_id=project_id,
             template_id=template_id,
             name=name,
             status=StackInstanceStatus.PENDING,
-            variables=variables or {},
+            variables=sanitized_variables,
             deployed_modules=[],
             current_step=0,
             total_steps=len(template.modules or []),
@@ -795,11 +968,17 @@ class StackService(BaseService):
         self.db.flush()
         self.db.refresh(stack_instance)
 
+        from services.release_lock_service import ensure_stack_release_lock
+        from services.stack_verification_service import reconcile_stack_verification
+
+        ensure_stack_release_lock(self.db, stack_instance)
+        reconcile_stack_verification(self.db, stack_instance)
+
         # Mirror stack-wide flat inputs into project variable defaults immediately
         # so all modules in the blueprint can reliably resolve shared inputs such as
         # user_ip across deploy/retry/resume flows.
-        if variables:
-            self._persist_stack_variable_defaults(project, variables)
+        if sanitized_variables:
+            self._persist_stack_variable_defaults(project, sanitized_variables)
             self.db.commit()
             self.db.refresh(project)
 
@@ -807,17 +986,21 @@ class StackService(BaseService):
         return stack_instance
 
     def list_instances(self, project_id: int, status: str | None = None) -> list[StackInstance]:
-        """List all stack instances in a project."""
+        """List all stack instances in a project (with defense-in-depth variable redaction)."""
         self._get_project(project_id)
 
         query = self.db.query(StackInstance).filter(StackInstance.project_id == project_id)
         if status:
             query = query.filter(StackInstance.status == status)
 
-        return query.order_by(StackInstance.created_at.desc()).all()
+        instances = query.order_by(StackInstance.created_at.desc()).all()
+        for inst in instances:
+            if inst.variables:
+                set_committed_value(inst, "variables", self._redact_stack_variables(inst))
+        return instances
 
     def get_instance(self, project_id: int, stack_id: int) -> StackInstance:
-        """Get a stack instance."""
+        """Get a stack instance (with defense-in-depth variable redaction)."""
         stack = self._get_stack(project_id, stack_id)
 
         modules = (
@@ -835,7 +1018,7 @@ class StackService(BaseService):
                 "path": module.path_in_project,
                 "status": module.status,
                 "deployment_order": module.deployment_order,
-                "error": module.deployment_error,
+                "error": redact_log_text_for_project(self.db, stack.project_id, module.deployment_error),
             }
 
             if module.library_module:
@@ -849,19 +1032,123 @@ class StackService(BaseService):
             "id": stack.id,
             "project_id": stack.project_id,
             "template_id": stack.template_id,
+            "blueprint_release_id": stack.blueprint_release_id,
+            "template_slug": stack.template_slug,
             "name": stack.name,
             "status": stack.status,
-            "variables": stack.variables,
+            "variables": self._redact_stack_variables(stack),
             "deployed_modules": [module.id for module in modules],
             "current_step": stack.current_step,
             "total_steps": stack.total_steps,
             "started_at": stack.started_at,
             "completed_at": stack.completed_at,
-            "error_message": stack.error_message,
+            "error_message": redact_log_text_for_project(self.db, stack.project_id, stack.error_message),
+            "infrastructure_created": bool(stack.infrastructure_created),
+            "bnk_ready": bool(stack.bnk_ready),
+            "licensed": bool(stack.licensed),
+            "traffic_verified": bool(stack.traffic_verified),
+            "verification_stage": stack.verification_stage or "unverified",
+            "verification_summary": stack.verification_summary,
+            "deployable_release_id": stack.deployable_release_id,
+            "release_selector": stack.release_selector,
+            "locked_resolved_tag": stack.locked_resolved_tag,
+            "locked_manifest_digest": stack.locked_manifest_digest,
+            "locked_archive_sha256": stack.locked_archive_sha256,
+            "locked_bom_sha256": stack.locked_bom_sha256,
+            "release_lock_revision": stack.release_lock_revision,
+            "release_locked_at": stack.release_locked_at,
             "created_at": stack.created_at,
             "updated_at": stack.updated_at,
             "modules": serialized_modules,
         }
+
+    def update_instance(
+        self,
+        project_id: int,
+        stack_id: int,
+        *,
+        name: str | None = None,
+        variables: dict | None = None,
+        deployable_release_id: int | None = None,
+    ) -> dict:
+        """Update stack instance configuration or release selector, invalidating superseded verification."""
+        from services.release_lock_service import extract_stack_bnk_selector, refresh_stack_release_lock
+        from services.stack_verification_service import invalidate_stack_verification_for_config_change
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        stack = self._get_stack(project_id, stack_id)
+        if name is not None:
+            stack.name = name
+
+        prior_selector = stack.release_selector or extract_stack_bnk_selector(self.db, stack)
+        selector_changed_to: str | None = None
+        config_changed = False
+
+        if variables is not None:
+            proj_top, proj_nested, proj_by_path = collect_project_module_schemas(self.db, project_id)
+            tpl_top, tpl_nested, tpl_by_path = self._collect_template_sensitive_schemas(
+                stack.template, stack.blueprint_release_id
+            )
+            sanitized_vars, _ = extract_and_persist_secrets(
+                self.db,
+                project_id=project_id,
+                variables=variables,
+                sensitive_top_names=proj_top | tpl_top,
+                sensitive_nested_paths=proj_nested | tpl_nested,
+                module_schemas_by_path={**tpl_by_path, **proj_by_path},
+                validate_redacted_placeholders=True,
+            )
+            merged_vars = dict(stack.variables or {})
+            merged_vars.update(sanitized_vars)
+            stack.variables = merged_vars
+            flag_modified(stack, "variables")
+            self._persist_stack_variable_defaults(stack.project, sanitized_vars)
+            config_changed = True
+
+            new_selector = extract_stack_bnk_selector(self.db, stack)
+            if new_selector and new_selector != prior_selector:
+                selector_changed_to = new_selector
+
+        if deployable_release_id is not None or selector_changed_to is not None:
+            inactive_reason = inactive_stack_reason(self.db, stack, deployable_release_id)
+            if inactive_reason:
+                raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
+            if deployable_release_id is not None:
+                self._stamp_host_release(stack, deployable_release_id)
+            refresh_stack_release_lock(
+                self.db,
+                stack,
+                bnk_manifest_version=selector_changed_to,
+                deployable_release_id=deployable_release_id,
+            )
+        elif config_changed:
+            invalidate_stack_verification_for_config_change(self.db, stack)
+
+        self.db.flush()
+        return self.get_instance(project_id, stack_id)
+
+    def refresh_release_lock(
+        self,
+        project_id: int,
+        stack_id: int,
+        *,
+        bnk_manifest_version: str | None = None,
+        deployable_release_id: int | None = None,
+    ) -> dict:
+        """Explicitly refresh/upgrade a stack's release lock and reset downstream gates."""
+        from services.release_lock_service import refresh_stack_release_lock
+
+        stack = self._get_stack(project_id, stack_id)
+        if deployable_release_id is not None:
+            self._stamp_host_release(stack, deployable_release_id)
+        refresh_stack_release_lock(
+            self.db,
+            stack,
+            bnk_manifest_version=bnk_manifest_version,
+            deployable_release_id=deployable_release_id,
+        )
+        self.db.flush()
+        return self.get_instance(project_id, stack_id)
 
     def _stamp_host_release(self, stack: StackInstance, deployable_release_id: int) -> None:
         """Stamp the chosen BNK release onto the bare-metal host's version_profile_id.
@@ -913,10 +1200,23 @@ class StackService(BaseService):
             )
 
         stack = self._get_stack(project_id, stack_id)
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        inactive_reason = inactive_stack_reason(self.db, stack, deployable_release_id)
+        if inactive_reason:
+            raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
 
         # ADR-478 P1b: stamp the chosen BNK release onto the host carrier before module creation.
         if deployable_release_id is not None:
             self._stamp_host_release(stack, deployable_release_id)
+
+        from services.release_lock_service import (
+            assert_stack_cluster_release_aligned,
+            ensure_stack_release_lock,
+        )
+
+        ensure_stack_release_lock(self.db, stack, deployable_release_id=deployable_release_id)
+        assert_stack_cluster_release_aligned(self.db, stack)
 
         try:
             deployment_service = StackDeploymentService(self.db)
@@ -963,13 +1263,35 @@ class StackService(BaseService):
         from services.stack_deployment_service import StackDeploymentService
 
         stack = self._get_stack(project_id, stack_id)
+        from utils.catalog_lifecycle import inactive_stack_reason
+
+        inactive_reason = inactive_stack_reason(self.db, stack, deployable_release_id)
+        if inactive_reason:
+            raise BadRequestError(inactive_reason, code="STACK_DEPLOY_ERROR")
 
         if not stack.deployed_modules:
             raise BadRequestError("Stack has no modules to deploy", code="EMPTY_STACK")
 
+        # Check catalog eligibility before host/default/status mutations or task commits.
+        from services.workspace_manager import WorkspaceManager
+        from utils.catalog_lifecycle import assert_module_catalog_active
+
+        preflight_workspace = WorkspaceManager(self.db)
+        for module in stack.modules:
+            if module.enabled and (module.status != ModuleStatus.APPLIED or preflight_workspace.vars_changed(module)):
+                assert_module_catalog_active(module)
+
         # ADR-478 P1b: re-stamp host release on run-deploy (idempotent; supports retry with a different release).
         if deployable_release_id is not None:
             self._stamp_host_release(stack, deployable_release_id)
+
+        from services.release_lock_service import (
+            assert_stack_cluster_release_aligned,
+            ensure_stack_release_lock,
+        )
+
+        ensure_stack_release_lock(self.db, stack, deployable_release_id=deployable_release_id)
+        assert_stack_cluster_release_aligned(self.db, stack)
 
         # Re-sync stack-supplied shared defaults before every run to keep retry/resume
         # flows truthful when stack variables are module-scoped (e.g., user_ip).
@@ -1064,6 +1386,10 @@ class StackService(BaseService):
                             "selected_cluster": prereq_report.get("selected_cluster"),
                         },
                     )
+        # GAP E1: structural credential preflight for every stack (template or blueprint release).
+        from services.credential_preflight import raise_for_problems
+
+        raise_for_problems(StackDeploymentService(self.db).special_secret_preflight(stack))
 
         modules = (
             self.db.query(ProjectModule)
@@ -1076,9 +1402,7 @@ class StackService(BaseService):
 
         # S18-001: For applied modules, check if variables changed — if so, treat
         # them as needing re-plan/re-apply instead of skipping them
-        from services.workspace_manager import WorkspaceManager
-
-        workspace = WorkspaceManager(self.db)
+        workspace = preflight_workspace
 
         unchanged_applied = [m for m in modules if m.status == ModuleStatus.APPLIED and not workspace.vars_changed(m)]
         changed_applied = [m for m in modules if m.status == ModuleStatus.APPLIED and workspace.vars_changed(m)]
@@ -1095,6 +1419,8 @@ class StackService(BaseService):
         pending_modules = [
             m for m in ([m for m in modules if m.status != ModuleStatus.APPLIED] + changed_applied) if m.enabled
         ]
+        for module in pending_modules:
+            assert_module_catalog_active(module)
         skipped_disabled = [
             m.id for m in modules if not m.enabled and (m.status != ModuleStatus.APPLIED or m in changed_applied)
         ]
@@ -1117,9 +1443,12 @@ class StackService(BaseService):
         stack.current_step = len(already_applied)
         stack.total_steps = len(modules)
 
+        from services.stack_verification_service import reconcile_stack_verification
+
         if not pending_modules:
             stack.status = StackInstanceStatus.DEPLOYED
             stack.completed_at = datetime.now(UTC)
+            reconcile_stack_verification(self.db, stack, modules=modules)
             return {
                 "status": "deployed",
                 "message": f"All {len(already_applied)} modules already deployed, no variable changes detected.",
@@ -1263,6 +1592,9 @@ class StackService(BaseService):
                 "total_modules": len(modules),
             }
 
+        reconcile_stack_verification(self.db, stack, modules=modules)
+        self.db.commit()
+
         return {
             "status": "deploying",
             "message": f"Deploying {queued_count} modules ({skipped_count} already applied).",
@@ -1270,6 +1602,8 @@ class StackService(BaseService):
             "skipped_modules": skipped_count,
             "total_modules": len(modules),
         }
+
+    deploy_instance = deploy_stack
 
     def get_stack_status(self, project_id: int, stack_id: int) -> dict:
         """Get deployment progress and status."""

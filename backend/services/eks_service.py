@@ -268,6 +268,10 @@ def register_eks_cluster(db: Session, eks_module: ProjectModule) -> KubernetesCl
         )
         db.add(cluster)
 
+    from services.stack_verification_service import bind_cluster_to_module_stack
+
+    bind_cluster_to_module_stack(db, cluster, eks_module, claim_source_module=False)
+
     # Remove any other stale auto-registered EKS cluster rows in the same project
     if isinstance(project_clusters, list):
         for other in project_clusters:

@@ -94,6 +94,7 @@ def maybe_auto_register_cluster(
         return _update_cluster_from_remote(
             db, existing, project, remote_host, remote_kubeconfig_path,
             ssh_credential_id_override=ssh_credential_id_override,
+            module=module,
         )
 
     logger.info(
@@ -107,6 +108,7 @@ def maybe_auto_register_cluster(
     return _create_cluster_from_remote(
         db, project, cluster_name, remote_host, remote_kubeconfig_path,
         ssh_credential_id_override=ssh_credential_id_override,
+        module=module,
     )
 
 
@@ -308,6 +310,9 @@ def maybe_register_container_cluster(
         # hand-registered cluster that shares its name. Adopting here would
         # reintroduce exactly that. Refreshing its kubeconfig, as before, is
         # the right and sufficient behaviour.
+        from services.stack_verification_service import bind_cluster_to_module_stack
+
+        bind_cluster_to_module_stack(db, existing, module, claim_source_module=False)
         db.flush()
         logger.info("Updated cluster '%s' (id=%s) kubeconfig from module %s", cluster_name, existing.id, module.id)
         return existing
@@ -329,6 +334,9 @@ def maybe_register_container_cluster(
             "registered_via": "container_engine_outputs",
         },
     )
+    from services.stack_verification_service import bind_cluster_to_module_stack
+
+    bind_cluster_to_module_stack(db, cluster, module, claim_source_module=True)
     PlatformContextService.apply_cluster_context(cluster)
     db.add(cluster)
     db.flush()
@@ -560,6 +568,7 @@ def _create_cluster_from_remote(
     remote_kubeconfig_path: str,
     *,
     ssh_credential_id_override: int | None = None,
+    module: ProjectModule | None = None,
 ) -> dict[str, Any] | None:
     """Create a new cluster from remote kubeconfig."""
     kubeconfig_yaml, error = _fetch_remote_kubeconfig(
@@ -636,8 +645,13 @@ def _create_cluster_from_remote(
         ssh_remote_k8s_host=ssh_remote_host,
         ssh_remote_k8s_port=ssh_remote_port,
         ssh_credential_id=ssh_credential_id_override or project.ssh_credential_id,
+        meta_data={"auto_registered": True, "source_module_id": module.id} if module is not None else None,
         status="active",
     )
+    if module is not None:
+        from services.stack_verification_service import bind_cluster_to_module_stack
+
+        bind_cluster_to_module_stack(db, cluster, module, claim_source_module=True)
 
     PlatformContextService.apply_cluster_context(cluster)
 
@@ -673,6 +687,7 @@ def _update_cluster_from_remote(
     remote_kubeconfig_path: str,
     *,
     ssh_credential_id_override: int | None = None,
+    module: ProjectModule | None = None,
 ) -> dict[str, Any] | None:
     """Update an existing cluster's kubeconfig from remote."""
     kubeconfig_yaml, error = _fetch_remote_kubeconfig(
@@ -729,6 +744,10 @@ def _update_cluster_from_remote(
     cluster.kubeconfig_encrypted = encrypt_value(kubeconfig_yaml)
     cluster.ssh_tunnel_enabled = True
     cluster.ssh_credential_id = cluster.ssh_credential_id or project.ssh_credential_id
+    if module is not None:
+        from services.stack_verification_service import bind_cluster_to_module_stack
+
+        bind_cluster_to_module_stack(db, cluster, module, claim_source_module=False)
 
     PlatformContextService.apply_cluster_context(cluster)
 

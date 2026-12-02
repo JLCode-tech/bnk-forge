@@ -13,6 +13,7 @@ from models import ProjectModule, ProjectSecret
 from models.enums import ModuleStatus, StackInstanceStatus
 from models.system import ApplicationSetting
 from services.stack_deployment_service import StackDeploymentService
+from tests.factories import synthetic_jwt, synthetic_pull_secret
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -230,7 +231,7 @@ class TestCheckPrerequisites:
         ])
         db.add(ApplicationSetting(
             key="bnk.far_pull_secret_default",
-            value=encrypt_value("eyJhdXRocyI6eyJyZXBvLmY1LmNvbSI6eyJhdXRoIjoiZEdWemREbz0ifX19") or "",
+            value=encrypt_value(synthetic_pull_secret()) or "",
             value_type="string",
             description="FAR fallback",
             category="bnk",
@@ -516,7 +517,7 @@ class TestCheckPrerequisitesWithStackVariables:
 
         # With stack_variables — satisfied
         result = svc.check_prerequisites(p.id, t, stack_variables={
-            "bnk/flo": {"jwt_token": "header.payload.signature"},
+            "bnk/flo": {"jwt_token": synthetic_jwt()},
         })
         assert result["all_satisfied"] is True
         assert result["missing_secrets"] == []
@@ -530,7 +531,7 @@ class TestCheckPrerequisitesWithStackVariables:
         ])
         svc = StackDeploymentService(db)
         result = svc.check_prerequisites(p.id, t, stack_variables={
-            "cne_pull_secret": "eyJhdXRocyI6eyJyZXBvLmY1LmNvbSI6eyJhdXRoIjoiZEdWemREbz0ifX19",
+            "cne_pull_secret": synthetic_pull_secret(),
         })
         assert result["all_satisfied"] is True
         assert result["required_secrets"][0]["source"] == "stack_variable"
@@ -541,10 +542,10 @@ class TestCheckPrerequisitesWithStackVariables:
         t = make_stack_template(prerequisites=[
             {"type": "project_secret", "name": "jwt_token"},
         ])
-        _add_secret(db, p.id, "jwt_token", value="header.payload.signature")
+        _add_secret(db, p.id, "jwt_token", value=synthetic_jwt())
         svc = StackDeploymentService(db)
         result = svc.check_prerequisites(p.id, t, stack_variables={
-            "bnk/flo": {"jwt_token": "from-wizard"},
+            "bnk/flo": {"jwt_token": synthetic_jwt()},
         })
         assert result["all_satisfied"] is True
         # Project secret found first, so source is "project"
@@ -571,7 +572,7 @@ class TestCheckPrerequisitesWithStackVariables:
         svc = StackDeploymentService(db)
         # Only jwt_token in stack vars, cne_pull_secret missing
         result = svc.check_prerequisites(p.id, t, stack_variables={
-            "bnk/flo": {"jwt_token": "header.payload.signature"},
+            "bnk/flo": {"jwt_token": synthetic_jwt()},
         })
         assert result["all_satisfied"] is False
         assert len(result["missing_secrets"]) == 1

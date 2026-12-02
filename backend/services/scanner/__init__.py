@@ -364,11 +364,7 @@ class ClusterScanner:
         # across the DB stamp and the result payload (bonnyr-f5 r2 nit). It is a
         # safe lower bound on freshness — the data is at most as old as the scan
         # start; the scan duration remains available as scan_metadata.duration_ms.
-        if data.get("reached"):
-            cluster.last_synced_at = start_time
-            self.db.flush()
-
-        return {
+        result_payload = {
             "cluster_id": cluster_id,
             "cluster_name": cluster.name,
             "cluster_info": cluster_info,
@@ -400,6 +396,15 @@ class ClusterScanner:
             },
             "platform_context": platform_context.to_dict(),
         }
+
+        if data.get("reached"):
+            cluster.last_synced_at = start_time
+            from services.stack_verification_service import sync_cluster_verification_to_stacks
+
+            sync_cluster_verification_to_stacks(self.db, cluster_id, scan_result=result_payload)
+            self.db.flush()
+
+        return result_payload
 
     def _persist_cluster_metadata(
         self,

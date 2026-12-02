@@ -30,6 +30,7 @@ from services.defaults_service import get_default, set_default
 from services.git_auth_service import GitAuthService
 from services.github_app_auth_service import GitHubAppAuthService
 from services.gitlab_auth_service import GitLabAuthService, GitLabValidationError
+from utils.catalog_lifecycle import set_operator_removed, source_identity
 
 logger = logging.getLogger(__name__)
 
@@ -279,7 +280,12 @@ class ModuleSourceService:
             return
         normalized_source = GitAuthService.strip_url_credentials(source.url).rstrip("/").removesuffix(".git")
         normalized_default = GitAuthService.strip_url_credentials(default_url).rstrip("/").removesuffix(".git")
-        if normalized_source == normalized_default:
+        from services.blueprint_default_source_service import LEGACY_CATALOG_BRANCHES
+        from services.module_catalog_service import _build_official_source_name
+
+        repo_name = normalized_default.rsplit('/', 1)[-1]
+        if (normalized_source == normalized_default and source.name == _build_official_source_name(repo_name)
+                and (source.git_ref or source.branch or '') in LEGACY_CATALOG_BRANCHES):
             default_ref = self._get_default_module_source_ref()
             source.branch = default_ref
             source.git_ref = default_ref
@@ -605,6 +611,7 @@ class ModuleSourceService:
 
         self.db.add(source)
         self.db.flush()
+        set_operator_removed(self.db, "module_source", source_identity(source), removed=False)
         if getattr(source_data, "make_default", False):
             self._set_default_module_source(source)
         self.db.refresh(source)
@@ -839,6 +846,7 @@ class ModuleSourceService:
             source.sync_interval_hours = source_data.sync_interval_hours
         if source_data.is_active is not None:
             source.is_active = source_data.is_active
+            set_operator_removed(self.db, "module_source", source_identity(source), removed=not source.is_active)
         if source_data.description is not None:
             source.description = source_data.description
 
@@ -1376,7 +1384,7 @@ class ModuleSourceService:
         }
 
     def delete_source(self, source_id: int) -> dict[str, Any]:
-        """Delete a module source and all its catalog modules (if not in use)."""
+        """Delete unused modules and credentials; retain only the independent opt-out key."""
         source = self._get_source(source_id)
 
         if source.source_type == "builtin":
@@ -1402,6 +1410,7 @@ class ModuleSourceService:
                 code="SOURCE_IN_USE",
             )
 
+        set_operator_removed(self.db, "module_source", source_identity(source))
         # Delete catalog modules
         modules_to_delete = self.db.query(ModuleLibrary).filter(ModuleLibrary.module_source_id == source_id).all()
         module_count = len(modules_to_delete)
@@ -1535,6 +1544,10 @@ class ModuleSourceService:
         if module_source.source_type != "git":
             return None
 
+        from utils.catalog_lifecycle import operator_removed
+
+        if operator_removed(self.db, "blueprint_source", source_identity(module_source)):
+            return {"sync_status": "skipped_inactive", "created": False, "results": None}
         blueprint_source, created = self._get_or_create_linked_blueprint_source(module_source)
         # Mirror of the guard blueprint_sync_service._auto_sync_modules_for_git_source
         # gained in #404, for the symmetric direction (#87). Without it a module
@@ -1574,6 +1587,10 @@ class ModuleSourceService:
         }
 
     def _get_or_create_linked_blueprint_source(self, module_source: ModuleSource) -> tuple[BlueprintSource, bool]:
+        from utils.catalog_lifecycle import operator_removed
+
+        if operator_removed(self.db, "blueprint_source", source_identity(module_source)):
+            raise BadRequestError("Linked blueprint source was removed", code="SOURCE_INACTIVE")
         source_key = self._source_key(module_source.url, module_source.branch, module_source.git_ref)
         existing = (
             self.db.query(BlueprintSource)
@@ -1606,7 +1623,7 @@ class ModuleSourceService:
     @staticmethod
     def _source_key(url: str | None, branch: str | None, git_ref: str | None) -> tuple[str, str]:
         normalized_url = GitAuthService.strip_url_credentials((url or "").strip()).rstrip("/").removesuffix(".git")
-        normalized_ref = (git_ref or branch or "main").strip() or "main"
+        normalized_ref = ((git_ref or branch or "main").strip() or "main").removeprefix("refs/heads/").removeprefix("refs/tags/")
         return normalized_url, normalized_ref
 
     def _linked_blueprint_source_name(self, module_source_name: str) -> str:

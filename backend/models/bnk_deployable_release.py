@@ -2,6 +2,7 @@
 
 from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import relationship
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql import func
 
 from database import Base
@@ -83,6 +84,39 @@ class BnkDeployableRelease(Base):
     # Relationships
     bnk_release = relationship("BnkRelease", foreign_keys=[bnk_release_id])
     source = relationship("ReleaseSource")
+
+    @property
+    def components_json(self) -> dict | None:
+        """Canonical component BOM view over full_manifest (excluding OCI transport metadata)."""
+        if not isinstance(self.full_manifest, dict):
+            return None
+        return {k: v for k, v in self.full_manifest.items() if k != "oci_manifest_digest"}
+
+    @components_json.setter
+    def components_json(self, value: dict | None) -> None:
+        if value is None:
+            if isinstance(self.full_manifest, dict) and "oci_manifest_digest" in self.full_manifest:
+                self.full_manifest = {"oci_manifest_digest": self.full_manifest["oci_manifest_digest"]}
+            else:
+                self.full_manifest = None  # type: ignore[assignment]
+        elif isinstance(value, dict):
+            merged = dict(value)
+            if (
+                isinstance(self.full_manifest, dict)
+                and "oci_manifest_digest" in self.full_manifest
+                and "oci_manifest_digest" not in merged
+            ):
+                merged["oci_manifest_digest"] = self.full_manifest["oci_manifest_digest"]
+            self.full_manifest = merged  # type: ignore[assignment]
+        flag_modified(self, "full_manifest")
+
+    @property
+    def oci_manifest_digest(self) -> str | None:
+        """Return OCI manifest digest recorded in full_manifest if present."""
+        if not isinstance(self.full_manifest, dict):
+            return None
+        val = self.full_manifest.get("oci_manifest_digest")
+        return str(val).strip() if isinstance(val, str) and val.strip() else None
 
     __table_args__ = (
         Index("idx_bnk_deployable_release_default", "is_default"),

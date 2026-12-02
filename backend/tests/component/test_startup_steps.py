@@ -291,7 +291,8 @@ def test_sync_module_catalog_step_syncs_when_no_source_row_exists(
         "synced_version": "1.0.0",
     }
 
-    sync_module_catalog_step()
+    with patch('utils.catalog_lifecycle.operator_removed', return_value=False):
+        sync_module_catalog_step()
 
     mock_sync.assert_called_once_with(db, force=False)
     db.commit.assert_called_once()
@@ -342,7 +343,8 @@ def test_sync_module_catalog_step_syncs_when_source_is_active(
         "synced_version": "2.2.0",
     }
 
-    sync_module_catalog_step()
+    with patch('utils.catalog_lifecycle.operator_removed', return_value=False):
+        sync_module_catalog_step()
 
     mock_sync.assert_called_once_with(db, force=False)
     db.commit.assert_called_once()

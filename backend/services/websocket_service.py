@@ -43,30 +43,115 @@ def get_sync_redis_client():
 
 
 class WebSocketManager:
-    """Manages WebSocket connections and broadcasts messages."""
+    """Manages WebSocket connections and broadcasts messages with per-connection project authorization."""
 
     def __init__(self):
         self.active_connections: list[WebSocket] = []
+        self._connection_auth: dict[WebSocket, dict[str, Any]] = {}
 
-    async def connect(self, websocket: WebSocket):
-        """Accept and register a new WebSocket connection."""
-        await websocket.accept()
+    async def connect(
+        self,
+        websocket: WebSocket,
+        auth_context: dict[str, Any] | None = None,
+        subprotocol: str | None = None,
+    ):
+        """Accept and register a new WebSocket connection (with optional auth context and subprotocol echo)."""
+        await websocket.accept(subprotocol=subprotocol)
         self.active_connections.append(websocket)
+        if auth_context is not None:
+            self._connection_auth[websocket] = dict(auth_context)
         logger.info(f"WebSocket connected. Total connections: {len(self.active_connections)}")
 
     def disconnect(self, websocket: WebSocket):
         """Unregister a WebSocket connection."""
+        self._connection_auth.pop(websocket, None)
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
             logger.info(f"WebSocket disconnected. Total connections: {len(self.active_connections)}")
 
+    @staticmethod
+    def _resolve_message_project_meta(message: dict) -> tuple[int | None, int | None, str | None, bool]:
+        """Resolve ``(project_id, owner_user_id, visibility, project_exists)`` for a broadcast message."""
+        import database
+        from models import Project, ProjectModule
+
+        raw_pid = message.get("project_id")
+        raw_mid = message.get("module_id")
+        pid: int | None = raw_pid if isinstance(raw_pid, int) else None
+
+        sess = database.SessionLocal()
+        try:
+            if pid is None and isinstance(raw_mid, int):
+                mod = sess.query(ProjectModule.project_id).filter(ProjectModule.id == raw_mid).first()
+                if mod is not None and isinstance(mod[0], int):
+                    pid = mod[0]
+
+            if pid is None:
+                return None, None, None, False
+
+            proj = sess.query(Project.user_id, Project.visibility).filter(Project.id == pid).first()
+            if proj is None:
+                return pid, None, "private", False
+            return pid, proj[0], proj[1], True
+        finally:
+            sess.close()
+
+    @staticmethod
+    def _connection_authorized_for_message(
+        auth_ctx: dict[str, Any],
+        message: dict,
+        project_meta: tuple[int | None, int | None, str | None, bool] | None,
+    ) -> bool:
+        """Return True if *auth_ctx* is permitted to receive *message*."""
+        msg_type = message.get("type")
+        if msg_type == "ping":
+            return True
+
+        scoped_ids = auth_ctx.get("request_project_ids")
+        role = auth_ctx.get("role", "viewer")
+        user_id = auth_ctx.get("user_id")
+
+        if project_meta is None:
+            return False
+        pid, owner_uid, visibility, proj_exists = project_meta
+
+        if pid is None:
+            # Unscoped system events: denied to project-scoped tokens
+            return scoped_ids is None
+
+        if scoped_ids is not None and pid not in scoped_ids:
+            return False
+
+        if role == "admin":
+            return True
+
+        if not proj_exists:
+            return False
+
+        if owner_uid is None or owner_uid == user_id or (visibility or "private") == "public":
+            return True
+        return False
+
     async def broadcast(self, message: dict):
-        """Broadcast a message to all connected WebSocket clients."""
+        """Broadcast a message to authorized connected WebSocket clients."""
         if not self.active_connections:
             return
 
+        project_meta: tuple[int | None, int | None, str | None, bool] | None = None
+        if self._connection_auth and message.get("type") != "ping":
+            try:
+                project_meta = await asyncio.to_thread(self._resolve_message_project_meta, message)
+            except Exception as exc:
+                logger.warning(f"Failed to resolve project authorization for WS broadcast: {exc}")
+                project_meta = None
+
         disconnected = []
-        for connection in self.active_connections:
+        for connection in list(self.active_connections):
+            auth_ctx = self._connection_auth.get(connection)
+            if auth_ctx is not None and not self._connection_authorized_for_message(
+                auth_ctx, message, project_meta
+            ):
+                continue
             try:
                 await connection.send_json(message)
             except Exception as e:
@@ -236,15 +321,19 @@ def publish_task_update(
             "timestamp": datetime.now(UTC).isoformat() + 'Z',
         }
 
-        # Add optional fields
+        # Sanitize error & metadata defense-in-depth before publishing to Redis
+        from services.secret_containment import redact_log_text_for_project, redact_variables_dict
+
         if exit_code is not None:
             message["exit_code"] = exit_code
         if error:
-            message["error"] = error
+            message["error"] = redact_log_text_for_project(None, project_id, error)
         if duration_seconds is not None:
             message["duration_seconds"] = duration_seconds
         if metadata:
-            message["metadata"] = metadata
+            message["metadata"] = (
+                redact_variables_dict(metadata) if isinstance(metadata, dict) else metadata
+            )
 
         # Publish to Redis (no close() needed - connection returns to pool)
         redis_client.publish(TASK_UPDATES_CHANNEL, json.dumps(message))
@@ -263,12 +352,14 @@ def publish_module_log(module_id: int, line: str) -> None:
     Best-effort: failures are silently logged, never block execution.
     """
     try:
+        from services.secret_containment import redact_log_text_for_project
+
         redis_client = get_sync_redis_client()
 
         message = {
             "type": "module_log",
             "module_id": module_id,
-            "line": line,
+            "line": redact_log_text_for_project(None, None, line) or "",
             "timestamp": datetime.now(UTC).isoformat() + "Z",
         }
 

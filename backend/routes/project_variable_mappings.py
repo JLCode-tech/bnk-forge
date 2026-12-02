@@ -19,7 +19,12 @@ from sqlalchemy.orm import Session
 from core.errors import BadRequestError, NotFoundError
 from database import get_db
 from models import ProjectModule, User, VariableMapping, VariableMappingTemplate
-from routes.auth import require_module_owner, require_operator, require_viewer
+from routes.auth import (
+    require_module_owner,
+    require_module_read_access,
+    require_operator,
+    require_viewer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +56,7 @@ class VariableMappingTemplateRequest(BaseModel):
 # Variable Mapping CRUD
 # ============================================================================
 
-@router.get("/{module_id}/variable-mappings", dependencies=[Depends(require_viewer)])
+@router.get("/{module_id}/variable-mappings", dependencies=[Depends(require_module_read_access)])
 def get_variable_mappings(module_id: int, db: Session = Depends(get_db)):
     """
     Get all variable mappings for a project module.

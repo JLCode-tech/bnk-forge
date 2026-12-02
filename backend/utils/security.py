@@ -54,25 +54,73 @@ def validate_cli_arg(name: str, value: str | None) -> None:
 # Matches the suffix of common credential field names; deliberately conservative
 # so a benign field like "tokens_per_minute" doesn't get masked.
 _SENSITIVE_NAME_RE = re.compile(
-    r"(?:^|_)(api[_-]?key|access[_-]?key|secret[_-]?key|secret|"
-    r"token|password|passphrase|private[_-]?key)$",
+    r"(?:^|_)(api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|pull[_-]?secret|secret|"
+    r"token|jwt|password|passwd|passphrase|private[_-]?key)$",
     re.IGNORECASE,
 )
 
+# Explicit well-known secret variable names across BNK Forge and cloud providers.
+KNOWN_SECRET_VARIABLE_NAMES: frozenset[str] = frozenset(
+    {
+        "jwt_token",
+        "cne_pull_secret",
+        "aws_secret_access_key",
+        "aws_session_token",
+        "ibmcloud_api_key",
+        "ibm_cos_hmac_secret_access_key",
+        "azure_client_secret",
+        "gcp_credentials",
+        "gcp_service_account_json",
+        "tfc_api_token",
+        "kubeconfig_content",
+        "kubeconfig",
+        "ssh_password",
+        "ssh_private_key",
+        "ssh_key_passphrase",
+        "bmc_password",
+        "dpu_password",
+        "openbao_token",
+    }
+)
+
+
+def is_sensitive_key(name: object) -> bool:
+    """Return True if a variable/field name matches known secret naming rules."""
+    if not isinstance(name, str):
+        return False
+    normalized = name.strip()
+    if not normalized:
+        return False
+    if normalized.lower() in KNOWN_SECRET_VARIABLE_NAMES:
+        return True
+    return bool(_SENSITIVE_NAME_RE.search(normalized))
+
 
 def is_sensitive_input(definition: dict) -> bool:
-    """Return True if an input definition should be treated as sensitive.
+    """Return True if an input/schema definition should be treated as sensitive.
 
-    Honors the explicit ``sensitive: true`` flag, then falls back to a
-    name/source-field suffix match for well-known credential fields. This
-    closes the gap when manifests omit the flag for credentials we know are
-    secret (e.g. ``ibmcloud_api_key`` sourced from a credential template).
+    Honors explicit schema markers (`sensitive: true`, `format: "password"`,
+    `writeOnly: true`, `type: "secret"`, `validation.type == "secret"`,
+    `source == "project_secret"`), then falls back to a name/source-field
+    match for well-known credential fields.
     """
+    if not isinstance(definition, dict):
+        return False
     if bool(definition.get("sensitive")):
         return True
+    if bool(definition.get("writeOnly")):
+        return True
+    if str(definition.get("format") or "").strip().lower() == "password":
+        return True
+    if str(definition.get("type") or "").strip().lower() == "secret":
+        return True
+    if definition.get("source") == "project_secret":
+        return True
+    validation = definition.get("validation")
+    if isinstance(validation, dict) and str(validation.get("type") or "").strip().lower() == "secret":
+        return True
     for field in ("name", "source_field"):
-        candidate = definition.get(field)
-        if isinstance(candidate, str) and _SENSITIVE_NAME_RE.search(candidate):
+        if is_sensitive_key(definition.get(field)):
             return True
     return False
 

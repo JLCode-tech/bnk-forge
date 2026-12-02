@@ -107,6 +107,12 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
         # Re-clamp to the owner's *current* role too, so demoting a user
         # immediately narrows every token they already issued.
         user.request_role = clamp_role(api_token.role, user.role)
+        tok_proj_id = getattr(api_token, "project_id", None)
+        tok_proj_ids = getattr(api_token, "project_ids", None)
+        if tok_proj_id is not None:
+            user.request_project_ids = frozenset({int(tok_proj_id)})
+        elif isinstance(tok_proj_ids, (list, tuple, set)):
+            user.request_project_ids = frozenset(int(pid) for pid in tok_proj_ids)
         _enforce_password_change(request, user)
         return user
 
@@ -153,18 +159,92 @@ require_operator = require_role(ROLE_ADMIN, ROLE_OPERATOR)
 require_viewer = require_role(ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER)  # any authenticated user
 
 
-# --- Ownership enforcement (MU-002) ---
+# --- Ownership & Read-Boundary Enforcement (MU-002 / Package A) ---
+
+def _check_project_token_scope(user: User, project_id: int) -> None:
+    """Enforce optional project-ID restrictions on scoped tokens before role/admin checks."""
+    scoped_ids = getattr(user, "request_project_ids", None)
+    if scoped_ids is not None and project_id not in scoped_ids:
+        raise ForbiddenError("Token is not authorized to access this project")
+
+
+def is_project_readable(
+    user: User,
+    project_id: int,
+    owner_user_id: int | None,
+    visibility: str | None = "private",
+) -> bool:
+    """Return True if *user* is permitted to read project metadata/redacted config.
+
+    Rules:
+    - Scoped tokens with ``request_project_ids`` are strictly restricted to those IDs.
+    - Admins (effective role) can read all projects within token scope.
+    - Shared/unowned legacy projects (``owner_user_id is None``) are readable.
+    - Project owners (``owner_user_id == user.id``) can read their own projects.
+    - Projects explicitly marked ``visibility == "public"`` are readable by viewers/operators.
+    - Private/non-public projects owned by another user are NOT readable.
+    """
+    scoped_ids = getattr(user, "request_project_ids", None)
+    if scoped_ids is not None and project_id not in scoped_ids:
+        return False
+    if effective_role(user) == ROLE_ADMIN:
+        return True
+    if owner_user_id is None:
+        return True
+    if owner_user_id == user.id:
+        return True
+    if (visibility or "private") == "public":
+        return True
+    return False
+
+
+def check_project_read_access(user: User, project: Project) -> None:
+    """Raise ForbiddenError if *user* is not authorized to read *project*."""
+    _check_project_token_scope(user, project.id)
+    if not is_project_readable(user, project.id, project.user_id, getattr(project, "visibility", "private")):
+        raise ForbiddenError("You do not have permission to view this project")
+
 
 def _check_ownership(user: User, project: Project) -> None:
-    """Raise ForbiddenError if user is not the project owner (admin bypasses)."""
+    """Raise ForbiddenError if user is not the project owner (admin bypasses within token scope)."""
+    _check_project_token_scope(user, project.id)
     if effective_role(user) == ROLE_ADMIN:
-        return  # Admins bypass all ownership checks
+        return  # Admins bypass ownership checks (subject to token project scope above)
     if project.user_id is None:
         return  # Legacy projects with no owner — allow until backfilled
     if project.user_id != user.id:
         raise ForbiddenError(
             f"You don't have permission to modify this project. Owned by: {project.user.username if project.user else 'unknown'}"
         )
+
+
+def require_project_read_access(
+    project_id: int,
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+) -> User:
+    """FastAPI dependency: require authorized read access to *project_id*."""
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise NotFoundError("project", project_id)
+    check_project_read_access(user, project)
+    return user
+
+
+def require_module_read_access(
+    module_id: int,
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+) -> User:
+    """FastAPI dependency: require authorized read access to the project owning *module_id*."""
+    module = db.query(ProjectModule).filter(ProjectModule.id == module_id).first()
+    if not module:
+        raise NotFoundError("project module", module_id)
+    project = db.query(Project).filter(Project.id == module.project_id).first()
+    if not project:
+        raise NotFoundError("project", module.project_id)
+    check_project_read_access(user, project)
+    return user
 
 
 def require_project_owner(project_id: int, user: User = Depends(require_operator), db: Session = Depends(get_db)) -> User:

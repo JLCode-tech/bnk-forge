@@ -18,8 +18,16 @@ from sqlalchemy.orm import Session
 
 from core.errors import BadRequestError, NotFoundError, handle_route_errors
 from database import get_db
-from models import User
-from routes.auth import require_admin, require_project_owner, require_viewer
+from models import ConfigSnapshot, Project, User
+from routes.auth import (
+    _check_project_token_scope,
+    check_project_read_access,
+    require_admin,
+    require_project_owner,
+    require_project_read_access,
+    require_viewer,
+)
+from services.secret_containment import redact_snapshot_config_data
 from services.snapshot_service import SnapshotService
 
 logger = logging.getLogger(__name__)
@@ -44,7 +52,7 @@ class DiffSnapshotsRequest(BaseModel):
 # Project-Scoped Endpoints
 # ============================================================================
 
-@router.get("/projects/{project_id}/snapshots", dependencies=[Depends(require_viewer)])
+@router.get("/projects/{project_id}/snapshots", dependencies=[Depends(require_project_read_access)])
 @handle_route_errors("list project snapshots")
 def list_project_snapshots(
     project_id: int,
@@ -117,9 +125,10 @@ def create_snapshot(
 # Snapshot-Scoped Endpoints
 # ============================================================================
 
-@router.get("/snapshots/{snapshot_id}", dependencies=[Depends(require_viewer)])
+@router.get("/snapshots/{snapshot_id}")
 def get_snapshot(
     snapshot_id: int,
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """Get full snapshot detail including config data."""
@@ -127,6 +136,12 @@ def get_snapshot(
     snapshot = service.get_snapshot(snapshot_id)
     if not snapshot:
         raise NotFoundError("snapshot", snapshot_id)
+
+    project = db.query(Project).filter(Project.id == snapshot.project_id).first()
+    if project is not None:
+        check_project_read_access(user, project)
+    elif isinstance(getattr(snapshot, "project_id", None), int):
+        _check_project_token_scope(user, snapshot.project_id)
 
     return {
         "id": snapshot.id,
@@ -137,15 +152,20 @@ def get_snapshot(
         "created_by": snapshot.created_by,
         "resource_count": snapshot.resource_count,
         "module_count": snapshot.module_count,
-        "config_data": snapshot.config_data,
+        "config_data": redact_snapshot_config_data(
+            db,
+            snapshot.project_id if isinstance(getattr(snapshot, "project_id", None), int) else None,
+            snapshot.config_data,
+        ),
         "created_at": snapshot.created_at.isoformat() if snapshot.created_at else None,
     }
 
 
-@router.post("/snapshots/{snapshot_id}/restore", dependencies=[Depends(require_admin)])
+@router.post("/snapshots/{snapshot_id}/restore")
 @handle_route_errors("restore snapshot")
 def restore_snapshot(
     snapshot_id: int,
+    user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -156,6 +176,12 @@ def restore_snapshot(
 
     Requires admin role since this is a destructive operation.
     """
+    db_snap = db.query(ConfigSnapshot).filter(ConfigSnapshot.id == snapshot_id).first()
+    if db_snap is not None:
+        _check_project_token_scope(user, db_snap.project_id)
+    elif getattr(user, "request_project_ids", None) is not None:
+        raise NotFoundError("snapshot", snapshot_id)
+
     try:
         service = SnapshotService(db)
         result = service.restore_snapshot(snapshot_id)
@@ -166,27 +192,45 @@ def restore_snapshot(
         raise BadRequestError(str(e), code="RESTORE_ERROR")
 
 
-@router.post("/snapshots/diff", dependencies=[Depends(require_viewer)])
+@router.post("/snapshots/diff")
 @handle_route_errors("diff snapshots")
 def diff_snapshots(
     request: DiffSnapshotsRequest,
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """Compare two snapshots and return differences."""
+    service = SnapshotService(db)
+    for sid in (request.snapshot_a_id, request.snapshot_b_id):
+        snap = service.get_snapshot(sid)
+        if not snap:
+            raise BadRequestError(f"Snapshot {sid} not found", code="DIFF_ERROR")
+        proj = db.query(Project).filter(Project.id == snap.project_id).first()
+        if proj is not None:
+            check_project_read_access(user, proj)
+        elif isinstance(getattr(snap, "project_id", None), int):
+            _check_project_token_scope(user, snap.project_id)
+
     try:
-        service = SnapshotService(db)
         result = service.diff_snapshots(request.snapshot_a_id, request.snapshot_b_id)
         return result
     except ValueError as e:
         raise BadRequestError(str(e), code="DIFF_ERROR")
 
 
-@router.delete("/snapshots/{snapshot_id}", dependencies=[Depends(require_admin)])
+@router.delete("/snapshots/{snapshot_id}")
 def delete_snapshot(
     snapshot_id: int,
+    user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     """Delete a config snapshot. Requires admin role."""
+    db_snap = db.query(ConfigSnapshot).filter(ConfigSnapshot.id == snapshot_id).first()
+    if db_snap is not None:
+        _check_project_token_scope(user, db_snap.project_id)
+    elif getattr(user, "request_project_ids", None) is not None:
+        raise NotFoundError("snapshot", snapshot_id)
+
     service = SnapshotService(db)
     deleted = service.delete_snapshot(snapshot_id)
     if not deleted:
