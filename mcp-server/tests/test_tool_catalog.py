@@ -355,8 +355,8 @@ def test_governed_auth_expectations_align_with_known_backend_dependencies() -> N
         "project_module_deploy": ("project_execution.py", "require_module_owner"),
         "project_module_cancel": ("project_execution.py", "require_module_owner"),
         "project_module_retry": ("project_execution.py", "require_module_owner"),
-        "get_module_logs": ("project_deployments.py", "require_viewer"),
-        "get_module_state_info": ("project_deployments.py", "require_viewer"),
+        "get_module_logs": ("project_deployments.py", "require_module_read_access"),
+        "get_module_state_info": ("project_deployments.py", "require_module_read_access"),
         "recover_module_state": ("project_deployments.py", "require_module_owner"),
         "list_module_catalog": ("module_library.py", "require_viewer"),
         "get_module_state_history": ("project_modules.py", "require_viewer"),
@@ -365,7 +365,7 @@ def test_governed_auth_expectations_align_with_known_backend_dependencies() -> N
         "project_destroy": ("project_execution.py", "require_module_owner"),
         "project_deploy_all": ("project_orchestration.py", "require_project_owner"),
         "project_destroy_all": ("project_orchestration.py", "require_project_owner"),
-        "deployment_history": ("project_deployments.py", "require_viewer"),
+        "deployment_history": ("project_deployments.py", "require_project_read_access"),
         "list_stacks": ("stacks.py", "require_viewer"),
         "get_stack": ("stacks.py", "require_viewer"),
         "deploy_stack": ("stacks.py", "require_project_owner"),
@@ -378,10 +378,10 @@ def test_governed_auth_expectations_align_with_known_backend_dependencies() -> N
         "delete_stack_instance": ("stacks.py", "require_project_owner"),
         "get_task": ("tasks.py", "require_viewer"),
         "cancel_task": ("tasks.py", "require_viewer"),
-        "list_project_secrets": ("project_secrets.py", "require_viewer"),
+        "list_project_secrets": ("project_secrets.py", "require_project_read_access"),
         "create_project_secret_value": ("project_secrets.py", "require_project_owner"),
         "delete_project_secret": ("project_secrets.py", "require_project_owner"),
-        "list_required_project_secrets": ("project_secrets.py", "require_viewer"),
+        "list_required_project_secrets": ("project_secrets.py", "require_project_read_access"),
         # diagnostics_fleet
         "qkview_create": ("qkview.py", "require_operator"),
         "qkview_list": ("qkview.py", "require_viewer"),
@@ -440,6 +440,8 @@ def test_governed_auth_expectations_align_with_known_backend_dependencies() -> N
     }
     dep_to_expectation = {
         "require_viewer": "viewer",
+        "require_project_read_access": "viewer",  # Depends(require_viewer) + project read boundary
+        "require_module_read_access": "viewer",  # Depends(require_viewer) + module read boundary
         "require_operator": "operator",
         "require_admin": "admin",
         "require_cluster_owner": "cluster_owner",
