@@ -4,6 +4,40 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.6.0 (2026-12-02) — minor bump
+
+- Merge pull request #31 from JLCode-tech/staging
+- Merge pull request #30 from JLCode-tech/int/hardening-staging
+- test(mcp): align governed tool auth markers with project/module read-access boundary
+- fix(deps): bump transitive dev dep cross-spawn 7.0.6 -> 7.1.2 (GHSA-ghv9-86vm-4v8m)
+- chore(security): defer react-router 6.x advisories with no 6.x fix in npm audit gate
+- fix(bnk): bound large CWC expiry day windows and require applied cne_install status
+- fix(lifecycle): close dual-field CWC expiry check and receipt/upgrade sync edge cases
+- fix(lifecycle): enforce stack-scoped verification, selector lock injection, and upgrade sync
+- feat(stacks,licensing,upgrade): enforce non-collapsed verification lifecycle and resolve-once BNK release lock
+- test(catalog): fold Package E round-3 assertions into existing E2E workflows
+- fix(catalog): close PKG-E-R2-01..05 sibling digest backfill, subpath symlink containment, legacy JWT remediation and preflight parity
+- test(catalog): fold Package E round-2 assertions into E2E workflows and align legacy read-boundary test
+- fix(catalog): close PKG-E-01..13 upgrade-safe tree digests, symlink containment and complete credential preflight
+- test(catalog): add consolidated Package E HTTP-to-workspace E2E suite
+- feat(catalog): scope supply-chain manifests and verify module tree and artifact digests before execution
+- feat(cred): unify BNK credential normalization with fail-closed preflight and source-aware blueprint resolution
+- chore(merge): combine converged pkg-a (908e03d) and pkg-d (2eb2bd1) base
+- fix(secrets,ws): close R3-01..R3-05 template-ref retarget, WS subprotocol, state, and log gaps
+- test(secrets): consolidate Package A suite into 5 E2E workflows and scope global secret presence
+- fix(catalog): close worker guards and consolidate lifecycle journeys
+- fix(ops): quarantine non-active conflicts, warn on template stripping, and add R2-01..R2-11 tests
+- fix(secrets): close template-ref forgery, override dedup, state/snapshot, log, and ws auth gaps
+- fix(catalog): validate lifecycle before execution side effects
+- fix(ops): harden conflict-safe remediation, template/log scrubbing, and cold-probe regressions
+- fix(auth): enforce snapshot/task/export boundaries and state/log/template redaction
+- fix(secrets): close provenance, array, placeholder, rotation, and fail-closed gaps
+- fix(catalog): converge lifecycle and release identity review findings
+- docs(ops): add secret containment remediation runbook, helper, and acceptance tests
+- feat(auth): enforce project read-access boundary and scoped token checks
+- fix(secrets): route sensitive variables to encrypted storage and redact reads
+- fix(catalog): preserve lifecycle opt-outs and exact OCI release identities
+
 ## v4.5.3 (2026-12-01) — patch bump
 
 - Merge pull request #29 from JLCode-tech/staging
