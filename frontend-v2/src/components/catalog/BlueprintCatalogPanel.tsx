@@ -344,6 +344,12 @@ export default function BlueprintCatalogPanel() {
     return (releases || []).filter((release) => {
       const source = sourceMap.get(release.blueprint_source_id);
       if (
+        !showRemoved &&
+        (release.is_active === false || isRemovedRelease(release))
+      ) {
+        return false;
+      }
+      if (
         !showLegacy &&
         shouldAutoSuppressBlueprint(release.blueprint_id, allBlueprintIds)
       ) {
@@ -401,6 +407,7 @@ export default function BlueprintCatalogPanel() {
     validationFilter,
     releaseStateFilter,
     deploymentPatternFilter,
+    showRemoved,
     showLegacy,
     allBlueprintIds,
     sourceMap,
@@ -426,15 +433,29 @@ export default function BlueprintCatalogPanel() {
 
     const groups: BlueprintGroup[] = [];
     for (const [key, bucket] of grouped) {
-      const nonRemoved = bucket.filter((r) => !isRemovedRelease(r));
+      const nonRemoved = bucket.filter(
+        (r) => r.is_active !== false && !isRemovedRelease(r),
+      );
       if (!showRemoved && nonRemoved.length === 0) continue;
 
       const sorted = sortVersionsDesc(bucket, (r) => r.blueprint_version);
+      const activeSorted = sortVersionsDesc(
+        nonRemoved,
+        (r) => r.blueprint_version,
+      );
+      const optionPool = !showRemoved
+        ? activeSorted
+        : [
+            ...activeSorted,
+            ...sorted.filter(
+              (r) => r.is_active === false || isRemovedRelease(r),
+            ),
+          ];
 
       // Collect distinct normalized BNK versions (sorted newest-first, e.g. 2.4.1 before 2.3)
       const bnkSet = new Set<string>();
       const variantMap = new Map<string, BlueprintVariantOption>();
-      for (const r of sorted) {
+      for (const r of optionPool) {
         const m = resolveBlueprintFamilyMeta(r);
         if (m.bnk_version) bnkSet.add(m.bnk_version);
         if (!variantMap.has(m.variant_key)) {
@@ -444,7 +465,11 @@ export default function BlueprintCatalogPanel() {
             is_recommended: m.is_recommended,
             deployment_pattern: m.deployment_pattern,
           });
-        } else if (m.is_recommended) {
+        } else if (
+          m.is_recommended &&
+          ((r.is_active !== false && !isRemovedRelease(r)) ||
+            nonRemoved.length === 0)
+        ) {
           const existing = variantMap.get(m.variant_key)!;
           existing.is_recommended = true;
         }
@@ -460,9 +485,16 @@ export default function BlueprintCatalogPanel() {
         return a.variant_label.localeCompare(b.variant_label);
       });
 
-      // Pick default latest: prefer non-removed, prefer highest BNK version (e.g. 2.4.1), prefer is_recommended
-      const candidatePool = nonRemoved.length > 0 ? nonRemoved : sorted;
-      const defaultBnk = bnkVersions[0] ?? null;
+      // Pick default latest: prefer active non-removed, prefer highest active BNK version, prefer is_recommended
+      const candidatePool = nonRemoved.length > 0 ? activeSorted : sorted;
+      const defaultBnk =
+        bnkVersions.find((v) =>
+          candidatePool.some(
+            (r) => resolveBlueprintFamilyMeta(r).bnk_version === v,
+          ),
+        ) ??
+        bnkVersions[0] ??
+        null;
       const bnkMatches = defaultBnk
         ? candidatePool.filter(
             (r) => resolveBlueprintFamilyMeta(r).bnk_version === defaultBnk,
@@ -516,7 +548,12 @@ export default function BlueprintCatalogPanel() {
 
     for (const release of releases || []) {
       if (!sourceMap.get(release.blueprint_source_id)) continue;
-      if (!showRemoved && isRemovedRelease(release)) continue;
+      if (
+        !showRemoved &&
+        (release.is_active === false || isRemovedRelease(release))
+      ) {
+        continue;
+      }
       if (
         !showLegacy &&
         shouldAutoSuppressBlueprint(release.blueprint_id, allBlueprintIds)
@@ -859,7 +896,9 @@ export default function BlueprintCatalogPanel() {
                 ) : (
                   <EyeOff className="h-3.5 w-3.5" />
                 )}
-                {showRemoved ? "Removed visible" : "Show removed"}
+                {showRemoved
+                  ? "Hidden & removed visible"
+                  : "Show hidden & removed"}
               </button>
 
               <button
@@ -1194,7 +1233,10 @@ function BlueprintCardGrid({
     <div className="grid gap-4 lg:grid-cols-2">
       {groups.map((group) => {
         const activeBnk =
-          selectedBnkByFamily[group.key] ?? group.bnkVersions[0] ?? null;
+          selectedBnkByFamily[group.key] ??
+          resolveBlueprintFamilyMeta(group.latest).bnk_version ??
+          group.bnkVersions[0] ??
+          null;
 
         const bnkFiltered =
           group.bnkVersions.length > 1 && activeBnk
@@ -1205,9 +1247,17 @@ function BlueprintCardGrid({
             : group.versions;
         const effectiveBnkPool =
           bnkFiltered.length > 0 ? bnkFiltered : group.versions;
+        const activeBnkPool = effectiveBnkPool.filter(
+          (r) => r.is_active !== false && !isRemovedRelease(r),
+        );
 
         const variantsForBnkMap = new Map<string, BlueprintVariantOption>();
-        for (const r of effectiveBnkPool) {
+        for (const r of [
+          ...activeBnkPool,
+          ...effectiveBnkPool.filter(
+            (r) => r.is_active === false || isRemovedRelease(r),
+          ),
+        ]) {
           const m = resolveBlueprintFamilyMeta(r);
           if (!variantsForBnkMap.has(m.variant_key)) {
             variantsForBnkMap.set(m.variant_key, {
@@ -1216,7 +1266,11 @@ function BlueprintCardGrid({
               is_recommended: m.is_recommended,
               deployment_pattern: m.deployment_pattern,
             });
-          } else if (m.is_recommended) {
+          } else if (
+            m.is_recommended &&
+            ((r.is_active !== false && !isRemovedRelease(r)) ||
+              activeBnkPool.length === 0)
+          ) {
             const existing = variantsForBnkMap.get(m.variant_key)!;
             existing.is_recommended = true;
           }
@@ -1229,13 +1283,20 @@ function BlueprintCardGrid({
             return a.variant_label.localeCompare(b.variant_label);
           },
         );
+        const activeVariantKeys = new Set(
+          activeBnkPool.map((r) => resolveBlueprintFamilyMeta(r).variant_key),
+        );
+        const variantCandidates =
+          activeVariantKeys.size > 0
+            ? variantsForBnk.filter((v) => activeVariantKeys.has(v.variant_key))
+            : variantsForBnk;
 
         const preferredVariantKey =
           selectedVariantByFamily[group.key] &&
           variantsForBnkMap.has(selectedVariantByFamily[group.key])
             ? selectedVariantByFamily[group.key]
-            : (variantsForBnk.find((v) => v.is_recommended)?.variant_key ??
-              variantsForBnk[0]?.variant_key);
+            : (variantCandidates.find((v) => v.is_recommended)?.variant_key ??
+              variantCandidates[0]?.variant_key);
 
         const variantSlice = preferredVariantKey
           ? effectiveBnkPool.filter(
@@ -1247,7 +1308,9 @@ function BlueprintCardGrid({
         const activeSlice =
           variantSlice.length > 0 ? variantSlice : effectiveBnkPool;
 
-        const nonRemovedSlice = activeSlice.filter((r) => !isRemovedRelease(r));
+        const nonRemovedSlice = activeSlice.filter(
+          (r) => r.is_active !== false && !isRemovedRelease(r),
+        );
         const sortedSlice = sortVersionsDesc(
           activeSlice,
           (r) => r.blueprint_version,
@@ -1863,7 +1926,10 @@ function BlueprintTable({
         <TableBody>
           {groups.map((group) => {
             const activeBnk =
-              selectedBnkByFamily[group.key] ?? group.bnkVersions[0] ?? null;
+              selectedBnkByFamily[group.key] ??
+              resolveBlueprintFamilyMeta(group.latest).bnk_version ??
+              group.bnkVersions[0] ??
+              null;
 
             // Filter releases matching the selected BNK version (or include infra-only releases with null BNK version)
             const bnkFiltered =
@@ -1875,10 +1941,18 @@ function BlueprintTable({
                 : group.versions;
             const effectiveBnkPool =
               bnkFiltered.length > 0 ? bnkFiltered : group.versions;
+            const activeBnkPool = effectiveBnkPool.filter(
+              (r) => r.is_active !== false && !isRemovedRelease(r),
+            );
 
             // Compute available variants for the active BNK version
             const variantsForBnkMap = new Map<string, BlueprintVariantOption>();
-            for (const r of effectiveBnkPool) {
+            for (const r of [
+              ...activeBnkPool,
+              ...effectiveBnkPool.filter(
+                (r) => r.is_active === false || isRemovedRelease(r),
+              ),
+            ]) {
               const m = resolveBlueprintFamilyMeta(r);
               if (!variantsForBnkMap.has(m.variant_key)) {
                 variantsForBnkMap.set(m.variant_key, {
@@ -1887,6 +1961,13 @@ function BlueprintTable({
                   is_recommended: m.is_recommended,
                   deployment_pattern: m.deployment_pattern,
                 });
+              } else if (
+                m.is_recommended &&
+                ((r.is_active !== false && !isRemovedRelease(r)) ||
+                  activeBnkPool.length === 0)
+              ) {
+                const existing = variantsForBnkMap.get(m.variant_key)!;
+                existing.is_recommended = true;
               }
             }
             const variantsForBnk = Array.from(variantsForBnkMap.values()).sort(
@@ -1897,13 +1978,24 @@ function BlueprintTable({
                 return a.variant_label.localeCompare(b.variant_label);
               },
             );
+            const activeVariantKeys = new Set(
+              activeBnkPool.map(
+                (r) => resolveBlueprintFamilyMeta(r).variant_key,
+              ),
+            );
+            const variantCandidates =
+              activeVariantKeys.size > 0
+                ? variantsForBnk.filter((v) =>
+                    activeVariantKeys.has(v.variant_key),
+                  )
+                : variantsForBnk;
 
             const preferredVariantKey =
               selectedVariantByFamily[group.key] &&
               variantsForBnkMap.has(selectedVariantByFamily[group.key])
                 ? selectedVariantByFamily[group.key]
-                : (variantsForBnk.find((v) => v.is_recommended)?.variant_key ??
-                  variantsForBnk[0]?.variant_key);
+                : (variantCandidates.find((v) => v.is_recommended)
+                    ?.variant_key ?? variantCandidates[0]?.variant_key);
 
             const variantSlice = preferredVariantKey
               ? effectiveBnkPool.filter(
@@ -1916,7 +2008,7 @@ function BlueprintTable({
               variantSlice.length > 0 ? variantSlice : effectiveBnkPool;
 
             const nonRemovedSlice = activeSlice.filter(
-              (r) => !isRemovedRelease(r),
+              (r) => r.is_active !== false && !isRemovedRelease(r),
             );
             const sortedSlice = sortVersionsDesc(
               activeSlice,
