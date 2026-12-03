@@ -4,6 +4,12 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.6.1 (2026-12-03) — patch bump
+
+- Merge pull request #33 from JLCode-tech/staging
+- Merge pull request #32 from JLCode-tech/fix/catalog-active-blueprint-filter
+- fix(catalog): filter hidden blueprint releases by default and align 2.4 family metadata
+
 ## v4.6.0 (2026-12-02) — minor bump
 
 - Merge pull request #31 from JLCode-tech/staging
