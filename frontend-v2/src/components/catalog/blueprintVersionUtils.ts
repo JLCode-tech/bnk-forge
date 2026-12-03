@@ -197,18 +197,18 @@ const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
     family_name: "AWS EKS — F5 BNK Full Stack",
     deployment_pattern: "full-stack",
     variant_key: "secure",
-    variant_label: "Secure + Bastion",
+    variant_label: "Secure + Bastion (Recommended)",
     bnk_version: "2.4",
-    is_recommended: false,
+    is_recommended: true,
   },
   "aws-eks-bnk-traffic": {
     family_id: "aws-eks-bnk",
     family_name: "AWS EKS — F5 BNK Full Stack",
     deployment_pattern: "full-stack",
     variant_key: "traffic",
-    variant_label: "Traffic-Ready (HP Nodes) (Recommended)",
+    variant_label: "Traffic-Ready (HP Nodes)",
     bnk_version: "2.4",
-    is_recommended: true,
+    is_recommended: false,
   },
   "aws-eks-bnk241-secure": {
     family_id: "aws-eks-bnk",
@@ -252,7 +252,7 @@ const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
     deployment_pattern: "full-stack",
     variant_key: "standard",
     variant_label: "Standard (Managed Nodes Only)",
-    bnk_version: "2.4.1",
+    bnk_version: "2.4",
     is_recommended: false,
   },
   "aws-eks-cluster-create-with-hp-nodes": {
@@ -261,7 +261,7 @@ const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
     deployment_pattern: "full-stack",
     variant_key: "hp-nodes",
     variant_label: "With HP TMM Nodes (Customizable)",
-    bnk_version: "2.4.1",
+    bnk_version: "2.4",
     is_recommended: false,
   },
   "awsbnkctl-bnk-demo": {
@@ -556,7 +556,7 @@ const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
     deployment_pattern: "demo-workload",
     variant_key: "observability",
     variant_label: "Live Observability + Validation",
-    bnk_version: "2.3",
+    bnk_version: "2.4",
     is_recommended: false,
   },
   "bnk-demo-apps": {
@@ -625,17 +625,20 @@ export function resolveBlueprintFamilyMeta(item: {
       item.variant_key ||
       "default",
     variant_label:
-      canonical?.variant_label ||
       (item.variant_label && item.variant_label !== "Standard"
         ? item.variant_label
         : null) ||
+      canonical?.variant_label ||
       item.variant_label ||
       "Standard",
     bnk_version:
       normalizeBnkVersion(item.bnk_version) ?? canonical?.bnk_version ?? null,
-    is_recommended: canonical
-      ? canonical.is_recommended
-      : (item.is_recommended ?? true),
+    is_recommended:
+      typeof item.is_recommended === "boolean"
+        ? item.is_recommended
+        : canonical
+          ? canonical.is_recommended
+          : true,
   };
 }
 
