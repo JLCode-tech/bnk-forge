@@ -257,6 +257,9 @@ describe("BlueprintCatalogPanel", () => {
     );
 
     render(<BlueprintCatalogPanel />);
+    await userEvent.click(
+      screen.getByRole("button", { name: /show hidden & removed/i }),
+    );
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /deploy/i })).toBeDisabled();
@@ -528,8 +531,10 @@ describe("BlueprintCatalogPanel", () => {
       screen.queryByText("AWS EKS Removed Blueprint"),
     ).not.toBeInTheDocument();
 
-    // Toggle "Show removed"
-    await user.click(screen.getByRole("button", { name: /show removed/i }));
+    // Toggle "Show hidden & removed"
+    await user.click(
+      screen.getByRole("button", { name: /show hidden & removed/i }),
+    );
 
     await waitFor(() => {
       expect(screen.getByText("AWS EKS Removed Blueprint")).toBeInTheDocument();
@@ -610,8 +615,9 @@ describe("BlueprintCatalogPanel", () => {
     });
     expect(screen.getByText("v1.1.1")).toBeInTheDocument();
 
-    // ...and the superseded release is reachable via the version disclosure
-    // WITHOUT toggling "Show removed".
+    await user.click(
+      screen.getByRole("button", { name: /show hidden & removed/i }),
+    );
     await user.click(screen.getByRole("button", { name: /1 other version/i }));
     await waitFor(() => {
       expect(screen.getByText("v1.1.0")).toBeInTheDocument();
