@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -16,6 +17,8 @@ from urllib.parse import urlsplit, urlunsplit
 from core.encryption import decrypt_value_or_none
 from models import ApplicationSetting, ModuleSource
 from services.github_app_auth_service import GitHubAppAuthService
+
+logger = logging.getLogger(__name__)
 
 TOKEN_LIKE_CREDENTIAL_TYPES = {
     "fine_grained_pat",
@@ -128,16 +131,40 @@ class GitAuthService:
         return cleaned
 
     @classmethod
+    def extract_repo_url(cls, git_source: str | None) -> str:
+        """Extract clean repository base URL from a module git_source string."""
+        raw = (git_source or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith("git::"):
+            raw = raw[5:]
+        raw = raw.split("?", 1)[0]
+        if "://" in raw:
+            scheme, rest = raw.split("://", 1)
+            if "//" in rest:
+                rest, _ = rest.split("//", 1)
+            raw = f"{scheme}://{rest}"
+        elif "//" in raw:
+            raw, _ = raw.split("//", 1)
+        return cls.strip_url_credentials(raw)
+
+    @classmethod
     def is_allowed_catalog_git_url(cls, db: Any | None, repo_url: str | None) -> bool:
         clean_url = cls.strip_url_credentials((repo_url or "").strip()).lower()
-        if not clean_url.startswith("https://"):
+        parsed_url = urlsplit(clean_url)
+        if parsed_url.scheme != "https" or not parsed_url.netloc:
             return False
         raw_prefix = cls._read_setting(db, "catalog.git_host_prefix") if db is not None else ""
         prefix = (raw_prefix or DEFAULT_CATALOG_GIT_HOST_PREFIX).strip().lower()
-        if not prefix.startswith("https://"):
+        parsed_prefix = urlsplit(prefix)
+        if parsed_prefix.scheme != "https" or not parsed_prefix.netloc:
             return False
-        prefix = prefix.rstrip("/") + "/"
-        return clean_url.startswith(prefix)
+        if parsed_url.netloc != parsed_prefix.netloc:
+            return False
+        normalized_prefix = prefix.rstrip("/") + "/"
+        if clean_url.rstrip("/") + "/" == normalized_prefix:
+            return True
+        return clean_url.startswith(normalized_prefix)
 
     @classmethod
     def resolve_for_catalog_git_auth(cls, db: Any, repo_url: str | None = None) -> GitAuthContext:
@@ -148,29 +175,36 @@ class GitAuthService:
         installation_id = cls._read_setting(db, "catalog.github_app_installation_id")
         private_key = cls._read_setting(db, "catalog.github_app_private_key")
         if app_id and installation_id and private_key:
-            owner = cls._read_setting(db, "catalog.github_app_owner")
-            repository = cls._read_setting(db, "catalog.github_app_repo")
-            if not owner or not repository:
-                parsed_path = urlsplit(cls.strip_url_credentials(repo_url or "")).path.strip("/")
-                parts = [p for p in parsed_path.split("/") if p]
-                if len(parts) >= 2:
-                    owner = owner or parts[0]
-                    repository = repository or parts[1].removesuffix(".git")
-            token, _ = GitHubAppAuthService.acquire_installation_token(
-                private_key=private_key,
-                metadata={
-                    "app_id": app_id,
-                    "installation_id": installation_id,
-                    "owner": owner,
-                    "repository": repository,
-                },
-            )
-            return GitAuthContext(
-                transport="https_token",
-                credential_type="github_app",
-                secret=token,
-                username="x-access-token",
-            )
+            try:
+                owner = cls._read_setting(db, "catalog.github_app_owner")
+                repository = cls._read_setting(db, "catalog.github_app_repo")
+                if not owner or not repository:
+                    parsed_path = urlsplit(cls.strip_url_credentials(repo_url or "")).path.strip("/")
+                    parts = [p for p in parsed_path.split("/") if p]
+                    if len(parts) >= 2:
+                        owner = owner or parts[0]
+                        repository = repository or parts[1].removesuffix(".git")
+                token, _ = GitHubAppAuthService.acquire_installation_token(
+                    private_key=private_key,
+                    metadata={
+                        "app_id": app_id,
+                        "installation_id": installation_id,
+                        "owner": owner,
+                        "repository": repository,
+                    },
+                )
+                return GitAuthContext(
+                    transport="https_token",
+                    credential_type="github_app",
+                    secret=token,
+                    username="x-access-token",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Global catalog GitHub App auth failed for %s: %s",
+                    cls.strip_url_credentials(repo_url or ""),
+                    cls.sanitize_error_text(str(exc), secrets=[private_key]),
+                )
 
         token = cls._read_setting(db, "module_library.git_token")
         if token:
@@ -199,19 +233,6 @@ class GitAuthService:
                     if ms_ctx.transport != "none":
                         return ms_ctx
             return cls.resolve_for_catalog_git_auth(db, repo_url=source_url)
-        return GitAuthContext(transport="none", credential_type="none")
-
-    @classmethod
-    def resolve_for_module_library_token_setting(cls, db) -> GitAuthContext:
-        token = cls._read_setting(db, "module_library.git_token")
-        if token:
-            return GitAuthContext(
-                transport="https_token",
-                credential_type="legacy_pat",
-                secret=token,
-                username="x-access-token",
-            )
-
         return GitAuthContext(transport="none", credential_type="none")
 
     @staticmethod

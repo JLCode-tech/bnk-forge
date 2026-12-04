@@ -466,7 +466,34 @@ def _extract_ga_semver(text: str | None) -> str | None:
     return m.group(1) if m else None
 
 
-def resolve_bnk_release_label(db: Session | None, raw_bnk_version: str | None) -> tuple[str | None, str | None]:
+def preload_active_bnk_ga_versions(db: Session | None) -> set[str]:
+    """Fetch active GA BNK versions once per request/batch to avoid per-item queries."""
+    ga_candidates: set[str] = set()
+    if db is None:
+        return ga_candidates
+    try:
+        from models.bnk_deployable_release import BnkDeployableRelease
+        from models.bnk_release import BnkRelease
+
+        for row in db.query(BnkDeployableRelease).filter(BnkDeployableRelease.is_active == True).all():  # noqa: E712
+            ver = _extract_ga_semver(row.bnk_manifest_version) or _extract_ga_semver(row.name)
+            if ver:
+                ga_candidates.add(ver)
+        for rel in db.query(BnkRelease).filter(BnkRelease.is_active == True).all():  # noqa: E712
+            ver = _extract_ga_semver(rel.manifest_version) or _extract_ga_semver(rel.ga_label)
+            if ver:
+                ga_candidates.add(ver)
+    except Exception:
+        pass
+    return ga_candidates
+
+
+def resolve_bnk_release_label(
+    db: Session | None,
+    raw_bnk_version: str | None,
+    *,
+    ga_versions: set[str] | None = None,
+) -> tuple[str | None, str | None]:
     """Resolve rolling or pinned BNK version into (resolved_bnk_version, bnk_display_label)."""
     norm = normalize_bnk_version(raw_bnk_version)
     if not norm:
@@ -474,22 +501,7 @@ def resolve_bnk_release_label(db: Session | None, raw_bnk_version: str | None) -
     if "ehf" in norm.lower():
         return (norm, f"BNK {norm}")
 
-    ga_candidates: set[str] = set()
-    if db is not None:
-        try:
-            from models.bnk_deployable_release import BnkDeployableRelease
-            from models.bnk_release import BnkRelease
-
-            for row in db.query(BnkDeployableRelease).filter(BnkDeployableRelease.is_active == True).all():  # noqa: E712
-                ver = _extract_ga_semver(row.bnk_manifest_version) or _extract_ga_semver(row.name)
-                if ver:
-                    ga_candidates.add(ver)
-            for rel in db.query(BnkRelease).filter(BnkRelease.is_active == True).all():  # noqa: E712
-                ver = _extract_ga_semver(rel.manifest_version) or _extract_ga_semver(rel.ga_label)
-                if ver:
-                    ga_candidates.add(ver)
-        except Exception:
-            pass
+    ga_candidates = ga_versions if ga_versions is not None else preload_active_bnk_ga_versions(db)
 
     if norm in ("2.4", "2.4.x", "latest"):
         cands_24 = sorted(

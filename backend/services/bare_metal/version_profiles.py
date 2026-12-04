@@ -248,12 +248,17 @@ class BnkDeployableReleaseService:
 
         seeded = 0
         repaired = 0
+        has_existing_default = (
+            self.db.query(BnkDeployableRelease.id).filter(BnkDeployableRelease.is_default.is_(True)).first() is not None
+        )
         for release_data in SEED_RELEASES:
             existing = (
                 self.db.query(BnkDeployableRelease).filter(BnkDeployableRelease.name == release_data["name"]).first()
             )
             if not existing:
                 row_data = dict(release_data)
+                if has_existing_default and row_data.get("is_default"):
+                    row_data["is_default"] = False
                 if release_data["name"] == "bnk-2.3.1" and bnk_release_id_231 is not None:
                     row_data["bnk_release_id"] = bnk_release_id_231
                 elif release_data["name"] in ("bnk-2.4", "bnk-2.4.1", "bnk-2.4.3") and bnk_release_id_241 is not None:
@@ -308,7 +313,7 @@ class BnkDeployableReleaseService:
             self.db.flush()
 
         # Idempotent default promotion: promote highest active GA 2.4.x when no default
-        # is set or when default is still on legacy bnk-2.2 / older 2.4 seed.
+        # is set or when default is still on a superseded 2.4 seed.
         from utils.catalog_versioning import version_sort_key
 
         active_24_rows = [
@@ -326,10 +331,12 @@ class BnkDeployableReleaseService:
             current_defaults = (
                 self.db.query(BnkDeployableRelease).filter(BnkDeployableRelease.is_default.is_(True)).all()
             )
-            if not current_defaults or all(d.name in {"bnk-2.2", "bnk-2.4", "bnk-2.4.1"} for d in current_defaults):
+            if not current_defaults or all(d.name in {"bnk-2.4", "bnk-2.4.1"} for d in current_defaults):
                 for d in current_defaults:
                     if d.id != highest_24.id:
                         d.is_default = False
+                if current_defaults:
+                    self.db.flush()
                 if not highest_24.is_default:
                     highest_24.is_default = True
                 self.db.flush()

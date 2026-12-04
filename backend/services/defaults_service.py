@@ -290,18 +290,19 @@ def get_all_defaults(db: Session) -> dict[str, Any]:
         # Extract setting name from key
         setting_name = key.split(".", 1)[1].replace(".", "_") if "." in key else key
 
-        # Check if optional
+        # Check if optional / encrypted
         is_optional = definition.get("optional", False)
+        is_encrypted = bool(definition.get("is_encrypted", False) or (db_setting and db_setting.is_encrypted))
 
         result[category][setting_name] = {
             "key": key,
-            "value": converted_value,
-            "raw_value": "" if definition.get("is_encrypted", False) else (value or ""),
+            "value": None if is_encrypted else converted_value,
+            "raw_value": "" if is_encrypted else (value or ""),
             "value_type": definition.get("value_type", "string"),
             "description": definition["description"],
             "is_configured": bool(value),
             "is_optional": is_optional,
-            "is_encrypted": bool(definition.get("is_encrypted", False)),
+            "is_encrypted": is_encrypted,
             "suggested_value": definition.get("suggested_value"),
         }
 

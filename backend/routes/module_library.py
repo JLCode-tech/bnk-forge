@@ -362,7 +362,7 @@ def get_module_library_version(db: Session = Depends(get_db)):
             result["error"] = "Could not parse repository URL"
             return result
 
-        auth_ctx = GitAuthService.resolve_for_module_library_token_setting(db)
+        auth_ctx = GitAuthService.resolve_for_catalog_git_auth(db, repo_url=git_url)
 
         # Fetch latest VERSION from remote
         raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}/VERSION"
@@ -671,7 +671,12 @@ def get_module_variables(module_id: int, db: Session = Depends(get_db)):
     if not module.git_source:
         return {"success": False, "error": "Module has no git source defined", "variables": []}
 
-    auth_ctx = GitAuthService.resolve_for_module_library_token_setting(db)
+    if getattr(module, "source", None) is not None:
+        auth_ctx = GitAuthService.resolve_for_module_source(module.source, db=db)
+    else:
+        auth_ctx = GitAuthService.resolve_for_catalog_git_auth(
+            db, repo_url=GitAuthService.extract_repo_url(module.git_source)
+        )
 
     # Extract module path from git source automatically
     # Pass empty string to let parser extract path from git_source

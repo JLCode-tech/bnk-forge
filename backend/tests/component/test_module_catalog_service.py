@@ -905,7 +905,7 @@ class TestSyncModuleCatalogTTL:
             }
             auth_ctx = MagicMock()
             auth_ctx.secret = None
-            mock_auth.resolve_for_module_library_token_setting.return_value = auth_ctx
+            mock_auth.resolve_for_catalog_git_auth.return_value = auth_ctx
             mock_env = {}
             mock_auth.build_git_environment.return_value = (mock_env, lambda: None)
             mock_auth.strip_url_credentials.return_value = "https://github.com/org/modules.git"
@@ -943,7 +943,7 @@ class TestSyncModuleCatalogTTL:
             }
             auth_ctx = MagicMock()
             auth_ctx.secret = None
-            mock_auth.resolve_for_module_library_token_setting.return_value = auth_ctx
+            mock_auth.resolve_for_catalog_git_auth.return_value = auth_ctx
             mock_auth.build_git_environment.return_value = ({}, lambda: None)
             mock_auth.strip_url_credentials.return_value = "https://github.com/org/modules.git"
 
@@ -1109,7 +1109,7 @@ class TestSyncModuleCatalogTimestamp:
 
     @patch("git.Repo.clone_from")
     @patch.object(GitAuthService, "build_git_environment")
-    @patch.object(GitAuthService, "resolve_for_module_library_token_setting")
+    @patch.object(GitAuthService, "resolve_for_catalog_git_auth")
     def test_sync_records_last_synced_at_when_no_version_file(
         self, mock_resolve, mock_build_env, mock_clone, db, tmp_path
     ):
@@ -1139,7 +1139,7 @@ class TestSyncModuleCatalogTimestamp:
 
     @patch("git.Repo.clone_from")
     @patch.object(GitAuthService, "build_git_environment")
-    @patch.object(GitAuthService, "resolve_for_module_library_token_setting")
+    @patch.object(GitAuthService, "resolve_for_catalog_git_auth")
     def test_clone_passes_overall_timeout_cap(
         self, mock_resolve, mock_build_env, mock_clone, db, tmp_path
     ):

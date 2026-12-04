@@ -298,7 +298,7 @@ class WorkspaceManager:
         if module_source is not None:
             auth_ctx = GitAuthService.resolve_for_module_source(module_source, db=self.db)
         else:
-            auth_ctx = GitAuthService.resolve_for_module_library_token_setting(self.db)
+            auth_ctx = GitAuthService.resolve_for_catalog_git_auth(self.db, repo_url=parsed_repo_url)
 
         env, cleanup_env = GitAuthService.build_git_environment(auth_ctx)
         try:

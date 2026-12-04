@@ -246,7 +246,10 @@ def sync_module_catalog(db: Session, force: bool = False):
         if operator_removed(db, "module_source", identity) or (existing_source is not None and not existing_source.is_active):
             stats["skipped_inactive"] = True
             return stats
-        auth_ctx = GitAuthService.resolve_for_module_library_token_setting(db)
+        if existing_source is not None:
+            auth_ctx = GitAuthService.resolve_for_module_source(existing_source, db=db)
+        else:
+            auth_ctx = GitAuthService.resolve_for_catalog_git_auth(db, repo_url=repo_config["url"])
         git_env, cleanup_git_env = GitAuthService.build_git_environment(auth_ctx)
 
         # Extract repo name from URL dynamically (instead of hardcoding)

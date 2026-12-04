@@ -220,8 +220,11 @@ class BlueprintCatalogService:
         if is_active is not None:
             query = query.filter(BlueprintRelease.is_active == is_active)
 
+        from utils.catalog_versioning import preload_active_bnk_ga_versions
+
         releases = query.order_by(BlueprintRelease.imported_at.desc()).all()
-        return [self._serialize_release(release) for release in releases]
+        ga_versions = preload_active_bnk_ga_versions(self.db)
+        return [self._serialize_release(release, ga_versions=ga_versions) for release in releases]
 
     def get_release(self, release_id: int) -> dict[str, Any]:
         return self._serialize_release(self._get_release(release_id))
@@ -621,7 +624,12 @@ class BlueprintCatalogService:
             .count()
         )
 
-    def _serialize_release(self, release: BlueprintRelease) -> dict[str, Any]:
+    def _serialize_release(
+        self,
+        release: BlueprintRelease,
+        *,
+        ga_versions: set[str] | None = None,
+    ) -> dict[str, Any]:
         from utils.catalog_versioning import resolve_blueprint_catalog_metadata, resolve_bnk_release_label
 
         manifest = release.manifest or {}
@@ -632,7 +640,11 @@ class BlueprintCatalogService:
             category=manifest.get("category"),
             raw_bnk_version=manifest.get("bnk_version"),
         )
-        resolved_bnk, bnk_label = resolve_bnk_release_label(self.db, catalog_meta["bnk_version"])  # type: ignore[arg-type]
+        resolved_bnk, bnk_label = resolve_bnk_release_label(
+            self.db,
+            catalog_meta["bnk_version"],  # type: ignore[arg-type]
+            ga_versions=ga_versions,
+        )
         raw_modules = manifest.get("modules") if isinstance(manifest.get("modules"), list) else []
         serialized_modules = [
             {

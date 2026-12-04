@@ -146,6 +146,15 @@ class TestBnkDeployableReleaseServiceSeed:
         assert len(defaults) == 1
         assert defaults[0].name == "bnk-2.4.3"
 
+        # Explicit bnk-2.2 default must NOT be overridden on re-seed, while superseded 2.4.1 promotes to 2.4.3.
+        defaults[0].is_default = False
+        r22 = db_session.query(BnkDeployableRelease).filter_by(name="bnk-2.2").one()
+        r22.is_default = True
+        db_session.commit()
+        service.seed_profiles()
+        db_session.commit()
+        assert [d.name for d in db_session.query(BnkDeployableRelease).filter_by(is_default=True).all()] == ["bnk-2.2"]
+
     def test_seed_partial_idempotency(self, service, db_session):
         """If one release exists, seed only creates the five missing ones."""
         db_session.add(BnkDeployableRelease(**BNK_21_PROFILE))

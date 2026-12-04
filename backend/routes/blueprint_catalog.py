@@ -3,6 +3,7 @@
 import subprocess
 from datetime import datetime
 from typing import Any, TypeAlias
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, Field
@@ -440,8 +441,13 @@ def update_catalog_curation(body: CatalogCurationUpdateRequest = Body(...), db: 
         set_default(db, "module_library.git_token", body.git_token.strip())
     if body.git_host_prefix is not None:
         prefix = body.git_host_prefix.strip()
-        if prefix and not prefix.lower().startswith("https://"):
-            raise BadRequestError("catalog.git_host_prefix must use https://", code="INVALID_GIT_HOST_PREFIX")
+        if prefix:
+            parsed_prefix = urlsplit(prefix)
+            if parsed_prefix.scheme.lower() != "https" or not parsed_prefix.netloc:
+                raise BadRequestError(
+                    "catalog.git_host_prefix must be an https:// URL with a valid host",
+                    code="INVALID_GIT_HOST_PREFIX",
+                )
         set_default(db, "catalog.git_host_prefix", prefix or DEFAULT_CATALOG_GIT_HOST_PREFIX)
 
     target_ids = list(DEFAULT_CURATED_BLUEPRINT_IDS) if body.reset_to_default else body.enabled_blueprint_ids
@@ -451,7 +457,7 @@ def update_catalog_curation(body: CatalogCurationUpdateRequest = Body(...), db: 
     return _serialize_curation_response(db, policy)
 
 
-@router.post("/auth/test", response_model=CatalogGitAuthTestResponse, dependencies=[Depends(require_operator)])
+@router.post("/auth/test", response_model=CatalogGitAuthTestResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("test catalog git authentication")
 def test_catalog_git_auth(
     body: CatalogGitAuthTestRequest = Body(default=CatalogGitAuthTestRequest()),

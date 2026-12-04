@@ -302,8 +302,13 @@ class StackService(BaseService):
             tag_list = [t.strip() for t in tags.split(",")]
             templates = [t for t in templates if t.tags and any(tag in t.tags for tag in tag_list)]
 
-        from utils.catalog_versioning import resolve_blueprint_catalog_metadata, resolve_bnk_release_label
+        from utils.catalog_versioning import (
+            preload_active_bnk_ga_versions,
+            resolve_blueprint_catalog_metadata,
+            resolve_bnk_release_label,
+        )
 
+        ga_versions = preload_active_bnk_ga_versions(self.db)
         for t in templates:
             meta = resolve_blueprint_catalog_metadata(
                 t.slug,
@@ -312,7 +317,11 @@ class StackService(BaseService):
                 category=t.category,
                 raw_bnk_version=getattr(t, "bnk_version", None),
             )
-            resolved_bnk, bnk_label = resolve_bnk_release_label(self.db, meta["bnk_version"])  # type: ignore[arg-type]
+            resolved_bnk, bnk_label = resolve_bnk_release_label(
+                self.db,
+                meta["bnk_version"],  # type: ignore[arg-type]
+                ga_versions=ga_versions,
+            )
             t.blueprint_id = t.slug
             t.family_id = meta["family_id"]
             t.family_name = meta["family_name"]
@@ -330,7 +339,11 @@ class StackService(BaseService):
 
     def get_template(self, slug: str) -> dict:
         """Get a stack template by slug."""
-        from utils.catalog_versioning import resolve_blueprint_catalog_metadata, resolve_bnk_release_label
+        from utils.catalog_versioning import (
+            preload_active_bnk_ga_versions,
+            resolve_blueprint_catalog_metadata,
+            resolve_bnk_release_label,
+        )
 
         template = self._get_template_by_slug(slug)
         meta = resolve_blueprint_catalog_metadata(
@@ -340,7 +353,12 @@ class StackService(BaseService):
             category=template.category,
             raw_bnk_version=getattr(template, "bnk_version", None),
         )
-        resolved_bnk, bnk_label = resolve_bnk_release_label(self.db, meta["bnk_version"])  # type: ignore[arg-type]
+        ga_versions = preload_active_bnk_ga_versions(self.db)
+        resolved_bnk, bnk_label = resolve_bnk_release_label(
+            self.db,
+            meta["bnk_version"],  # type: ignore[arg-type]
+            ga_versions=ga_versions,
+        )
         prereq_top, prereq_nested = collect_sensitive_schema_info(
             template_prerequisites=template.prerequisites
         )

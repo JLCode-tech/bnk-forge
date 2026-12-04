@@ -1252,7 +1252,7 @@ class OpenTofuRuntime:
         if module_source is not None:
             auth_ctx = GitAuthService.resolve_for_module_source(module_source, db=self.db)
         else:
-            auth_ctx = GitAuthService.resolve_for_module_library_token_setting(self.db)
+            auth_ctx = GitAuthService.resolve_for_catalog_git_auth(self.db, repo_url=source)
 
         logger.info(f"Cloning {source} (ref={ref} [resolved], subpath={subpath})")
 

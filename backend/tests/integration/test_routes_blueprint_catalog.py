@@ -295,12 +295,13 @@ def test_curation_policy_and_bnk_label_and_ocp_placeholder(client, db, admin_hea
     assert "ocp-connection" not in after_ids
 
     assert client.put("/api/blueprint-catalog/curation", json={"curated_mode": False}, headers=viewer_headers).status_code == 403
+    assert client.put("/api/blueprint-catalog/curation", json={"git_host_prefix": "https://"}, headers=admin_headers).status_code == 400
     upd = client.put("/api/blueprint-catalog/curation", json={"curated_mode": False}, headers=admin_headers)
     assert upd.status_code == 200
     assert upd.json()["curated_mode"] is False
 
 
-def test_catalog_git_auth_test_host_scoped_and_sanitized(client, db, operator_headers, all_test_users):
+def test_catalog_git_auth_test_host_scoped_and_sanitized(client, db, admin_headers, operator_headers, all_test_users):
     from models import BlueprintSource
     from services.defaults_service import seed_defaults
 
@@ -310,6 +311,8 @@ def test_catalog_git_auth_test_host_scoped_and_sanitized(client, db, operator_he
         BlueprintSource(name="third-party", source_type="git", url="https://github.com/other-org/repo.git", is_active=True),
     ])
     db.commit()
+
+    assert client.post("/api/blueprint-catalog/auth/test", json={}, headers=operator_headers).status_code == 403
 
     captured_envs: dict[str, dict] = {}
 
@@ -321,7 +324,7 @@ def test_catalog_git_auth_test_host_scoped_and_sanitized(client, db, operator_he
         return MagicMock(returncode=rc, stdout="abc\trefs/heads/release/2.4\n", stderr=stderr)
 
     with patch("routes.blueprint_catalog.subprocess.run", side_effect=_fake_run):
-        res = client.post("/api/blueprint-catalog/auth/test", json={"git_token": "secret-pat"}, headers=operator_headers)
+        res = client.post("/api/blueprint-catalog/auth/test", json={"git_token": "secret-pat"}, headers=admin_headers)
     assert res.status_code == 200
     payload = res.json()
     assert "secret-pat" not in res.text
