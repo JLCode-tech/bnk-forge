@@ -228,7 +228,7 @@ fi
 # Sync policy check: in --local mode, HEAD must match origin/staging unless overridden.
 # In pull mode, enforce this after pull to ensure target commit was actually reached.
 if [ "$ALLOW_DIVERGED" = false ]; then
-    git fetch origin staging >/dev/null 2>&1 || true
+    git fetch --tags origin staging >/dev/null 2>&1 || true
     HEAD_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
     ORIGIN_STAGING_COMMIT=$(git rev-parse origin/staging 2>/dev/null || echo "unknown")
     if [ "$HEAD_COMMIT" != "$ORIGIN_STAGING_COMMIT" ]; then
@@ -307,6 +307,7 @@ echo "##PHASE:build"
 # Detect what changed between old commit and current HEAD
 BACKEND_CHANGED=false
 FRONTEND_CHANGED=false
+VERSION_CHANGED=false
 PROXY_CHANGED=false
 MCP_CHANGED=false
 AGENT_CHANGED=false
@@ -360,13 +361,14 @@ if [ "$DIFF_BASE_COMMIT" != "unknown" ] && [ "$CURRENT_COMMIT" != "unknown" ] &&
         fi
 
         # Check AI Agent changes
-        if grep -qE "^(agent/|cmd/|pkg/|go\.mod|proxy/Dockerfile\.agent|Dockerfile\.agent)" <<< "$CHANGED_FILES"; then
+        if grep -qE "^(forge-agent/|agent/|cmd/|pkg/|go\.mod|proxy/Dockerfile\.agent|Dockerfile\.agent)" <<< "$CHANGED_FILES"; then
             AGENT_CHANGED=true
         fi
         
-        # VERSION changes affect frontend (baked in at build time)
+        # VERSION changes affect frontend (baked in at build time) and backend bind-mount inode
         if grep -q "^VERSION$" <<< "$CHANGED_FILES"; then
             FRONTEND_CHANGED=true
+            VERSION_CHANGED=true
         fi
         
         # docker-compose changes require full rebuild
@@ -409,6 +411,10 @@ if [ "$FRONTEND_CHANGED" = true ]; then
     SERVICES_TO_RESTART="$SERVICES_TO_RESTART frontend"
 fi
 
+if [ "$VERSION_CHANGED" = true ]; then
+    SERVICES_TO_RESTART="$SERVICES_TO_RESTART backend"
+fi
+
 if [ "$PROXY_CHANGED" = true ]; then
     echo "  → Proxy changed"
     SERVICES_TO_BUILD="$SERVICES_TO_BUILD proxy"
@@ -423,8 +429,10 @@ fi
 
 if [ "$AGENT_CHANGED" = true ]; then
     echo "  → AI Agent changed"
-    SERVICES_TO_BUILD="$SERVICES_TO_BUILD agent"
-    SERVICES_TO_RESTART="$SERVICES_TO_RESTART agent"
+    if $COMPOSE config --services 2>/dev/null | grep -qx "forge-agent"; then
+        SERVICES_TO_BUILD="$SERVICES_TO_BUILD forge-agent"
+        SERVICES_TO_RESTART="$SERVICES_TO_RESTART forge-agent"
+    fi
 fi
 
 # Deduplicate and trim

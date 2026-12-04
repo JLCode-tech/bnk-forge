@@ -3011,7 +3011,7 @@ export function MultiHostDeployModal({
 
   const { data: templates } = useQuery({
     queryKey: ["stackTemplates", "bare-metal"],
-    queryFn: () => stacksApi.fetchStackTemplates({ category: "bare-metal" }),
+    queryFn: () => stacksApi.fetchStackTemplates({ category: "bare-metal", include_uncurated: true }),
     enabled: isOpen,
   });
 

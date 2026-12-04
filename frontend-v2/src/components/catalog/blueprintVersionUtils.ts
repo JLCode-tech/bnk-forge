@@ -28,7 +28,14 @@ interface ParsedVersion {
 
 function parseVersion(v: string): ParsedVersion | null {
   if (!v) return null;
-  const m = SEMVER_RE.exec(v.trim());
+  const trimmed = v.trim();
+  const normalized =
+    trimmed === "2.4" || trimmed.toLowerCase() === "2.4.x"
+      ? "2.4.3"
+      : trimmed === "2.3" || trimmed.toLowerCase() === "2.3.x"
+        ? "2.3.1"
+        : trimmed;
+  const m = SEMVER_RE.exec(normalized);
   if (!m) return null;
   return {
     major: parseInt(m[1], 10),
@@ -187,10 +194,12 @@ export interface CanonicalBlueprintMeta {
   variant_key: string;
   variant_label: string;
   bnk_version: string | null;
+  resolved_bnk_version?: string | null;
+  bnk_display_label?: string | null;
   is_recommended: boolean;
 }
 
-const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
+export const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
   // AWS EKS — F5 BNK Full Stack
   "aws-eks-bnk-secure": {
     family_id: "aws-eks-bnk",
@@ -532,6 +541,15 @@ const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = {
     bnk_version: null,
     is_recommended: true,
   },
+  "openshift-bnk-existing-cluster": {
+    family_id: "openshift-existing-cluster-bnk",
+    family_name: "OpenShift — F5 BNK on Existing Cluster",
+    deployment_pattern: "existing-cluster",
+    variant_key: "standard",
+    variant_label: "Worker Host Mode (OCP 4.19–4.22)",
+    bnk_version: "2.4",
+    is_recommended: true,
+  },
   "ubuntu-kind-foundation": {
     family_id: "ubuntu-kind-foundation",
     family_name: "Ubuntu Kind — Local Dev Cluster",
@@ -586,13 +604,18 @@ export function resolveBlueprintFamilyMeta(item: {
   blueprint_name?: string | null;
   category?: string | null;
   bnk_version?: string | null;
+  resolved_bnk_version?: string | null;
+  bnk_display_label?: string | null;
   family_id?: string | null;
   family_name?: string | null;
   deployment_pattern?: string | null;
   variant_key?: string | null;
   variant_label?: string | null;
   is_recommended?: boolean;
-}): CanonicalBlueprintMeta {
+}): CanonicalBlueprintMeta & {
+  resolved_bnk_version: string | null;
+  bnk_display_label: string | null;
+} {
   const bpId = item.blueprint_id || item.slug || "";
   const canonical = CANONICAL_BLUEPRINT_META[bpId];
   const fallbackName = item.blueprint_name || item.name || bpId;
@@ -608,6 +631,23 @@ export function resolveBlueprintFamilyMeta(item: {
     item.family_name && item.family_name !== fallbackName
       ? item.family_name
       : null;
+
+  const rawBnk =
+    normalizeBnkVersion(item.bnk_version) ?? canonical?.bnk_version ?? null;
+  const resolvedBnk =
+    normalizeBnkVersion(item.resolved_bnk_version) ??
+    (rawBnk === "2.4"
+      ? "2.4.3"
+      : rawBnk === "2.3"
+        ? "2.3.1"
+        : rawBnk);
+  const bnkDisplayLabel =
+    item.bnk_display_label ||
+    (resolvedBnk
+      ? resolvedBnk.toLowerCase().includes("ehf")
+        ? `BNK ${resolvedBnk}`
+        : `BNK ${resolvedBnk} GA`
+      : null);
 
   return {
     family_id:
@@ -631,8 +671,9 @@ export function resolveBlueprintFamilyMeta(item: {
       canonical?.variant_label ||
       item.variant_label ||
       "Standard",
-    bnk_version:
-      normalizeBnkVersion(item.bnk_version) ?? canonical?.bnk_version ?? null,
+    bnk_version: rawBnk,
+    resolved_bnk_version: resolvedBnk,
+    bnk_display_label: bnkDisplayLabel,
     is_recommended:
       typeof item.is_recommended === "boolean"
         ? item.is_recommended
@@ -803,7 +844,12 @@ export function normalizeBlueprintCloudProvider(item: {
   if (raw === "gcp" || bpId.startsWith("gcp")) {
     return "gcp";
   }
-  if (raw === "openshift" || raw === "ocp" || bpId.startsWith("ocp")) {
+  if (
+    raw === "openshift" ||
+    raw === "ocp" ||
+    bpId.startsWith("openshift") ||
+    bpId.startsWith("ocp")
+  ) {
     return "openshift";
   }
   if (

@@ -29,8 +29,10 @@ def seed_defaults_step():
     )
     from services.blueprint_sync_service import BlueprintSyncService
     from services.defaults_service import seed_defaults
+    from utils.catalog_lifecycle import ensure_default_curation_policy
     with get_db_context() as db:
         seeded_count = seed_defaults(db)
+        ensure_default_curation_policy(db)
         source = ensure_default_blueprint_source(db)
         catalog_sources = ensure_default_catalog_blueprint_sources(db)
         ensure_default_catalog_module_sources(db)

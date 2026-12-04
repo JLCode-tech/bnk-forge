@@ -231,3 +231,101 @@ def test_viewer_cannot_create_source(client, viewer_headers, all_test_users):
 def test_unauthenticated_cannot_list_sources(client):
     response = client.get("/api/blueprint-catalog/sources")
     assert response.status_code == 401
+
+
+def test_curation_policy_and_bnk_label_and_ocp_placeholder(client, db, admin_headers, viewer_headers, all_test_users):
+    from models import BlueprintRelease, BlueprintSource
+    from services.bare_metal.version_profiles import BnkDeployableReleaseService
+    from services.defaults_service import seed_defaults
+
+    seed_defaults(db)
+    BnkDeployableReleaseService(db).seed_profiles()
+    src = BlueprintSource(name="curated-src", source_type="git", url="https://github.com/JLCode-tech/bnk-forge-catalog-shared", is_active=True)
+    db.add(src)
+    db.flush()
+    for idx, bp_id in enumerate(["aws-eks-bnk-traffic", "ocp-connection", "bnk-bare-metal-full-poc"]):
+        db.add(
+            BlueprintRelease(
+                blueprint_source_id=src.id,
+                blueprint_id=bp_id,
+                blueprint_version="1.0.0",
+                blueprint_name=bp_id,
+                schema_version=1,
+                content_sha256=f"{idx:064x}",
+                manifest={"schema_version": 1, "blueprint": {"id": bp_id, "version": "1.0.0", "name": bp_id}},
+                validation_state="valid",
+                release_state="imported",
+                is_active=True,
+            )
+        )
+    db.commit()
+
+    cur = client.get("/api/blueprint-catalog/curation", headers=viewer_headers)
+    assert cur.status_code == 200
+    assert cur.json()["curated_mode"] is True
+    assert "ocp-connection" in cur.json()["effective_blueprint_ids"]
+
+    rels = client.get("/api/blueprint-catalog/releases", headers=viewer_headers).json()
+    ids = {r["blueprint_id"]: r for r in rels}
+    assert set(ids) == {"aws-eks-bnk-traffic", "ocp-connection"}
+    assert ids["aws-eks-bnk-traffic"]["resolved_bnk_version"] == "2.4.3"
+    assert ids["aws-eks-bnk-traffic"]["bnk_display_label"] == "BNK 2.4.3 GA"
+
+    all_rels = client.get("/api/blueprint-catalog/releases?include_uncurated=true", headers=viewer_headers).json()
+    assert "bnk-bare-metal-full-poc" in {r["blueprint_id"] for r in all_rels}
+
+    # Once openshift-bnk-existing-cluster is active, ocp-connection placeholder hides automatically
+    db.add(
+        BlueprintRelease(
+            blueprint_source_id=src.id,
+            blueprint_id="openshift-bnk-existing-cluster",
+            blueprint_version="1.0.0",
+            blueprint_name="OpenShift BNK",
+            schema_version=1,
+            content_sha256="f" * 64,
+            manifest={"schema_version": 1, "blueprint": {"id": "openshift-bnk-existing-cluster", "version": "1.0.0", "name": "OpenShift BNK"}},
+            validation_state="valid",
+            release_state="imported",
+            is_active=True,
+        )
+    )
+    db.commit()
+    after_ids = {r["blueprint_id"] for r in client.get("/api/blueprint-catalog/releases", headers=viewer_headers).json()}
+    assert "openshift-bnk-existing-cluster" in after_ids
+    assert "ocp-connection" not in after_ids
+
+    assert client.put("/api/blueprint-catalog/curation", json={"curated_mode": False}, headers=viewer_headers).status_code == 403
+    upd = client.put("/api/blueprint-catalog/curation", json={"curated_mode": False}, headers=admin_headers)
+    assert upd.status_code == 200
+    assert upd.json()["curated_mode"] is False
+
+
+def test_catalog_git_auth_test_host_scoped_and_sanitized(client, db, operator_headers, all_test_users):
+    from models import BlueprintSource
+    from services.defaults_service import seed_defaults
+
+    seed_defaults(db)
+    db.add_all([
+        BlueprintSource(name="official", source_type="git", url="https://github.com/JLCode-tech/bnk-forge-catalog-aws-eks.git", is_active=True),
+        BlueprintSource(name="third-party", source_type="git", url="https://github.com/other-org/repo.git", is_active=True),
+    ])
+    db.commit()
+
+    captured_envs: dict[str, dict] = {}
+
+    def _fake_run(cmd, env=None, **_kwargs):
+        url = cmd[3]
+        captured_envs[url] = dict(env or {})
+        rc = 0 if "JLCode-tech" in url else 128
+        stderr = "" if rc == 0 else "fatal: Authentication failed for https://secret-pat@github.com/other-org/repo.git"
+        return MagicMock(returncode=rc, stdout="abc\trefs/heads/release/2.4\n", stderr=stderr)
+
+    with patch("routes.blueprint_catalog.subprocess.run", side_effect=_fake_run):
+        res = client.post("/api/blueprint-catalog/auth/test", json={"git_token": "secret-pat"}, headers=operator_headers)
+    assert res.status_code == 200
+    payload = res.json()
+    assert "secret-pat" not in res.text
+    assert captured_envs["https://github.com/JLCode-tech/bnk-forge-catalog-aws-eks.git"].get("GIT_AUTH_USERNAME") == "x-access-token"
+    assert "GIT_ASKPASS" not in captured_envs["https://github.com/other-org/repo.git"]
+    assert payload["results"][0]["ok"] is True
+    assert payload["results"][1]["ok"] is False

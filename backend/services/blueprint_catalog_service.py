@@ -176,6 +176,7 @@ class BlueprintCatalogService:
         release_state: str | None = None,
         validation_state: str | None = None,
         is_active: bool | None = None,
+        include_uncurated: bool = True,
     ) -> list[dict[str, Any]]:
         normalized_release_state = (
             _normalize_enum_value(
@@ -199,6 +200,15 @@ class BlueprintCatalogService:
         )
 
         query = self.db.query(BlueprintRelease)
+        if not include_uncurated:
+            from utils.catalog_lifecycle import effective_enabled_blueprint_ids, get_catalog_curation_policy
+
+            policy = get_catalog_curation_policy(self.db)
+            if policy.get("curated_mode"):
+                allowed_ids = effective_enabled_blueprint_ids(self.db, policy)
+                if not allowed_ids:
+                    return []
+                query = query.filter(BlueprintRelease.blueprint_id.in_(allowed_ids))
         if source_id is not None:
             query = query.filter(BlueprintRelease.blueprint_source_id == source_id)
         if blueprint_id is not None:
@@ -612,7 +622,7 @@ class BlueprintCatalogService:
         )
 
     def _serialize_release(self, release: BlueprintRelease) -> dict[str, Any]:
-        from utils.catalog_versioning import resolve_blueprint_catalog_metadata
+        from utils.catalog_versioning import resolve_blueprint_catalog_metadata, resolve_bnk_release_label
 
         manifest = release.manifest or {}
         catalog_meta = resolve_blueprint_catalog_metadata(
@@ -622,6 +632,7 @@ class BlueprintCatalogService:
             category=manifest.get("category"),
             raw_bnk_version=manifest.get("bnk_version"),
         )
+        resolved_bnk, bnk_label = resolve_bnk_release_label(self.db, catalog_meta["bnk_version"])  # type: ignore[arg-type]
         raw_modules = manifest.get("modules") if isinstance(manifest.get("modules"), list) else []
         serialized_modules = [
             {
@@ -646,6 +657,8 @@ class BlueprintCatalogService:
             "category": manifest.get("category"),
             "cloud_provider": manifest.get("cloud_provider") or catalog_meta.get("cloud_provider"),
             "bnk_version": catalog_meta["bnk_version"],
+            "resolved_bnk_version": resolved_bnk,
+            "bnk_display_label": bnk_label,
             "family_id": catalog_meta["family_id"],
             "family_name": catalog_meta["family_name"],
             "deployment_pattern": catalog_meta["deployment_pattern"],

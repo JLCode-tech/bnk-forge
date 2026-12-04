@@ -8711,6 +8711,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/blueprint-catalog/curation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Catalog Curation */
+        get: operations["get_catalog_curation_api_blueprint_catalog_curation_get"];
+        /** Update Catalog Curation */
+        put: operations["update_catalog_curation_api_blueprint_catalog_curation_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/blueprint-catalog/auth/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Test Catalog Git Auth */
+        post: operations["test_catalog_git_auth_api_blueprint_catalog_auth_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/registry/search": {
         parameters: {
             query?: never;
@@ -16111,6 +16146,10 @@ export interface components {
             cloud_provider?: string | null;
             /** Bnk Version */
             bnk_version?: string | null;
+            /** Resolved Bnk Version */
+            resolved_bnk_version?: string | null;
+            /** Bnk Display Label */
+            bnk_display_label?: string | null;
             /** Family Id */
             family_id?: string | null;
             /** Family Name */
@@ -17327,6 +17366,85 @@ export interface components {
             client_cert_exists?: boolean | null;
         } & {
             [key: string]: unknown;
+        };
+        /** CatalogCurationResponse */
+        CatalogCurationResponse: {
+            /** Curated Mode */
+            curated_mode: boolean;
+            /** Enabled Blueprint Ids */
+            enabled_blueprint_ids: string[];
+            /** Effective Blueprint Ids */
+            effective_blueprint_ids: string[];
+            /** Default Blueprint Ids */
+            default_blueprint_ids: string[];
+            /**
+             * Git Token Configured
+             * @default false
+             */
+            git_token_configured: boolean;
+            /**
+             * Github App Configured
+             * @default false
+             */
+            github_app_configured: boolean;
+            /**
+             * Git Host Prefix
+             * @default https://github.com/jlcode-tech/
+             */
+            git_host_prefix: string;
+        };
+        /** CatalogCurationUpdateRequest */
+        CatalogCurationUpdateRequest: {
+            /**
+             * Curated Mode
+             * @default true
+             */
+            curated_mode: boolean;
+            /** Enabled Blueprint Ids */
+            enabled_blueprint_ids?: string[] | null;
+            /**
+             * Reset To Default
+             * @default false
+             */
+            reset_to_default: boolean;
+            /** Git Token */
+            git_token?: string | null;
+            /**
+             * Clear Git Token
+             * @default false
+             */
+            clear_git_token: boolean;
+            /** Git Host Prefix */
+            git_host_prefix?: string | null;
+        };
+        /** CatalogGitAuthSourceResult */
+        CatalogGitAuthSourceResult: {
+            /** Name */
+            name: string;
+            /** Url */
+            url: string;
+            /** Ok */
+            ok: boolean;
+            /** Error Kind */
+            error_kind?: string | null;
+            /** Message */
+            message: string;
+        };
+        /** CatalogGitAuthTestRequest */
+        CatalogGitAuthTestRequest: {
+            /** Git Token */
+            git_token?: string | null;
+        };
+        /** CatalogGitAuthTestResponse */
+        CatalogGitAuthTestResponse: {
+            /** Ok */
+            ok: boolean;
+            /** Auth Configured */
+            auth_configured: boolean;
+            /** Credential Type */
+            credential_type: string;
+            /** Results */
+            results: components["schemas"]["CatalogGitAuthSourceResult"][];
         };
         /**
          * ChangeModuleVersionRequest
@@ -26766,6 +26884,10 @@ export interface components {
             } | null;
             /** Bnk Version */
             bnk_version?: string | null;
+            /** Resolved Bnk Version */
+            resolved_bnk_version?: string | null;
+            /** Bnk Display Label */
+            bnk_display_label?: string | null;
             /** Blueprint Id */
             blueprint_id?: string | null;
             /** Family Id */
@@ -26894,6 +27016,10 @@ export interface components {
             } | null;
             /** Bnk Version */
             bnk_version?: string | null;
+            /** Resolved Bnk Version */
+            resolved_bnk_version?: string | null;
+            /** Bnk Display Label */
+            bnk_display_label?: string | null;
             /** Blueprint Id */
             blueprint_id?: string | null;
             /** Family Id */
@@ -42966,6 +43092,7 @@ export interface operations {
                 release_state?: string | null;
                 validation_state?: string | null;
                 is_active?: boolean | null;
+                include_uncurated?: boolean;
             };
             header?: never;
             path?: never;
@@ -43246,6 +43373,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PruneResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_catalog_curation_api_blueprint_catalog_curation_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogCurationResponse"];
+                };
+            };
+        };
+    };
+    update_catalog_curation_api_blueprint_catalog_curation_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogCurationUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogCurationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    test_catalog_git_auth_api_blueprint_catalog_auth_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CatalogGitAuthTestRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogGitAuthTestResponse"];
                 };
             };
             /** @description Validation Error */
@@ -43542,6 +43755,7 @@ export interface operations {
                 is_featured?: boolean | null;
                 created_by?: string | null;
                 is_public?: boolean | null;
+                include_uncurated?: boolean;
             };
             header?: never;
             path?: never;

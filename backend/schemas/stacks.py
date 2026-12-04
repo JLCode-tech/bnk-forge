@@ -43,6 +43,8 @@ class StackTemplateResponse(BaseModel):
     outcomes: list | None = None
     platform_defaults: dict | None = None
     bnk_version: str | None = None
+    resolved_bnk_version: str | None = None
+    bnk_display_label: str | None = None
     blueprint_id: str | None = None
     family_id: str | None = None
     family_name: str | None = None
@@ -88,6 +90,8 @@ class StackTemplateListResponse(BaseModel):
     maturity: str | None = None
     platform_defaults: dict | None = None
     bnk_version: str | None = None
+    resolved_bnk_version: str | None = None
+    bnk_display_label: str | None = None
     blueprint_id: str | None = None
     family_id: str | None = None
     family_name: str | None = None

@@ -140,3 +140,119 @@ def assert_module_catalog_active(module) -> None:
         reason = inactive_stack_reason(db, module.stack_instance)
         if reason:
             raise BadRequestError(reason, code="STACK_CATALOG_INACTIVE")
+
+
+CURATION_POLICY_SETTING_KEY = "catalog.curation_policy"
+DEFAULT_CURATED_BLUEPRINT_IDS: tuple[str, ...] = (
+    "aws-eks-bnk-secure",
+    "aws-eks-bnk-traffic",
+    "aws-eks-existing-cluster",
+    "aws-eks-existing-cluster-with-hp-nodes",
+    "gcp-gke-foundation",
+    "azure-aks-foundation",
+    "openshift-bnk-existing-cluster",
+)
+
+
+def default_curation_policy() -> dict[str, object]:
+    return {
+        "curated_mode": True,
+        "enabled_blueprint_ids": list(DEFAULT_CURATED_BLUEPRINT_IDS),
+    }
+
+
+def ensure_default_curation_policy(db: Session) -> dict[str, object]:
+    row = db.query(ApplicationSetting).filter(ApplicationSetting.key == CURATION_POLICY_SETTING_KEY).first()
+    if row is None:
+        policy = default_curation_policy()
+        db.add(
+            ApplicationSetting(
+                key=CURATION_POLICY_SETTING_KEY,
+                value=json.dumps(policy),
+                value_type="json",
+                description="Curated catalog visibility policy for /stacks and /catalog",
+                category="catalog_lifecycle",
+                is_encrypted=False,
+            )
+        )
+        db.flush()
+        return policy
+    return get_catalog_curation_policy(db)
+
+
+def get_catalog_curation_policy(db: Session) -> dict[str, object]:
+    row = db.query(ApplicationSetting).filter(ApplicationSetting.key == CURATION_POLICY_SETTING_KEY).first()
+    if row is None or not row.value:
+        return default_curation_policy()
+    try:
+        parsed = json.loads(row.value)
+        if not isinstance(parsed, dict):
+            return default_curation_policy()
+        curated_mode = bool(parsed.get("curated_mode", True))
+        raw_ids = parsed.get("enabled_blueprint_ids")
+        if isinstance(raw_ids, list):
+            enabled_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+        else:
+            enabled_ids = list(DEFAULT_CURATED_BLUEPRINT_IDS)
+        return {
+            "curated_mode": curated_mode,
+            "enabled_blueprint_ids": enabled_ids,
+        }
+    except Exception:
+        return default_curation_policy()
+
+
+def save_catalog_curation_policy(
+    db: Session,
+    *,
+    curated_mode: bool,
+    enabled_blueprint_ids: list[str] | None = None,
+) -> dict[str, object]:
+    lock_catalog_identity(db, CURATION_POLICY_SETTING_KEY)
+    current = get_catalog_curation_policy(db)
+    next_ids = (
+        list(dict.fromkeys(str(x).strip() for x in enabled_blueprint_ids if str(x).strip()))
+        if enabled_blueprint_ids is not None
+        else list(current["enabled_blueprint_ids"])  # type: ignore[arg-type]
+    )
+    policy = {"curated_mode": bool(curated_mode), "enabled_blueprint_ids": next_ids}
+    row = db.query(ApplicationSetting).filter(ApplicationSetting.key == CURATION_POLICY_SETTING_KEY).first()
+    serialized = json.dumps(policy)
+    if row is None:
+        db.add(
+            ApplicationSetting(
+                key=CURATION_POLICY_SETTING_KEY,
+                value=serialized,
+                value_type="json",
+                description="Curated catalog visibility policy for /stacks and /catalog",
+                category="catalog_lifecycle",
+                is_encrypted=False,
+            )
+        )
+    else:
+        row.value = serialized
+        row.value_type = "json"
+        row.category = "catalog_lifecycle"
+    db.flush()
+    return policy
+
+
+def effective_enabled_blueprint_ids(db: Session, policy: dict[str, object] | None = None) -> set[str]:
+    from models import BlueprintRelease
+
+    resolved = policy or get_catalog_curation_policy(db)
+    enabled = set(resolved.get("enabled_blueprint_ids") or [])  # type: ignore[arg-type]
+    if "openshift-bnk-existing-cluster" in enabled:
+        has_active_ocp_bnk = (
+            db.query(BlueprintRelease.id)
+            .filter(
+                BlueprintRelease.blueprint_id == "openshift-bnk-existing-cluster",
+                BlueprintRelease.is_active == True,  # noqa: E712
+                BlueprintRelease.release_state.in_(["imported", "approved"]),
+            )
+            .first()
+            is not None
+        )
+        if not has_active_ocp_bnk:
+            enabled.add("ocp-connection")
+    return enabled

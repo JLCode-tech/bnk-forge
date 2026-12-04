@@ -588,7 +588,7 @@ class ModuleSyncService:
         # by `git checkout <tag>` fails because `--depth 1` does not fetch tags.
         clone_ref = source.git_ref or source.branch
         if clone_ref and str(clone_ref).strip().lower() in {"auto", "latest", "latest-release"}:
-            clone_ref = resolve_latest_release_branch(safe_source_url)
+            clone_ref = resolve_latest_release_branch(safe_source_url, db=self.db)
         if clone_ref:
             git_cmd.extend(['--branch', clone_ref])
 

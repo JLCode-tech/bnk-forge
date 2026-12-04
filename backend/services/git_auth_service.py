@@ -18,6 +18,7 @@ from models import ApplicationSetting, ModuleSource
 from services.github_app_auth_service import GitHubAppAuthService
 
 TOKEN_LIKE_CREDENTIAL_TYPES = {
+    "fine_grained_pat",
     "legacy_pat",
     "oauth_token",
     "service_account_token",
@@ -26,6 +27,8 @@ TOKEN_LIKE_CREDENTIAL_TYPES = {
     "gitlab_deploy_token",
     "github_app",
 }
+
+DEFAULT_CATALOG_GIT_HOST_PREFIX = "https://github.com/jlcode-tech/"
 
 
 @dataclass
@@ -92,9 +95,13 @@ class GitAuthService:
             )
 
         if credential_type in TOKEN_LIKE_CREDENTIAL_TYPES and secret:
-            default_username = "git"
+            source_url = str(getattr(source, "url", None) or "").strip().lower()
             if credential_type == "gitlab_deploy_token":
                 default_username = "oauth2"
+            elif "github.com" in source_url or credential_type in {"fine_grained_pat", "legacy_pat"}:
+                default_username = "x-access-token"
+            else:
+                default_username = "git"
             return GitAuthContext(
                 transport="https_token",
                 credential_type=credential_type,
@@ -102,29 +109,107 @@ class GitAuthService:
                 username=username or default_username,
             )
 
+        if db is not None:
+            fallback_ctx = cls.resolve_for_catalog_git_auth(db, repo_url=getattr(source, "url", None))
+            if fallback_ctx.transport != "none":
+                return fallback_ctx
+
         return GitAuthContext(transport="none", credential_type=credential_type)
 
     @classmethod
+    def _read_setting(cls, db: Any, key: str) -> str:
+        setting = db.query(ApplicationSetting).filter(ApplicationSetting.key == key).first()
+        if not setting or not setting.value:
+            return ""
+        raw = decrypt_value_or_none(setting.value) or setting.value if setting.is_encrypted else setting.value
+        cleaned = str(raw).strip()
+        if cleaned.lower() in {"", "change_me", "your_token_here", "placeholder"}:
+            return ""
+        return cleaned
+
+    @classmethod
+    def is_allowed_catalog_git_url(cls, db: Any | None, repo_url: str | None) -> bool:
+        clean_url = cls.strip_url_credentials((repo_url or "").strip()).lower()
+        if not clean_url.startswith("https://"):
+            return False
+        raw_prefix = cls._read_setting(db, "catalog.git_host_prefix") if db is not None else ""
+        prefix = (raw_prefix or DEFAULT_CATALOG_GIT_HOST_PREFIX).strip().lower()
+        if not prefix.startswith("https://"):
+            return False
+        prefix = prefix.rstrip("/") + "/"
+        return clean_url.startswith(prefix)
+
+    @classmethod
+    def resolve_for_catalog_git_auth(cls, db: Any, repo_url: str | None = None) -> GitAuthContext:
+        if db is None or not cls.is_allowed_catalog_git_url(db, repo_url):
+            return GitAuthContext(transport="none", credential_type="none")
+
+        app_id = cls._read_setting(db, "catalog.github_app_id")
+        installation_id = cls._read_setting(db, "catalog.github_app_installation_id")
+        private_key = cls._read_setting(db, "catalog.github_app_private_key")
+        if app_id and installation_id and private_key:
+            owner = cls._read_setting(db, "catalog.github_app_owner")
+            repository = cls._read_setting(db, "catalog.github_app_repo")
+            if not owner or not repository:
+                parsed_path = urlsplit(cls.strip_url_credentials(repo_url or "")).path.strip("/")
+                parts = [p for p in parsed_path.split("/") if p]
+                if len(parts) >= 2:
+                    owner = owner or parts[0]
+                    repository = repository or parts[1].removesuffix(".git")
+            token, _ = GitHubAppAuthService.acquire_installation_token(
+                private_key=private_key,
+                metadata={
+                    "app_id": app_id,
+                    "installation_id": installation_id,
+                    "owner": owner,
+                    "repository": repository,
+                },
+            )
+            return GitAuthContext(
+                transport="https_token",
+                credential_type="github_app",
+                secret=token,
+                username="x-access-token",
+            )
+
+        token = cls._read_setting(db, "module_library.git_token")
+        if token:
+            return GitAuthContext(
+                transport="https_token",
+                credential_type="fine_grained_pat",
+                secret=token,
+                username="x-access-token",
+            )
+
+        return GitAuthContext(transport="none", credential_type="none")
+
+    @classmethod
+    def resolve_for_blueprint_source(cls, source: Any, db: Any | None = None) -> GitAuthContext:
+        source_url = getattr(source, "url", None)
+        if db is not None and source_url:
+            from services.module_resolution import source_key
+
+            bp_key = source_key(source_url, getattr(source, "branch", None), getattr(source, "git_ref", None))
+            git_sources = (
+                db.query(ModuleSource).filter(ModuleSource.source_type == "git").order_by(ModuleSource.id.asc()).all()
+            )
+            for ms in git_sources:
+                if source_key(ms.url, ms.branch, ms.git_ref) == bp_key:
+                    ms_ctx = cls.resolve_for_module_source(ms, db=None)
+                    if ms_ctx.transport != "none":
+                        return ms_ctx
+            return cls.resolve_for_catalog_git_auth(db, repo_url=source_url)
+        return GitAuthContext(transport="none", credential_type="none")
+
+    @classmethod
     def resolve_for_module_library_token_setting(cls, db) -> GitAuthContext:
-        pat_setting = db.query(ApplicationSetting).filter(
-            ApplicationSetting.key == "module_library.git_token"
-        ).first()
-        token = ""
-        if pat_setting and pat_setting.value:
-            token = pat_setting.value
-            if pat_setting.is_encrypted:
-                token = decrypt_value_or_none(token) or token
-
-        token = token.strip()
-        if token.lower() in {"", "change_me", "your_token_here", "placeholder"}:
-            token = ""
-
+        token = cls._read_setting(db, "module_library.git_token")
         if token:
             return GitAuthContext(
                 transport="https_token",
                 credential_type="legacy_pat",
                 secret=token,
-                username="git",
+                username="x-access-token",
             )
 
         return GitAuthContext(transport="none", credential_type="none")

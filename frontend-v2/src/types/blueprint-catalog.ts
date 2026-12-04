@@ -57,6 +57,8 @@ export interface BlueprintRelease {
   category?: string | null;
   cloud_provider?: string | null;
   bnk_version?: string | null;
+  resolved_bnk_version?: string | null;
+  bnk_display_label?: string | null;
   family_id?: string | null;
   family_name?: string | null;
   deployment_pattern?: string | null;
@@ -96,4 +98,38 @@ export interface BlueprintSourceSyncResult {
     releases_invalid: number;
     errors: string[];
   };
+}
+
+export interface CatalogCurationPolicy {
+  curated_mode: boolean;
+  enabled_blueprint_ids: string[];
+  effective_blueprint_ids: string[];
+  default_blueprint_ids: string[];
+  git_token_configured: boolean;
+  github_app_configured: boolean;
+  git_host_prefix: string;
+}
+
+export interface CatalogCurationUpdate {
+  curated_mode: boolean;
+  enabled_blueprint_ids?: string[];
+  reset_to_default?: boolean;
+  git_token?: string;
+  clear_git_token?: boolean;
+  git_host_prefix?: string;
+}
+
+export interface CatalogGitAuthSourceResult {
+  name: string;
+  url: string;
+  ok: boolean;
+  error_kind?: string | null;
+  message: string;
+}
+
+export interface CatalogGitAuthTestResponse {
+  ok: boolean;
+  auth_configured: boolean;
+  credential_type: string;
+  results: CatalogGitAuthSourceResult[];
 }

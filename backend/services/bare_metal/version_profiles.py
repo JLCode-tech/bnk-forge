@@ -41,7 +41,7 @@ BNK_22_PROFILE = {
     "name": "bnk-2.2",
     "display_name": "BNK 2.2 (GA)",
     "description": "BNK 2.2 General Availability release",
-    "is_default": True,
+    "is_default": False,
     "is_active": True,
     "source_type": "manual",
     "bnk_manifest_version": "2.2.1-3.2226.0-0.0.511",
@@ -168,7 +168,7 @@ BNK_243_RELEASE = {
     "name": "bnk-2.4.3",
     "display_name": "BNK 2.4.3 (GA)",
     "description": "BNK 2.4.3 General Availability release integrating cumulative dataplane/TMM, FLO, CWC, f5ingress, and cert-manager fixes",
-    "is_default": False,
+    "is_default": True,
     "is_active": True,
     "source_type": "manual",
     "bnk_manifest_version": "2.4.3-3.3175.0-0.0.671",
@@ -306,6 +306,33 @@ class BnkDeployableReleaseService:
 
         if seeded > 0 or repaired > 0:
             self.db.flush()
+
+        # Idempotent default promotion: promote highest active GA 2.4.x when no default
+        # is set or when default is still on legacy bnk-2.2 / older 2.4 seed.
+        from utils.catalog_versioning import version_sort_key
+
+        active_24_rows = [
+            r
+            for r in self.db.query(BnkDeployableRelease).filter(BnkDeployableRelease.is_active.is_(True)).all()
+            if (r.bnk_manifest_version or "").lstrip("vV").startswith("2.4.")
+            and "ehf" not in (r.bnk_manifest_version or "").lower()
+        ]
+        if active_24_rows:
+            active_24_rows.sort(
+                key=lambda r: version_sort_key((r.bnk_manifest_version or "").split("-", 1)[0]),
+                reverse=True,
+            )
+            highest_24 = active_24_rows[0]
+            current_defaults = (
+                self.db.query(BnkDeployableRelease).filter(BnkDeployableRelease.is_default.is_(True)).all()
+            )
+            if not current_defaults or all(d.name in {"bnk-2.2", "bnk-2.4", "bnk-2.4.1"} for d in current_defaults):
+                for d in current_defaults:
+                    if d.id != highest_24.id:
+                        d.is_default = False
+                if not highest_24.is_default:
+                    highest_24.is_default = True
+                self.db.flush()
         # Register each verified seed's release line and link by manifest identity,
         # not a shared FLO minor prefix (2.4.1 and 2.4.3 both use FLO 2.30).
         from models.bnk_release import BnkRelease

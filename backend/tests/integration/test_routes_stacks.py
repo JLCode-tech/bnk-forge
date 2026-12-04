@@ -46,18 +46,22 @@ def sample_stack_template(db):
 class TestStackTemplateList:
     """GET /api/stacks/templates."""
 
-    def test_list_templates(self, client, admin_headers, sample_user, sample_stack_template):
-        """List templates returns available stacks."""
-        response = client.get("/api/stacks/templates", headers=admin_headers)
+    def test_list_templates(self, client, admin_headers, sample_user, sample_stack_template, db):
+        """List templates filters uncurated slugs by default and returns all with include_uncurated=true."""
+        curated_resp = client.get("/api/stacks/templates", headers=admin_headers)
+        assert curated_resp.status_code == 200
+        assert all(t["slug"] != "test-stack" for t in curated_resp.json())
+
+        response = client.get("/api/stacks/templates?include_uncurated=true", headers=admin_headers)
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, list)
-        assert len(data) >= 1
+        assert any(t["slug"] == "test-stack" for t in data)
 
     def test_list_templates_filter_category(self, client, admin_headers, sample_user, sample_stack_template):
         """Filter templates by category."""
         response = client.get(
-            "/api/stacks/templates?category=bnk", headers=admin_headers
+            "/api/stacks/templates?category=bnk&include_uncurated=true", headers=admin_headers
         )
         assert response.status_code == 200
         data = response.json()

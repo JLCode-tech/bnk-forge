@@ -84,12 +84,12 @@ class TestBnkDeployableReleaseServiceSeed:
         assert r.k8s_version == "1.29.8"
         assert r.source_type == "manual"
 
-    def test_seed_creates_bnk_22_release_as_default(self, service, db_session):
+    def test_seed_creates_bnk_22_release_non_default(self, service, db_session):
         service.seed_profiles()
         db_session.commit()
         r = db_session.query(BnkDeployableRelease).filter_by(name="bnk-2.2").first()
         assert r is not None
-        assert r.is_default is True
+        assert r.is_default is False
         assert r.is_active is True
         assert r.bnk_cr_kind == "CNEInstance"
         assert r.k8s_version == "1.30.4"
@@ -144,7 +144,7 @@ class TestBnkDeployableReleaseServiceSeed:
         db_session.commit()
         defaults = db_session.query(BnkDeployableRelease).filter_by(is_default=True).all()
         assert len(defaults) == 1
-        assert defaults[0].name == "bnk-2.2"
+        assert defaults[0].name == "bnk-2.4.3"
 
     def test_seed_partial_idempotency(self, service, db_session):
         """If one release exists, seed only creates the five missing ones."""
@@ -218,7 +218,7 @@ class TestBnkDeployableReleaseServiceGet:
         r = db_session.query(BnkDeployableRelease).filter_by(name="bnk-2.2").first()
         result = service.get_profile(r.id)
         assert result.name == "bnk-2.2"
-        assert result.is_default is True
+        assert result.is_default is False
 
     def test_get_profile_invalid_id_raises_not_found(self, service):
         from core.errors import NotFoundError
@@ -243,12 +243,12 @@ class TestBnkDeployableReleaseServiceGet:
 class TestBnkDeployableReleaseServiceGetDefault:
     """Tests for get_default_profile()."""
 
-    def test_get_default_returns_bnk_22(self, service, db_session):
+    def test_get_default_returns_bnk_243(self, service, db_session):
         service.seed_profiles()
         db_session.commit()
         result = service.get_default_profile()
         assert result is not None
-        assert result.name == "bnk-2.2"
+        assert result.name == "bnk-2.4.3"
         assert result.is_default is True
 
     def test_get_default_returns_none_when_no_releases(self, service):
@@ -357,8 +357,8 @@ class TestBnkDeployableReleaseServiceSetDefault:
         service.set_default(r_231.id)
         db_session.commit()
         db_session.expire_all()
-        r_22 = db_session.query(BnkDeployableRelease).filter_by(name="bnk-2.2").first()
-        assert r_22.is_default is False
+        r_243 = db_session.query(BnkDeployableRelease).filter_by(name="bnk-2.4.3").first()
+        assert r_243.is_default is False
 
     def test_set_default_single_default_invariant(self, service, db_session):
         """Only one release may be default after set_default."""

@@ -3,6 +3,7 @@ import {
   compareBlueprintVersions,
   formatVariantOptionLabel,
   isCanonicalBlueprintId,
+  normalizeBlueprintCloudProvider,
   normalizeBnkVersion,
   resolveBlueprintFamilyMeta,
   shouldAutoSuppressBlueprint,
@@ -195,6 +196,15 @@ describe("compareBlueprintVersions", () => {
     it("identifies canonical blueprint IDs across sources", () => {
       expect(isCanonicalBlueprintId("bnk-241-on-k8s")).toBe(true);
       expect(isCanonicalBlueprintId("bnk-on-k8s")).toBe(true);
+      expect(isCanonicalBlueprintId("openshift-bnk-existing-cluster")).toBe(
+        true,
+      );
+      expect(
+        normalizeBlueprintCloudProvider({
+          blueprint_id: "openshift-bnk-existing-cluster",
+        }),
+      ).toBe("openshift");
+      expect(compareBlueprintVersions("2.4", "2.4.1")).toBeGreaterThan(0);
       expect(isCanonicalBlueprintId("custom-user-blueprint")).toBe(false);
     });
   });
