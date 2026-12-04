@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.6.2 (2026-12-04) — patch bump
+
+- Merge pull request #35 from JLCode-tech/staging
+- fix(catalog,upgrade): fix GUI upgrade container, host-scoped private GitHub auth, and BNK 2.4.3 GA curation (#34)
+
 ## v4.6.1 (2026-12-03) — patch bump
 
 - Merge pull request #33 from JLCode-tech/staging
