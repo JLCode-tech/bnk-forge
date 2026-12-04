@@ -18,7 +18,7 @@ import type {
 
 export const stacksApi = {
   // Stacks (P2-4: Deployment Stacks)
-  fetchStackTemplates: (params?: { category?: string; cloud_provider?: string; tags?: string; is_featured?: boolean }) =>
+  fetchStackTemplates: (params?: { category?: string; cloud_provider?: string; tags?: string; is_featured?: boolean; include_uncurated?: boolean }) =>
     apiClient.get<StackTemplateList[]>('/api/stacks/templates', { params }).then((res) => res.data),
 
   fetchStackTemplate: (slug: string) =>

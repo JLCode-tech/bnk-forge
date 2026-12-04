@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.5.3"
+    "version": "4.6.1"
   },
   "paths": {
     "/": {
@@ -22413,6 +22413,16 @@
               ],
               "title": "Is Active"
             }
+          },
+          {
+            "name": "include_uncurated",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Uncurated"
+            }
           }
         ],
         "responses": {
@@ -22798,6 +22808,107 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PruneResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/blueprint-catalog/curation": {
+      "get": {
+        "tags": [
+          "blueprint-catalog"
+        ],
+        "summary": "Get Catalog Curation",
+        "operationId": "get_catalog_curation_api_blueprint_catalog_curation_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogCurationResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "blueprint-catalog"
+        ],
+        "summary": "Update Catalog Curation",
+        "operationId": "update_catalog_curation_api_blueprint_catalog_curation_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogCurationUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogCurationResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/blueprint-catalog/auth/test": {
+      "post": {
+        "tags": [
+          "blueprint-catalog"
+        ],
+        "summary": "Test Catalog Git Auth",
+        "operationId": "test_catalog_git_auth_api_blueprint_catalog_auth_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogGitAuthTestRequest",
+                "default": {}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogGitAuthTestResponse"
                 }
               }
             }
@@ -23379,6 +23490,16 @@
                 }
               ],
               "title": "Is Public"
+            }
+          },
+          {
+            "name": "include_uncurated",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Uncurated"
             }
           }
         ],
@@ -42815,6 +42936,28 @@
             ],
             "title": "Bnk Version"
           },
+          "resolved_bnk_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Bnk Version"
+          },
+          "bnk_display_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Display Label"
+          },
           "family_id": {
             "anyOf": [
               {
@@ -45827,6 +45970,205 @@
         ],
         "title": "CWCStatusResponse",
         "description": "Response for GET /api/licensing/{cluster_id}/cwc-status."
+      },
+      "CatalogCurationResponse": {
+        "properties": {
+          "curated_mode": {
+            "type": "boolean",
+            "title": "Curated Mode"
+          },
+          "enabled_blueprint_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Enabled Blueprint Ids"
+          },
+          "effective_blueprint_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Effective Blueprint Ids"
+          },
+          "default_blueprint_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Default Blueprint Ids"
+          },
+          "git_token_configured": {
+            "type": "boolean",
+            "title": "Git Token Configured",
+            "default": false
+          },
+          "github_app_configured": {
+            "type": "boolean",
+            "title": "Github App Configured",
+            "default": false
+          },
+          "git_host_prefix": {
+            "type": "string",
+            "title": "Git Host Prefix",
+            "default": "https://github.com/jlcode-tech/"
+          }
+        },
+        "type": "object",
+        "required": [
+          "curated_mode",
+          "enabled_blueprint_ids",
+          "effective_blueprint_ids",
+          "default_blueprint_ids"
+        ],
+        "title": "CatalogCurationResponse"
+      },
+      "CatalogCurationUpdateRequest": {
+        "properties": {
+          "curated_mode": {
+            "type": "boolean",
+            "title": "Curated Mode",
+            "default": true
+          },
+          "enabled_blueprint_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled Blueprint Ids"
+          },
+          "reset_to_default": {
+            "type": "boolean",
+            "title": "Reset To Default",
+            "default": false
+          },
+          "git_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Token"
+          },
+          "clear_git_token": {
+            "type": "boolean",
+            "title": "Clear Git Token",
+            "default": false
+          },
+          "git_host_prefix": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Host Prefix"
+          }
+        },
+        "type": "object",
+        "title": "CatalogCurationUpdateRequest"
+      },
+      "CatalogGitAuthSourceResult": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "error_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Kind"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "url",
+          "ok",
+          "message"
+        ],
+        "title": "CatalogGitAuthSourceResult"
+      },
+      "CatalogGitAuthTestRequest": {
+        "properties": {
+          "git_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Token"
+          }
+        },
+        "type": "object",
+        "title": "CatalogGitAuthTestRequest"
+      },
+      "CatalogGitAuthTestResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "auth_configured": {
+            "type": "boolean",
+            "title": "Auth Configured"
+          },
+          "credential_type": {
+            "type": "string",
+            "title": "Credential Type"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogGitAuthSourceResult"
+            },
+            "type": "array",
+            "title": "Results"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "auth_configured",
+          "credential_type",
+          "results"
+        ],
+        "title": "CatalogGitAuthTestResponse"
       },
       "ChangeModuleVersionRequest": {
         "properties": {
@@ -72054,6 +72396,28 @@
             ],
             "title": "Bnk Version"
           },
+          "resolved_bnk_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Bnk Version"
+          },
+          "bnk_display_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Display Label"
+          },
           "blueprint_id": {
             "anyOf": [
               {
@@ -72575,6 +72939,28 @@
               }
             ],
             "title": "Bnk Version"
+          },
+          "resolved_bnk_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Bnk Version"
+          },
+          "bnk_display_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Display Label"
           },
           "blueprint_id": {
             "anyOf": [

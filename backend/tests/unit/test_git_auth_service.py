@@ -306,3 +306,24 @@ def test_build_git_environment_low_speed_vars_present_for_https_token():
         assert "GIT_HTTP_LOW_SPEED_TIME" in env
     finally:
         cleanup()
+
+
+def test_catalog_git_auth_rejects_empty_netloc_and_survives_app_failure():
+    with patch.object(GitAuthService, "_read_setting", return_value="https://"):
+        assert GitAuthService.is_allowed_catalog_git_url(object(), "https://attacker.example/repo.git") is False
+    with patch.object(GitAuthService, "_read_setting", return_value="https://github.com"):
+        assert GitAuthService.is_allowed_catalog_git_url(object(), "https://github.com.evil.com/repo.git") is False
+
+    settings = {
+        "catalog.git_host_prefix": "https://github.com/JLCode-tech/",
+        "catalog.github_app_id": "123",
+        "catalog.github_app_installation_id": "456",
+        "catalog.github_app_private_key": "bad-key",
+        "module_library.git_token": "fallback-pat",
+    }
+    with patch.object(GitAuthService, "_read_setting", side_effect=lambda _db, k: settings.get(k, "")), patch(
+        "services.git_auth_service.GitHubAppAuthService.acquire_installation_token",
+        side_effect=RuntimeError("invalid pem"),
+    ):
+        ctx = GitAuthService.resolve_for_catalog_git_auth(object(), "https://github.com/JLCode-tech/repo.git")
+    assert ctx.transport == "https_token" and ctx.credential_type == "fine_grained_pat" and ctx.secret == "fallback-pat"

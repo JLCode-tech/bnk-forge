@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -31,6 +32,7 @@ import {
   Rocket,
   Search,
   Settings,
+  SlidersHorizontal,
   Tag,
   Trash2,
   XCircle,
@@ -286,6 +288,7 @@ interface BlueprintGroup {
 }
 
 export default function BlueprintCatalogPanel() {
+  const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [platformFilter, setPlatformFilter] = useState("all");
   const [sourceFilter, setSourceFilter] = useState("all");
@@ -310,7 +313,9 @@ export default function BlueprintCatalogPanel() {
   const [deployDialogOpen, setDeployDialogOpen] = useState(false);
 
   const { data: sources, isLoading: sourcesLoading } = useBlueprintSources();
-  const { data: releases, isLoading: releasesLoading } = useBlueprintReleases();
+  const { data: releases, isLoading: releasesLoading } = useBlueprintReleases(
+    showLegacy ? { include_uncurated: true } : undefined,
+  );
   const createMutation = useCreateBlueprintSource();
   const updateMutation = useUpdateBlueprintSource();
   const syncMutation = useSyncBlueprintSource();
@@ -452,12 +457,12 @@ export default function BlueprintCatalogPanel() {
             ),
           ];
 
-      // Collect distinct normalized BNK versions (sorted newest-first, e.g. 2.4.1 before 2.3)
+      // Collect distinct resolved BNK versions (sorted newest-first, e.g. 2.4.3 before 2.4.1 before 2.3.1)
       const bnkSet = new Set<string>();
       const variantMap = new Map<string, BlueprintVariantOption>();
       for (const r of optionPool) {
         const m = resolveBlueprintFamilyMeta(r);
-        if (m.bnk_version) bnkSet.add(m.bnk_version);
+        if (m.resolved_bnk_version) bnkSet.add(m.resolved_bnk_version);
         if (!variantMap.has(m.variant_key)) {
           variantMap.set(m.variant_key, {
             variant_key: m.variant_key,
@@ -485,19 +490,20 @@ export default function BlueprintCatalogPanel() {
         return a.variant_label.localeCompare(b.variant_label);
       });
 
-      // Pick default latest: prefer active non-removed, prefer highest active BNK version, prefer is_recommended
+      // Pick default latest: prefer active non-removed, prefer highest resolved BNK version, prefer is_recommended
       const candidatePool = nonRemoved.length > 0 ? activeSorted : sorted;
       const defaultBnk =
         bnkVersions.find((v) =>
           candidatePool.some(
-            (r) => resolveBlueprintFamilyMeta(r).bnk_version === v,
+            (r) => resolveBlueprintFamilyMeta(r).resolved_bnk_version === v,
           ),
         ) ??
         bnkVersions[0] ??
         null;
       const bnkMatches = defaultBnk
         ? candidatePool.filter(
-            (r) => resolveBlueprintFamilyMeta(r).bnk_version === defaultBnk,
+            (r) =>
+              resolveBlueprintFamilyMeta(r).resolved_bnk_version === defaultBnk,
           )
         : candidatePool;
       const activePool = bnkMatches.length > 0 ? bnkMatches : candidatePool;
@@ -707,6 +713,14 @@ export default function BlueprintCatalogPanel() {
               </button>
             </div>
 
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navigate("/system?tab=catalog-curation")}
+            >
+              <SlidersHorizontal className="mr-1.5 h-4 w-4" />
+              Curate Catalog
+            </Button>
             <Button
               variant="outline"
               size="sm"
@@ -1198,16 +1212,10 @@ function BlueprintCardGrid({
   visibilityPending,
 }: BlueprintTableProps) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [expandedModules, setExpandedModules] = useState<Set<string>>(
+  const [expandedDetails, setExpandedDetails] = useState<Set<string>>(
     new Set(),
   );
-  const [selectedBnkByFamily, setSelectedBnkByFamily] = useState<
-    Record<string, string>
-  >({});
   const [selectedVariantByFamily, setSelectedVariantByFamily] = useState<
-    Record<string, string>
-  >({});
-  const [selectedVersionByFamily, setSelectedVersionByFamily] = useState<
     Record<string, string>
   >({});
 
@@ -1220,8 +1228,8 @@ function BlueprintCardGrid({
     });
   };
 
-  const toggleModules = (key: string) => {
-    setExpandedModules((prev) => {
+  const toggleDetails = (key: string) => {
+    setExpandedDetails((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
@@ -1233,8 +1241,7 @@ function BlueprintCardGrid({
     <div className="grid gap-4 lg:grid-cols-2">
       {groups.map((group) => {
         const activeBnk =
-          selectedBnkByFamily[group.key] ??
-          resolveBlueprintFamilyMeta(group.latest).bnk_version ??
+          resolveBlueprintFamilyMeta(group.latest).resolved_bnk_version ??
           group.bnkVersions[0] ??
           null;
 
@@ -1242,7 +1249,10 @@ function BlueprintCardGrid({
           group.bnkVersions.length > 1 && activeBnk
             ? group.versions.filter((r) => {
                 const m = resolveBlueprintFamilyMeta(r);
-                return !m.bnk_version || m.bnk_version === activeBnk;
+                return (
+                  !m.resolved_bnk_version ||
+                  m.resolved_bnk_version === activeBnk
+                );
               })
             : group.versions;
         const effectiveBnkPool =
@@ -1319,15 +1329,7 @@ function BlueprintCardGrid({
           nonRemovedSlice.length > 0
             ? sortVersionsDesc(nonRemovedSlice, (r) => r.blueprint_version)
             : sortedSlice;
-        const defaultRelease = selectableVersions[0] ?? sortedSlice[0];
-        const selectedVer = selectedVersionByFamily[group.key];
-        const latest =
-          (!latestOnly &&
-            selectedVer &&
-            selectableVersions.find(
-              (r) => r.blueprint_version === selectedVer,
-            )) ||
-          defaultRelease;
+        const latest = selectableVersions[0] ?? sortedSlice[0];
 
         const source =
           sourceMap.get(latest.blueprint_source_id) ||
@@ -1338,7 +1340,7 @@ function BlueprintCardGrid({
           ? []
           : sortedSlice.filter((r) => r.id !== latest.id);
         const isExpanded = expanded.has(group.key);
-        const isModulesExpanded = expandedModules.has(group.key);
+        const isDetailsExpanded = expandedDetails.has(group.key);
         const moduleList = latest.modules ?? [];
         const moduleCount = latest.module_count ?? moduleList.length;
         const canDeploy =
@@ -1359,6 +1361,8 @@ function BlueprintCardGrid({
           : latest.blueprint_name;
         const providerKey = normalizeBlueprintCloudProvider(latest);
         const providerBadge = PROVIDER_BADGE_STYLES[providerKey];
+        const bnkBadgeLabel =
+          latest.bnk_display_label || activeMeta.bnk_display_label;
 
         return (
           <div
@@ -1371,7 +1375,7 @@ function BlueprintCardGrid({
             )}
           >
             <div className="space-y-3">
-              {/* Top Row: Badges + State */}
+              {/* Top Row: Honest Badge + State */}
               <div className="flex items-start justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Badge
@@ -1390,20 +1394,16 @@ function BlueprintCardGrid({
                   >
                     {DEPLOYMENT_PATTERN_LABELS[activeMeta.deployment_pattern]}
                   </Badge>
-                  {activeMeta.bnk_version && (
+                  {bnkBadgeLabel ? (
                     <Badge
                       variant="outline"
                       className="border-primary/40 bg-primary/10 text-primary text-[10px] font-mono"
                     >
-                      BNK {activeMeta.bnk_version}
+                      {bnkBadgeLabel}
                     </Badge>
-                  )}
-                  {activeMeta.is_recommended && (
-                    <Badge
-                      variant="outline"
-                      className="border-warning/40 bg-warning/10 text-warning text-[10px]"
-                    >
-                      ★ Recommended
+                  ) : (
+                    <Badge variant="muted" className="text-[10px]">
+                      Cluster Foundation
                     </Badge>
                   )}
                   {isBuiltin ? (
@@ -1425,9 +1425,6 @@ function BlueprintCardGrid({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="font-mono text-xs text-muted-foreground">
-                    v{latest.blueprint_version}
-                  </span>
                   {releaseStateBadge(latest.release_state)}
                 </div>
               </div>
@@ -1461,67 +1458,21 @@ function BlueprintCardGrid({
                 )}
               </div>
 
-              {/* Structured Configuration Box (BNK Release / Topology Variant / Semver / Resolved Blueprint ID) */}
-              <div className="rounded-lg border border-border/70 bg-muted/25 p-3 space-y-2.5">
-                {group.bnkVersions.length > 0 && (
+              {/* Topology Variant Selector */}
+              {variantsForBnk.length > 1 && (
+                <div className="rounded-lg border border-border/70 bg-muted/25 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      BNK Release
+                      Topology / Variant
                     </span>
-                    <div className="inline-flex rounded-md border border-border bg-card p-0.5">
-                      {group.bnkVersions.map((bnkVer, idx) => {
-                        const selected = activeBnk === bnkVer;
-                        return (
-                          <button
-                            key={bnkVer}
-                            type="button"
-                            onClick={() => {
-                              setSelectedBnkByFamily((prev) => ({
-                                ...prev,
-                                [group.key]: bnkVer,
-                              }));
-                              setSelectedVersionByFamily((prev) => {
-                                if (!(group.key in prev)) return prev;
-                                const next = { ...prev };
-                                delete next[group.key];
-                                return next;
-                              });
-                            }}
-                            className={cn(
-                              "rounded px-2.5 py-0.5 text-xs font-mono transition-colors",
-                              selected
-                                ? "bg-primary text-primary-foreground font-semibold"
-                                : "text-muted-foreground hover:text-foreground",
-                            )}
-                          >
-                            {bnkVer}
-                            {idx === 0 ? " (Latest)" : ""}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Topology / Variant
-                  </span>
-                  {variantsForBnk.length > 1 ? (
                     <Select
                       value={preferredVariantKey || ""}
-                      onValueChange={(nextVariant) => {
+                      onValueChange={(nextVariant) =>
                         setSelectedVariantByFamily((prev) => ({
                           ...prev,
                           [group.key]: nextVariant,
-                        }));
-                        setSelectedVersionByFamily((prev) => {
-                          if (!(group.key in prev)) return prev;
-                          const next = { ...prev };
-                          delete next[group.key];
-                          return next;
-                        });
-                      }}
+                        }))
+                      }
                     >
                       <SelectTrigger
                         aria-label={`Topology variant for ${displayTitle}`}
@@ -1544,82 +1495,12 @@ function BlueprintCardGrid({
                         ))}
                       </SelectContent>
                     </Select>
-                  ) : (
-                    <span className="text-xs font-medium text-foreground/90">
-                      {formatVariantOptionLabel(
-                        activeMeta.variant_label,
-                        activeMeta.is_recommended,
-                      )}
-                    </span>
-                  )}
-                </div>
-
-                {!latestOnly && selectableVersions.length > 1 && (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      Blueprint Version
-                    </span>
-                    <Select
-                      value={latest.blueprint_version}
-                      onValueChange={(val) =>
-                        setSelectedVersionByFamily((prev) => ({
-                          ...prev,
-                          [group.key]: val,
-                        }))
-                      }
-                    >
-                      <SelectTrigger
-                        aria-label={`Blueprint version for ${displayTitle}`}
-                        className="h-7 w-auto gap-1.5 rounded-md border border-border bg-card px-2.5 py-0 text-xs font-mono text-foreground focus:ring-1 focus:ring-primary"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {selectableVersions.map((r, idx) => (
-                          <SelectItem
-                            key={r.id}
-                            value={r.blueprint_version}
-                            className="text-xs font-mono"
-                          >
-                            {r.blueprint_version}
-                            {idx === 0 ? " (Latest)" : ""}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
                   </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/50 text-[11px] text-muted-foreground">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span>
-                      Resolves to:{" "}
-                      <code className="font-mono text-foreground/90">
-                        {latest.blueprint_id}
-                      </code>
-                    </span>
-                    {moduleCount > 0 && (
-                      <span className="text-muted-foreground/80">
-                        · {moduleCount} module{moduleCount === 1 ? "" : "s"}
-                      </span>
-                    )}
-                  </div>
-                  {source && (
-                    <span
-                      className="truncate max-w-[200px]"
-                      title={source.name}
-                    >
-                      Source:{" "}
-                      <strong className="font-medium text-foreground/80">
-                        {source.name}
-                      </strong>
-                    </span>
-                  )}
                 </div>
-              </div>
+              )}
             </div>
 
-            {/* Footer: Module pipeline disclosure + Other versions + Visibility + Actions */}
+            {/* Footer: Collapsed Details + Other versions + Visibility + Actions */}
             <div className="mt-3 pt-3 border-t border-border/60 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-3">
@@ -1641,23 +1522,19 @@ function BlueprintCardGrid({
                     </span>
                   </div>
 
-                  {moduleList.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => toggleModules(group.key)}
-                      className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/30 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
-                      aria-expanded={isModulesExpanded}
-                    >
-                      {isModulesExpanded ? (
-                        <ChevronUp className="h-3 w-3" />
-                      ) : (
-                        <ChevronDown className="h-3 w-3" />
-                      )}
-                      {isModulesExpanded
-                        ? `Hide ${moduleList.length} Modules`
-                        : `View ${moduleList.length} Modules`}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => toggleDetails(group.key)}
+                    className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/30 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                    aria-expanded={isDetailsExpanded}
+                  >
+                    {isDetailsExpanded ? (
+                      <ChevronUp className="h-3 w-3" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3" />
+                    )}
+                    Details
+                  </button>
 
                   {otherVersions.length > 0 && (
                     <button
@@ -1674,6 +1551,11 @@ function BlueprintCardGrid({
                       {otherVersions.length} other version
                       {otherVersions.length === 1 ? "" : "s"}
                     </button>
+                  )}
+                  {source && (
+                    <span className="text-[11px] text-muted-foreground truncate max-w-[160px]">
+                      {source.name}
+                    </span>
                   )}
                 </div>
 
@@ -1745,29 +1627,54 @@ function BlueprintCardGrid({
                 </div>
               </div>
 
-              {isModulesExpanded && moduleList.length > 0 && (
-                <div className="rounded-md border border-border/60 bg-muted/25 p-2.5">
-                  <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Ordered Module Pipeline ({moduleList.length} stages)
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {moduleList.map((mod, idx) => (
-                      <span
-                        key={`${mod.id}-${idx}`}
-                        className="inline-flex items-center gap-1 rounded border border-border/70 bg-card px-2 py-0.5 text-[11px] font-mono text-foreground/90"
-                      >
-                        <span className="text-muted-foreground">
-                          {idx + 1}.
-                        </span>
-                        <span>{mod.name || mod.id}</span>
-                        {mod.version && (
-                          <span className="text-[10px] text-muted-foreground">
-                            v{mod.version}
-                          </span>
-                        )}
+              {isDetailsExpanded && (
+                <div className="rounded-md border border-border/60 bg-muted/25 p-2.5 space-y-2 text-[11px] text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span>
+                        Blueprint ID:{" "}
+                        <code className="font-mono text-foreground/90">
+                          {latest.blueprint_id}
+                        </code>
                       </span>
-                    ))}
+                      <span className="font-mono">
+                        · Template rev {latest.blueprint_version}
+                      </span>
+                      {moduleCount > 0 && (
+                        <span>
+                          · {moduleCount} module{moduleCount === 1 ? "" : "s"}
+                        </span>
+                      )}
+                    </div>
+                    {source && (
+                      <span>
+                        Source:{" "}
+                        <strong className="font-medium text-foreground/80">
+                          {source.name}
+                        </strong>
+                      </span>
+                    )}
                   </div>
+                  {moduleList.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1 border-t border-border/50">
+                      {moduleList.map((mod, idx) => (
+                        <span
+                          key={`${mod.id}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded border border-border/70 bg-card px-2 py-0.5 text-[11px] font-mono text-foreground/90"
+                        >
+                          <span className="text-muted-foreground">
+                            {idx + 1}.
+                          </span>
+                          <span>{mod.name || mod.id}</span>
+                          {mod.version && (
+                            <span className="text-[10px] text-muted-foreground">
+                              v{mod.version}
+                            </span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1789,7 +1696,7 @@ function BlueprintCardGrid({
                             ↳ {release.blueprint_name}
                           </span>
                           <span className="font-mono text-xs text-muted-foreground">
-                            v{release.blueprint_version}
+                            Template rev {release.blueprint_version}
                           </span>
                           {releaseStateBadge(release.release_state)}
                         </div>
@@ -1873,16 +1780,11 @@ function BlueprintTable({
   removePending,
   visibilityPending,
 }: BlueprintTableProps) {
-  // Per-group expanded state for the "other versions" disclosure.
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  // Per-family selected BNK release (e.g. '2.4.1' vs '2.3'), topology variant, and blueprint semver
-  const [selectedBnkByFamily, setSelectedBnkByFamily] = useState<
-    Record<string, string>
-  >({});
+  const [expandedDetails, setExpandedDetails] = useState<Set<string>>(
+    new Set(),
+  );
   const [selectedVariantByFamily, setSelectedVariantByFamily] = useState<
-    Record<string, string>
-  >({});
-  const [selectedVersionByFamily, setSelectedVersionByFamily] = useState<
     Record<string, string>
   >({});
 
@@ -1910,9 +1812,6 @@ function BlueprintTable({
               Source
             </TableHead>
             <TableHead className="text-xs uppercase tracking-wider text-muted-foreground">
-              Version
-            </TableHead>
-            <TableHead className="text-xs uppercase tracking-wider text-muted-foreground">
               State
             </TableHead>
             <TableHead className="text-xs uppercase tracking-wider text-muted-foreground">
@@ -1926,17 +1825,18 @@ function BlueprintTable({
         <TableBody>
           {groups.map((group) => {
             const activeBnk =
-              selectedBnkByFamily[group.key] ??
-              resolveBlueprintFamilyMeta(group.latest).bnk_version ??
+              resolveBlueprintFamilyMeta(group.latest).resolved_bnk_version ??
               group.bnkVersions[0] ??
               null;
 
-            // Filter releases matching the selected BNK version (or include infra-only releases with null BNK version)
             const bnkFiltered =
               group.bnkVersions.length > 1 && activeBnk
                 ? group.versions.filter((r) => {
                     const m = resolveBlueprintFamilyMeta(r);
-                    return !m.bnk_version || m.bnk_version === activeBnk;
+                    return (
+                      !m.resolved_bnk_version ||
+                      m.resolved_bnk_version === activeBnk
+                    );
                   })
                 : group.versions;
             const effectiveBnkPool =
@@ -1945,7 +1845,6 @@ function BlueprintTable({
               (r) => r.is_active !== false && !isRemovedRelease(r),
             );
 
-            // Compute available variants for the active BNK version
             const variantsForBnkMap = new Map<string, BlueprintVariantOption>();
             for (const r of [
               ...activeBnkPool,
@@ -2018,15 +1917,7 @@ function BlueprintTable({
               nonRemovedSlice.length > 0
                 ? sortVersionsDesc(nonRemovedSlice, (r) => r.blueprint_version)
                 : sortedSlice;
-            const defaultRelease = selectableVersions[0] ?? sortedSlice[0];
-            const selectedVer = selectedVersionByFamily[group.key];
-            const latest =
-              (!latestOnly &&
-                selectedVer &&
-                selectableVersions.find(
-                  (r) => r.blueprint_version === selectedVer,
-                )) ||
-              defaultRelease;
+            const latest = selectableVersions[0] ?? sortedSlice[0];
 
             const source =
               sourceMap.get(latest.blueprint_source_id) ||
@@ -2037,6 +1928,7 @@ function BlueprintTable({
               ? []
               : sortedSlice.filter((r) => r.id !== latest.id);
             const isExpanded = expanded.has(group.key);
+            const isDetailsOpen = expandedDetails.has(group.key);
             const canDeploy =
               latest.release_state === "imported" ||
               latest.release_state === "approved";
@@ -2053,6 +1945,8 @@ function BlueprintTable({
             const displayTitle = hasMultiVariantsOrBnk
               ? group.family_name || latest.blueprint_name
               : latest.blueprint_name;
+            const bnkBadgeLabel =
+              latest.bnk_display_label || activeMeta.bnk_display_label;
 
             return (
               <Fragment key={group.key}>
@@ -2073,12 +1967,16 @@ function BlueprintTable({
                             ]
                           }
                         </Badge>
-                        {activeMeta.bnk_version && (
+                        {bnkBadgeLabel ? (
                           <Badge
                             variant="outline"
                             className="border-primary/40 bg-primary/10 text-primary text-2xs font-mono"
                           >
-                            BNK {activeMeta.bnk_version}
+                            {bnkBadgeLabel}
+                          </Badge>
+                        ) : (
+                          <Badge variant="muted" className="text-2xs">
+                            Cluster Foundation
                           </Badge>
                         )}
                         {isBuiltin ? (
@@ -2119,148 +2017,90 @@ function BlueprintTable({
                         </span>
                       )}
 
-                      {/* Inline BNK Release, Topology Variant & Version selectors */}
-                      {(group.bnkVersions.length > 1 ||
-                        variantsForBnk.length > 1 ||
-                        (!latestOnly && selectableVersions.length > 1)) && (
+                      {variantsForBnk.length > 1 && (
                         <div className="mt-2 flex flex-wrap items-center gap-3 rounded-md border border-border/60 bg-muted/20 px-2.5 py-1.5">
-                          {group.bnkVersions.length > 1 && (
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                                BNK:
-                              </span>
-                              <div className="inline-flex rounded-md border border-border bg-card p-0.5">
-                                {group.bnkVersions.map((bnkVer, idx) => {
-                                  const selected = activeBnk === bnkVer;
-                                  return (
-                                    <button
-                                      key={bnkVer}
-                                      type="button"
-                                      onClick={() => {
-                                        setSelectedBnkByFamily((prev) => ({
-                                          ...prev,
-                                          [group.key]: bnkVer,
-                                        }));
-                                        setSelectedVersionByFamily((prev) => {
-                                          if (!(group.key in prev)) return prev;
-                                          const next = { ...prev };
-                                          delete next[group.key];
-                                          return next;
-                                        });
-                                      }}
-                                      className={cn(
-                                        "rounded px-2 py-0.5 text-xs font-mono transition-colors",
-                                        selected
-                                          ? "bg-primary text-primary-foreground font-semibold"
-                                          : "text-muted-foreground hover:text-foreground",
-                                      )}
-                                    >
-                                      {bnkVer}
-                                      {idx === 0 ? " (Latest)" : ""}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          )}
-
-                          {variantsForBnk.length > 1 && (
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                                Topology:
-                              </span>
-                              <Select
-                                value={preferredVariantKey || ""}
-                                onValueChange={(nextVariant) => {
-                                  setSelectedVariantByFamily((prev) => ({
-                                    ...prev,
-                                    [group.key]: nextVariant,
-                                  }));
-                                  setSelectedVersionByFamily((prev) => {
-                                    if (!(group.key in prev)) return prev;
-                                    const next = { ...prev };
-                                    delete next[group.key];
-                                    return next;
-                                  });
-                                }}
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                              Topology:
+                            </span>
+                            <Select
+                              value={preferredVariantKey || ""}
+                              onValueChange={(nextVariant) =>
+                                setSelectedVariantByFamily((prev) => ({
+                                  ...prev,
+                                  [group.key]: nextVariant,
+                                }))
+                              }
+                            >
+                              <SelectTrigger
+                                aria-label={`Topology variant for ${displayTitle}`}
+                                className="h-6 w-auto min-w-[220px] whitespace-nowrap gap-1.5 rounded border border-border bg-card px-2 py-0 text-xs text-foreground focus:ring-1 focus:ring-primary"
                               >
-                                <SelectTrigger
-                                  aria-label={`Topology variant for ${displayTitle}`}
-                                  className="h-6 w-auto min-w-[220px] whitespace-nowrap gap-1.5 rounded border border-border bg-card px-2 py-0 text-xs text-foreground focus:ring-1 focus:ring-primary"
-                                >
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {variantsForBnk.map((v) => (
-                                    <SelectItem
-                                      key={v.variant_key}
-                                      value={v.variant_key}
-                                      className="text-xs"
-                                    >
-                                      {formatVariantOptionLabel(
-                                        v.variant_label,
-                                        v.is_recommended,
-                                      )}
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            </div>
-                          )}
-
-                          {!latestOnly && selectableVersions.length > 1 && (
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                                Version:
-                              </span>
-                              <Select
-                                value={latest.blueprint_version}
-                                onValueChange={(val) =>
-                                  setSelectedVersionByFamily((prev) => ({
-                                    ...prev,
-                                    [group.key]: val,
-                                  }))
-                                }
-                              >
-                                <SelectTrigger
-                                  aria-label={`Blueprint version for ${displayTitle}`}
-                                  className="h-6 w-auto gap-1 rounded border border-border bg-card px-2 py-0 text-xs font-mono text-foreground focus:ring-1 focus:ring-primary"
-                                >
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {selectableVersions.map((r, idx) => (
-                                    <SelectItem
-                                      key={r.id}
-                                      value={r.blueprint_version}
-                                      className="text-xs font-mono"
-                                    >
-                                      {r.blueprint_version}
-                                      {idx === 0 ? " (Latest)" : ""}
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            </div>
-                          )}
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {variantsForBnk.map((v) => (
+                                  <SelectItem
+                                    key={v.variant_key}
+                                    value={v.variant_key}
+                                    className="text-xs"
+                                  >
+                                    {formatVariantOptionLabel(
+                                      v.variant_label,
+                                      v.is_recommended,
+                                    )}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
                         </div>
                       )}
 
-                      {otherVersions.length > 0 && (
+                      <div className="mt-1 flex flex-wrap items-center gap-3">
                         <button
                           type="button"
-                          onClick={() => toggle(group.key)}
-                          className="mt-1 flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-                          aria-expanded={isExpanded}
+                          onClick={() =>
+                            setExpandedDetails((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(group.key)) next.delete(group.key);
+                              else next.add(group.key);
+                              return next;
+                            })
+                          }
+                          className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                          aria-expanded={isDetailsOpen}
                         >
-                          {isExpanded ? (
+                          {isDetailsOpen ? (
                             <ChevronUp className="h-3 w-3" />
                           ) : (
                             <ChevronDown className="h-3 w-3" />
                           )}
-                          {otherVersions.length} other version
-                          {otherVersions.length === 1 ? "" : "s"}
+                          Details
                         </button>
+                        {otherVersions.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => toggle(group.key)}
+                            className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                            aria-expanded={isExpanded}
+                          >
+                            {isExpanded ? (
+                              <ChevronUp className="h-3 w-3" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3" />
+                            )}
+                            {otherVersions.length} other version
+                            {otherVersions.length === 1 ? "" : "s"}
+                          </button>
+                        )}
+                      </div>
+
+                      {isDetailsOpen && (
+                        <div className="mt-1 text-[11px] font-mono text-muted-foreground">
+                          {latest.blueprint_id} · Template rev{" "}
+                          {latest.blueprint_version}
+                        </div>
                       )}
                     </div>
                   </TableCell>
@@ -2286,11 +2126,6 @@ function BlueprintTable({
                     ) : (
                       <span className="text-xs text-muted-foreground">—</span>
                     )}
-                  </TableCell>
-                  <TableCell>
-                    <span className="font-mono text-xs text-foreground/80">
-                      v{latest.blueprint_version}
-                    </span>
                   </TableCell>
                   <TableCell>
                     {releaseStateBadge(latest.release_state)}
@@ -2391,7 +2226,10 @@ function BlueprintTable({
                       <TableRow key={release.id} className="bg-muted/30">
                         <TableCell>
                           <span className="ml-6 text-sm text-muted-foreground">
-                            ↳ {release.blueprint_name}
+                            ↳ {release.blueprint_name}{" "}
+                            <span className="font-mono text-xs">
+                              (Template rev {release.blueprint_version})
+                            </span>
                           </span>
                         </TableCell>
                         <TableCell>
@@ -2403,11 +2241,6 @@ function BlueprintTable({
                           </Badge>
                         </TableCell>
                         <TableCell />
-                        <TableCell>
-                          <span className="font-mono text-xs text-muted-foreground">
-                            v{release.blueprint_version}
-                          </span>
-                        </TableCell>
                         <TableCell>
                           {releaseStateBadge(release.release_state)}
                         </TableCell>

@@ -515,6 +515,7 @@ export const queryKeys = {
 
   blueprintCatalog: {
     all: ["blueprint-catalog"] as const,
+    curation: () => ["blueprint-catalog", "curation"] as const,
     sources: () => ["blueprint-catalog", "sources"] as const,
     sourceList: (filters?: { source_type?: string; is_active?: boolean }) =>
       ["blueprint-catalog", "sources", filters] as const,
@@ -525,6 +526,7 @@ export const queryKeys = {
       release_state?: string;
       validation_state?: string;
       is_active?: boolean;
+      include_uncurated?: boolean;
     }) => ["blueprint-catalog", "releases", filters] as const,
   },
 

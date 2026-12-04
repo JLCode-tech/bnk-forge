@@ -2,7 +2,7 @@
   "schema_version": 1,
   "blueprint": {
     "id": "ocp-connection",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "name": "Red Hat OpenShift \u2014 Cluster Connection",
     "description": "Connects and validates an existing OpenShift/OKD cluster for BNK deployment. Detects platform capabilities automatically."
   },
@@ -53,7 +53,7 @@
     {
       "id": "infra-ocp-connect",
       "module": "infra/ocp/connect",
-      "version": "1.0.0",
+      "version": "1.0.2",
       "name": "OCP Connection",
       "inputs": {},
       "optional": false,

@@ -349,5 +349,6 @@ class TestSystemDefaults:
         all_defaults = get_all_defaults(db)
         bnk_default = all_defaults["bnk"]["far_pull_secret_default"]
         assert bnk_default["is_encrypted"] is True
+        assert bnk_default["value"] is None
         assert bnk_default["raw_value"] == ""
         assert bnk_default["is_configured"] is True

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "blueprint": {
     "id": "azure-aks-foundation",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "name": "Azure AKS \u2014 Cluster Foundation",
     "description": "Provisions an Azure AKS cluster with managed node pools for BNK deployment. Creates resource group and cluster with configurable VM sizes."
   },
@@ -70,7 +70,7 @@
     {
       "id": "infra-azure-aks",
       "module": "infra/azure/aks",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "name": "AKS Cluster",
       "inputs": {},
       "optional": false,

@@ -373,7 +373,7 @@ class TestCloneModuleSourceRef:
                      return_value=auth_ctx,
                  ), \
                  patch(
-                     "services.git_auth_service.GitAuthService.resolve_for_module_library_token_setting",
+                     "services.git_auth_service.GitAuthService.resolve_for_catalog_git_auth",
                      return_value=auth_ctx,
                  ), \
                  patch(

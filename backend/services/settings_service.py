@@ -14,4 +14,5 @@ ENCRYPTED_SETTING_KEYS = {
     'aws.secret_access_key',
     'aws.session_token',
     'module_library.git_token',
+    'catalog.github_app_private_key',
 }

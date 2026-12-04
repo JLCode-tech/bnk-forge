@@ -63,6 +63,7 @@ def list_stack_templates(
     is_featured: bool | None = None,
     created_by: str | None = None,
     is_public: bool | None = None,
+    include_uncurated: bool = Query(False),
     db: Session = Depends(get_db)
 ):
     """List all available stack templates."""
@@ -70,6 +71,7 @@ def list_stack_templates(
     return svc.list_templates(
         category=category, cloud_provider=cloud_provider, tags=tags,
         is_featured=is_featured, created_by=created_by, is_public=is_public,
+        include_uncurated=include_uncurated,
     )
 
 

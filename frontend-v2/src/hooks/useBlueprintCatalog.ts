@@ -4,7 +4,7 @@ import { api } from '@/lib/api';
 import { queryKeys } from '@/lib/queryKeys';
 import { notify } from '@/lib/notify';
 import { stackKeys } from '@/hooks/useStacks';
-import type { BlueprintRelease, BlueprintSourceCreate, BlueprintSourceUpdate } from '@/types';
+import type { BlueprintRelease, BlueprintSourceCreate, BlueprintSourceUpdate, CatalogCurationUpdate } from '@/types';
 
 export function useBlueprintSources(params?: { source_type?: string; is_active?: boolean }) {
   return useQuery({
@@ -19,10 +19,37 @@ export function useBlueprintReleases(params?: {
   release_state?: string;
   validation_state?: string;
   is_active?: boolean;
+  include_uncurated?: boolean;
 }) {
   return useQuery({
     queryKey: queryKeys.blueprintCatalog.releaseList(params),
     queryFn: () => api.getBlueprintReleases(params),
+  });
+}
+
+export function useCatalogCuration() {
+  return useQuery({
+    queryKey: queryKeys.blueprintCatalog.curation(),
+    queryFn: () => api.getCatalogCuration(),
+  });
+}
+
+export function useUpdateCatalogCuration() {
+  const queryClient = useQueryClient();
+
+  return useAppMutation({
+    mutationFn: (data: CatalogCurationUpdate) => api.updateCatalogCuration(data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.blueprintCatalog.curation() });
+      queryClient.invalidateQueries({ queryKey: queryKeys.blueprintCatalog.releases() });
+      queryClient.invalidateQueries({ queryKey: stackKeys.templates() });
+    },
+  });
+}
+
+export function useTestCatalogGitAuth() {
+  return useAppMutation({
+    mutationFn: (data?: { git_token?: string }) => api.testCatalogGitAuth(data),
   });
 }
 

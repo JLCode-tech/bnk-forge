@@ -431,11 +431,13 @@ describe("BlueprintCatalogPanel", () => {
 
     // Only ONE card heading — three releases collapsed to one group
     expect(screen.getAllByText("AWS EKS Existing Cluster")).toHaveLength(1);
-    // Latest version (0.7.1) shown as primary
-    expect(screen.getByText(/v0\.7\.1/)).toBeInTheDocument();
-    // Older versions are NOT shown in primary face
-    expect(screen.queryByText(/v0\.5\.0/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/v0\.7\.0/)).not.toBeInTheDocument();
+    // Semver is demoted out of card face into collapsed Details
+    expect(screen.queryByText(/v0\.7\.1/)).not.toBeInTheDocument();
+    expect(screen.getByText("BNK 2.4.3 GA")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^details$/i }));
+    expect(screen.getByText(/Template rev 0\.7\.1/)).toBeInTheDocument();
+    expect(screen.queryByText(/0\.5\.0/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/0\.7\.0/)).not.toBeInTheDocument();
   });
 
   it("hides removed releases by default and reveals them via toggle", async () => {
@@ -613,14 +615,16 @@ describe("BlueprintCatalogPanel", () => {
     await waitFor(() => {
       expect(screen.getByText("BNK on ROKS")).toBeInTheDocument();
     });
-    expect(screen.getByText("v1.1.1")).toBeInTheDocument();
+    expect(screen.getByText("Cluster Foundation")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^details$/i }));
+    expect(screen.getByText(/Template rev 1\.1\.1/)).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: /show hidden & removed/i }),
     );
     await user.click(screen.getByRole("button", { name: /1 other version/i }));
     await waitFor(() => {
-      expect(screen.getByText("v1.1.0")).toBeInTheDocument();
+      expect(screen.getByText(/Template rev 1\.1\.0/)).toBeInTheDocument();
     });
   });
 

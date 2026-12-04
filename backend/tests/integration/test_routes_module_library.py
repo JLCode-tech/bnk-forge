@@ -338,6 +338,41 @@ class TestModuleVariables:
         response = client.get("/api/module-library/99999/variables", headers=viewer_headers)
         assert response.status_code == 404
 
+    def test_get_variables_git_parse_host_scopes_catalog_token(
+        self, client, viewer_headers, all_test_users, make_module_library, db
+    ):
+        from services.defaults_service import seed_defaults, set_default
+
+        seed_defaults(db)
+        set_default(db, "module_library.git_token", "scoped-token-value")
+        db.commit()
+        untrusted = make_module_library(
+            name="ext-mod",
+            category="infra",
+            provider="aws",
+            git_source="git::https://attacker.example/x.git//mod?ref=main",
+            variables_schema=None,
+        )
+        trusted = make_module_library(
+            name="org-mod",
+            category="infra",
+            provider="aws",
+            git_source="git::https://github.com/JLCode-tech/bnk-forge-modules.git//mod?ref=main",
+            variables_schema=None,
+        )
+        seen: list[str] = []
+        with patch(
+            "routes.module_library.VariableParser.clone_and_parse_git_module",
+            side_effect=lambda _src, _p, auth_context=None: (
+                seen.append(auth_context.transport if auth_context else "missing") or True,
+                [{"name": "v1", "type": "string"}],
+                None,
+            ),
+        ):
+            assert client.get(f"/api/module-library/{untrusted.id}/variables", headers=viewer_headers).status_code == 200
+            assert client.get(f"/api/module-library/{trusted.id}/variables", headers=viewer_headers).status_code == 200
+        assert seen == ["none", "https_token"]
+
 
 class TestModuleSync:
     """POST /api/module-library/sync."""

@@ -52,6 +52,7 @@ export interface UseStackTemplatesParams {
   cloud_provider?: string;
   tags?: string;
   is_featured?: boolean;
+  include_uncurated?: boolean;
 }
 
 export function useStackTemplates(
@@ -68,28 +69,12 @@ export function useStackTemplates(
         api.getBlueprintReleases({
           release_state: "imported",
           validation_state: "valid",
+          include_uncurated: params?.include_uncurated,
         }),
       ]);
 
-      // Only visible releases (plus auto-superseded older semver releases of an active
-      // blueprint so inline Version selectors can switch versions) are shown on the page.
-      const activeBlueprintKeys = new Set(
-        allImported
-          .filter((r: BlueprintRelease) => r.is_active)
-          .map(
-            (r: BlueprintRelease) =>
-              `${r.blueprint_source_id}:${r.blueprint_id}`,
-          ),
-      );
       const visibleReleases = allImported.filter(
-        (r: BlueprintRelease) =>
-          r.is_active ||
-          (activeBlueprintKeys.has(
-            `${r.blueprint_source_id}:${r.blueprint_id}`,
-          ) &&
-            Boolean(
-              r.state_reason && r.state_reason.startsWith("Superseded by "),
-            )),
+        (r: BlueprintRelease) => r.is_active,
       );
 
       // Build a set of blueprint_ids covered by ANY builtin release (visible OR hidden).
@@ -132,6 +117,8 @@ export function useStackTemplates(
             is_featured: release.is_featured ?? false,
             version: release.blueprint_version,
             bnk_version: release.bnk_version || null,
+            resolved_bnk_version: release.resolved_bnk_version || null,
+            bnk_display_label: release.bnk_display_label || null,
             family_id: release.family_id || null,
             family_name: release.family_name || null,
             deployment_pattern: release.deployment_pattern || null,
