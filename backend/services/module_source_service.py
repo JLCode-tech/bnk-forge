@@ -1569,7 +1569,12 @@ class ModuleSourceService:
                 "sync_status": "skipped_inactive",
                 "results": None,
             }
-        results = BlueprintSyncService(self.db).sync_git_source(blueprint_source, sync_related_modules=False)
+        from services.blueprint_default_source_service import is_canonical_catalog_blueprint_source
+
+        sync_kwargs: dict[str, Any] = {"sync_related_modules": False}
+        if is_canonical_catalog_blueprint_source(blueprint_source, self.db):
+            sync_kwargs["auto_import"] = True
+        results = BlueprintSyncService(self.db).sync_git_source(blueprint_source, **sync_kwargs)
         if (
             created
             and isinstance(results, dict)

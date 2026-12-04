@@ -26,9 +26,11 @@ def seed_defaults_step():
         ensure_default_blueprint_source,
         ensure_default_catalog_blueprint_sources,
         ensure_default_catalog_module_sources,
+        is_canonical_catalog_blueprint_source,
     )
     from services.blueprint_sync_service import BlueprintSyncService
     from services.defaults_service import seed_defaults
+    from services.git_auth_service import GitAuthService
     from utils.catalog_lifecycle import ensure_default_curation_policy
     with get_db_context() as db:
         seeded_count = seed_defaults(db)
@@ -45,10 +47,13 @@ def seed_defaults_step():
                     seen_ids.add(src_key)
                     sources_to_sync.append(src)
         if sources_to_sync:
+            allowed = bool(GitAuthService.get_allowed_catalog_prefixes(db))
             sync_service = BlueprintSyncService(db)
             for src in sources_to_sync:
                 try:
-                    sync_service.sync_git_source(src, auto_import=True)
+                    sync_service.sync_git_source(
+                        src, auto_import=allowed and is_canonical_catalog_blueprint_source(src, db)
+                    )
                 except Exception as sync_err:
                     logger.warning(f"  Default blueprint source sync failed: {sync_err}")
         try:

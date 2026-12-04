@@ -69,6 +69,23 @@ interface BlueprintDialogFamilyGroup {
   }>;
 }
 
+function resolveStackMeta(s: StackTemplateList) {
+  return resolveBlueprintFamilyMeta({
+    blueprint_id: s.blueprint_id || s.deploy_slug || s.slug,
+    name: s.name,
+    category: s.category,
+    family_id: s.family_id,
+    family_name: s.family_name,
+    deployment_pattern: s.deployment_pattern,
+    variant_key: s.variant_key,
+    variant_label: s.variant_label,
+    is_recommended: s.is_recommended,
+    bnk_version: s.bnk_version,
+    resolved_bnk_version: s.resolved_bnk_version,
+    bnk_display_label: s.bnk_display_label,
+  });
+}
+
 export function AddBlueprintToProjectDialog({
   open,
   onOpenChange,
@@ -158,16 +175,7 @@ export function AddBlueprintToProjectDialog({
       if (selectedProvider !== "all" && pk !== selectedProvider) {
         return false;
       }
-      const meta = resolveBlueprintFamilyMeta({
-        blueprint_id: bpId,
-        family_id: s.family_id,
-        family_name: s.family_name,
-        deployment_pattern: s.deployment_pattern,
-        variant_key: s.variant_key,
-        variant_label: s.variant_label,
-        is_recommended: s.is_recommended,
-        bnk_version: s.bnk_version,
-      });
+      const meta = resolveStackMeta(s);
       if (
         selectedPattern !== "all" &&
         meta.deployment_pattern !== selectedPattern
@@ -190,16 +198,7 @@ export function AddBlueprintToProjectDialog({
     const grouped = new Map<string, StackTemplateList[]>();
     for (const s of filteredStacks) {
       const bpId = s.blueprint_id || s.deploy_slug || s.slug;
-      const meta = resolveBlueprintFamilyMeta({
-        blueprint_id: bpId,
-        family_id: s.family_id,
-        family_name: s.family_name,
-        deployment_pattern: s.deployment_pattern,
-        variant_key: s.variant_key,
-        variant_label: s.variant_label,
-        is_recommended: s.is_recommended,
-        bnk_version: s.bnk_version,
-      });
+      const meta = resolveStackMeta(s);
       const key = meta.family_id && meta.family_name ? meta.family_id : bpId;
       const bucket = grouped.get(key) ?? [];
       bucket.push(s);
@@ -220,18 +219,10 @@ export function AddBlueprintToProjectDialog({
         }
       >();
       for (const s of sorted) {
-        const bpId = s.blueprint_id || s.deploy_slug || s.slug;
-        const m = resolveBlueprintFamilyMeta({
-          blueprint_id: bpId,
-          family_id: s.family_id,
-          family_name: s.family_name,
-          deployment_pattern: s.deployment_pattern,
-          variant_key: s.variant_key,
-          variant_label: s.variant_label,
-          is_recommended: s.is_recommended,
-          bnk_version: s.bnk_version,
-        });
-        if (m.bnk_version) bnkSet.add(m.bnk_version);
+        const m = resolveStackMeta(s);
+        if (m.resolved_bnk_version && m.resolved_bnk_version !== "foundation") {
+          bnkSet.add(m.resolved_bnk_version);
+        }
         if (!variantMap.has(m.variant_key)) {
           variantMap.set(m.variant_key, {
             variant_key: m.variant_key,
@@ -252,13 +243,7 @@ export function AddBlueprintToProjectDialog({
         }
         return a.variant_label.localeCompare(b.variant_label);
       });
-      const first = sorted[0];
-      const firstBpId = first.blueprint_id || first.deploy_slug || first.slug;
-      const firstMeta = resolveBlueprintFamilyMeta({
-        blueprint_id: firstBpId,
-        family_id: first.family_id,
-        family_name: first.family_name,
-      });
+      const firstMeta = resolveStackMeta(sorted[0]);
       groups.push({
         key,
         family_id: firstMeta.family_id,
@@ -452,13 +437,11 @@ export function AddBlueprintToProjectDialog({
                   const bnkPool =
                     group.bnkVersions.length > 1 && activeBnk
                       ? group.items.filter((s) => {
-                          const bpId =
-                            s.blueprint_id || s.deploy_slug || s.slug;
-                          const m = resolveBlueprintFamilyMeta({
-                            blueprint_id: bpId,
-                            bnk_version: s.bnk_version,
-                          });
-                          return !m.bnk_version || m.bnk_version === activeBnk;
+                          const m = resolveStackMeta(s);
+                          return (
+                            !m.resolved_bnk_version ||
+                            m.resolved_bnk_version === activeBnk
+                          );
                         })
                       : group.items;
                   const effectiveBnkPool =
@@ -474,17 +457,7 @@ export function AddBlueprintToProjectDialog({
                     }
                   >();
                   for (const s of effectiveBnkPool) {
-                    const bpId = s.blueprint_id || s.deploy_slug || s.slug;
-                    const m = resolveBlueprintFamilyMeta({
-                      blueprint_id: bpId,
-                      family_id: s.family_id,
-                      family_name: s.family_name,
-                      deployment_pattern: s.deployment_pattern,
-                      variant_key: s.variant_key,
-                      variant_label: s.variant_label,
-                      is_recommended: s.is_recommended,
-                      bnk_version: s.bnk_version,
-                    });
+                    const m = resolveStackMeta(s);
                     if (!variantsForBnkMap.has(m.variant_key)) {
                       variantsForBnkMap.set(m.variant_key, {
                         variant_key: m.variant_key,
@@ -511,21 +484,11 @@ export function AddBlueprintToProjectDialog({
                           ?.variant_key ?? variantsForBnk[0]?.variant_key);
 
                   const variantPool = preferredVariantKey
-                    ? effectiveBnkPool.filter((s) => {
-                        const bpId = s.blueprint_id || s.deploy_slug || s.slug;
-                        return (
-                          resolveBlueprintFamilyMeta({
-                            blueprint_id: bpId,
-                            family_id: s.family_id,
-                            family_name: s.family_name,
-                            deployment_pattern: s.deployment_pattern,
-                            variant_key: s.variant_key,
-                            variant_label: s.variant_label,
-                            is_recommended: s.is_recommended,
-                            bnk_version: s.bnk_version,
-                          }).variant_key === preferredVariantKey
-                        );
-                      })
+                    ? effectiveBnkPool.filter(
+                        (s) =>
+                          resolveStackMeta(s).variant_key ===
+                          preferredVariantKey,
+                      )
                     : effectiveBnkPool;
                   const activeVariantPool =
                     variantPool.length > 0 ? variantPool : effectiveBnkPool;
@@ -544,16 +507,9 @@ export function AddBlueprintToProjectDialog({
 
                   const bpId =
                     stack.blueprint_id || stack.deploy_slug || stack.slug;
-                  const activeMeta = resolveBlueprintFamilyMeta({
-                    blueprint_id: bpId,
-                    family_id: stack.family_id,
-                    family_name: stack.family_name,
-                    deployment_pattern: stack.deployment_pattern,
-                    variant_key: stack.variant_key,
-                    variant_label: stack.variant_label,
-                    is_recommended: stack.is_recommended,
-                    bnk_version: stack.bnk_version,
-                  });
+                  const activeMeta = resolveStackMeta(stack);
+                  const bnkBadgeLabel =
+                    stack.bnk_display_label || activeMeta.bnk_display_label;
                   const hasMulti =
                     group.bnkVersions.length > 1 || group.variants.length > 1;
                   const displayTitle = hasMulti
@@ -601,11 +557,19 @@ export function AddBlueprintToProjectDialog({
                               v{stack.version}
                             </Badge>
                           )}
-                          {(activeMeta.bnk_version || stack.bnk_version) && (
+                          {bnkBadgeLabel &&
+                          bnkBadgeLabel !== "Cluster Foundation" &&
+                          activeMeta.resolved_bnk_version !== "foundation" &&
+                          activeMeta.deployment_pattern !== "infra-only" ? (
                             <Badge variant="info" className="text-[11px]">
-                              BNK {activeMeta.bnk_version || stack.bnk_version}
+                              {bnkBadgeLabel}
                             </Badge>
-                          )}
+                          ) : bnkBadgeLabel === "Cluster Foundation" ||
+                            activeMeta.resolved_bnk_version === "foundation" ? (
+                            <Badge variant="muted" className="text-[11px]">
+                              Cluster Foundation
+                            </Badge>
+                          ) : null}
                           {activeMeta.is_recommended && (
                             <Badge
                               variant="outline"

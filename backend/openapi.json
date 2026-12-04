@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.6.1"
+    "version": "4.6.2"
   },
   "paths": {
     "/": {
@@ -46011,7 +46011,7 @@
           "git_host_prefix": {
             "type": "string",
             "title": "Git Host Prefix",
-            "default": "https://github.com/jlcode-tech/"
+            "default": "https://github.com/JLCode-tech/"
           }
         },
         "type": "object",
@@ -46066,11 +46066,16 @@
             "title": "Clear Git Token",
             "default": false
           },
+          "clear_github_app": {
+            "type": "boolean",
+            "title": "Clear Github App",
+            "default": false
+          },
           "git_host_prefix": {
             "anyOf": [
               {
                 "type": "string",
-                "maxLength": 500
+                "maxLength": 1000
               },
               {
                 "type": "null"
@@ -46134,6 +46139,18 @@
               }
             ],
             "title": "Git Token"
+          },
+          "git_host_prefix": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Host Prefix"
           }
         },
         "type": "object",

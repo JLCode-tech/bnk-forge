@@ -7,6 +7,7 @@ import type {
   BlueprintSourceSyncResult,
   CatalogCurationPolicy,
   CatalogCurationUpdate,
+  CatalogGitAuthTestRequest,
   CatalogGitAuthTestResponse,
 } from '@/types';
 
@@ -53,6 +54,6 @@ export const blueprintCatalogApi = {
   updateCatalogCuration: (data: CatalogCurationUpdate) =>
     apiClient.put<CatalogCurationPolicy>('/api/blueprint-catalog/curation', data).then((res) => res.data),
 
-  testCatalogGitAuth: (data?: { git_token?: string }) =>
+  testCatalogGitAuth: (data?: CatalogGitAuthTestRequest) =>
     apiClient.post<CatalogGitAuthTestResponse>('/api/blueprint-catalog/auth/test', data ?? {}).then((res) => res.data),
 };

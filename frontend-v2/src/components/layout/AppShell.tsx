@@ -50,7 +50,7 @@ export function AppShell() {
   useConnectivitySession();
 
   return (
-    <div className="flex h-screen bg-background">
+    <div className="flex h-screen overflow-hidden bg-background">
       {/* B5: Skip navigation link for keyboard/screen reader users */}
       <a
         href="#main-content"

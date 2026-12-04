@@ -116,6 +116,12 @@ export interface CatalogCurationUpdate {
   reset_to_default?: boolean;
   git_token?: string;
   clear_git_token?: boolean;
+  clear_github_app?: boolean;
+  git_host_prefix?: string;
+}
+
+export interface CatalogGitAuthTestRequest {
+  git_token?: string;
   git_host_prefix?: string;
 }
 

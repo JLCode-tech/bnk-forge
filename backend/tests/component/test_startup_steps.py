@@ -61,14 +61,11 @@ def test_seed_defaults_step_syncs_default_blueprint_source(
     mock_get_db_context.return_value = ctx
     mock_seed_defaults.return_value = 0
 
-    source = MagicMock()
-    source.id = 1
-    source.is_active = True
+    db.query.return_value.filter.return_value.first.return_value = None
+    source = MagicMock(id=1, is_active=True, source_type="git", url="https://github.com/JLCode-tech/bnk-forge-catalog-shared")
     mock_ensure_source.return_value = source
 
-    catalog_source = MagicMock()
-    catalog_source.id = 2
-    catalog_source.is_active = True
+    catalog_source = MagicMock(id=2, is_active=True, source_type="git", url="https://github.com/JLCode-tech/bnk-forge-catalog-aws-eks.git")
     mock_ensure_catalog_blueprint_sources.return_value = [catalog_source]
     mock_ensure_catalog_module_sources.return_value = []
 

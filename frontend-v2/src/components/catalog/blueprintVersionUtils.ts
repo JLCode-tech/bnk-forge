@@ -643,11 +643,13 @@ export function resolveBlueprintFamilyMeta(item: {
         : rawBnk);
   const bnkDisplayLabel =
     item.bnk_display_label ||
-    (resolvedBnk
-      ? resolvedBnk.toLowerCase().includes("ehf")
-        ? `BNK ${resolvedBnk}`
-        : `BNK ${resolvedBnk} GA`
-      : null);
+    (resolvedBnk === "foundation"
+      ? "Cluster Foundation"
+      : resolvedBnk
+        ? resolvedBnk.toLowerCase().includes("ehf")
+          ? `BNK ${resolvedBnk}`
+          : `BNK ${resolvedBnk} GA`
+        : null);
 
   return {
     family_id:
