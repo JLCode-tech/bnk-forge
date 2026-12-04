@@ -43,6 +43,7 @@ ALLOWED_CREDENTIAL_TYPES = {
     "oauth_token",
     "ssh_deploy_key",
     "service_account_token",
+    "fine_grained_pat",
     "legacy_pat",
 }
 
@@ -72,6 +73,7 @@ _CREDENTIAL_TYPE_TO_LEGACY_AUTH = {
     "gitlab_deploy_token": "token",
     "oauth_token": "token",
     "service_account_token": "token",
+    "fine_grained_pat": "token",
     "legacy_pat": "token",
 }
 

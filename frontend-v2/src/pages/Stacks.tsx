@@ -44,7 +44,15 @@ import { useSetBlueprintReleaseVisibility } from "@/hooks/useBlueprintCatalog";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
 import { cn } from "@/lib/utils";
-import { Search, Rocket, MoreVertical, Eye, EyeOff } from "lucide-react";
+import {
+  Search,
+  Rocket,
+  MoreVertical,
+  Eye,
+  EyeOff,
+  ChevronDown,
+  ChevronUp,
+} from "lucide-react";
 import {
   compareBlueprintVersions,
   DEPLOYMENT_PATTERN_LABELS,
@@ -154,13 +162,10 @@ export default function Stacks() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [showAllStacks, setShowAllStacks] = useState(false);
   const [showLegacy, setShowLegacy] = useState(false);
-  const [selectedBnkByFamily, setSelectedBnkByFamily] = useState<
-    Record<string, string>
-  >({});
+  const [expandedDetails, setExpandedDetails] = useState<Set<string>>(
+    new Set(),
+  );
   const [selectedVariantByFamily, setSelectedVariantByFamily] = useState<
-    Record<string, string>
-  >({});
-  const [selectedVersionByFamily, setSelectedVersionByFamily] = useState<
     Record<string, string>
   >({});
 
@@ -273,8 +278,10 @@ export default function Stacks() {
           variant_label: s.variant_label,
           is_recommended: s.is_recommended,
           bnk_version: s.bnk_version,
+          resolved_bnk_version: s.resolved_bnk_version,
+          bnk_display_label: s.bnk_display_label,
         });
-        if (m.bnk_version) bnkSet.add(m.bnk_version);
+        if (m.resolved_bnk_version) bnkSet.add(m.resolved_bnk_version);
         if (!variantMap.has(m.variant_key)) {
           variantMap.set(m.variant_key, {
             variant_key: m.variant_key,
@@ -305,7 +312,8 @@ export default function Stacks() {
               resolveBlueprintFamilyMeta({
                 blueprint_id: bpId,
                 bnk_version: s.bnk_version,
-              }).bnk_version === defaultBnk
+                resolved_bnk_version: s.resolved_bnk_version,
+              }).resolved_bnk_version === defaultBnk
             );
           })
         : sorted;
@@ -559,10 +567,7 @@ export default function Stacks() {
               </TableHeader>
               <TableBody>
                 {limitedGroups.map((group) => {
-                  const activeBnk =
-                    selectedBnkByFamily[group.key] ??
-                    group.bnkVersions[0] ??
-                    null;
+                  const activeBnk = group.bnkVersions[0] ?? null;
                   const bnkPool =
                     group.bnkVersions.length > 1 && activeBnk
                       ? group.items.filter((s) => {
@@ -571,8 +576,12 @@ export default function Stacks() {
                           const m = resolveBlueprintFamilyMeta({
                             blueprint_id: bpId,
                             bnk_version: s.bnk_version,
+                            resolved_bnk_version: s.resolved_bnk_version,
                           });
-                          return !m.bnk_version || m.bnk_version === activeBnk;
+                          return (
+                            !m.resolved_bnk_version ||
+                            m.resolved_bnk_version === activeBnk
+                          );
                         })
                       : group.items;
                   const effectiveBnkPool =
@@ -598,6 +607,7 @@ export default function Stacks() {
                       variant_label: s.variant_label,
                       is_recommended: s.is_recommended,
                       bnk_version: s.bnk_version,
+                      resolved_bnk_version: s.resolved_bnk_version,
                     });
                     if (!variantsForBnkMap.has(m.variant_key)) {
                       variantsForBnkMap.set(m.variant_key, {
@@ -647,14 +657,7 @@ export default function Stacks() {
                     activeVariantPool,
                     (s) => s.version || "1.0.0",
                   );
-                  const selectedVer = selectedVersionByFamily[group.key];
-                  const stack =
-                    (selectedVer &&
-                      selectableVersions.find(
-                        (s) => (s.version || "1.0.0") === selectedVer,
-                      )) ||
-                    selectableVersions[0] ||
-                    effectiveBnkPool[0];
+                  const stack = selectableVersions[0] || effectiveBnkPool[0];
 
                   const bpId =
                     stack.blueprint_id || stack.deploy_slug || stack.slug;
@@ -667,6 +670,8 @@ export default function Stacks() {
                     variant_label: stack.variant_label,
                     is_recommended: stack.is_recommended,
                     bnk_version: stack.bnk_version,
+                    resolved_bnk_version: stack.resolved_bnk_version,
+                    bnk_display_label: stack.bnk_display_label,
                   });
                   const hasMulti =
                     group.bnkVersions.length > 1 || group.variants.length > 1;
@@ -685,6 +690,9 @@ export default function Stacks() {
                   const maturity = stack.maturity
                     ? maturityConfig[stack.maturity]
                     : null;
+                  const bnkBadgeLabel =
+                    stack.bnk_display_label || activeMeta.bnk_display_label;
+                  const isRowDetailsOpen = expandedDetails.has(group.key);
 
                   return (
                     <TableRow
@@ -698,11 +706,6 @@ export default function Stacks() {
                             <span className="font-medium text-foreground">
                               {displayTitle}
                             </span>
-                            {stack.version && (
-                              <span className="text-xs text-muted-foreground tabular-nums">
-                                v{stack.version}
-                              </span>
-                            )}
                             <Badge
                               variant="outline"
                               className="text-[10px] text-muted-foreground"
@@ -724,133 +727,78 @@ export default function Stacks() {
                               {stack.description}
                             </span>
                           )}
-                          {(group.bnkVersions.length > 1 ||
-                            variantsForBnk.length > 1 ||
-                            selectableVersions.length > 1) && (
+                          <div
+                            className="mt-1.5 flex flex-wrap items-center gap-3"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {variantsForBnk.length > 1 && (
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                                  Topology:
+                                </span>
+                                <Select
+                                  value={preferredVariantKey || ""}
+                                  onValueChange={(nextVariant) =>
+                                    setSelectedVariantByFamily((prev) => ({
+                                      ...prev,
+                                      [group.key]: nextVariant,
+                                    }))
+                                  }
+                                >
+                                  <SelectTrigger
+                                    aria-label={`Topology variant for ${displayTitle}`}
+                                    className="h-6 w-auto gap-1 rounded border border-border bg-card px-2 py-0 text-xs text-foreground focus:ring-1 focus:ring-primary"
+                                  >
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    {variantsForBnk.map((v) => (
+                                      <SelectItem
+                                        key={v.variant_key}
+                                        value={v.variant_key}
+                                        className="text-xs"
+                                      >
+                                        {formatVariantOptionLabel(
+                                          v.variant_label,
+                                          v.is_recommended,
+                                        )}
+                                      </SelectItem>
+                                    ))}
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedDetails((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(group.key))
+                                    next.delete(group.key);
+                                  else next.add(group.key);
+                                  return next;
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                              aria-expanded={isRowDetailsOpen}
+                            >
+                              {isRowDetailsOpen ? (
+                                <ChevronUp className="h-3 w-3" />
+                              ) : (
+                                <ChevronDown className="h-3 w-3" />
+                              )}
+                              Details
+                            </button>
+                          </div>
+                          {isRowDetailsOpen && (
                             <div
-                              className="mt-2 flex flex-wrap items-center gap-3 rounded-md border border-border/60 bg-muted/20 px-2.5 py-1.5"
+                              className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] font-mono text-muted-foreground"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              {group.bnkVersions.length > 1 && (
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                                    BNK:
-                                  </span>
-                                  <div className="inline-flex rounded-md border border-border bg-card p-0.5">
-                                    {group.bnkVersions.map((bnkVer, idx) => {
-                                      const selected = activeBnk === bnkVer;
-                                      return (
-                                        <button
-                                          key={bnkVer}
-                                          type="button"
-                                          onClick={() => {
-                                            setSelectedBnkByFamily((prev) => ({
-                                              ...prev,
-                                              [group.key]: bnkVer,
-                                            }));
-                                            setSelectedVersionByFamily(
-                                              (prev) => {
-                                                if (!(group.key in prev))
-                                                  return prev;
-                                                const next = { ...prev };
-                                                delete next[group.key];
-                                                return next;
-                                              },
-                                            );
-                                          }}
-                                          className={cn(
-                                            "rounded px-2 py-0.5 text-xs font-mono transition-colors",
-                                            selected
-                                              ? "bg-primary text-primary-foreground font-semibold"
-                                              : "text-muted-foreground hover:text-foreground",
-                                          )}
-                                        >
-                                          {bnkVer}
-                                          {idx === 0 ? " (Latest)" : ""}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              )}
-                              {variantsForBnk.length > 1 && (
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                                    Topology:
-                                  </span>
-                                  <Select
-                                    value={preferredVariantKey || ""}
-                                    onValueChange={(nextVariant) => {
-                                      setSelectedVariantByFamily((prev) => ({
-                                        ...prev,
-                                        [group.key]: nextVariant,
-                                      }));
-                                      setSelectedVersionByFamily((prev) => {
-                                        if (!(group.key in prev)) return prev;
-                                        const next = { ...prev };
-                                        delete next[group.key];
-                                        return next;
-                                      });
-                                    }}
-                                  >
-                                    <SelectTrigger
-                                      aria-label={`Topology variant for ${displayTitle}`}
-                                      className="h-6 w-auto gap-1 rounded border border-border bg-card px-2 py-0 text-xs text-foreground focus:ring-1 focus:ring-primary"
-                                    >
-                                      <SelectValue />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                      {variantsForBnk.map((v) => (
-                                        <SelectItem
-                                          key={v.variant_key}
-                                          value={v.variant_key}
-                                          className="text-xs"
-                                        >
-                                          {formatVariantOptionLabel(
-                                            v.variant_label,
-                                            v.is_recommended,
-                                          )}
-                                        </SelectItem>
-                                      ))}
-                                    </SelectContent>
-                                  </Select>
-                                </div>
-                              )}
-                              {selectableVersions.length > 1 && (
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                                    Version:
-                                  </span>
-                                  <Select
-                                    value={stack.version || "1.0.0"}
-                                    onValueChange={(val) =>
-                                      setSelectedVersionByFamily((prev) => ({
-                                        ...prev,
-                                        [group.key]: val,
-                                      }))
-                                    }
-                                  >
-                                    <SelectTrigger
-                                      aria-label={`Blueprint version for ${displayTitle}`}
-                                      className="h-6 w-auto gap-1 rounded border border-border bg-card px-2 py-0 text-xs font-mono text-foreground focus:ring-1 focus:ring-primary"
-                                    >
-                                      <SelectValue />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                      {selectableVersions.map((s, idx) => (
-                                        <SelectItem
-                                          key={s.slug}
-                                          value={s.version || "1.0.0"}
-                                          className="text-xs font-mono"
-                                        >
-                                          {s.version || "1.0.0"}
-                                          {idx === 0 ? " (Latest)" : ""}
-                                        </SelectItem>
-                                      ))}
-                                    </SelectContent>
-                                  </Select>
-                                </div>
-                              )}
+                              <span>{bpId}</span>
+                              <span>
+                                · Template rev {stack.version || "1.0.0"}
+                              </span>
                             </div>
                           )}
                         </div>
@@ -872,14 +820,17 @@ export default function Stacks() {
                         )}
                       </TableCell>
                       <TableCell className="px-4 py-3">
-                        {activeMeta.bnk_version || stack.bnk_version ? (
-                          <span className="text-sm font-mono text-foreground/80">
-                            BNK {activeMeta.bnk_version || stack.bnk_version}
-                          </span>
+                        {bnkBadgeLabel ? (
+                          <Badge
+                            variant="outline"
+                            className="border-primary/40 bg-primary/10 text-primary text-xs font-mono"
+                          >
+                            {bnkBadgeLabel}
+                          </Badge>
                         ) : (
-                          <span className="text-xs text-muted-foreground">
-                            —
-                          </span>
+                          <Badge variant="muted" className="text-xs">
+                            Cluster Foundation
+                          </Badge>
                         )}
                       </TableCell>
                       <TableCell className="px-4 py-3">

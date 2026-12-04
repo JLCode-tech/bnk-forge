@@ -17,6 +17,7 @@ import AuditLog from "@/components/settings/AuditLog";
 import { AlertChannels } from "@/components/settings/AlertChannels";
 import { BackupPanel } from "@/components/settings/BackupPanel";
 import { McpPanel } from "@/components/system/McpPanel";
+import CatalogCurationPanel from "@/components/catalog/CatalogCurationPanel";
 // eslint-disable-next-line no-restricted-imports -- Vertical flush sub-sidebar requires Radix TabsList + TabsTrigger
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,7 @@ import {
   Bell,
   HardDrive,
   Bot,
+  Library,
   RefreshCw,
 } from "lucide-react";
 import { CollapsibleInnerSidebar } from "@/components/layout/InnerSidebar";
@@ -52,6 +54,7 @@ const URL_TAB_REDIRECTS: Record<string, string> = {
 
 const VALID_TABS = [
   "monitor",
+  "catalog-curation",
   "mcp",
   "audit",
   "alerts",
@@ -62,6 +65,7 @@ const VALID_TABS = [
 
 const SYSTEM_TABS = [
   { key: "monitor", label: "System Monitor", icon: Monitor },
+  { key: "catalog-curation", label: "Catalog Curation", icon: Library },
   { key: "mcp", label: "MCP Server", icon: Bot },
   { key: "audit", label: "Audit Log", icon: ScrollText },
   { key: "alerts", label: "Alerts", icon: Bell },
@@ -176,6 +180,10 @@ export default function System() {
           <PerformanceMonitor hideRefresh />
           <DatabaseManagement />
           <ContainerManagement />
+        </TabsContent>
+
+        <TabsContent value="catalog-curation" className="mt-0">
+          <CatalogCurationPanel />
         </TabsContent>
 
         <TabsContent value="mcp" className="mt-0">

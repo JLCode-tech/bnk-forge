@@ -32,15 +32,9 @@ from models import (
 )
 from services.defaults_service import get_default
 from services.kubeconfig_normalizer import NormalizationSource, normalize_kubeconfig
+from services.settings_service import ENCRYPTED_SETTING_KEYS
 
 logger = logging.getLogger(__name__)
-
-# Keys that should be encrypted at rest
-ENCRYPTED_SETTING_KEYS = {
-    'aws.secret_access_key',
-    'aws.session_token',
-    'module_library.git_token',
-}
 
 
 class ApiService:
@@ -138,7 +132,7 @@ class ApiService:
 
         settings_by_category: dict[str, list] = {}
         for setting in settings:
-            if setting.category in ("deprecated", "ai_governance"):
+            if setting.category in ("deprecated", "ai_governance", "catalog_lifecycle"):
                 continue
             if setting.category not in settings_by_category:
                 settings_by_category[setting.category] = []

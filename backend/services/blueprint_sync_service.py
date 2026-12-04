@@ -266,16 +266,28 @@ class BlueprintSyncService:
                 shutil.rmtree(temp_dir, ignore_errors=True)
 
     def _clone_repository(self, source: BlueprintSource) -> str:
+        source_key = self._source_key(source.url, source.branch, source.git_ref)
+        linked = next(
+            (
+                ms
+                for ms in self.db.query(ModuleSource)
+                .filter(ModuleSource.source_type == "git")
+                .order_by(ModuleSource.id.asc())
+                .all()
+                if self._source_key(ms.url, ms.branch, ms.git_ref) == source_key
+            ),
+            None,
+        )
         module_like_source = SimpleNamespace(
             id=source.id,
             name=source.name,
             url=source.url,
             branch=source.branch,
             git_ref=source.git_ref,
-            auth_type=None,
-            credential_type=None,
-            auth_token_encrypted=None,
-            credential_metadata=None,
+            auth_type=linked.auth_type if linked else None,
+            credential_type=linked.credential_type if linked else None,
+            auth_token_encrypted=linked.auth_token_encrypted if linked else None,
+            credential_metadata=linked.credential_metadata if linked else None,
         )
         return ModuleSyncService(self.db)._clone_repository(module_like_source)
 

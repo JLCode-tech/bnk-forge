@@ -459,7 +459,7 @@ class TestCloneModuleSourceRef:
 
         with patch("services.execution.opentofu_runtime.subprocess.run", side_effect=_fake_run), \
              patch.object(GitAuthService, "resolve_for_module_source") as m_rms, \
-             patch.object(GitAuthService, "resolve_for_module_library_token_setting") as m_rml, \
+             patch.object(GitAuthService, "resolve_for_catalog_git_auth") as m_rml, \
              patch.object(GitAuthService, "strip_url_credentials", side_effect=lambda u: u), \
              patch.object(GitAuthService, "build_git_environment", return_value=({}, lambda: None)):
             m_rms.return_value = MagicMock()

@@ -96,6 +96,8 @@ class TestTriggerUpgradeDockerMount:
         assert "--rm" not in launch_cmd
         assert "bnk-forge-upgrader" in launch_cmd
         assert "COMPOSE_PROJECT_NAME=bnk-forge" in launch_cmd
+        assert "PRE_PULL_VERSION=4.3.8" in launch_cmd
+        assert "bnk-forge-api:latest" in launch_cmd
         assert "/root/bnk-forge:/root/bnk-forge" in launch_cmd
         assert "/root/bnk-forge:/repo" not in launch_cmd
         assert "/root:/host-home:ro" in launch_cmd

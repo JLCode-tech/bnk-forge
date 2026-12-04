@@ -245,6 +245,15 @@ _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
         "bnk_version": None,
         "is_recommended": True,
     },
+    "openshift-bnk-existing-cluster": {
+        "family_id": "openshift-existing-cluster-bnk",
+        "family_name": "OpenShift \u2014 F5 BNK on Existing Cluster",
+        "deployment_pattern": "existing_cluster_overlay",
+        "variant_key": "standard",
+        "variant_label": "Worker Host Mode (OCP 4.19\u20134.22)",
+        "bnk_version": "2.4",
+        "is_recommended": True,
+    },
     "ubuntu-kind-foundation": {
         "family_id": "ubuntu-kind-foundation",
         "family_name": "Ubuntu Kind \u2014 Local Dev Cluster",
@@ -428,6 +437,9 @@ _BLUEPRINT_CATALOG_METADATA: dict[str, dict[str, object]] = {
 }
 
 
+CANONICAL_BLUEPRINT_META = _BLUEPRINT_CATALOG_METADATA
+
+
 def normalize_bnk_version(raw: str | None) -> str | None:
     """Normalize BNK release strings ('2.3' -> '2.3.0', '2.2' -> '2.2.0', preserving '2.4', '2.4.1', '2.4.3', 'latest')."""
     if not raw or not isinstance(raw, str):
@@ -440,6 +452,81 @@ def normalize_bnk_version(raw: str | None) -> str | None:
     if cleaned in ("2.2", "2.2.0", "2.2+"):
         return "2.2.0"
     return cleaned
+
+
+def _extract_ga_semver(text: str | None) -> str | None:
+    if not text or not isinstance(text, str):
+        return None
+    lowered = text.lower()
+    if "ehf" in lowered:
+        return None
+    import re
+
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", text)
+    return m.group(1) if m else None
+
+
+def preload_active_bnk_ga_versions(db: Session | None) -> set[str]:
+    """Fetch active GA BNK versions once per request/batch to avoid per-item queries."""
+    ga_candidates: set[str] = set()
+    if db is None:
+        return ga_candidates
+    try:
+        from models.bnk_deployable_release import BnkDeployableRelease
+        from models.bnk_release import BnkRelease
+
+        for row in db.query(BnkDeployableRelease).filter(BnkDeployableRelease.is_active == True).all():  # noqa: E712
+            ver = _extract_ga_semver(row.bnk_manifest_version) or _extract_ga_semver(row.name)
+            if ver:
+                ga_candidates.add(ver)
+        for rel in db.query(BnkRelease).filter(BnkRelease.is_active == True).all():  # noqa: E712
+            ver = _extract_ga_semver(rel.manifest_version) or _extract_ga_semver(rel.ga_label)
+            if ver:
+                ga_candidates.add(ver)
+    except Exception:
+        pass
+    return ga_candidates
+
+
+def resolve_bnk_release_label(
+    db: Session | None,
+    raw_bnk_version: str | None,
+    *,
+    ga_versions: set[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve rolling or pinned BNK version into (resolved_bnk_version, bnk_display_label)."""
+    norm = normalize_bnk_version(raw_bnk_version)
+    if not norm:
+        return (None, None)
+    if "ehf" in norm.lower():
+        return (norm, f"BNK {norm}")
+
+    ga_candidates = ga_versions if ga_versions is not None else preload_active_bnk_ga_versions(db)
+
+    if norm in ("2.4", "2.4.x", "latest"):
+        cands_24 = sorted(
+            [v for v in ga_candidates if v == "2.4" or v.startswith("2.4.")],
+            key=version_sort_key,
+            reverse=True,
+        )
+        if cands_24:
+            best = cands_24[0]
+            return (best, f"BNK {best} GA")
+        return ("2.4", "BNK 2.4 GA")
+
+    if norm in ("2.3", "2.3.0", "2.3.1"):
+        cands_23 = sorted(
+            [v for v in ga_candidates if v.startswith("2.3.") and v != "2.3.0"],
+            key=version_sort_key,
+            reverse=True,
+        )
+        best_23 = cands_23[0] if cands_23 else "2.3.1"
+        return (best_23, f"BNK {best_23} GA")
+
+    if norm == "2.2.0":
+        return ("2.2.0", "BNK 2.2 GA")
+
+    return (norm, f"BNK {norm} GA")
 
 
 def resolve_blueprint_catalog_metadata(
@@ -495,6 +582,8 @@ def resolve_blueprint_catalog_metadata(
     cat_lower = (category or manifest_dict.get("category") or "").lower()
     if not raw_cp and (cat_lower == "bare-metal" or blueprint_id.startswith("bnk-bare-metal")):
         raw_cp = "bare-metal"
+    elif not raw_cp and (blueprint_id.startswith("openshift") or blueprint_id.startswith("ocp")):
+        raw_cp = "openshift"
     return {
         "family_id": str(family_id),
         "family_name": str(family_name),

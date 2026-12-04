@@ -266,9 +266,19 @@ class StackService(BaseService):
         is_featured: bool | None = None,
         created_by: str | None = None,
         is_public: bool | None = None,
+        include_uncurated: bool = True,
     ) -> list[StackTemplate]:
         """List active stack templates with optional filters."""
         query = self.db.query(StackTemplate).filter(StackTemplate.is_active)
+        if not include_uncurated:
+            from utils.catalog_lifecycle import effective_enabled_blueprint_ids, get_catalog_curation_policy
+
+            policy = get_catalog_curation_policy(self.db)
+            if policy.get("curated_mode"):
+                allowed_ids = effective_enabled_blueprint_ids(self.db, policy)
+                if not allowed_ids:
+                    return []
+                query = query.filter(StackTemplate.slug.in_(allowed_ids))
 
         if category:
             query = query.filter(StackTemplate.category == category)
@@ -292,8 +302,13 @@ class StackService(BaseService):
             tag_list = [t.strip() for t in tags.split(",")]
             templates = [t for t in templates if t.tags and any(tag in t.tags for tag in tag_list)]
 
-        from utils.catalog_versioning import resolve_blueprint_catalog_metadata
+        from utils.catalog_versioning import (
+            preload_active_bnk_ga_versions,
+            resolve_blueprint_catalog_metadata,
+            resolve_bnk_release_label,
+        )
 
+        ga_versions = preload_active_bnk_ga_versions(self.db)
         for t in templates:
             meta = resolve_blueprint_catalog_metadata(
                 t.slug,
@@ -301,6 +316,11 @@ class StackService(BaseService):
                 fallback_name=t.name,
                 category=t.category,
                 raw_bnk_version=getattr(t, "bnk_version", None),
+            )
+            resolved_bnk, bnk_label = resolve_bnk_release_label(
+                self.db,
+                meta["bnk_version"],  # type: ignore[arg-type]
+                ga_versions=ga_versions,
             )
             t.blueprint_id = t.slug
             t.family_id = meta["family_id"]
@@ -310,6 +330,8 @@ class StackService(BaseService):
             t.variant_label = meta["variant_label"]
             t.is_recommended = bool(meta["is_recommended"])
             t.bnk_version = meta["bnk_version"]
+            t.resolved_bnk_version = resolved_bnk
+            t.bnk_display_label = bnk_label
             t.source_type = "builtin"
             t.source_name = "builtin-blueprints"
 
@@ -317,7 +339,11 @@ class StackService(BaseService):
 
     def get_template(self, slug: str) -> dict:
         """Get a stack template by slug."""
-        from utils.catalog_versioning import resolve_blueprint_catalog_metadata
+        from utils.catalog_versioning import (
+            preload_active_bnk_ga_versions,
+            resolve_blueprint_catalog_metadata,
+            resolve_bnk_release_label,
+        )
 
         template = self._get_template_by_slug(slug)
         meta = resolve_blueprint_catalog_metadata(
@@ -326,6 +352,12 @@ class StackService(BaseService):
             fallback_name=template.name,
             category=template.category,
             raw_bnk_version=getattr(template, "bnk_version", None),
+        )
+        ga_versions = preload_active_bnk_ga_versions(self.db)
+        resolved_bnk, bnk_label = resolve_bnk_release_label(
+            self.db,
+            meta["bnk_version"],  # type: ignore[arg-type]
+            ga_versions=ga_versions,
         )
         prereq_top, prereq_nested = collect_sensitive_schema_info(
             template_prerequisites=template.prerequisites
@@ -370,6 +402,8 @@ class StackService(BaseService):
             "outcomes": template.outcomes,
             "platform_defaults": template.platform_defaults,
             "bnk_version": meta["bnk_version"],
+            "resolved_bnk_version": resolved_bnk,
+            "bnk_display_label": bnk_label,
             "family_id": meta["family_id"],
             "family_name": meta["family_name"],
             "deployment_pattern": meta["deployment_pattern"],

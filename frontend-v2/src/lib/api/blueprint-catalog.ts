@@ -5,6 +5,9 @@ import type {
   BlueprintSourceCreate,
   BlueprintSourceUpdate,
   BlueprintSourceSyncResult,
+  CatalogCurationPolicy,
+  CatalogCurationUpdate,
+  CatalogGitAuthTestResponse,
 } from '@/types';
 
 export const blueprintCatalogApi = {
@@ -41,5 +44,15 @@ export const blueprintCatalogApi = {
     release_state?: string;
     validation_state?: string;
     is_active?: boolean;
+    include_uncurated?: boolean;
   }) => apiClient.get<BlueprintRelease[]>('/api/blueprint-catalog/releases', { params }).then((res) => res.data),
+
+  getCatalogCuration: () =>
+    apiClient.get<CatalogCurationPolicy>('/api/blueprint-catalog/curation').then((res) => res.data),
+
+  updateCatalogCuration: (data: CatalogCurationUpdate) =>
+    apiClient.put<CatalogCurationPolicy>('/api/blueprint-catalog/curation', data).then((res) => res.data),
+
+  testCatalogGitAuth: (data?: { git_token?: string }) =>
+    apiClient.post<CatalogGitAuthTestResponse>('/api/blueprint-catalog/auth/test', data ?? {}).then((res) => res.data),
 };

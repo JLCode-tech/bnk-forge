@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from models import BlueprintSource, ModuleSource
 from services.defaults_service import get_default, set_default
-from services.git_auth_service import GitAuthService
+from services.git_auth_service import GitAuthContext, GitAuthService
 from utils.catalog_lifecycle import operator_removed, source_identity
 
 logger = logging.getLogger(__name__)
@@ -76,11 +76,21 @@ def resolve_latest_release_branch(
     *,
     fallback: str = DEFAULT_CATALOG_BRANCH,
     timeout_seconds: float = 5.0,
+    db: Session | None = None,
 ) -> str:
     """Resolve the newest `release/<minor>` branch via `git ls-remote --heads`."""
+    cleanup_env = lambda: None  # noqa: E731
     try:
+        auth_ctx = (
+            GitAuthService.resolve_for_catalog_git_auth(db, repo_url=repo_url)
+            if db is not None
+            else GitAuthContext(transport="none", credential_type="none")
+        )
+        env, cleanup_env = GitAuthService.build_git_environment(auth_ctx)
+        safe_url = GitAuthService.strip_url_credentials(repo_url)
         proc = subprocess.run(
-            ["git", "ls-remote", "--heads", repo_url, "refs/heads/release/*"],
+            ["git", "ls-remote", "--heads", safe_url, "refs/heads/release/*"],
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -103,6 +113,8 @@ def resolve_latest_release_branch(
     except Exception as exc:
         logger.debug("Release branch discovery failed for %s (%s); using %s", repo_url, exc, fallback)
         return fallback
+    finally:
+        cleanup_env()
 
 
 def _normalize_git_url(url: str | None) -> str:

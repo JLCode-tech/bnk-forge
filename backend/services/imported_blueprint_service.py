@@ -129,7 +129,11 @@ class ImportedBlueprintService:
         return None
 
     def get_template_like(self, release_id: int) -> dict[str, Any]:
-        from utils.catalog_versioning import resolve_blueprint_catalog_metadata
+        from utils.catalog_versioning import (
+            preload_active_bnk_ga_versions,
+            resolve_blueprint_catalog_metadata,
+            resolve_bnk_release_label,
+        )
 
         release = self.get_release(release_id)
         manifest = release.manifest or {}
@@ -141,6 +145,12 @@ class ImportedBlueprintService:
             fallback_name=release.blueprint_name,
             category=category,
             raw_bnk_version=manifest.get("bnk_version"),
+        )
+        ga_versions = preload_active_bnk_ga_versions(self.db)
+        resolved_bnk, bnk_label = resolve_bnk_release_label(
+            self.db,
+            meta["bnk_version"],  # type: ignore[arg-type]
+            ga_versions=ga_versions,
         )
 
         return {
@@ -166,6 +176,8 @@ class ImportedBlueprintService:
             "outcomes": manifest.get("outcomes") or [],
             "platform_defaults": manifest.get("platform_defaults") or {},
             "bnk_version": meta["bnk_version"],
+            "resolved_bnk_version": resolved_bnk,
+            "bnk_display_label": bnk_label,
             "family_id": meta["family_id"],
             "family_name": meta["family_name"],
             "deployment_pattern": meta["deployment_pattern"],

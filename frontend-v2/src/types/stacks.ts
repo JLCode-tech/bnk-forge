@@ -77,6 +77,8 @@ export interface StackTemplate {
   outcomes?: string[];
   platform_defaults?: Record<string, Record<string, unknown>> | null;
   bnk_version?: string | null;
+  resolved_bnk_version?: string | null;
+  bnk_display_label?: string | null;
   blueprint_id?: string | null;
   family_id?: string | null;
   family_name?: string | null;
@@ -124,6 +126,8 @@ export interface StackTemplateList {
   is_featured: boolean;
   platform_defaults?: Record<string, Record<string, unknown>> | null;
   bnk_version?: string | null;
+  resolved_bnk_version?: string | null;
+  bnk_display_label?: string | null;
   blueprint_id?: string | null;
   family_id?: string | null;
   family_name?: string | null;

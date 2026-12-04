@@ -69,6 +69,49 @@ SYSTEM_DEFAULTS = {
         "category": "blueprint_library",
         "optional": True,
     },
+    "catalog.git_host_prefix": {
+        "value": "https://github.com/jlcode-tech/",
+        "value_type": "string",
+        "description": "Allowed HTTPS repository prefix for global catalog Git authentication",
+        "category": "blueprint_library",
+        "optional": True,
+    },
+    "catalog.github_app_id": {
+        "value": "",
+        "value_type": "string",
+        "description": "GitHub App ID for private catalog authentication",
+        "category": "blueprint_library",
+        "optional": True,
+    },
+    "catalog.github_app_installation_id": {
+        "value": "",
+        "value_type": "string",
+        "description": "GitHub App installation ID for private catalog authentication",
+        "category": "blueprint_library",
+        "optional": True,
+    },
+    "catalog.github_app_owner": {
+        "value": "",
+        "value_type": "string",
+        "description": "GitHub App repository owner/org for private catalog authentication",
+        "category": "blueprint_library",
+        "optional": True,
+    },
+    "catalog.github_app_repo": {
+        "value": "",
+        "value_type": "string",
+        "description": "GitHub App repository name for private catalog authentication",
+        "category": "blueprint_library",
+        "optional": True,
+    },
+    "catalog.github_app_private_key": {
+        "value": "",
+        "value_type": "string",
+        "description": "GitHub App PEM private key for private catalog authentication",
+        "category": "blueprint_library",
+        "is_encrypted": True,
+        "optional": True,
+    },
     # BNK Defaults
     "bnk.far_pull_secret_default": {
         "value": "",
@@ -247,18 +290,19 @@ def get_all_defaults(db: Session) -> dict[str, Any]:
         # Extract setting name from key
         setting_name = key.split(".", 1)[1].replace(".", "_") if "." in key else key
 
-        # Check if optional
+        # Check if optional / encrypted
         is_optional = definition.get("optional", False)
+        is_encrypted = bool(definition.get("is_encrypted", False) or (db_setting and db_setting.is_encrypted))
 
         result[category][setting_name] = {
             "key": key,
-            "value": converted_value,
-            "raw_value": "" if definition.get("is_encrypted", False) else (value or ""),
+            "value": None if is_encrypted else converted_value,
+            "raw_value": "" if is_encrypted else (value or ""),
             "value_type": definition.get("value_type", "string"),
             "description": definition["description"],
             "is_configured": bool(value),
             "is_optional": is_optional,
-            "is_encrypted": bool(definition.get("is_encrypted", False)),
+            "is_encrypted": is_encrypted,
             "suggested_value": definition.get("suggested_value"),
         }
 

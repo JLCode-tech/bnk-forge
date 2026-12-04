@@ -365,7 +365,7 @@ describe("useStackTemplates", () => {
     });
   });
 
-  it("includes auto-superseded older semver releases of active blueprints for inline version selection", async () => {
+  it("excludes auto-superseded inactive releases so only is_active releases appear", async () => {
     server.use(
       http.get("*/api/stacks/templates", () => HttpResponse.json([])),
       http.get("*/api/blueprint-catalog/releases", () =>
@@ -465,7 +465,6 @@ describe("useStackTemplates", () => {
 
     expect(result.current.data!.map((item) => item.version)).toEqual([
       "1.0.1",
-      "1.0.0",
     ]);
   });
 });

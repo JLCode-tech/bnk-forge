@@ -1186,6 +1186,32 @@ class SystemService:
                     )
 
                 safe_repo = shlex.quote(host_repo_path)
+                try:
+                    api_has_compose = (
+                        subprocess.run(
+                            [
+                                "docker",
+                                "run",
+                                "--rm",
+                                "--entrypoint",
+                                "docker",
+                                "bnk-forge-api:latest",
+                                "compose",
+                                "version",
+                            ],
+                            capture_output=True,
+                            timeout=10,
+                        ).returncode
+                        == 0
+                    )
+                except (subprocess.SubprocessError, OSError):
+                    api_has_compose = False
+
+                upgrader_script = (
+                    "([ -f /host-home/.gitconfig ] && cp /host-home/.gitconfig /root/.gitconfig || true) && "
+                    f"git config --global --add safe.directory {safe_repo} && "
+                    'bash upgrade.sh; rc=$?; echo "##EXIT:$rc"; exit $rc'
+                )
                 docker_cmd = [
                     "docker",
                     "run",
@@ -1194,6 +1220,8 @@ class SystemService:
                     SystemService._UPGRADER_CONTAINER_NAME,
                     "-e",
                     f"COMPOSE_PROJECT_NAME={compose_project}",
+                    "-e",
+                    f"PRE_PULL_VERSION={old_version}",
                     "-v",
                     f"{host_repo_path}:{host_repo_path}",
                     "-v",
@@ -1204,14 +1232,10 @@ class SystemService:
                     host_repo_path,
                     "--network",
                     "host",
-                    "docker:cli",
-                    "sh",
-                    "-c",
-                    (
-                        "apk add --no-cache bash git && "
-                        "([ -f /host-home/.gitconfig ] && cp /host-home/.gitconfig /root/.gitconfig || true) && "
-                        f"git config --global --add safe.directory {safe_repo} && "
-                        'bash upgrade.sh; rc=$?; echo "##EXIT:$rc"; exit $rc'
+                    *(
+                        ["--user", "root", "--entrypoint", "sh", "bnk-forge-api:latest", "-c", upgrader_script]
+                        if api_has_compose
+                        else ["docker:cli", "sh", "-c", f"apk add --no-cache bash git && {upgrader_script}"]
                     ),
                 ]
                 launch = subprocess.run(docker_cmd, capture_output=True, text=True, timeout=30)
