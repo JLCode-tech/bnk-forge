@@ -1800,7 +1800,7 @@ const confidenceConfig: Record<ConfidenceLevel, { color: string }> = {
 function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
   const planMutation = useAdaptiveModulePlan();
   const [selectedTemplate, setSelectedTemplate] =
-    useState<string>("f5-bnk-2.4.1");
+    useState<string>("f5-bnk-2.4");
   const [showVariables, setShowVariables] = useState(false);
   const [labSizing, setLabSizing] = useState(false);
 
@@ -1824,14 +1824,16 @@ function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
         </h3>
         <div className="flex items-center gap-2">
           <Select value={selectedTemplate} onValueChange={setSelectedTemplate}>
-            <SelectTrigger className="h-8 text-xs w-[160px]">
+            <SelectTrigger className="h-8 text-xs w-[190px]">
               <SelectValue placeholder="Select template" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="f5-bnk-2.4">F5 BNK 2.4 (Latest)</SelectItem>
+              <SelectItem value="f5-bnk-2.4">
+                F5 BNK 2.4.3 GA — Latest
+              </SelectItem>
               <SelectItem value="f5-bnk-2.4.1">F5 BNK 2.4.1</SelectItem>
-              <SelectItem value="f5-bnk-2.2">F5 BNK 2.2</SelectItem>
               <SelectItem value="f5-bnk-2.3">F5 BNK 2.3</SelectItem>
+              <SelectItem value="f5-bnk-2.2">F5 BNK 2.2</SelectItem>
               <SelectItem value="bnk-demo-apps">BNK Demo Apps</SelectItem>
             </SelectContent>
           </Select>

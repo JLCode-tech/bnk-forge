@@ -1,9 +1,10 @@
 """Blueprint source and release catalog endpoints."""
 
+import re
 import subprocess
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, TypeAlias
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, Field
@@ -15,9 +16,18 @@ from models import BlueprintSource, ModuleSource
 from routes.auth import require_admin, require_operator, require_viewer
 from schemas.catalog_prune import PruneRequest, PruneResponse
 from services.blueprint_catalog_service import BlueprintCatalogService
+from services.blueprint_default_source_service import (
+    apply_canonical_catalog_retarget,
+    is_canonical_catalog_blueprint_source,
+)
 from services.blueprint_sync_service import BlueprintSyncService
 from services.defaults_service import set_default
-from services.git_auth_service import DEFAULT_CATALOG_GIT_HOST_PREFIX, GitAuthContext, GitAuthService
+from services.git_auth_service import (
+    CATALOG_GITHUB_APP_KEYS,
+    DEFAULT_CATALOG_GIT_HOST_PREFIX,
+    GitAuthContext,
+    GitAuthService,
+)
 from utils.catalog_lifecycle import (
     DEFAULT_CURATED_BLUEPRINT_IDS,
     effective_enabled_blueprint_ids,
@@ -187,7 +197,8 @@ def sync_blueprint_source(source_id: int, db: Session = Depends(get_db)):
     if not source.is_active:
         raise BadRequestError("Source is inactive", code="SOURCE_INACTIVE")
 
-    results = BlueprintSyncService(db).sync_git_source(source)
+    sync_kwargs = {"auto_import": True} if is_canonical_catalog_blueprint_source(source, db) else {}
+    results = BlueprintSyncService(db).sync_git_source(source, **sync_kwargs)
     return {
         "success": True,
         "source_id": source.id,
@@ -384,11 +395,13 @@ class CatalogCurationUpdateRequest(BaseModel):
     reset_to_default: bool = False
     git_token: str | None = Field(default=None, max_length=1000)
     clear_git_token: bool = False
-    git_host_prefix: str | None = Field(default=None, max_length=500)
+    clear_github_app: bool = False
+    git_host_prefix: str | None = Field(default=None, max_length=1000)
 
 
 class CatalogGitAuthTestRequest(BaseModel):
     git_token: str | None = Field(default=None, max_length=1000)
+    git_host_prefix: str | None = Field(default=None, max_length=1000)
 
 
 class CatalogGitAuthSourceResult(BaseModel):
@@ -406,15 +419,31 @@ class CatalogGitAuthTestResponse(BaseModel):
     results: list[CatalogGitAuthSourceResult]
 
 
+def _redact_invalid_prefix(raw: str) -> str:
+    if not raw:
+        return ""
+    out: list[str] = []
+    for chunk in re.split(r"([,\s]+)", raw):
+        if not chunk or chunk[0].isspace() or chunk[0] == ",":
+            out.append(chunk)
+            continue
+        tok = re.sub(r"#.*", "#***", chunk)
+        tok = re.sub(r"\?[^#]*", "?***", tok)
+        if re.match(r"(?i)^(?:git::)?[a-z][a-z0-9+.-]*://", tok):
+            tok = re.sub(r"(?i)^((?:git::)?[a-z][a-z0-9+.-]*://)[^/?#]+@", r"\1***@", tok)
+        else:
+            tok = re.sub(r"^[^/?#]+@", "***@", tok)
+        out.append(tok)
+    return "".join(out)
+
+
 def _serialize_curation_response(db: Session, policy: dict[str, object]) -> dict[str, Any]:
     effective = sorted(effective_enabled_blueprint_ids(db, policy))
-    git_token_set = bool(GitAuthService._read_setting(db, "module_library.git_token"))
-    gh_app_set = bool(
-        GitAuthService._read_setting(db, "catalog.github_app_id")
-        and GitAuthService._read_setting(db, "catalog.github_app_installation_id")
-        and GitAuthService._read_setting(db, "catalog.github_app_private_key")
-    )
-    prefix = GitAuthService._read_setting(db, "catalog.git_host_prefix") or DEFAULT_CATALOG_GIT_HOST_PREFIX
+    git_token_set, gh_app_set = GitAuthService.stored_catalog_auth_flags(db)
+    raw_saved = GitAuthService._read_setting(db, "catalog.git_host_prefix")
+    allowed_prefixes = GitAuthService.get_allowed_catalog_prefixes(db)
+    redacted_raw = _redact_invalid_prefix(raw_saved)
+    prefix = ", ".join(allowed_prefixes) if allowed_prefixes else (redacted_raw or DEFAULT_CATALOG_GIT_HOST_PREFIX)
     return {
         "curated_mode": bool(policy["curated_mode"]),
         "enabled_blueprint_ids": list(policy["enabled_blueprint_ids"]),  # type: ignore[arg-type]
@@ -435,20 +464,29 @@ def get_catalog_curation(db: Session = Depends(get_db)):
 @router.put("/curation", response_model=CatalogCurationResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("update catalog curation policy")
 def update_catalog_curation(body: CatalogCurationUpdateRequest = Body(...), db: Session = Depends(get_db)):
+    new_prefixes: list[str] | None = None
+    prior_override_prefix: str | None = None
+    if body.git_host_prefix is not None:
+        new_prefixes, prior_override_prefix = GitAuthService.validate_and_prepare_git_host_prefix_update(
+            db,
+            body.git_host_prefix,
+            new_git_token=body.git_token,
+            clear_git_token=body.clear_git_token,
+            clear_github_app=body.clear_github_app,
+        )
+
+    if body.clear_github_app:
+        for key in CATALOG_GITHUB_APP_KEYS:
+            set_default(db, key, "")
+
     if body.clear_git_token:
         set_default(db, "module_library.git_token", "")
     elif body.git_token is not None and body.git_token.strip():
         set_default(db, "module_library.git_token", body.git_token.strip())
-    if body.git_host_prefix is not None:
-        prefix = body.git_host_prefix.strip()
-        if prefix:
-            parsed_prefix = urlsplit(prefix)
-            if parsed_prefix.scheme.lower() != "https" or not parsed_prefix.netloc:
-                raise BadRequestError(
-                    "catalog.git_host_prefix must be an https:// URL with a valid host",
-                    code="INVALID_GIT_HOST_PREFIX",
-                )
-        set_default(db, "catalog.git_host_prefix", prefix or DEFAULT_CATALOG_GIT_HOST_PREFIX)
+
+    if new_prefixes is not None:
+        set_default(db, "catalog.git_host_prefix", ", ".join(new_prefixes))
+        apply_canonical_catalog_retarget(db, prior_override_prefix=prior_override_prefix)
 
     target_ids = list(DEFAULT_CURATED_BLUEPRINT_IDS) if body.reset_to_default else body.enabled_blueprint_ids
     target_mode = True if body.reset_to_default else body.curated_mode
@@ -464,6 +502,22 @@ def test_catalog_git_auth(
     db: Session = Depends(get_db),
 ):
     provided_token = (body.git_token or "").strip() or None
+    override_prefix = (body.git_host_prefix or "").strip() or None
+    draft_prefixes: list[str] = []
+    if override_prefix is not None:
+        try:
+            draft_prefixes = GitAuthService.parse_allowed_catalog_prefixes(override_prefix, strict=True)
+        except ValueError as exc:
+            raise BadRequestError(str(exc), code="INVALID_GIT_HOST_PREFIX") from exc
+        has_stored_pat, has_stored_app = GitAuthService.stored_catalog_auth_flags(db)
+        saved_netlocs = GitAuthService.allowed_catalog_netlocs(GitAuthService.get_allowed_catalog_prefixes(db))
+        draft_netlocs = GitAuthService.allowed_catalog_netlocs(draft_prefixes)
+        if not provided_token and (has_stored_pat or has_stored_app) and not draft_netlocs.issubset(saved_netlocs):
+            raise BadRequestError(
+                "Testing a new Git host requires providing git_token explicitly rather than reusing stored credentials",
+                code="HOST_SWITCH_REQUIRES_TOKEN",
+            )
+
     bp_sources = (
         db.query(BlueprintSource)
         .filter(BlueprintSource.source_type == "git", BlueprintSource.is_active == True)  # noqa: E712
@@ -477,16 +531,31 @@ def test_catalog_git_auth(
         .all()
     )
 
+    targets: list[tuple[str, Any]] = [*[("blueprint", s) for s in bp_sources], *[("module", s) for s in mod_sources]]
+    if override_prefix is not None and not any(
+        GitAuthService.is_allowed_catalog_git_url(
+            db, GitAuthService.strip_url_credentials(src.url or ""), override_prefix=override_prefix
+        )
+        for _, src in targets
+    ):
+        for dp in draft_prefixes:
+            if dp.endswith("/"):
+                base = dp.rstrip("/")
+                for repo_name in ("bnk-forge-catalog-shared", "bnk-forge-catalog-aws-eks", "bnk-forge-modules"):
+                    targets.append(("synthetic", SimpleNamespace(name=repo_name, url=f"{base}/{repo_name}.git")))
+            else:
+                targets.append(("synthetic", SimpleNamespace(name=dp.rsplit("/", 1)[-1], url=dp)))
+
     results: list[dict[str, Any]] = []
     probe_cache: dict[tuple[str, str, str | None], tuple[bool, str | None, str]] = {}
     observed_cred_type = "none"
     any_auth_configured = False
 
-    for kind, src in [*[("blueprint", s) for s in bp_sources], *[("module", s) for s in mod_sources]]:
+    for kind, src in targets:
         safe_url = GitAuthService.strip_url_credentials(src.url or "")
         try:
             if provided_token:
-                if GitAuthService.is_allowed_catalog_git_url(db, safe_url):
+                if GitAuthService.is_allowed_catalog_git_url(db, safe_url, override_prefix=override_prefix):
                     auth_ctx = GitAuthContext(
                         transport="https_token",
                         credential_type="fine_grained_pat",
@@ -496,9 +565,13 @@ def test_catalog_git_auth(
                 else:
                     auth_ctx = GitAuthContext(transport="none", credential_type="none")
             elif kind == "blueprint":
-                auth_ctx = GitAuthService.resolve_for_blueprint_source(src, db=db)
+                auth_ctx = GitAuthService.resolve_for_blueprint_source(src, db=db, override_prefix=override_prefix)
+            elif kind == "module":
+                auth_ctx = GitAuthService.resolve_for_module_source(src, db=db, override_prefix=override_prefix)
             else:
-                auth_ctx = GitAuthService.resolve_for_module_source(src, db=db)
+                auth_ctx = GitAuthService.resolve_for_catalog_git_auth(
+                    db, repo_url=safe_url, override_prefix=override_prefix
+                )
         except Exception as exc:
             sanitized_exc = GitAuthService.sanitize_error_text(str(exc), secrets=[provided_token])
             results.append(

@@ -70,7 +70,7 @@ SYSTEM_DEFAULTS = {
         "optional": True,
     },
     "catalog.git_host_prefix": {
-        "value": "https://github.com/jlcode-tech/",
+        "value": "https://github.com/JLCode-tech/",
         "value_type": "string",
         "description": "Allowed HTTPS repository prefix for global catalog Git authentication",
         "category": "blueprint_library",
@@ -209,6 +209,10 @@ SYSTEM_DEFAULTS = {
         "category": "execution",
     },
 }
+
+SENSITIVE_DEFAULT_KEYS: frozenset[str] = frozenset(
+    key for key, definition in SYSTEM_DEFAULTS.items() if definition.get("is_encrypted", False)
+)
 
 
 def get_default(db: Session, key: str) -> Any:
@@ -402,6 +406,9 @@ def seed_defaults(db: Session) -> int:
         "module_library.git_ref": {
             "release/2.2",
             "release/2.4.1",
+        },
+        "catalog.git_host_prefix": {
+            "https://github.com/jlcode-tech/",
         },
     }
 

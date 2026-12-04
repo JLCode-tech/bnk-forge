@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -23,10 +23,11 @@ import {
 } from "@/hooks/useBlueprintCatalog";
 import { stacksApi } from "@/lib/api/stacks";
 import { notify } from "@/lib/notify";
-import type { CatalogGitAuthSourceResult } from "@/types";
+import type { BlueprintRelease, CatalogGitAuthSourceResult } from "@/types";
 import {
   BLUEPRINT_PROVIDER_LABELS,
   CANONICAL_BLUEPRINT_META,
+  compareBlueprintVersions,
   normalizeBlueprintCloudProvider,
   resolveBlueprintFamilyMeta,
 } from "./blueprintVersionUtils";
@@ -64,10 +65,17 @@ export default function CatalogCurationPanel() {
   const updateCuration = useUpdateCatalogCuration();
   const testAuth = useTestCatalogGitAuth();
 
+  const [gitHostPrefixInput, setGitHostPrefixInput] = useState("");
   const [patInput, setPatInput] = useState("");
   const [authResults, setAuthResults] = useState<
     CatalogGitAuthSourceResult[] | null
   >(null);
+
+  useEffect(() => {
+    if (curation?.git_host_prefix !== undefined) {
+      setGitHostPrefixInput(curation.git_host_prefix);
+    }
+  }, [curation?.git_host_prefix]);
 
   const enabledSet = useMemo(
     () => new Set(curation?.enabled_blueprint_ids ?? []),
@@ -91,6 +99,15 @@ export default function CatalogCurationPanel() {
 
   const groupedBlueprints = useMemo(() => {
     const byId = new Map<string, CuratableBlueprintItem>();
+    const hasBnkBadge = (
+      resolved: ReturnType<typeof resolveBlueprintFamilyMeta>,
+    ) =>
+      Boolean(resolved.bnk_version) &&
+      resolved.bnk_display_label !== "Cluster Foundation" &&
+      resolved.deployment_pattern !== "infra-only";
+    const isDeployableActive = (r: BlueprintRelease) =>
+      Boolean(r.is_active) &&
+      (r.release_state === "imported" || r.release_state === "approved");
 
     for (const [bpId, meta] of Object.entries(CANONICAL_BLUEPRINT_META)) {
       const resolved = resolveBlueprintFamilyMeta({
@@ -103,7 +120,7 @@ export default function CatalogCurationPanel() {
         variant_label: resolved.variant_label,
         provider: normalizeBlueprintCloudProvider({ blueprint_id: bpId }),
         bnk_display_label: resolved.bnk_display_label,
-        has_bnk: Boolean(resolved.bnk_version),
+        has_bnk: hasBnkBadge(resolved),
         is_synced: activeReleaseIds.has(bpId),
       });
     }
@@ -128,12 +145,34 @@ export default function CatalogCurationPanel() {
           category: t.category,
         }),
         bnk_display_label: resolved.bnk_display_label,
-        has_bnk: Boolean(resolved.bnk_version),
+        has_bnk: hasBnkBadge(resolved),
         is_synced: true,
       });
     }
 
+    const bestReleaseById = new Map<string, BlueprintRelease>();
     for (const r of allReleases ?? []) {
+      const existing = bestReleaseById.get(r.blueprint_id);
+      if (!existing) {
+        bestReleaseById.set(r.blueprint_id, r);
+        continue;
+      }
+      const candActive = isDeployableActive(r);
+      const existActive = isDeployableActive(existing);
+      if (candActive !== existActive) {
+        if (candActive) bestReleaseById.set(r.blueprint_id, r);
+        continue;
+      }
+      const verCmp = compareBlueprintVersions(
+        r.blueprint_version,
+        existing.blueprint_version,
+      );
+      if (verCmp > 0 || (verCmp === 0 && r.id > existing.id)) {
+        bestReleaseById.set(r.blueprint_id, r);
+      }
+    }
+
+    for (const r of bestReleaseById.values()) {
       const resolved = resolveBlueprintFamilyMeta(r);
       byId.set(r.blueprint_id, {
         blueprint_id: r.blueprint_id,
@@ -141,7 +180,7 @@ export default function CatalogCurationPanel() {
         variant_label: resolved.variant_label,
         provider: normalizeBlueprintCloudProvider(r),
         bnk_display_label: resolved.bnk_display_label,
-        has_bnk: Boolean(resolved.bnk_version),
+        has_bnk: hasBnkBadge(resolved),
         is_synced:
           activeReleaseIds.has(r.blueprint_id) ||
           Boolean(byId.get(r.blueprint_id)?.is_synced),
@@ -198,15 +237,20 @@ export default function CatalogCurationPanel() {
     });
   };
 
-  const handleSaveToken = async () => {
-    if (!curation || !patInput.trim()) return;
+  const handleSaveAccess = async () => {
+    if (!curation) return;
+    const trimmedPrefix = gitHostPrefixInput.trim();
+    const trimmedToken = patInput.trim();
+    const prefixChanged = trimmedPrefix !== curation.git_host_prefix;
+    if (!prefixChanged && !trimmedToken) return;
     await updateCuration.mutateAsync({
       curated_mode: curation.curated_mode,
       enabled_blueprint_ids: curation.enabled_blueprint_ids,
-      git_token: patInput.trim(),
+      ...(prefixChanged ? { git_host_prefix: trimmedPrefix } : {}),
+      ...(trimmedToken ? { git_token: trimmedToken } : {}),
     });
     setPatInput("");
-    notify.success("Private catalog GitHub token saved encrypted");
+    notify.success("Private catalog GitHub access settings saved");
   };
 
   const handleClearToken = async () => {
@@ -215,15 +259,17 @@ export default function CatalogCurationPanel() {
       curated_mode: curation.curated_mode,
       enabled_blueprint_ids: curation.enabled_blueprint_ids,
       clear_git_token: true,
+      ...(curation.github_app_configured ? { clear_github_app: true } : {}),
     });
     setPatInput("");
-    notify.success("Private catalog GitHub token cleared");
+    notify.success("Private catalog GitHub credentials cleared");
   };
 
   const handleTestAccess = async () => {
-    const res = await testAuth.mutateAsync(
-      patInput.trim() ? { git_token: patInput.trim() } : undefined,
-    );
+    const res = await testAuth.mutateAsync({
+      git_host_prefix: gitHostPrefixInput.trim(),
+      ...(patInput.trim() ? { git_token: patInput.trim() } : {}),
+    });
     setAuthResults(res.results);
     if (res.ok) {
       notify.success("All active Git catalog sources verified");
@@ -248,6 +294,10 @@ export default function CatalogCurationPanel() {
     enabledSet.has("openshift-bnk-existing-cluster") &&
     !activeReleaseIds.has("openshift-bnk-existing-cluster");
 
+  const canSaveAccess =
+    gitHostPrefixInput.trim() !== curation.git_host_prefix ||
+    Boolean(patInput.trim());
+
   return (
     <div className="space-y-6">
       {/* (i) Private Catalog GitHub Access */}
@@ -271,6 +321,20 @@ export default function CatalogCurationPanel() {
             </Badge>
           </div>
 
+          <div className="space-y-1.5">
+            <Label htmlFor="catalog-git-host-prefix" className="text-xs">
+              Allowed GitHub Org or Repo URL(s)
+            </Label>
+            <Input
+              id="catalog-git-host-prefix"
+              type="text"
+              autoComplete="off"
+              value={gitHostPrefixInput}
+              onChange={(e) => setGitHostPrefixInput(e.target.value)}
+              placeholder="https://github.com/JLCode-tech/"
+            />
+          </div>
+
           <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
             <div className="flex-1 space-y-1.5">
               <Label htmlFor="catalog-git-pat" className="text-xs">
@@ -292,12 +356,12 @@ export default function CatalogCurationPanel() {
             <div className="flex items-center gap-2">
               <Button
                 size="sm"
-                onClick={handleSaveToken}
-                disabled={!patInput.trim() || updateCuration.isPending}
+                onClick={handleSaveAccess}
+                disabled={!canSaveAccess || updateCuration.isPending}
               >
-                Save Token
+                Save
               </Button>
-              {curation.git_token_configured && (
+              {authConfigured && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -447,6 +511,22 @@ export default function CatalogCurationPanel() {
                             Auto-placeholder active
                           </Badge>
                         )}
+                        {!item.is_synced &&
+                          (item.blueprint_id ===
+                            "openshift-bnk-existing-cluster" &&
+                          ocpPlaceholderActive ? (
+                            <Badge variant="warning" className="text-[10px]">
+                              Pending private sync · /catalog using Built-In
+                              fallback
+                            </Badge>
+                          ) : checked ? (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] text-muted-foreground"
+                            >
+                              Pending private sync
+                            </Badge>
+                          ) : null)}
                       </div>
                       <code className="text-[11px] font-mono text-muted-foreground">
                         {item.blueprint_id}

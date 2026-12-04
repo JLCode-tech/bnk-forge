@@ -15,6 +15,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import urllib.parse
 from datetime import UTC, datetime
 from typing import Any
 
@@ -30,7 +31,9 @@ from models import (
     Project,
     SyncJob,
 )
-from services.defaults_service import get_default
+from services.blueprint_default_source_service import apply_canonical_catalog_retarget
+from services.defaults_service import SENSITIVE_DEFAULT_KEYS, get_default, set_default
+from services.git_auth_service import GitAuthService
 from services.kubeconfig_normalizer import NormalizationSource, normalize_kubeconfig
 from services.settings_service import ENCRYPTED_SETTING_KEYS
 
@@ -136,44 +139,86 @@ class ApiService:
                 continue
             if setting.category not in settings_by_category:
                 settings_by_category[setting.category] = []
+            is_sensitive = bool(
+                setting.is_encrypted
+                or setting.key in SENSITIVE_DEFAULT_KEYS
+                or setting.key in ENCRYPTED_SETTING_KEYS
+            )
             settings_by_category[setting.category].append({
                 "key": setting.key,
-                "value": setting.value,
+                "value": None if is_sensitive else setting.value,
                 "value_type": setting.value_type,
                 "description": setting.description,
-                "is_encrypted": setting.is_encrypted
+                "is_encrypted": is_sensitive
             })
 
         return {"settings": settings_by_category}
 
     def update_setting(self, key: str, value: str) -> dict[str, Any]:
         """Update a single application setting."""
+        decoded_key = urllib.parse.unquote(key)
+        if decoded_key == "catalog.git_host_prefix":
+            new_prefixes, prior_override_prefix = GitAuthService.validate_and_prepare_git_host_prefix_update(
+                self.db, value
+            )
+            normalized = ", ".join(new_prefixes)
+            set_default(self.db, decoded_key, normalized)
+            apply_canonical_catalog_retarget(self.db, prior_override_prefix=prior_override_prefix)
+            return {"message": "Setting updated successfully", "key": decoded_key, "value": normalized}
+
+        if decoded_key in SENSITIVE_DEFAULT_KEYS:
+            set_default(self.db, decoded_key, value)
+            return {"message": "Setting updated successfully", "key": decoded_key, "value": None}
+
         setting = self.db.query(ApplicationSetting).filter(
-            ApplicationSetting.key == key
+            ApplicationSetting.key == decoded_key
         ).first()
         if not setting:
-            raise NotFoundError("setting", key)
+            raise NotFoundError("setting", decoded_key)
 
-        setting.value = value
+        is_sensitive = bool(setting.is_encrypted or decoded_key in ENCRYPTED_SETTING_KEYS)
+        setting.value = encrypt_value(value) if is_sensitive and value else value
+        if is_sensitive:
+            setting.is_encrypted = True
         setting.updated_at = datetime.now(UTC)
 
-        if "interval" in key:
+        if "interval" in decoded_key:
             logger.info("Sync interval changed, scheduler restart may be required...")
 
-        return {"message": "Setting updated successfully", "key": key, "value": value}
+        return {
+            "message": "Setting updated successfully",
+            "key": decoded_key,
+            "value": None if is_sensitive else value,
+        }
 
     def batch_update_settings(self, settings_dict: dict) -> dict[str, Any]:
         """Batch update multiple application settings."""
+        updates = dict(settings_dict)
+        has_prefix_update = "catalog.git_host_prefix" in updates
+        prior_override_prefix = GitAuthService.prepare_batch_git_host_prefix_update(self.db, updates)
+
         updated = []
         errors = []
 
-        for key, value in settings_dict.items():
+        for key, value in updates.items():
             try:
+                if key == "catalog.git_host_prefix" or key in SENSITIVE_DEFAULT_KEYS:
+                    set_default(self.db, key, value)
+                    updated.append(key)
+                    continue
+                if key in ENCRYPTED_SETTING_KEYS:
+                    category = key.split('.')[0] if '.' in key else "general"
+                    self._upsert_setting(
+                        key, value, description=f"Setting for {key}", category=category, should_encrypt=True
+                    )
+                    updated.append(key)
+                    continue
                 setting = self.db.query(ApplicationSetting).filter(
                     ApplicationSetting.key == key
                 ).first()
                 if setting:
-                    setting.value = value
+                    is_sensitive = bool(setting.is_encrypted)
+                    setting.value = encrypt_value(value) if is_sensitive and value else value
                     setting.updated_at = datetime.now(UTC)
                     updated.append(key)
                 else:
@@ -188,6 +233,8 @@ class ApiService:
                 errors.append({"key": key, "error": str(e)})
 
         self.db.flush()
+        if has_prefix_update and "catalog.git_host_prefix" in updated:
+            apply_canonical_catalog_retarget(self.db, prior_override_prefix=prior_override_prefix)
         return {
             "success": True,
             "message": f"Updated {len(updated)} setting(s)",

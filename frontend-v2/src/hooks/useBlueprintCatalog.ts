@@ -4,7 +4,13 @@ import { api } from '@/lib/api';
 import { queryKeys } from '@/lib/queryKeys';
 import { notify } from '@/lib/notify';
 import { stackKeys } from '@/hooks/useStacks';
-import type { BlueprintRelease, BlueprintSourceCreate, BlueprintSourceUpdate, CatalogCurationUpdate } from '@/types';
+import type {
+  BlueprintRelease,
+  BlueprintSourceCreate,
+  BlueprintSourceUpdate,
+  CatalogCurationUpdate,
+  CatalogGitAuthTestRequest,
+} from '@/types';
 
 export function useBlueprintSources(params?: { source_type?: string; is_active?: boolean }) {
   return useQuery({
@@ -42,6 +48,8 @@ export function useUpdateCatalogCuration() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.blueprintCatalog.curation() });
       queryClient.invalidateQueries({ queryKey: queryKeys.blueprintCatalog.releases() });
+      queryClient.invalidateQueries({ queryKey: queryKeys.blueprintCatalog.sources() });
+      queryClient.invalidateQueries({ queryKey: queryKeys.moduleSources.all });
       queryClient.invalidateQueries({ queryKey: stackKeys.templates() });
     },
   });
@@ -49,7 +57,7 @@ export function useUpdateCatalogCuration() {
 
 export function useTestCatalogGitAuth() {
   return useAppMutation({
-    mutationFn: (data?: { git_token?: string }) => api.testCatalogGitAuth(data),
+    mutationFn: (data?: CatalogGitAuthTestRequest) => api.testCatalogGitAuth(data),
   });
 }
 
