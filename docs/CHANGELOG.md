@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.6.3 (2026-12-04) — patch bump
+
+- Merge pull request #37 from JLCode-tech/staging
+- fix(catalog): harden catalog git host-switch auth, curation dedup, and BNK 2.4.3 GA defaults (#36)
+
 ## v4.6.2 (2026-12-04) — patch bump
 
 - Merge pull request #35 from JLCode-tech/staging
