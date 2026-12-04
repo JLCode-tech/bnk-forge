@@ -357,7 +357,7 @@ def get_adaptive_module_plan(
     elif request.module_paths:
         plan = selector.plan_for_modules(request.module_paths)
     else:
-        plan = selector.plan_for_template("f5-bnk-2.4.1", sizing_profile=request.sizing_profile)
+        plan = selector.plan_for_template("f5-bnk-2.4", sizing_profile=request.sizing_profile)
     return plan.to_dict()
 
 
@@ -438,7 +438,7 @@ def get_adaptive_module_plan_from_scan(
     elif request.module_paths:
         plan = selector.plan_for_modules(request.module_paths)
     else:
-        plan = selector.plan_for_template("f5-bnk-2.2", sizing_profile=request.sizing_profile)
+        plan = selector.plan_for_template("f5-bnk-2.4", sizing_profile=request.sizing_profile)
     return plan.to_dict()
 
 

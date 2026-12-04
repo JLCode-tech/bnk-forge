@@ -946,6 +946,7 @@ class AdaptiveModuleSelector:
     @staticmethod
     def _template_display_name(slug: str) -> str:
         names = {
+            "f5-bnk-2.4": "F5 BNK 2.4.3 GA",
             "f5-bnk-2.4.1": "F5 BNK 2.4.1",
             "f5-bnk-2.2": "F5 BNK 2.2",
             "f5-bnk-2.3": "F5 BNK 2.3",

@@ -17389,7 +17389,7 @@ export interface components {
             github_app_configured: boolean;
             /**
              * Git Host Prefix
-             * @default https://github.com/jlcode-tech/
+             * @default https://github.com/JLCode-tech/
              */
             git_host_prefix: string;
         };
@@ -17414,6 +17414,11 @@ export interface components {
              * @default false
              */
             clear_git_token: boolean;
+            /**
+             * Clear Github App
+             * @default false
+             */
+            clear_github_app: boolean;
             /** Git Host Prefix */
             git_host_prefix?: string | null;
         };
@@ -17434,6 +17439,8 @@ export interface components {
         CatalogGitAuthTestRequest: {
             /** Git Token */
             git_token?: string | null;
+            /** Git Host Prefix */
+            git_host_prefix?: string | null;
         };
         /** CatalogGitAuthTestResponse */
         CatalogGitAuthTestResponse: {

@@ -521,9 +521,15 @@ def get_defaults_status(db: Session = Depends(get_db)):
 @handle_route_errors("update system defaults")
 def update_system_defaults(request: DefaultsUpdateRequest, db: Session = Depends(get_db)):
     """Update multiple system defaults at once."""
+    from services.blueprint_default_source_service import apply_canonical_catalog_retarget
     from services.defaults_service import set_defaults_batch
+    from services.git_auth_service import GitAuthService
 
-    results = set_defaults_batch(db, request.updates)
+    updates = dict(request.updates)
+    prior_override_prefix = GitAuthService.prepare_batch_git_host_prefix_update(db, updates)
+    results = set_defaults_batch(db, updates)
+    if results.get("catalog.git_host_prefix"):
+        apply_canonical_catalog_retarget(db, prior_override_prefix=prior_override_prefix)
     failed = [k for k, v in results.items() if not v]
     # ENG-006: Route owns the transaction boundary
     db.commit()
@@ -538,12 +544,21 @@ def update_single_default(key: str, value: str, db: Session = Depends(get_db)):
     """Update a single system default."""
     import urllib.parse
 
+    from services.blueprint_default_source_service import apply_canonical_catalog_retarget
     from services.defaults_service import set_default
 
     decoded_key = urllib.parse.unquote(key)
+    prior_override_prefix: str | None = None
+    if decoded_key == "catalog.git_host_prefix":
+        from services.git_auth_service import GitAuthService
+
+        new_prefixes, prior_override_prefix = GitAuthService.validate_and_prepare_git_host_prefix_update(db, value)
+        value = ", ".join(new_prefixes)
     success = set_default(db, decoded_key, value)
     if not success:
         raise BadRequestError(f"Invalid setting key: {decoded_key}", code="INVALID_SETTING_KEY")
+    if decoded_key == "catalog.git_host_prefix":
+        apply_canonical_catalog_retarget(db, prior_override_prefix=prior_override_prefix)
     # ENG-006: Route owns the transaction boundary
     db.commit()
     return {"status": "success", "key": decoded_key}

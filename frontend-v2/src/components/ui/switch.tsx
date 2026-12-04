@@ -11,7 +11,7 @@ export interface SwitchProps {
 const Switch = React.forwardRef<HTMLInputElement, SwitchProps>(
   ({ checked, onCheckedChange, disabled, className, 'aria-label': ariaLabel }, ref) => {
     return (
-      <label className={`inline-flex items-center cursor-pointer ${disabled ? 'opacity-50 cursor-not-allowed' : ''} ${className || ''}`}>
+      <label className={`relative inline-flex items-center cursor-pointer ${disabled ? 'opacity-50 cursor-not-allowed' : ''} ${className || ''}`}>
         <input
           ref={ref}
           type="checkbox"
