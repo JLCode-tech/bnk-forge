@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.6.4 (2026-12-11) — patch bump
+
+- Merge pull request #39 from JLCode-tech/staging
+- fix(resilience): bound K8s/DB pools, multi-worker uvicorn, and token-governance fallbacks (#38)
+
 ## v4.6.3 (2026-12-04) — patch bump
 
 - Merge pull request #37 from JLCode-tech/staging
