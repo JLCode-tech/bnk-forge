@@ -44,7 +44,10 @@ from services.reachability import registry as reachability_registry
 
 logger = logging.getLogger(__name__)
 
-_CH_PW_CACHE: dict[int, str] = {}
+_CH_PW_CACHE: dict[int, tuple[float, str | None]] = {}
+_CH_PW_LOCK = threading.Lock()
+_CH_PW_TTL_SEC = 300.0
+_CH_PW_NEG_TTL_SEC = 30.0
 _CH_NAMESPACE = "f5-cne-system"
 _CH_SERVICE = "f5-aigateway-clickhouse"
 _CH_PORT = 8123
@@ -55,10 +58,22 @@ def _esc_sql(value: str) -> str:
     """Escape a string literal for ClickHouse SQL single-quoted strings."""
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
-# Presets → window length in seconds, and the query_range step used to bucket
-# that window into ~100–200 points. Capped at 6 hours (21600s) for storage retention.
-_RANGE_SECONDS: dict[str, int] = {"1h": 3600, "6h": 21600, "24h": 21600, "7d": 21600}
-_STEP_SECONDS: dict[str, int] = {"1h": 60, "6h": 300, "24h": 300, "7d": 300}
+# Presets → true window length in seconds and matching query_range step.
+_RANGE_SECONDS: dict[str, int] = {
+    "1h": 3600,
+    "6h": 21600,
+    "24h": 86400,
+    "7d": 604800,
+    "30d": 2592000,
+}
+_STEP_SECONDS: dict[str, int] = {
+    "1h": 60,
+    "6h": 300,
+    "24h": 900,
+    "7d": 3600,
+    "30d": 14400,
+}
+_LOKI_RETENTION_FALLBACK_SECONDS = 21600
 
 _JOB = 'job="llm-gateway"'
 
@@ -67,7 +82,7 @@ _T = TypeVar("_T")
 # Fleet ("all clusters") requests query at most this many clusters at once, and
 # give up on stragglers after the deadline (reported per cluster in ``errors``).
 _FLEET_WORKERS = 4
-_FLEET_DEADLINE_SECONDS = 20.0
+_FLEET_DEADLINE_SECONDS = 10.0
 
 # Set inside a fleet worker: that worker runs its Loki calls serially, so a fleet
 # request uses one bounded pool instead of a pool per cluster.
@@ -267,9 +282,9 @@ def _matrix(data: dict[str, Any] | None) -> list[tuple[dict[str, str], list[dict
 
 
 class LlmObservabilityService:
-    """Live LogQL proxy for the ``llm-gateway`` request stream in one cluster."""
+    """Live LogQL / ClickHouse proxy for the ``llm-gateway`` request stream."""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: Session | None = None) -> None:
         self.db = db
         self._k8s = KubernetesService(db)
         self._ns = settings.LOKI_NAMESPACE
@@ -278,10 +293,32 @@ class LlmObservabilityService:
         self._scheme = settings.LOKI_SCHEME
 
     def _active_clusters(self, project_id: int | None = None) -> list[KubernetesCluster]:
-        q = self.db.query(KubernetesCluster).filter(KubernetesCluster.status == "active")
-        if project_id is not None:
-            q = q.filter(KubernetesCluster.project_id == project_id)
-        return q.order_by(KubernetesCluster.name.asc()).all()
+        from sqlalchemy.orm import selectinload
+
+        from database import get_db_context
+        from models import Project
+
+        if self.db is not None:
+            q = self.db.query(KubernetesCluster).filter(KubernetesCluster.status == "active")
+            if project_id is not None:
+                q = q.filter(KubernetesCluster.project_id == project_id)
+            return q.order_by(KubernetesCluster.name.asc()).all()
+        with get_db_context() as session:
+            q = (
+                session.query(KubernetesCluster)
+                .options(
+                    selectinload(KubernetesCluster.ssh_credential),
+                    selectinload(KubernetesCluster.project).selectinload(Project.ssh_credential),
+                    selectinload(KubernetesCluster.project).selectinload(Project.credential_template),
+                    selectinload(KubernetesCluster.project).selectinload(Project.cloud_config),
+                )
+                .filter(KubernetesCluster.status == "active")
+            )
+            if project_id is not None:
+                q = q.filter(KubernetesCluster.project_id == project_id)
+            rows = q.order_by(KubernetesCluster.name.asc()).all()
+            session.expunge_all()
+            return rows
 
     # -- endpoint / time helpers ------------------------------------------
 
@@ -409,7 +446,7 @@ class LlmObservabilityService:
                 response_type="object",
                 auth_settings=["BearerToken"],
                 _return_http_data_only=True,
-                _request_timeout=(5, 15),
+                _request_timeout=(3, 8),
             )
         except ApiException as e:
             return None, f"{e.status} {e.reason}"
@@ -418,11 +455,21 @@ class LlmObservabilityService:
         return data, None
 
     def _instant(self, api_client: Any, query: str, time_ns: int) -> tuple[dict[str, Any] | None, str | None]:
-        return self._call(
+        data, err = self._call(
             api_client,
             "loki/api/v1/query",
             [("query", query), ("time", str(time_ns))],
         )
+        if err and err.startswith("400"):
+            for big_rng in ("2592000s", "604800s", "86400s"):
+                if f"[{big_rng}]" in query:
+                    fallback_q = query.replace(f"[{big_rng}]", f"[{_LOKI_RETENTION_FALLBACK_SECONDS}s]")
+                    return self._call(
+                        api_client,
+                        "loki/api/v1/query",
+                        [("query", fallback_q), ("time", str(time_ns))],
+                    )
+        return data, err
 
     def _range(
         self,
@@ -441,7 +488,21 @@ class LlmObservabilityService:
         ]
         if extra:
             params.extend(extra)
-        return self._call(api_client, "loki/api/v1/query_range", params)
+        data, err = self._call(api_client, "loki/api/v1/query_range", params)
+        if err and err.startswith("400") and (end_ns - start_ns) > _LOKI_RETENTION_FALLBACK_SECONDS * 1_000_000_000:
+            clamped_start = end_ns - _LOKI_RETENTION_FALLBACK_SECONDS * 1_000_000_000
+            clamped_step = min(step_s, 300)
+            clamped_q = query.replace(f"[{step_s}s]", f"[{clamped_step}s]")
+            fallback_params = [
+                ("query", clamped_q),
+                ("start", str(clamped_start)),
+                ("end", str(end_ns)),
+                ("step", str(clamped_step)),
+            ]
+            if extra:
+                fallback_params.extend(extra)
+            return self._call(api_client, "loki/api/v1/query_range", fallback_params)
+        return data, err
 
     def _unavailable(self, reason: str) -> dict[str, Any]:
         return {
@@ -460,8 +521,8 @@ class LlmObservabilityService:
         }
 
     def _cached(self, key: str, compute: Callable[[], dict[str, Any]], use_cache: bool) -> dict[str, Any]:
-        """Cache top-level service responses in Redis for 30s when available."""
-        if not use_cache or not isinstance(self.db, Session):
+        """Cache clean top-level service responses in Redis for 30s when available."""
+        if not use_cache or (self.db is not None and not isinstance(self.db, Session)):
             return compute()
         from core.cache import cache
 
@@ -469,7 +530,7 @@ class LlmObservabilityService:
         if cached is not None:
             return cached
         result = compute()
-        if isinstance(result, dict) and result.get("available"):
+        if isinstance(result, dict) and result.get("available") and not result.get("errors"):
             cache.set(key, result, ttl_seconds=30)
         return result
 
@@ -1174,6 +1235,12 @@ class LlmObservabilityService:
         else:
             cluster = self._k8s.get_cluster(cluster_id)
             cluster_name = cluster.name if cluster else f"cluster-{cluster_id}"
+        if self._ch_password(cluster_id, api_client):
+            ch_res = self._logs_clickhouse(
+                cluster_id, api_client, cluster_name, range_, model, status, limit, content_search, end
+            )
+            if ch_res is not None:
+                return ch_res
         end_ns = end if end else time.time_ns()
         start_ns = end_ns - self._range_s(range_) * 1_000_000_000
 
@@ -1281,6 +1348,10 @@ class LlmObservabilityService:
             return self._ok(models=models, statuses=statuses, errors=errors)
 
         api_client = _api_client if _api_client is not None else self._client(cluster_id)
+        if self._ch_password(cluster_id, api_client):
+            ch_res = self._filterdata_clickhouse(cluster_id, api_client, range_)
+            if ch_res is not None:
+                return ch_res
         end_ns = time.time_ns()
         start_ns = end_ns - self._range_s(range_) * 1_000_000_000
         bounds = [("start", str(start_ns)), ("end", str(end_ns))]
@@ -1312,8 +1383,15 @@ class LlmObservabilityService:
     # -- BNK 2.4.1 ClickHouse (otel.aigw_requests) fallback ---------------
 
     def _ch_password(self, cluster_id: int, api_client: Any) -> str | None:
-        if cluster_id in _CH_PW_CACHE:
-            return _CH_PW_CACHE[cluster_id]
+        now = time.monotonic()
+        with _CH_PW_LOCK:
+            cached = _CH_PW_CACHE.get(cluster_id)
+            if cached is not None:
+                exp_ts, val = cached
+                if now < exp_ts:
+                    return val
+                _CH_PW_CACHE.pop(cluster_id, None)
+        not_found_count = 0
         for ns, sec_name, key in (
             (_CH_NAMESPACE, "f5-aigateway-clickhouse-auth", "password"),
             ("default", "bnk-aigw-virtual-keys", "CLICKHOUSE_PASSWORD"),
@@ -1325,16 +1403,24 @@ class LlmObservabilityService:
                     response_type="object",
                     auth_settings=["BearerToken"],
                     _return_http_data_only=True,
-                    _request_timeout=(5, 10),
+                    _request_timeout=(3, 8),
                 )
                 b64 = ((sec or {}).get("data") or {}).get(key)
                 if b64:
                     pw = base64.b64decode(b64).decode("utf-8").strip()
                     if pw:
-                        _CH_PW_CACHE[cluster_id] = pw
+                        with _CH_PW_LOCK:
+                            _CH_PW_CACHE[cluster_id] = (now + _CH_PW_TTL_SEC, pw)
                         return pw
+            except ApiException as e:
+                if getattr(e, "status", None) == 404:
+                    not_found_count += 1
+                continue
             except Exception:
                 continue
+        if not_found_count == 2:
+            with _CH_PW_LOCK:
+                _CH_PW_CACHE[cluster_id] = (now + _CH_PW_NEG_TTL_SEC, None)
         return None
 
     def _ch_query(
@@ -1353,7 +1439,7 @@ class LlmObservabilityService:
                 response_type="object",
                 auth_settings=["BearerToken"],
                 _return_http_data_only=True,
-                _request_timeout=(5, 15),
+                _request_timeout=(3, 8),
             )
             if isinstance(raw, str):
                 raw = json.loads(raw)

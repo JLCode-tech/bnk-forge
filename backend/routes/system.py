@@ -23,7 +23,7 @@ from starlette.background import BackgroundTask
 from core.errors import BadRequestError, InternalError, handle_route_errors
 from core.maintenance import get_maintenance_status
 from database import get_db
-from routes.auth import require_admin, require_viewer
+from routes.auth import ROLE_ADMIN, effective_role, require_admin, require_viewer
 from schemas.backup import BackupCreateRequest, BackupStatusResponse, MaintenanceStatusResponse, RestoreResponse
 from schemas.system import BnkConsumptionResponse, SystemHealthResponse
 from services.backup_service import BackupService
@@ -163,7 +163,7 @@ def get_process_metrics() -> ProcessMetricsResponse:
 @handle_route_errors("BNK consumption")
 def get_bnk_consumption(db: Session = Depends(get_db)):
     """Get fleet-wide BNK resource consumption."""
-    return SystemService(db).get_bnk_consumption()
+    return SystemService(db, release_session=True).get_bnk_consumption()
 
 
 @router.get("/queue-metrics")
@@ -580,17 +580,17 @@ def get_system_version(db: Session = Depends(get_db)):
     return result
 
 
-@router.get("/upgrade/status")
+@public_router.get("/upgrade/status")
 @handle_route_errors("get upgrade status")
-def get_upgrade_status(db: Session = Depends(get_db)):
+def get_upgrade_status(user=Depends(require_viewer), db: Session = Depends(get_db)):
     """Get persisted upgrade state (UP-003).
 
-    Returns the last/current upgrade state from the DB.
-    The frontend uses this to recover state after a page refresh or
-    reconnection during an upgrade.
+    Accessible to any authenticated session so global UI banners never emit 403
+    noise; detailed upgrade log lines are included only for admin users.
     """
     from schemas.system import UpgradeStateResponse
 
+    is_admin = hasattr(user, "role") and effective_role(user) == ROLE_ADMIN
     svc = SystemService(db)
     state = svc.get_upgrade_state()
     if state is None:
@@ -600,7 +600,10 @@ def get_upgrade_status(db: Session = Depends(get_db)):
     if state.get("status") in ("in_progress", "interrupted") and not SystemService.is_upgrade_in_progress():
         if SystemService.is_upgrader_container_running() is True:
             state["status"] = "in_progress"
-            return UpgradeStateResponse(**state).model_dump()
+            out = UpgradeStateResponse(**state).model_dump()
+            if not is_admin:
+                out["log"] = []
+            return out
         installed_ver = SystemService.read_installed_version()
         raw_container_state = SystemService.get_upgrader_container_state()
         if isinstance(raw_container_state, tuple) and len(raw_container_state) == 2:
@@ -638,7 +641,10 @@ def get_upgrade_status(db: Session = Depends(get_db)):
             state["status"] = "interrupted"
             state["phase_label"] = "Upgrade was interrupted (backend restarted)"
 
-    return UpgradeStateResponse(**state).model_dump()
+    out = UpgradeStateResponse(**state).model_dump()
+    if not is_admin:
+        out["log"] = []
+    return out
 
 
 @router.get("/upgrade/verify")

@@ -26,8 +26,8 @@ AGENT_CARD_PATH = "/.well-known/agent-card.json"
 _AGENT_CARD_PATHS = (".well-known/agent-card.json", ".well-known/agent.json", "agent-card.json")
 # Per-candidate probe bounds: attempts and wall-clock seconds.
 _MAX_PROBES_PER_CANDIDATE = 12
-_PROBE_BUDGET_SECONDS = 15.0
-_AGGREGATE_PROBE_DEADLINE_SECONDS = 30.0
+_PROBE_BUDGET_SECONDS = 8.0
+_AGGREGATE_PROBE_DEADLINE_SECONDS = 12.0
 _PLAUSIBLE_HTTP_PORTS = {80, 443, 3000, 5000, 8000, 8080, 8443, 8888, 9000, 9090}
 
 
@@ -268,7 +268,7 @@ def _probe_agent_cards(
                         namespace=ns,
                         label_selector=label_selector,
                         limit=5,
-                        _request_timeout=5,
+                        _request_timeout=(3, 8),
                     ).items
                     or []
                 )
@@ -311,7 +311,7 @@ def _probe_agent_cards(
             nonlocal attempts
             attempts += 1
             try:
-                resp = fetch(name=target, namespace=svc_ns, path=path, _request_timeout=5)
+                resp = fetch(name=target, namespace=svc_ns, path=path, _request_timeout=(3, 8))
             except Exception as exc:
                 logger.debug("A2A probe %s/%s via %s (%s) — %s", svc_ns, svc_name, target, path, exc)
                 return None

@@ -344,7 +344,7 @@ _api_groups_lock = Lock()
 
 def _cluster_api_groups(
     cluster: KubernetesCluster,
-    db: Session,
+    db: Session | None,
     k8s_service: KubernetesService | None = None,
 ) -> frozenset[str] | None:
     """
@@ -365,7 +365,7 @@ def _cluster_api_groups(
     try:
         svc = k8s_service or KubernetesService(db)
         api_client = svc.load_kubeconfig(cluster)
-        apis = k8s_client.ApisApi(api_client).get_api_versions()
+        apis = k8s_client.ApisApi(api_client).get_api_versions(_request_timeout=(3, 8))
         groups = frozenset(g.name for g in (apis.groups or []))
     except Exception as e:
         logger.warning(f"Fleet: API group discovery failed for cluster {cluster.name} (id={cluster_id}): {e}")
@@ -526,7 +526,7 @@ def _query_cluster_health(
                 )
                 return {**_OFFLINE_RESULT}
 
-    def _do_query(session: Session) -> dict:
+    def _do_query(session: Session | None) -> dict:
         try:
             k8s_service = KubernetesService(session)
             # Quick reachability check via K8s API before expensive BNK fetch
@@ -570,12 +570,7 @@ def _query_cluster_health(
             logger.warning(f"Fleet health query failed for cluster {cluster.name} (id={cluster.id}): {e}")
             return {**_OFFLINE_RESULT}
 
-    if db is not None:
-        return _do_query(db)
-    from database import SessionLocal
-
-    with SessionLocal() as session:
-        return _do_query(session)
+    return _do_query(db)
 
 
 # ---------------------------------------------------------------------------
@@ -651,38 +646,54 @@ def get_fleet_health(db: Session = Depends(get_db)):
                 _fleet_health_cache[cache_key] = (now_mono, empty_response)
         return empty_response
 
-    # Build operator lookup: cluster_id → operator record
+    # Build operator lookup and pre-compute platform contexts BEFORE releasing the route DB session
     all_ops = list_operators(db)
     op_by_cluster: dict[int, object] = {}
     for op in all_ops:
         if op.cluster_id:
             op_by_cluster[op.cluster_id] = op
+    platform_contexts = {c.id: PlatformContextService.serialize_cluster_context(c) for c in clusters}
+    fleet_platform_context = _build_fleet_health_platform_context(clusters)
+    db.expunge_all()
 
-    # Query all clusters in parallel (15s per-cluster, 20s overall safety timeout).
-    # Pass db=None so worker threads use their own isolated SessionLocal().
-    # Use shutdown(wait=False) so hung worker threads do not block the HTTP response.
+    from database import release_db_session
+
+    release_db_session(db)
+
+    # Query all clusters in parallel with bounded per-cluster (8s) and overall (10s) deadlines.
+    # Pass db=None so worker threads never hold SQLAlchemy sessions open during remote K8s calls.
     cluster_results: dict[int, dict] = {}
     had_timeout = False
     executor = ThreadPoolExecutor(max_workers=min(10, len(clusters)))
     try:
         futures = {executor.submit(_query_cluster_health, cluster, None): cluster for cluster in clusters}
         try:
-            for future in as_completed(futures, timeout=20):
+            for future in as_completed(futures, timeout=10):
                 cluster = futures[future]
                 try:
-                    cluster_results[cluster.id] = future.result(timeout=15)
+                    cluster_results[cluster.id] = future.result(timeout=8)
                 except Exception as e:
                     logger.error(f"Unexpected error querying cluster {cluster.name}: {e}")
-                    cluster_results[cluster.id] = {**_OFFLINE_RESULT}
+                    last_good = cache.get(f"fleet:last_good:{cluster.id}")
+                    cluster_results[cluster.id] = (
+                        dict(last_good) if isinstance(last_good, dict) else {**_OFFLINE_RESULT}
+                    )
         except TimeoutError:
             had_timeout = True
-            # Overall timeout — mark remaining clusters as offline
             for future, cluster in futures.items():
                 if cluster.id not in cluster_results:
-                    logger.warning(f"Fleet: cluster {cluster.name} timed out — marking offline")
-                    cluster_results[cluster.id] = {**_OFFLINE_RESULT}
+                    logger.warning(f"Fleet: cluster {cluster.name} timed out — using cached fallback or offline")
+                    last_good = cache.get(f"fleet:last_good:{cluster.id}")
+                    cluster_results[cluster.id] = (
+                        dict(last_good) if isinstance(last_good, dict) else {**_OFFLINE_RESULT}
+                    )
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+
+    if not had_timeout:
+        for cid, c_res in cluster_results.items():
+            if isinstance(c_res, dict) and c_res.get("reachable"):
+                cache.set(f"fleet:last_good:{cid}", c_res, 300)
 
     # Build response
     operators_out = []
@@ -692,7 +703,7 @@ def get_fleet_health(db: Session = Depends(get_db)):
         result = cluster_results.get(cluster.id, {})
         status = result.get("status", "offline")
         counts[status] = counts.get(status, 0) + 1
-        platform_context = PlatformContextService.serialize_cluster_context(cluster)
+        platform_context = platform_contexts[cluster.id]
 
         # Uptime from BNK pod start times (kubeconfig-derived)
         uptime_secs = result.get("uptime_seconds", 0)
@@ -774,7 +785,7 @@ def get_fleet_health(db: Session = Depends(get_db)):
         "offline": counts["offline"],
         "unknown": counts["unknown"],
         "operators": operators_out,
-        "platform_context": _build_fleet_health_platform_context(clusters),
+        "platform_context": fleet_platform_context,
     }
     if not had_timeout and not cache.set(redis_key, response, _FLEET_HEALTH_REDIS_TTL_SEC):
         with _fleet_health_lock:

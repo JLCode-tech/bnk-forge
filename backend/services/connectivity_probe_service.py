@@ -25,9 +25,10 @@ from services.base_service import BaseService
 logger = logging.getLogger(__name__)
 
 # Timeouts (seconds) — keep probes fast
-ICMP_TIMEOUT = 3
-TCP_TIMEOUT = 5
-K8S_API_TIMEOUT = 8
+ICMP_TIMEOUT = 2
+TCP_TIMEOUT = 3
+K8S_API_TIMEOUT = 4
+_PROBE_CACHE_TTL_SEC = 20
 
 
 def _parse_api_server(api_server: str) -> tuple[str | None, int]:
@@ -159,54 +160,71 @@ def _probe_icmp(host: str, timeout: int = ICMP_TIMEOUT) -> dict[str, Any]:
 
 def _probe_tcp(host: str, port: int, timeout: int = TCP_TIMEOUT) -> dict[str, Any]:
     """
-    Test TCP connectivity to host:port.
-    Returns whether port is open and connection time.
+    Test TCP connectivity to host:port with fast 2-attempt connect retry
+    so Dual-WAN ECMP re-hashes onto a healthy path on a fresh ephemeral port.
     """
-    try:
-        start = time.monotonic()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        result = sock.connect_ex((host, port))
-        elapsed_ms = (time.monotonic() - start) * 1000
-        sock.close()
-
-        if result == 0:
-            return {"open": True, "connect_ms": round(elapsed_ms, 1)}
-        return {"open": False, "connect_ms": None}
-    except (TimeoutError, socket.gaierror, OSError) as e:
-        logger.debug(f"TCP probe to {host}:{port} failed: {e}")
-        return {"open": False, "connect_ms": None}
+    for attempt in range(2):
+        sock = None
+        try:
+            start = time.monotonic()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            result = sock.connect_ex((host, port))
+            elapsed_ms = (time.monotonic() - start) * 1000
+            if result == 0:
+                return {"open": True, "connect_ms": round(elapsed_ms, 1)}
+            if result == 111:  # ECONNREFUSED — deterministic, no need to retry
+                return {"open": False, "connect_ms": None}
+        except (TimeoutError, socket.gaierror, OSError) as e:
+            logger.debug(f"TCP probe to {host}:{port} attempt {attempt + 1} failed: {e}")
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    return {"open": False, "connect_ms": None}
 
 
 def _probe_k8s_api(host: str, port: int, timeout: int = K8S_API_TIMEOUT) -> dict[str, Any]:
     """
     Try to hit the K8s /version endpoint (unauthenticated on most clusters).
-    Uses raw HTTPS request to avoid needing kubeconfig.
+    Uses raw HTTPS request with explicit socket cleanup and 2-attempt ECMP retry.
     """
-    try:
-        import http.client
-        import json
-        import ssl
+    import http.client
+    import json
+    import ssl
 
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
 
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
-        conn.request("GET", "/version")
-        response = conn.getresponse()
+    for attempt in range(2):
+        conn = None
+        try:
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+            conn.request("GET", "/version")
+            response = conn.getresponse()
+            body = response.read()
 
-        if response.status == 200:
-            data = json.loads(response.read().decode("utf-8"))
-            version = f"{data.get('major', '?')}.{data.get('minor', '?')}"
-            return {"accessible": True, "version": version, "status_code": 200}
-        # 401/403 means the API is there but needs auth — still "accessible"
-        if response.status in (401, 403):
-            return {"accessible": True, "version": None, "status_code": response.status}
-        return {"accessible": False, "version": None, "status_code": response.status}
-    except Exception as e:
-        logger.debug(f"K8s API probe to {host}:{port} failed: {e}")
-        return {"accessible": False, "version": None, "status_code": None}
+            if response.status == 200:
+                data = json.loads(body.decode("utf-8"))
+                version = f"{data.get('major', '?')}.{data.get('minor', '?')}"
+                return {"accessible": True, "version": version, "status_code": 200}
+            if response.status in (401, 403):
+                return {"accessible": True, "version": None, "status_code": response.status}
+            return {"accessible": False, "version": None, "status_code": response.status}
+        except ConnectionRefusedError:
+            return {"accessible": False, "version": None, "status_code": None}
+        except Exception as e:
+            logger.debug(f"K8s API probe to {host}:{port} attempt {attempt + 1} failed: {e}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return {"accessible": False, "version": None, "status_code": None}
 
 
 def _build_diagnostic_message(
@@ -298,6 +316,21 @@ def _build_diagnostic_message(
 class ConnectivityProbeService(BaseService):
     """Fast, lightweight connectivity probes for Kubernetes clusters."""
 
+    def __init__(self, db: Any, *, release_session: bool = False):
+        super().__init__(db)
+        self._release_session = release_session
+
+    @staticmethod
+    def _snapshot_cluster(cluster: KubernetesCluster) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            id=cluster.id,
+            name=cluster.name,
+            api_server=cluster.api_server,
+            ssh_tunnel_enabled=bool(cluster.ssh_tunnel_enabled),
+        )
+
     def probe_cluster(self, cluster_id: int) -> dict[str, Any]:
         """
         Run a connectivity probe against a single cluster.
@@ -306,116 +339,82 @@ class ConnectivityProbeService(BaseService):
         Returns structured result with status, details, and actionable suggestions.
         """
         cluster = self._get_cluster(cluster_id)
-        return self._probe_cluster_obj(cluster)
+        snap = self._snapshot_cluster(cluster)
+        if self._release_session:
+            from database import release_db_session
+
+            release_db_session(self.db)
+        return self._probe_cluster_obj(snap)
+
+    def _probe_clusters_batch(self, clusters: list[KubernetesCluster]) -> dict[str, Any]:
+        if not clusters:
+            return {
+                "results": [],
+                "summary": {"total": 0, "connected": 0, "reachable": 0, "partial": 0, "unreachable": 0, "unknown": 0},
+            }
+        snaps = [self._snapshot_cluster(c) for c in clusters]
+        if self._release_session:
+            from database import release_db_session
+
+            release_db_session(self.db)
+
+        results = []
+        with ThreadPoolExecutor(max_workers=min(len(snaps), 10)) as pool:
+            futures = {pool.submit(self._probe_cluster_obj, c): c for c in snaps}
+            for future in as_completed(futures):
+                try:
+                    results.append(future.result())
+                except Exception as e:
+                    cluster = futures[future]
+                    logger.error(f"Probe failed for cluster {cluster.name}: {e}")
+                    results.append({
+                        "cluster_id": cluster.id,
+                        "cluster_name": cluster.name,
+                        "api_server": cluster.api_server,
+                        "status": ConnectivityStatus.UNKNOWN,
+                        "message": f"Probe error: {e}",
+                        "suggestion": "An unexpected error occurred during the connectivity probe.",
+                        "icmp": {"reachable": False, "latency_ms": None},
+                        "tcp": {"open": False, "connect_ms": None, "port": None},
+                        "k8s_api": {"accessible": False, "version": None, "status_code": None},
+                        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    })
+
+        results.sort(key=lambda r: r["cluster_id"])
+        summary: dict[str, int] = {
+            "total": len(results),
+            "connected": 0,
+            "reachable": 0,
+            "partial": 0,
+            "unreachable": 0,
+            "unknown": 0,
+        }
+        for r in results:
+            status = str(r.get("status", ConnectivityStatus.UNKNOWN))
+            if status in summary:
+                summary[status] += 1
+            else:
+                summary["unknown"] += 1
+
+        return {"results": results, "summary": summary}
 
     def probe_all_clusters(self) -> dict[str, Any]:
-        """
-        Run connectivity probes against all clusters in parallel.
-        Returns results keyed by cluster_id.
-        """
-        clusters = self.db.query(KubernetesCluster).all()
-        if not clusters:
-            return {"results": [], "summary": {"total": 0, "connected": 0, "reachable": 0, "partial": 0, "unreachable": 0, "unknown": 0}}
-
-        results = []
-        with ThreadPoolExecutor(max_workers=min(len(clusters), 10)) as pool:
-            futures = {pool.submit(self._probe_cluster_obj, c): c for c in clusters}
-            for future in as_completed(futures):
-                try:
-                    results.append(future.result())
-                except Exception as e:
-                    cluster = futures[future]
-                    logger.error(f"Probe failed for cluster {cluster.name}: {e}")
-                    results.append({
-                        "cluster_id": cluster.id,
-                        "cluster_name": cluster.name,
-                        "api_server": cluster.api_server,
-                        "status": ConnectivityStatus.UNKNOWN,
-                        "message": f"Probe error: {e}",
-                        "suggestion": "An unexpected error occurred during the connectivity probe.",
-                        "icmp": {"reachable": False, "latency_ms": None},
-                        "tcp": {"open": False, "connect_ms": None, "port": None},
-                        "k8s_api": {"accessible": False, "version": None, "status_code": None},
-                        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    })
-
-        # Sort by cluster_id for stable output
-        results.sort(key=lambda r: r["cluster_id"])
-
-        # Summary counts — use canonical ConnectivityStatus values
-        summary: dict[str, int] = {
-            "total": len(results),
-            "connected": 0,
-            "reachable": 0,
-            "partial": 0,
-            "unreachable": 0,
-            "unknown": 0,
-        }
-        for r in results:
-            status = str(r.get("status", ConnectivityStatus.UNKNOWN))
-            if status in summary:
-                summary[status] += 1
-            else:
-                summary["unknown"] += 1
-
-        return {"results": results, "summary": summary}
+        """Run connectivity probes against all clusters in parallel."""
+        return self._probe_clusters_batch(self.db.query(KubernetesCluster).all())
 
     def probe_project_clusters(self, project_id: int) -> dict[str, Any]:
-        """
-        Run connectivity probes against all clusters in a project in parallel.
-        Returns the same shape as probe_all_clusters.
-        """
-        clusters = (
-            self.db.query(KubernetesCluster)
-            .filter(KubernetesCluster.project_id == project_id)
-            .all()
-        )
-        if not clusters:
-            return {"results": [], "summary": {"total": 0, "connected": 0, "reachable": 0, "partial": 0, "unreachable": 0, "unknown": 0}}
-
-        results = []
-        with ThreadPoolExecutor(max_workers=min(len(clusters), 10)) as pool:
-            futures = {pool.submit(self._probe_cluster_obj, c): c for c in clusters}
-            for future in as_completed(futures):
-                try:
-                    results.append(future.result())
-                except Exception as e:
-                    cluster = futures[future]
-                    logger.error(f"Probe failed for cluster {cluster.name}: {e}")
-                    results.append({
-                        "cluster_id": cluster.id,
-                        "cluster_name": cluster.name,
-                        "api_server": cluster.api_server,
-                        "status": ConnectivityStatus.UNKNOWN,
-                        "message": f"Probe error: {e}",
-                        "suggestion": "An unexpected error occurred during the connectivity probe.",
-                        "icmp": {"reachable": False, "latency_ms": None},
-                        "tcp": {"open": False, "connect_ms": None, "port": None},
-                        "k8s_api": {"accessible": False, "version": None, "status_code": None},
-                        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    })
-
-        results.sort(key=lambda r: r["cluster_id"])
-
-        summary: dict[str, int] = {
-            "total": len(results),
-            "connected": 0,
-            "reachable": 0,
-            "partial": 0,
-            "unreachable": 0,
-            "unknown": 0,
-        }
-        for r in results:
-            status = str(r.get("status", ConnectivityStatus.UNKNOWN))
-            if status in summary:
-                summary[status] += 1
-            else:
-                summary["unknown"] += 1
-
-        return {"results": results, "summary": summary}
+        """Run connectivity probes against all clusters in a project in parallel."""
+        clusters = self.db.query(KubernetesCluster).filter(KubernetesCluster.project_id == project_id).all()
+        return self._probe_clusters_batch(clusters)
 
     def _probe_cluster_obj(self, cluster: KubernetesCluster) -> dict[str, Any]:
-        """Run the actual probe against a cluster object."""
+        """Run the actual probe against a cluster object (cached 20s in Redis)."""
+        from core.cache import cache
+
+        cache_key = f"k8s:conn_probe:{cluster.id}:{cluster.api_server}:{cluster.ssh_tunnel_enabled}"
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict):
+            return cached
         host, port = _parse_api_server(cluster.api_server)
 
         if not host:
@@ -451,7 +450,7 @@ class ConnectivityProbeService(BaseService):
             ssh_tunnel_enabled=cluster.ssh_tunnel_enabled,
         )
 
-        return {
+        res = {
             "cluster_id": cluster.id,
             "cluster_name": cluster.name,
             "api_server": cluster.api_server,
@@ -461,3 +460,5 @@ class ConnectivityProbeService(BaseService):
             "k8s_api": {**k8s_api},
             "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+        cache.set(cache_key, res, ttl_seconds=_PROBE_CACHE_TTL_SEC)
+        return res

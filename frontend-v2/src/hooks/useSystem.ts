@@ -14,6 +14,7 @@ import { queryKeys } from '@/lib/queryKeys';
 import { QUERY_STALE_TIME, POLL_INTERVALS } from '@/lib/constants';
 import type { CleanupType, VersionInfo, UpgradeResponse, BnkConsumptionResponse } from '@/types/system';
 import { useAppMutation } from '@/hooks/lib/useAppMutation';
+import { useAuthStore } from '@/stores/authStore';
 
 /**
  * Hook to track document visibility state
@@ -236,12 +237,15 @@ export function useSystemUpgrade() {
  */
 export function useUpgradeStatus() {
   const isVisible = useDocumentVisibility();
+  const user = useAuthStore((s) => s.user);
+  const canPollUpgrade = !user || user.role === 'admin';
 
   const query = useQuery({
     queryKey: queryKeys.system.upgradeStatus(),
     queryFn: () => api.getUpgradeStatus(),
+    enabled: canPollUpgrade,
     refetchInterval: (q) => {
-      if (!isVisible) return false;
+      if (!isVisible || !canPollUpgrade) return false;
       return q.state.data?.status === 'in_progress' ? 10_000 : 60_000;
     },
     staleTime: 30_000,

@@ -598,6 +598,8 @@ class ClusterManagementService(BaseService):
 
         self.db.flush()
         self.db.refresh(cluster)
+        from services.kubernetes._base import KubernetesServiceBase
+        KubernetesServiceBase.clear_api_client_cache(cluster.id)
 
         # D-022: re-reconcile fleet membership after context update.
         try:
@@ -618,6 +620,8 @@ class ClusterManagementService(BaseService):
         # per-caller wiring needed here.
         self.db.delete(cluster)
         self.db.flush()
+        from services.kubernetes._base import KubernetesServiceBase
+        KubernetesServiceBase.clear_api_client_cache(cluster_id)
         return {"message": f"Cluster '{cluster_name}' deleted successfully"}
 
     # ================================================================
@@ -706,6 +710,8 @@ class ClusterManagementService(BaseService):
             cluster.kubeconfig_encrypted = encrypt_value(kubeconfig_yaml)
             cluster.updated_at = func.now()
             PlatformContextService.apply_cluster_context(cluster)
+            from services.kubernetes._base import KubernetesServiceBase
+            KubernetesServiceBase.clear_api_client_cache(cluster.id)
 
             return {
                 "message": f"Kubeconfig refreshed successfully for cluster '{cluster.name}'",
@@ -807,6 +813,8 @@ class ClusterManagementService(BaseService):
             logger.warning(f"Failed to parse refreshed kubeconfig for context/API server update: {e}")
 
         PlatformContextService.apply_cluster_context(cluster)
+        from services.kubernetes._base import KubernetesServiceBase
+        KubernetesServiceBase.clear_api_client_cache(cluster.id)
 
         return {
             "message": f"Kubeconfig refreshed via SSH for cluster '{cluster.name}'",
@@ -856,6 +864,8 @@ class ClusterManagementService(BaseService):
         cluster.kubeconfig_encrypted = encrypt_value(refreshed)
         cluster.updated_at = func.now()
         PlatformContextService.apply_cluster_context(cluster)
+        from services.kubernetes._base import KubernetesServiceBase
+        KubernetesServiceBase.clear_api_client_cache(cluster.id)
 
         return {
             "message": f"Kubeconfig refreshed successfully for cluster '{cluster.name}'",

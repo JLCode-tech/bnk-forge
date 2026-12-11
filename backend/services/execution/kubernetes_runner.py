@@ -154,12 +154,28 @@ class KubernetesRunner(ContainerRunner):
                 os.chmod(tmp_path, 0o600)
                 kubeconfig_path = tmp_path
 
+            import urllib3.util
+
+            from services.kubernetes._base import _BoundedApiClient
+
+            cfg = k8s_client.Configuration()
             k8s_config.load_kube_config(
-                config_file=kubeconfig_path, context=self.runner_config.context
+                config_file=kubeconfig_path,
+                context=self.runner_config.context,
+                client_configuration=cfg,
+                persist_config=False,
             )
-            cfg = k8s_client.Configuration.get_default_copy()
-            cfg.retries = 0
-            self._api_client = k8s_client.ApiClient(cfg)
+            cfg.retries = urllib3.util.Retry(
+                total=2,
+                connect=2,
+                read=0,
+                redirect=0,
+                status=0,
+                other=0,
+                backoff_factor=0.15,
+            )
+            cfg.connection_pool_maxsize = 24
+            self._api_client = _BoundedApiClient(cfg)
             return self._api_client
         finally:
             if tmp_path:

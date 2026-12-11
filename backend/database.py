@@ -3,8 +3,10 @@ Database connection and session management for BNK-Forge.
 Supports SQLite for MVP with easy migration to PostgreSQL.
 """
 
+import os
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import Any
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -28,15 +30,16 @@ if DATABASE_URL.startswith("sqlite"):
         echo=False,
     )
 else:
-    # PostgreSQL with connection pooling
+    # PostgreSQL with multi-worker-safe connection pooling:
+    # 4 uvicorn workers * (6 + 10) = 64 max backend connections (< 100 max_connections)
     engine = create_engine(
         DATABASE_URL,
-        pool_size=10,           # Base number of connections to keep
-        max_overflow=20,        # Allow up to 20 additional connections under load
-        pool_recycle=3600,      # Recycle connections after 1 hour (prevents stale connections)
-        pool_pre_ping=True,     # Test connections before use (handles dropped connections)
-        pool_timeout=30,        # Timeout for getting connection from pool
-        echo=False,             # Set to True for SQL query logging during development
+        pool_size=int(os.getenv("DB_POOL_SIZE", "6")),
+        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
+        pool_recycle=int(os.getenv("DB_POOL_RECYCLE", "1800")),
+        pool_pre_ping=True,
+        pool_timeout=int(os.getenv("DB_POOL_TIMEOUT", "10")),
+        echo=False,
     )
 
 # Create session factory
@@ -90,6 +93,26 @@ def get_db_context():
         raise
     finally:
         db.close()
+
+
+def release_db_session(db: Any) -> None:
+    """Return a read-only route's PostgreSQL Session connection before blocking remote I/O.
+
+    Must ONLY be called by read-only route handlers (or explicit opt-in route wrappers)
+    after all needed ORM attributes have been extracted to plain values — NEVER inside
+    shared service helpers that may share a caller's mutating Session.
+    """
+    if not isinstance(db, Session) or db.new or db.dirty or db.deleted:
+        return
+    bind = getattr(db, "bind", None)
+    dialect = getattr(bind, "dialect", None)
+    if getattr(dialect, "name", None) == "sqlite":
+        return
+    try:
+        db.expunge_all()
+        db.close()
+    except Exception:
+        pass
 
 
 def init_database():

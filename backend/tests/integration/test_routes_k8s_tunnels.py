@@ -105,3 +105,73 @@ class TestTunnelRBAC:
         """Unauthenticated request to list tunnels returns 401."""
         response = client.get("/api/k8s/tunnels")
         assert response.status_code == 401
+
+
+@patch("services.ssh_tunnel_manager.get_tunnel_manager")
+def test_detached_ssh_tunnel_cluster_and_caller_session_persistence(
+    mock_get_mgr, db, sample_project, make_k8s_cluster
+):
+    """Detached KubernetesService(None) resolves SSH tunnel creds without DetachedInstanceError, and load_kubeconfig keeps caller Session intact."""
+    from contextlib import contextmanager
+
+    from core.encryption import encrypt_value
+    from models.ssh_credential import SSHCredential
+    from services.kubernetes_service import KubernetesService
+
+    jh_cred = SSHCredential(
+        name="jh",
+        host="192.0.2.1",
+        port=22,
+        username="ops",
+        auth_type="key",
+        private_key_encrypted="enc-jh",
+    )
+    cl_cred = SSHCredential(
+        name="node",
+        host="192.0.2.2",
+        port=22,
+        username="ops",
+        auth_type="key",
+        private_key_encrypted="enc-cl",
+    )
+    db.add_all([jh_cred, cl_cred])
+    db.flush()
+    sample_project.ssh_credential_id = jh_cred.id
+    kc = (
+        "apiVersion: v1\nkind: Config\ncurrent-context: ctx\n"
+        "clusters:\n- name: c\n  cluster:\n    server: https://k8s.example.invalid:6443\n    insecure-skip-tls-verify: true\n"
+        "contexts:\n- name: ctx\n  context:\n    cluster: c\n    user: u\n"
+        "users:\n- name: u\n  user:\n    token: test-token\n"
+    )
+    cluster = make_k8s_cluster(
+        project=sample_project,
+        name="ssh-detached-test",
+        context="ctx",
+        kubeconfig_encrypted=encrypt_value(kc),
+        ssh_tunnel_enabled=True,
+        ssh_credential_id=cl_cred.id,
+    )
+    mock_mgr = MagicMock()
+    mock_mgr.get_or_open_tunnel.return_value = 16443
+    mock_get_mgr.return_value = mock_mgr
+
+    @contextmanager
+    def _test_db_ctx():
+        yield db
+
+    with patch("services.kubernetes._base.get_db_context", _test_db_ctx), patch(
+        "database.get_db_context", _test_db_ctx
+    ):
+        detached = KubernetesService(None).get_cluster(cluster.id)
+        ac = KubernetesService(None).load_kubeconfig(detached)
+        assert ac.configuration.host == "https://127.0.0.1:16443"
+        exec_ac = KubernetesService(None).load_kubeconfig(detached, pooled=False)
+        assert exec_ac is not ac
+        exec_ac.close()
+
+    rebound = db.merge(cluster)
+    KubernetesService(db).load_kubeconfig(rebound)
+    rebound.discovered_namespaces = ["f5-bnk"]
+    db.flush()
+    db.refresh(rebound)
+    assert rebound.discovered_namespaces == ["f5-bnk"]

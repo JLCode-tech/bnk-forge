@@ -106,14 +106,23 @@ async def pod_exec_websocket(
 
     await websocket.accept()
 
+    api_client = None
     try:
-        # Load Kubernetes API client
+        # Load an isolated unpooled ApiClient so kubernetes.stream.stream() never mutates
+        # a shared pooled _BoundedApiClient, and release the pooled DB session immediately.
         k8s_service = KubernetesService(db)
         cluster = k8s_service.get_cluster(cluster_id)
-        api_client = k8s_service.load_kubeconfig(cluster)
+        cluster_name = cluster.name
+        api_client = k8s_service.load_kubeconfig(cluster, pooled=False)
+        from database import release_db_session
+
+        release_db_session(db)
         v1 = client.CoreV1Api(api_client)
 
-        logger.info(f"Starting exec session: cluster={cluster.name}, pod={pod_name}, namespace={namespace}, container={container}, command={command}")
+        logger.info(
+            f"Starting exec session: cluster={cluster_name}, pod={pod_name}, "
+            f"namespace={namespace}, container={container}, command={command}"
+        )
 
         # Create exec stream
         exec_command = command.split()
@@ -326,6 +335,10 @@ async def pod_exec_websocket(
         except Exception:
             pass
     finally:
+        if isinstance(api_client, client.ApiClient):
+            from services.kubernetes._base import _close_api_client_quietly
+
+            _close_api_client_quietly(api_client)
         try:
             await websocket.close()
         except Exception:
@@ -365,10 +378,13 @@ async def pod_logs_follow_websocket(
     await websocket.accept()
 
     try:
-        # Load Kubernetes API client
+        # Load Kubernetes API client and release pooled DB session before long-lived log stream
         k8s_service = KubernetesService(db)
         cluster = k8s_service.get_cluster(cluster_id)
         api_client = k8s_service.load_kubeconfig(cluster)
+        from database import release_db_session
+
+        release_db_session(db)
         v1 = client.CoreV1Api(api_client)
 
         logger.info(f"Starting log follow: pod={pod_name}, namespace={namespace}, container={container}")

@@ -171,7 +171,7 @@ _RESOURCE_SUMMARY_KINDS: tuple[str, ...] = (
 )
 
 # Per-kind list timeout. Keeps a flaky CRD from blocking the whole request.
-_KIND_LIST_TIMEOUT_SEC = 10
+_KIND_LIST_TIMEOUT_SEC = (3, 8)
 
 # Kinds where "unhealthy" is semantically meaningful. Others return
 # `unhealthy: null` — the sidebar shows a count-only badge for them.
@@ -465,6 +465,10 @@ def get_cluster_resource_summary(
             logger.warning(f"resource-summary: failed to resolve {kind} on main thread: {e}")
             summary[kind] = {"count": 0, "unhealthy": None, "available": False, "error": str(e)}
 
+    from database import release_db_session
+
+    release_db_session(db)
+
     with ThreadPoolExecutor(max_workers=min(10, max(1, len(resolved_types)))) as executor:
         futures = {
             executor.submit(_fetch_kind_summary, api_client, kind, effective_ns, None, cluster_id, rt): kind
@@ -473,7 +477,7 @@ def get_cluster_resource_summary(
         for future in as_completed(futures):
             kind = futures[future]
             try:
-                summary[kind] = future.result(timeout=15)
+                summary[kind] = future.result(timeout=10)
             except Exception as e:
                 logger.warning(f"resource-summary: {kind} future failed: {e}")
                 summary[kind] = {"count": 0, "unhealthy": None, "available": False, "error": str(e)}

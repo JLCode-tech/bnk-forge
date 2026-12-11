@@ -392,18 +392,33 @@ class OperatorConnectionManager:
 
     @property
     def connected_count(self) -> int:
-        return len(self._connections)
+        return len(self.connected_operators)
 
     @property
     def connected_operators(self) -> dict[str, dict[str, Any]]:
-        return dict(self._operator_info)
+        from services.ws_worker_relay import list_all_operator_infos
+
+        merged = list_all_operator_infos()
+        merged.update(self._operator_info)
+        return merged
 
     def is_connected(self, operator_id: str) -> bool:
-        return operator_id in self._connections
+        if operator_id in self._connections:
+            return True
+        from services.ws_worker_relay import get_operator_ws_owner
+
+        return get_operator_ws_owner(operator_id) is not None
 
     def get_connected_operator_ids(self) -> list[str]:
-        """Return list of all connected operator IDs."""
-        return list(self._connections.keys())
+        """Return list of all connected operator IDs across all workers."""
+        return list(self.connected_operators.keys())
+
+    def touch(self, operator_id: str) -> None:
+        """Refresh cross-worker Redis presence TTL for a locally connected operator."""
+        if operator_id in self._connections:
+            from services.ws_worker_relay import touch_operator_presence
+
+            touch_operator_presence(operator_id, self._operator_info.get(operator_id))
 
     async def register(self, operator_id: str, websocket: WebSocket, info: dict[str, Any]):
         """Register a new operator connection."""
@@ -418,12 +433,24 @@ class OperatorConnectionManager:
 
         self._connections[operator_id] = websocket
         self._operator_info[operator_id] = info
+        from services.ws_worker_relay import register_operator_presence
+
+        register_operator_presence(operator_id, info)
         logger.info(f"Operator {operator_id} ({info.get('cluster_name', '?')}) connected. Total: {self.connected_count}")
 
-    async def unregister(self, operator_id: str, reason: str = "disconnected"):
-        """Remove an operator connection."""
+    async def unregister(self, operator_id: str, reason: str = "disconnected", *, _local_only: bool = False) -> bool:
+        """Remove an operator connection. Returns True if no other worker superseded it."""
         self._connections.pop(operator_id, None)
         self._operator_info.pop(operator_id, None)
+        still_global_owner = True
+        if not _local_only:
+            from services.ws_worker_relay import unregister_operator_presence
+
+            still_global_owner = unregister_operator_presence(
+                operator_id,
+                force_all=(reason == "deleted_by_admin"),
+                reason=reason,
+            )
 
         # Cancel any pending commands for this operator
         cancelled_cmds = []
@@ -439,6 +466,7 @@ class OperatorConnectionManager:
             self._output_callbacks.pop(cmd_id, None)
 
         logger.info(f"Operator {operator_id} disconnected ({reason}). Total: {self.connected_count}")
+        return still_global_owner
 
     async def send_command(
         self,
@@ -446,6 +474,8 @@ class OperatorConnectionManager:
         command: dict[str, Any],
         timeout: float = 300.0,
         on_output: Callable[[str], Coroutine] | None = None,
+        *,
+        _local_only: bool = False,
     ) -> dict[str, Any]:
         """
         Send a command to an operator and wait for the result.
@@ -465,7 +495,16 @@ class OperatorConnectionManager:
         """
         ws = self._connections.get(operator_id)
         if not ws:
-            raise ConnectionError(f"Operator {operator_id} is not connected")
+            if _local_only:
+                raise ConnectionError(f"Operator {operator_id} is not connected")
+            from services.ws_worker_relay import relay_operator_command_async
+
+            return await relay_operator_command_async(
+                operator_id=operator_id,
+                command=command,
+                timeout=timeout,
+                on_output=on_output,
+            )
 
         # Generate unique command ID
         cmd_id = f"{operator_id}:{uuid.uuid4().hex[:12]}"
@@ -585,10 +624,14 @@ class OperatorConnectionManager:
         # heartbeat and health are handled at the WS endpoint level
         # (they trigger DB updates via operator_registry functions)
 
-    async def broadcast(self, message: dict[str, Any]):
-        """Broadcast a message to all connected operators."""
+    async def broadcast(self, message: dict[str, Any], *, _local_only: bool = False):
+        """Broadcast a message to all connected operators across workers."""
+        if not _local_only:
+            from services.ws_worker_relay import publish_operator_broadcast
+
+            publish_operator_broadcast(message)
         disconnected = []
-        for op_id, ws in self._connections.items():
+        for op_id, ws in list(self._connections.items()):
             try:
                 await ws.send_json(message)
             except Exception:

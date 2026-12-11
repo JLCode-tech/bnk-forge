@@ -77,8 +77,9 @@ def _resolve_compose_project_name(host_repo_path: str) -> str:
 class SystemService:
     """Service layer for system monitoring and administration."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, release_session: bool = False):
         self.db = db
+        self._release_session = release_session
 
     # ================================================================
     # Health
@@ -156,7 +157,8 @@ class SystemService:
 
     _BNK_CONSUMPTION_CACHE_KEY = "system:bnk_consumption"
     _BNK_CONSUMPTION_TTL_SECONDS = 60
-    _BNK_CONSUMPTION_DEADLINE_SECONDS = 60
+    _BNK_CONSUMPTION_DEADLINE_SECONDS = 12
+    _BNK_CONSUMPTION_LAST_GOOD_TTL = 300
 
     def get_bnk_consumption(self) -> dict[str, Any]:
         """
@@ -184,6 +186,10 @@ class SystemService:
             )
             for c in clusters
         ]
+        if self._release_session:
+            from database import release_db_session
+
+            release_db_session(self.db)
 
         def _collect_cluster(
             cluster_id: int,
@@ -195,72 +201,73 @@ class SystemService:
         ) -> dict[str, Any]:
             from database import SessionLocal
 
-            with SessionLocal() as thread_db:
-                thread_k8s_svc = KubernetesService(thread_db)
-                bnk_data: dict[str, Any] | None = None
-                pod_metrics_response: dict[str, Any] | None = None
-                dpf_summary: dict[str, Any] | None = None
-                reachable = True
+            thread_k8s_svc = KubernetesService(None)
+            bnk_data: dict[str, Any] | None = None
+            pod_metrics_response: dict[str, Any] | None = None
+            dpf_summary: dict[str, Any] | None = None
+            reachable = True
 
-                try:
-                    # This single call both checks reachability and returns BNK inventory.
-                    # include_nodes=True so we can fall back to node allocatable capacity
-                    # when cluster metrics-server is not installed.
-                    bnk_data = fetch_all_bnk_data(thread_k8s_svc, cluster_id, include_nodes=True)
-                except Exception as exc:
-                    logger.warning(f"BNK consumption: cluster {cluster_name} (id={cluster_id}) unreachable: {exc}")
-                    reachable = False
+            try:
+                bnk_data = fetch_all_bnk_data(thread_k8s_svc, cluster_id, include_nodes=True)
+            except Exception as exc:
+                logger.warning(f"BNK consumption: cluster {cluster_name} (id={cluster_id}) unreachable: {exc}")
+                reachable = False
 
-                if reachable and bnk_data is not None:
-                    discovered_nodes = bnk_data.get("nodes") or {}
-                    if (node_count is None or node_count == 0) and discovered_nodes:
-                        discovered_count = len(discovered_nodes)
-                        node_count = discovered_count
-                        try:
+            if reachable and bnk_data is not None:
+                discovered_nodes = bnk_data.get("nodes") or {}
+                if (node_count is None or node_count == 0) and discovered_nodes:
+                    discovered_count = len(discovered_nodes)
+                    node_count = discovered_count
+                    try:
+                        with SessionLocal() as backfill_db:
                             cluster_obj = (
-                                thread_db.query(KubernetesCluster)
+                                backfill_db.query(KubernetesCluster)
                                 .filter(KubernetesCluster.id == cluster_id)
                                 .first()
                             )
                             if cluster_obj and (cluster_obj.node_count is None or cluster_obj.node_count == 0):
                                 cluster_obj.node_count = discovered_count
-                                thread_db.commit()
-                        except Exception as update_err:
-                            logger.debug(f"Failed to backfill node_count on cluster {cluster_id}: {update_err}")
+                                backfill_db.commit()
+                    except Exception as update_err:
+                        logger.debug(f"Failed to backfill node_count on cluster {cluster_id}: {update_err}")
 
-                    try:
-                        pod_metrics_response = thread_k8s_svc.get_pod_metrics(cluster_id)
-                    except Exception as exc:
-                        logger.warning(f"BNK consumption: pod metrics failed for cluster {cluster_id}: {exc}")
-                        pod_metrics_response = {"available": False, "error": str(exc)}
+                try:
+                    pod_metrics_response = thread_k8s_svc.get_pod_metrics(cluster_id)
+                except Exception as exc:
+                    logger.warning(f"BNK consumption: pod metrics failed for cluster {cluster_id}: {exc}")
+                    pod_metrics_response = {"available": False, "error": str(exc)}
 
-                    try:
-                        dpf = detect_dpf(thread_k8s_svc, cluster_id)
-                        dpf_summary = {
-                            "detected": bool(dpf.get("detected")),
-                            "dpu_count": int(dpf.get("devices", {}).get("total", 0)),
-                        }
-                    except Exception as exc:
-                        logger.warning(f"BNK consumption: DPF detection failed for cluster {cluster_id}: {exc}")
-                        dpf_summary = {"detected": False, "dpu_count": 0}
+                try:
+                    dpf = detect_dpf(thread_k8s_svc, cluster_id)
+                    dpf_summary = {
+                        "detected": bool(dpf.get("detected")),
+                        "dpu_count": int(dpf.get("devices", {}).get("total", 0)),
+                    }
+                except Exception as exc:
+                    logger.warning(f"BNK consumption: DPF detection failed for cluster {cluster_id}: {exc}")
+                    dpf_summary = {"detected": False, "dpu_count": 0}
 
-                return aggregate_cluster_consumption(
-                    cluster_id=cluster_id,
-                    cluster_name=cluster_name,
-                    node_count=node_count,
-                    status=cluster_status,
-                    bnk_data=bnk_data,
-                    pod_metrics_response=pod_metrics_response,
-                    dpf_summary=dpf_summary,
-                    reachable=reachable,
-                    cloud_provider=cloud_provider,
-                    region=region,
+            snap = aggregate_cluster_consumption(
+                cluster_id=cluster_id,
+                cluster_name=cluster_name,
+                node_count=node_count,
+                status=cluster_status,
+                bnk_data=bnk_data,
+                pod_metrics_response=pod_metrics_response,
+                dpf_summary=dpf_summary,
+                reachable=reachable,
+                cloud_provider=cloud_provider,
+                region=region,
+            )
+            if reachable:
+                cache.set(
+                    f"bnk:consumption:last_good:{cluster_id}",
+                    snap,
+                    ttl_seconds=self._BNK_CONSUMPTION_LAST_GOOD_TTL,
                 )
+            return snap
 
         # Collect per-cluster data in parallel under one overall deadline.
-        # Without it a single unreachable cluster can stall the whole fleet
-        # view for minutes (e.g. metrics-server not installed). Hung workers
-        # are abandoned rather than joined.
         cluster_results: list[dict[str, Any]] = []
         deadline = self._BNK_CONSUMPTION_DEADLINE_SECONDS
         executor = ThreadPoolExecutor(max_workers=min(len(cluster_payloads) or 1, 8))
@@ -280,6 +287,10 @@ class SystemService:
             for future, (c_id, c_name, c_nodes, c_status, c_provider, c_region) in futures.items():
                 if future not in done:
                     logger.warning(f"BNK consumption: cluster {c_name} (id={c_id}) timed out after {deadline}s")
+                    last_good = cache.get(f"bnk:consumption:last_good:{c_id}")
+                    if isinstance(last_good, dict):
+                        cluster_results.append(last_good)
+                        continue
                     error = "Timed out collecting cluster consumption"
                 else:
                     try:

@@ -626,19 +626,26 @@ def _exec_in_pod(
     cwc_namespace: str = CWC_DEFAULT_NAMESPACE,
 ) -> str:
     """Exec a command in the client pod and return stdout."""
-    core_v1 = k8s_client.CoreV1Api(api_client)
-    return k8s_stream(
-        core_v1.connect_get_namespaced_pod_exec,
-        pod_name,
-        cwc_namespace,
-        container="client",
-        command=command,
-        stderr=True,
-        stdin=False,
-        stdout=True,
-        tty=False,
-        _preload_content=True,
-    )
+    from services.kubernetes._base import _close_api_client_quietly, clone_unpooled_api_client
+
+    stream_ac, owns_ac = clone_unpooled_api_client(api_client)
+    try:
+        core_v1 = k8s_client.CoreV1Api(stream_ac)
+        return k8s_stream(
+            core_v1.connect_get_namespaced_pod_exec,
+            pod_name,
+            cwc_namespace,
+            container="client",
+            command=command,
+            stderr=True,
+            stdin=False,
+            stdout=True,
+            tty=False,
+            _preload_content=True,
+        )
+    finally:
+        if owns_ac:
+            _close_api_client_quietly(stream_ac)
 
 
 def _copy_file_from_pod(
@@ -658,36 +665,43 @@ def _copy_file_from_pod(
     The k8s websocket multiplexes stdout/stderr on separate channels.
     We read raw bytes from channel 1 (stdout) to avoid unicode issues.
     """
-    core_v1 = k8s_client.CoreV1Api(api_client)
+    from services.kubernetes._base import _close_api_client_quietly, clone_unpooled_api_client
 
-    # Stream the tar output (don't preload — read in chunks)
-    resp = k8s_stream(
-        core_v1.connect_get_namespaced_pod_exec,
-        pod_name,
-        cwc_namespace,
-        container="client",
-        command=["tar", "cf", "-", "-C", "/", remote_path.lstrip("/")],
-        stderr=True,
-        stdin=False,
-        stdout=True,
-        tty=False,
-        _preload_content=False,
-        binary=True,  # Return raw bytes, not decoded strings
-    )
+    stream_ac, owns_ac = clone_unpooled_api_client(api_client)
+    try:
+        core_v1 = k8s_client.CoreV1Api(stream_ac)
 
-    # Read all chunks from the websocket stream into a buffer
-    tar_buffer = io.BytesIO()
-    while resp.is_open():
-        resp.update(timeout=300)
-        if resp.peek_stdout():
-            chunk = resp.read_stdout()
-            if chunk:
-                tar_buffer.write(chunk)
-        if resp.peek_stderr():
-            err = resp.read_stderr()
-            if err:
-                logger.warning(f"tar stderr: {err}")
-    resp.close()
+        # Stream the tar output (don't preload — read in chunks)
+        resp = k8s_stream(
+            core_v1.connect_get_namespaced_pod_exec,
+            pod_name,
+            cwc_namespace,
+            container="client",
+            command=["tar", "cf", "-", "-C", "/", remote_path.lstrip("/")],
+            stderr=True,
+            stdin=False,
+            stdout=True,
+            tty=False,
+            _preload_content=False,
+            binary=True,  # Return raw bytes, not decoded strings
+        )
+
+        # Read all chunks from the websocket stream into a buffer
+        tar_buffer = io.BytesIO()
+        while resp.is_open():
+            resp.update(timeout=300)
+            if resp.peek_stdout():
+                chunk = resp.read_stdout()
+                if chunk:
+                    tar_buffer.write(chunk)
+            if resp.peek_stderr():
+                err = resp.read_stderr()
+                if err:
+                    logger.warning(f"tar stderr: {err}")
+        resp.close()
+    finally:
+        if owns_ac:
+            _close_api_client_quietly(stream_ac)
 
     tar_buffer.seek(0)
     tar_size = tar_buffer.getbuffer().nbytes
