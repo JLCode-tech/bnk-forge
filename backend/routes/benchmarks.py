@@ -774,7 +774,7 @@ def check_benchmark_agent_connection(
     """Check live connection status and network reachability for an agent."""
     svc = BenchmarkService(db)
     agent = svc.get_agent(agent_id)
-    ws_connected = agent.id in _agent_ws_connections
+    ws_connected = _is_agent_ws_connected(agent.id)
 
     if ws_connected and agent.status == BenchmarkAgentStatus.DISCONNECTED:
         agent = svc.update_agent_status(agent.id, BenchmarkAgentStatus.CONNECTED)
@@ -836,7 +836,7 @@ def connect_benchmark_agent(
     """Attempt to trigger or start the benchmark agent daemon on the remote host."""
     svc = BenchmarkService(db)
     agent = svc.get_agent(agent_id)
-    ws_connected = agent.id in _agent_ws_connections
+    ws_connected = _is_agent_ws_connected(agent.id)
 
     # 1. Already connected via WebSocket
     if ws_connected:
@@ -897,7 +897,7 @@ def connect_benchmark_agent(
 
             for _ in range(5):
                 time.sleep(0.6)
-                if agent.id in _agent_ws_connections:
+                if _is_agent_ws_connected(agent.id):
                     svc.update_agent_status(agent.id, BenchmarkAgentStatus.CONNECTED)
                     return BenchmarkAgentConnectResponse(
                         agent_id=agent.id,
@@ -955,7 +955,7 @@ def connect_benchmark_agent(
                     import time
 
                     time.sleep(1.0)
-                    now_connected = agent.id in _agent_ws_connections
+                    now_connected = _is_agent_ws_connected(agent.id)
                     if now_connected:
                         svc.update_agent_status(agent.id, BenchmarkAgentStatus.CONNECTED)
                     return BenchmarkAgentConnectResponse(
@@ -983,7 +983,7 @@ def connect_benchmark_agent(
                     import time
 
                     time.sleep(1.0)
-                    now_connected = agent.id in _agent_ws_connections
+                    now_connected = _is_agent_ws_connected(agent.id)
                     if now_connected:
                         svc.update_agent_status(agent.id, BenchmarkAgentStatus.CONNECTED)
                     return BenchmarkAgentConnectResponse(
@@ -2251,6 +2251,15 @@ def _owns_agent_connection(agent_id: int, websocket: WebSocket) -> bool:
     return _agent_ws_connections.get(agent_id) is websocket
 
 
+def _is_agent_ws_connected(agent_id: int) -> bool:
+    """True if `agent_id` has an active WebSocket on this worker or any sibling worker."""
+    if agent_id in _agent_ws_connections:
+        return True
+    from services.ws_worker_relay import get_agent_ws_owner
+
+    return get_agent_ws_owner(agent_id) is not None
+
+
 def _agent_owns_run(svc: "BenchmarkService", agent_id: int, run_id: int) -> bool:
     """Ownership guard (M2): only the agent a run was dispatched to may report it.
 
@@ -2344,7 +2353,7 @@ def _check_bootstrap_register(db: Session, name: str) -> None:
         and not existing.managed
         and not any(_is_builtin_agent(a) for a in db.query(BenchmarkAgent).filter(BenchmarkAgent.managed.is_(False)))
     ):
-        if existing.id in _agent_ws_connections:
+        if _is_agent_ws_connected(existing.id):
             # A live agent (an external one may use the legacy name) keeps its row.
             raise ConflictError("benchmark_agent", f"Agent '{name}' is connected; not adopting it")
         return
@@ -2566,6 +2575,13 @@ async def agent_websocket(websocket: WebSocket, agent_id: int):
     _main_loop = asyncio.get_running_loop()
     previous = _agent_ws_connections.get(agent_id)
     _agent_ws_connections[agent_id] = websocket
+    from services.ws_worker_relay import (
+        register_agent_presence,
+        touch_agent_presence,
+        unregister_agent_presence,
+    )
+
+    register_agent_presence(agent_id)
     logger.info("Agent %d connected via WebSocket", agent_id)
     if previous is not None and previous is not websocket:
         # One live connection per agent: a second process on the same agent row
@@ -2603,6 +2619,7 @@ async def agent_websocket(websocket: WebSocket, agent_id: int):
     try:
         while True:
             raw = await websocket.receive_text()
+            touch_agent_presence(agent_id)
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
@@ -2730,9 +2747,11 @@ async def agent_websocket(websocket: WebSocket, agent_id: int):
         # clobbering would pop the new ws from the dispatch registry / flip a live
         # agent to "disconnected".
         registered = _owns_agent_connection(agent_id, websocket)
+        mark_db_disconnected = False
         if registered:
             _agent_ws_connections.pop(agent_id, None)
-        if registered or orphaned:
+            mark_db_disconnected = unregister_agent_presence(agent_id)
+        if mark_db_disconnected or orphaned:
             db = next(get_db())
             try:
                 svc = BenchmarkService(db)
@@ -2744,7 +2763,7 @@ async def agent_websocket(websocket: WebSocket, agent_id: int):
                     )
                     if failed:
                         logger.warning("Agent %d disconnected: failed interrupted runs %s", agent_id, failed)
-                if registered:
+                if mark_db_disconnected:
                     svc.update_agent_status(agent_id, "disconnected")
                 db.commit()
             except Exception:
@@ -2821,20 +2840,27 @@ async def _dispatch_next_group_child(svc: "BenchmarkService", agent_id: int, gro
         logger.warning("Gated dispatch: send failed for run #%d, reverted to pending", nxt_id)
 
 
-async def send_command_to_agent(agent_id: int, command: dict) -> bool:
-    """Send a command to a connected agent. Returns True if sent successfully.
+async def send_command_to_agent(agent_id: int, command: dict, *, _local_only: bool = False) -> bool:
+    """Send a command to a connected agent (local WS or cross-worker Redis relay).
 
     A "run" command records its connection in _run_owner (before the await, so
     no other handler observes the run without an owner).
     """
     ws = _agent_ws_connections.get(agent_id)
     if not ws:
-        return False
+        if _local_only:
+            return False
+        from services.ws_worker_relay import relay_agent_command_async
+
+        return await relay_agent_command_async(agent_id, command, timeout=_DISPATCH_TIMEOUT_S)
     run_id = command.get("run_id") if command.get("type") == "run" else None
     if run_id is not None:
         _run_owner[run_id] = ws
     try:
         await ws.send_text(json.dumps(command))
+        from services.ws_worker_relay import touch_agent_presence
+
+        touch_agent_presence(agent_id)
         return True
     except Exception:
         if run_id is not None and _run_owner.get(run_id) is ws:
@@ -2894,8 +2920,10 @@ def dispatch_to_agent(agent_id: int, command: dict) -> bool:
                 return True
         except Exception:
             return False
-    # No agent has connected yet (no loop captured) → nothing to send to.
-    return False
+    # No local loop captured yet on this worker — try synchronous cross-worker Redis relay.
+    from services.ws_worker_relay import relay_agent_command_sync
+
+    return relay_agent_command_sync(agent_id, command, timeout=_DISPATCH_TIMEOUT_S)
 
 
 async def _close_agent_ws(ws: WebSocket) -> None:
@@ -2913,6 +2941,9 @@ def close_agent_connection(agent_id: int) -> None:
     Popping the entry denies the socket immediately, and scheduling the close
     without awaiting the 5s timeout avoids blocking route threads if the loop is busy.
     """
+    from services.ws_worker_relay import publish_agent_close
+
+    publish_agent_close(agent_id)
     ws = _agent_ws_connections.pop(agent_id, None)
     if ws is None:
         return
@@ -2960,8 +2991,12 @@ async def run_progress_ws(websocket: WebSocket, run_id: int):
             del _run_ws_connections[run_id]
 
 
-async def broadcast_run_update(run_id: int, message: dict) -> None:
-    """Broadcast an update to all dashboard clients watching a run."""
+async def broadcast_run_update(run_id: int, message: dict, *, _local_only: bool = False) -> None:
+    """Broadcast an update to all dashboard clients watching a run (across all workers)."""
+    if not _local_only:
+        from services.ws_worker_relay import publish_run_update_cross_worker
+
+        publish_run_update_cross_worker(run_id, message)
     connections = _run_ws_connections.get(run_id, set())
     if not connections:
         return

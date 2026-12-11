@@ -287,8 +287,10 @@ RUN mkdir -p /home/bnkforge/.cache/helm /home/bnkforge/.config/helm && \
     chown -R bnkforge:bnkforge /home/bnkforge/.cache /home/bnkforge/.config
 EXPOSE 8000
 USER bnkforge
+ENV UVICORN_WORKERS=4
 # --proxy-headers: Trust X-Forwarded-* headers from reverse proxy
 # --forwarded-allow-ips=*: Allow forwarded headers from any IP (proxy is trusted)
+# Multi-worker count (${UVICORN_WORKERS:-4}) is appended by /entrypoint.sh after one-shot init.
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
 
 

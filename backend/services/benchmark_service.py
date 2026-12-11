@@ -1187,7 +1187,11 @@ class BenchmarkService(BaseService):
         for agent in self.db.query(BenchmarkAgent).filter(
             BenchmarkAgent.status.in_([BenchmarkAgentStatus.CONNECTED, BenchmarkAgentStatus.RUNNING])
         ):
-            if agent.id not in live and _older(agent.last_heartbeat, stale_before):
+            if not _older(agent.last_heartbeat, stale_before):
+                # Multi-worker uvicorn: an agent whose heartbeat is fresh is live on
+                # whichever worker holds its WebSocket, even if not in this worker's map.
+                live.add(agent.id)
+            elif agent.id not in live:
                 agent.status = BenchmarkAgentStatus.DISCONNECTED
                 disconnected.append(agent.id)
 

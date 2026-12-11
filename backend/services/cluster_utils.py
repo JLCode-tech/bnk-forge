@@ -283,6 +283,47 @@ def _cleanup_kubeconfig(kubeconfig_path: str | None) -> None:
             pass
 
 
+def _resolve_ssh_tunnel_relations(cluster: KubernetesCluster) -> tuple[Any, Any]:
+    """Return (cluster_ssh_credential, project_with_ssh_credential) safely even if cluster is detached."""
+    from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy.orm import selectinload
+
+    state = sa_inspect(cluster, raiseerr=False)
+    if state is None or not state.detached:
+        return getattr(cluster, "ssh_credential", None), getattr(cluster, "project", None)
+
+    c_dict = cluster.__dict__
+    has_cred = ("ssh_credential" in c_dict) or not getattr(cluster, "ssh_credential_id", None)
+    has_proj = ("project" in c_dict) or not getattr(cluster, "project_id", None)
+    if has_proj and c_dict.get("project") is not None:
+        proj_obj = c_dict["project"]
+        proj_state = sa_inspect(proj_obj, raiseerr=False)
+        if proj_state is not None and proj_state.detached and getattr(proj_obj, "ssh_credential_id", None):
+            has_proj = "ssh_credential" in proj_obj.__dict__
+
+    if has_cred and has_proj:
+        return c_dict.get("ssh_credential"), c_dict.get("project")
+
+    from database import get_db_context
+    from models import Project
+    from models.ssh_credential import SSHCredential
+
+    with get_db_context() as tmp_db:
+        cred_id = getattr(cluster, "ssh_credential_id", None)
+        proj_id = getattr(cluster, "project_id", None)
+        ssh_cred = tmp_db.query(SSHCredential).filter(SSHCredential.id == cred_id).first() if cred_id else None
+        proj = (
+            tmp_db.query(Project)
+            .options(selectinload(Project.ssh_credential))
+            .filter(Project.id == proj_id)
+            .first()
+            if proj_id
+            else None
+        )
+        tmp_db.expunge_all()
+        return ssh_cred, proj
+
+
 def _maybe_open_ssh_tunnel(cluster: KubernetesCluster) -> int | None:
     """
     Check if the cluster has SSH tunneling enabled (per-cluster opt-in).
@@ -303,6 +344,8 @@ def _maybe_open_ssh_tunnel(cluster: KubernetesCluster) -> int | None:
         if not cluster.ssh_tunnel_enabled:
             return None
 
+        cluster_ssh_cred, project = _resolve_ssh_tunnel_relations(cluster)
+
         ssh_host = None
         ssh_port = 22
         ssh_username = None
@@ -313,8 +356,8 @@ def _maybe_open_ssh_tunnel(cluster: KubernetesCluster) -> int | None:
         resolved_from = None
 
         # 1. First-class: per-cluster SSHCredential
-        if cluster.ssh_credential_id and cluster.ssh_credential:
-            cred = cluster.ssh_credential
+        if cluster.ssh_credential_id and cluster_ssh_cred:
+            cred = cluster_ssh_cred
             # ssh_host_override allows reusing a credential's key for a different host
             # (e.g. kind on a directly-reachable node that shares the jumphost's SSH key)
             ssh_host = cluster.ssh_host_override or cred.host
@@ -331,7 +374,6 @@ def _maybe_open_ssh_tunnel(cluster: KubernetesCluster) -> int | None:
 
         # 2. First-class: project-level SSHCredential
         if not ssh_host:
-            project = cluster.project
             if project and project.ssh_credential_id and project.ssh_credential:
                 cred = project.ssh_credential
                 ssh_host = cred.host
@@ -364,12 +406,11 @@ def _maybe_open_ssh_tunnel(cluster: KubernetesCluster) -> int | None:
         # "Connection refused" at SSH layer and the OpenTofu modules see
         # "connection refused" at the K8s API layer downstream.
         jumphost_dict: dict | None = None
-        project = cluster.project
         if (
             project
             and project.ssh_credential_id
             and project.ssh_credential
-            and project.ssh_credential_id != getattr(cluster.ssh_credential, "id", None)
+            and project.ssh_credential_id != getattr(cluster_ssh_cred, "id", None)
         ):
             jh = project.ssh_credential
             jumphost_dict = {

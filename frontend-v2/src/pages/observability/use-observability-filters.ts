@@ -11,7 +11,7 @@ import type { LlmClusterScope } from '@/hooks/useLlmObservability';
 import { readClusterScope, writeClusterScope } from '@/hooks/useClusterScope';
 import type { LlmTimeRange } from '@/types/llm-observability';
 
-const RANGES: LlmTimeRange[] = ['1h', '6h'];
+const RANGES: LlmTimeRange[] = ['1h', '6h', '24h', '7d', '30d'];
 
 export interface ObservabilityFilters {
   clusterId: LlmClusterScope;

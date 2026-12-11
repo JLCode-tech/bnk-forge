@@ -179,14 +179,18 @@ def exec_debug_command(
             "which must be enabled in the BNK TMM configuration."
         )
 
-    # Execute the command
+    # Execute the command on an isolated unpooled ApiClient so kubernetes.stream
+    # never mutates a shared pooled _BoundedApiClient across concurrent threads.
     logger.info(f"Exec in {pod_name}/{namespace} -c {DEBUG_CONTAINER_NAME}: {' '.join(command)}")
+    from services.kubernetes._base import _close_api_client_quietly, clone_unpooled_api_client
 
+    stream_ac, owns_ac = clone_unpooled_api_client(api_client)
     try:
+        stream_v1 = k8s_client.CoreV1Api(stream_ac)
         # Use _preload_content=False to get the WSClient object so we can
         # read stdout and stderr separately and get the return code.
         resp = k8s_stream(
-            core_v1.connect_get_namespaced_pod_exec,
+            stream_v1.connect_get_namespaced_pod_exec,
             pod_name,
             namespace,
             container=DEBUG_CONTAINER_NAME,
@@ -245,6 +249,9 @@ def exec_debug_command(
             "duration_ms": duration_ms,
             "command": " ".join(command),
         }
+    finally:
+        if owns_ac:
+            _close_api_client_quietly(stream_ac)
 
     duration_ms = int((time.monotonic() - start) * 1000)
 

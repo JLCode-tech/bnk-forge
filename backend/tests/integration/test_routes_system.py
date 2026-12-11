@@ -688,8 +688,11 @@ class TestUpgradeStatus:
         data = response.json()
         assert data["status"] == "none"
 
-    def test_completed_upgrade(self, client, admin_headers, sample_user):
-        """Returns completed upgrade state from DB."""
+    def test_completed_upgrade(self, client, admin_headers, sample_user, db):
+        """Returns completed upgrade state from DB and clamps upgrade logs to effective admin role."""
+        from services.api_token_service import ApiTokenService
+
+        vw_tok = ApiTokenService(db).create(user=sample_user, name="adm-vw", role="viewer").plaintext
         mock_state = {
             "status": "completed",
             "old_version": "2.10.70",
@@ -704,11 +707,15 @@ class TestUpgradeStatus:
         with patch("routes.system.SystemService") as MockService:
             MockService.return_value.get_upgrade_state.return_value = mock_state
             response = client.get("/api/system/upgrade/status", headers=admin_headers)
+            vw_response = client.get("/api/system/upgrade/status", headers={"Authorization": f"Bearer {vw_tok}"})
 
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "completed"
         assert data["old_version"] == "2.10.70"
+        assert data["log"] == ["Pulling latest...", "Build complete"]
+        assert vw_response.status_code == 200
+        assert vw_response.json()["log"] == []
 
     def test_interrupted_upgrade_detection(self, client, admin_headers, sample_user):
         """Detects interrupted upgrade when DB says in_progress but no class-level flag."""

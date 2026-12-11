@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
@@ -147,15 +148,41 @@ class ReachabilityRegistry:
     # ------------------------------------------------------------------
 
     def all_states(self) -> list[dict[str, Any]]:
-        """Return latest known state for every target the registry has seen.
-
-        Backed by in-process cache; Redis is best-effort and only used as a
-        warm-cache for fresh subscribers.
-        """
-        return list(self._latest.values())
+        """Return latest known state for every target across workers (in-process + Redis)."""
+        merged = dict(self._latest)
+        r = self._get_redis()
+        if r:
+            try:
+                for key in r.scan_iter(match=f"{REDIS_KEY_PREFIX}*", count=100):
+                    raw = r.get(key)
+                    if not raw:
+                        continue
+                    snap = json.loads(raw)
+                    t_type = snap.get("target_type")
+                    t_id = snap.get("target_id")
+                    if t_type and isinstance(t_id, int):
+                        merged[(t_type, t_id)] = snap
+                        self._latest[(t_type, t_id)] = snap
+            except Exception as exc:
+                logger.debug("Redis scan in all_states skipped: %s", exc)
+        return list(merged.values())
 
     def get_state(self, target_type: str, target_id: int) -> dict[str, Any] | None:
-        return self._latest.get((target_type, target_id))
+        local = self._latest.get((target_type, target_id))
+        if local is not None:
+            return local
+        r = self._get_redis()
+        if r:
+            try:
+                raw = r.get(_state_key(target_type, target_id))
+                if raw:
+                    snap = json.loads(raw)
+                    if isinstance(snap, dict):
+                        self._latest[(target_type, target_id)] = snap
+                        return snap
+            except Exception:
+                pass
+        return None
 
     def get_target_name(self, target_type: str, target_id: int) -> str | None:
         return self._target_names.get((target_type, target_id))
@@ -187,6 +214,13 @@ class ReachabilityRegistry:
     def is_open(self, target_type: str, target_id: int) -> bool:
         """Peek: True while the breaker is open (does not take a half-open trial)."""
         return self._breaker_for(target_type, target_id).is_open()
+
+    def clear_half_open_inflight(self, target_type: str, target_id: int) -> None:
+        """Close/release half-open trial when target answered with a non-reachability 4xx."""
+        b = self._breaker_for(target_type, target_id)
+        b.half_open_inflight = False
+        if b.state.value == "half_open":
+            b.record_success()
 
     def record_real_call(
         self,
@@ -262,17 +296,33 @@ class ReachabilityRegistry:
     # ------------------------------------------------------------------
 
     async def _scheduler_loop(self, probe: Probe) -> None:
-        """One task per probe class — polls list_targets() each cycle."""
+        """One task per probe class — polls list_targets() each cycle (leader-elected via Redis across workers)."""
         logger.info("Probe scheduler tick start: %s", probe.target_type)
         while True:
             try:
-                target_ids = self._list_targets_safe(probe)
-                # Run probes for all targets concurrently per cycle.
-                if target_ids:
-                    await asyncio.gather(
-                        *(self._probe_one(probe, tid) for tid in target_ids),
-                        return_exceptions=True,
-                    )
+                should_run = True
+                r = self._get_redis()
+                if r:
+                    try:
+                        ttl = max(5, int(probe.probe_interval_seconds * 0.85))
+                        should_run = bool(
+                            await asyncio.to_thread(
+                                r.set,
+                                f"reachability:leader:{probe.target_type}",
+                                str(os.getpid()),
+                                nx=True,
+                                ex=ttl,
+                            )
+                        )
+                    except Exception:
+                        should_run = True
+                if should_run:
+                    target_ids = self._list_targets_safe(probe)
+                    if target_ids:
+                        await asyncio.gather(
+                            *(self._probe_one(probe, tid) for tid in target_ids),
+                            return_exceptions=True,
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -366,7 +416,15 @@ class ReachabilityRegistry:
             import redis as _redis
 
             from core.cache import DEFAULT_REDIS_URL
-            self._redis = _redis.from_url(DEFAULT_REDIS_URL, decode_responses=True)
+            from core.config import settings
+
+            redis_url = os.getenv("REDIS_URL") or getattr(settings, "REDIS_URL", DEFAULT_REDIS_URL)
+            self._redis = _redis.from_url(
+                redis_url,
+                decode_responses=True,
+                socket_connect_timeout=1,
+                socket_timeout=2,
+            )
             self._redis.ping()
             return self._redis
         except Exception as exc:

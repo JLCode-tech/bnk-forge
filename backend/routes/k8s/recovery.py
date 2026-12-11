@@ -166,7 +166,7 @@ def _detect_bnk_tenant_namespace(
     # Phase 1: known namespaces (fast)
     for ns in BNK_NAMESPACES:
         try:
-            pods = core_v1.list_namespaced_pod(ns)
+            pods = core_v1.list_namespaced_pod(ns, _request_timeout=(3, 8))
             for pod in (pods.items or []):
                 pod_name = pod.metadata.name or ""
                 if any(pod_name.startswith(prefix) for prefix in _BNK_TENANT_POD_PREFIXES):
@@ -177,7 +177,7 @@ def _detect_bnk_tenant_namespace(
 
     # Phase 2: cluster-wide sweep
     try:
-        all_pods = core_v1.list_pod_for_all_namespaces(_request_timeout=15)
+        all_pods = core_v1.list_pod_for_all_namespaces(_request_timeout=(3, 8))
         for pod in (all_pods.items or []):
             pod_name = pod.metadata.name or ""
             if any(pod_name.startswith(prefix) for prefix in _BNK_TENANT_POD_PREFIXES):

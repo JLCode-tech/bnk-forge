@@ -2,20 +2,29 @@
 Core KubernetesService: cluster loading, kubeconfig, connection testing.
 """
 
+import atexit
+import hashlib
+import json
 import logging
+import os
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 from typing import Any
 
+import urllib3.util
 from kubernetes import client
 from kubernetes import config as k8s_config
 from kubernetes.client.rest import ApiException
-from sqlalchemy.orm import Session
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.orm import Session, selectinload
 
 from core.cache import cache
 from core.encryption import decrypt_value, decrypt_value_or_none, encrypt_value
 from core.errors import BreakerOpenError
-from models import KubernetesCluster
+from database import get_db_context
+from models import KubernetesCluster, Project
 from services.cluster_utils import _maybe_open_ssh_tunnel
 from services.cluster_utils import get_cluster as get_cluster_util
 from services.kubeconfig_normalizer import NormalizationSource, normalize_kubeconfig
@@ -26,8 +35,79 @@ from services.reachability.breaker import breaker_open_error
 # kubeconfig load is expensive (boto3/google-auth crypto + STS calls) and shows
 # up prominently under concurrent BNK page loads. Cache per cluster for 10 min.
 _TOKEN_TTL_SECONDS = 600
+DEFAULT_K8S_TIMEOUT: tuple[int, int] = (3, 8)
+DEFAULT_STREAM_K8S_TIMEOUT: tuple[int, None] = (3, None)
+_API_CLIENT_TTL_SECONDS = 540
+_API_CLIENT_MAX_ENTRIES = 32
 
 logger = logging.getLogger(__name__)
+
+
+def _close_api_client_quietly(api_client: Any) -> None:
+    try:
+        close_fn = getattr(api_client, "close", None)
+        if callable(close_fn):
+            close_fn()
+    except Exception:
+        pass
+
+
+def clone_unpooled_api_client(api_client: Any) -> tuple[Any, bool]:
+    """Return a fresh unpooled ``client.ApiClient`` sharing ``api_client.configuration`` for ``kubernetes.stream``.
+
+    ``kubernetes.stream.stream()`` monkey-patches ``api_client.request = websocket_call``
+    on the ``ApiClient`` instance for the duration of an exec/attach/portforward call.
+    Running ``stream()`` on an isolated unpooled ``client.ApiClient`` prevents concurrent
+    REST calls on the pooled ``_BoundedApiClient`` from hitting ``ApiException(status=0)``
+    and keeps ``_preload_content=True`` exec commands free of the 8s REST read timeout.
+    """
+    if isinstance(api_client, client.ApiClient):
+        return client.ApiClient(configuration=api_client.configuration, pool_threads=1), True
+    return api_client, False
+
+
+def _is_streaming_k8s_call(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+    """Return True when the K8s call streams logs/events/watches rather than reading a bounded response."""
+    preload = args[13] if len(args) > 13 else kwargs.get("_preload_content", True)
+    if preload is False:
+        return True
+    qparams = args[3] if len(args) > 3 else kwargs.get("query_params")
+    if isinstance(qparams, dict):
+        entries = list(qparams.items())
+    elif isinstance(qparams, (list, tuple)):
+        entries = list(qparams)
+    else:
+        return False
+    for item in entries:
+        if isinstance(item, tuple) and len(item) == 2:
+            key, val = item
+            if key in ("follow", "watch") and str(val).lower() in ("true", "1"):
+                return True
+    return False
+
+
+class _BoundedApiClient(client.ApiClient):
+    """ApiClient enforcing bounded timeouts on standard calls while keeping log/watch streams open."""
+
+    def __init__(self, configuration: client.Configuration | None = None):
+        super().__init__(configuration=configuration, pool_threads=1)
+
+    def _default_timeout_for_call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        if _is_streaming_k8s_call(args, kwargs):
+            return DEFAULT_STREAM_K8S_TIMEOUT
+        return DEFAULT_K8S_TIMEOUT
+
+    def call_api(self, *args: Any, **kwargs: Any) -> Any:
+        if len(args) > 14:
+            if args[14] is None:
+                default_to = self._default_timeout_for_call(args, kwargs)
+                if default_to is not None:
+                    args = (*args[:14], default_to, *args[15:])
+        elif kwargs.get("_request_timeout") is None:
+            default_to = self._default_timeout_for_call(args, kwargs)
+            if default_to is not None:
+                kwargs["_request_timeout"] = default_to
+        return super().call_api(*args, **kwargs)
 
 
 class KubernetesServiceBase:
@@ -37,16 +117,71 @@ class KubernetesServiceBase:
 
     _azure_token_cache: dict[str, tuple[str, float]] = {}
     _gcp_token_cache: dict[str, tuple[str, float]] = {}
+    _shared_api_clients: OrderedDict[tuple[int, str], tuple[float, client.ApiClient]] = OrderedDict()
+    _shared_api_clients_lock = threading.Lock()
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session | None = None):
         self.db = db
-        self._api_clients: dict[tuple[Any, ...], client.ApiClient] = {}
+
+    @classmethod
+    def clear_api_client_cache(cls, cluster_id: int | None = None) -> None:
+        """Evict and cleanly close cached ApiClient instances (all or for one cluster)."""
+        to_close: list[client.ApiClient] = []
+        with cls._shared_api_clients_lock:
+            if cluster_id is None:
+                to_close.extend(ac for _, ac in cls._shared_api_clients.values())
+                cls._shared_api_clients.clear()
+            else:
+                keys = [k for k in cls._shared_api_clients if k[0] == cluster_id]
+                for k in keys:
+                    _, ac = cls._shared_api_clients.pop(k)
+                    to_close.append(ac)
+        for ac in to_close:
+            _close_api_client_quietly(ac)
+
+    def _resolve_project_and_db(self, cluster: KubernetesCluster) -> tuple[Project | None, Session | None, Any]:
+        """Resolve cluster.project safely even when self.db was released or cluster is detached."""
+        if isinstance(self.db, Session):
+            try:
+                state = sa_inspect(cluster)
+                if not state.detached:
+                    return cluster.project, self.db, None
+            except Exception:
+                return getattr(cluster, "project", None), self.db, None
+            pid = getattr(cluster, "project_id", None)
+            proj = self.db.get(Project, pid) if pid else None
+            return proj, self.db, None
+        if self.db is not None:
+            # Non-Session mock in unit tests
+            return getattr(cluster, "project", None), self.db, None
+        ctx = get_db_context()
+        tmp_db = ctx.__enter__()
+        pid = getattr(cluster, "project_id", None)
+        proj = tmp_db.get(Project, pid) if pid else None
+        return proj, tmp_db, ctx
 
     def get_cluster(self, cluster_id: int) -> KubernetesCluster:
         """Get cluster configuration from database."""
-        return get_cluster_util(self.db, cluster_id)
+        if self.db is not None:
+            return get_cluster_util(self.db, cluster_id)
+        with get_db_context() as tmp_db:
+            cluster = (
+                tmp_db.query(KubernetesCluster)
+                .options(
+                    selectinload(KubernetesCluster.ssh_credential),
+                    selectinload(KubernetesCluster.project).selectinload(Project.ssh_credential),
+                    selectinload(KubernetesCluster.project).selectinload(Project.credential_template),
+                    selectinload(KubernetesCluster.project).selectinload(Project.cloud_config),
+                )
+                .filter(KubernetesCluster.id == cluster_id)
+                .first()
+            )
+            if not cluster:
+                raise ValueError(f"Cluster {cluster_id} not found")
+            tmp_db.expunge_all()
+            return cluster
 
-    def load_kubeconfig(self, cluster: KubernetesCluster) -> client.ApiClient:
+    def load_kubeconfig(self, cluster: KubernetesCluster, *, pooled: bool = True) -> client.ApiClient:
         """
         Load kubeconfig for a cluster.
         Parses the decrypted kubeconfig in-memory via
@@ -66,18 +201,6 @@ class KubernetesServiceBase:
         """
         if not cluster.kubeconfig_encrypted:
             raise ValueError(f"Cluster {cluster.name} has no kubeconfig configured")
-
-        client_cache_key = (
-            getattr(cluster, "id", None),
-            cluster.kubeconfig_encrypted,
-            getattr(cluster, "context", None),
-            getattr(cluster, "cloud_provider", None),
-            getattr(cluster, "region", None),
-            getattr(cluster, "ssh_tunnel_enabled", None),
-        )
-        api_clients = getattr(self, "_api_clients", None)
-        if api_clients is not None and client_cache_key[0] is not None and client_cache_key in api_clients:
-            return api_clients[client_cache_key]
 
         # Decrypt kubeconfig
         kubeconfig_yaml = decrypt_value(cluster.kubeconfig_encrypted)
@@ -118,14 +241,16 @@ class KubernetesServiceBase:
                 get_cloud_credentials_env,
             )
 
-            project = cluster.project
-            # strict=True: CredentialUnavailableError propagates when SSO
-            # keys are absent or expired — intentionally NOT caught below
-            # so test_connection returns success:false with a credential
-            # message rather than masking it as a 401.
-            # All other callers (tasks, tofu, drift, etc.) call with the
-            # default strict=False and retain graceful-degradation behaviour.
-            aws_env = get_cloud_credentials_env(project, self.db, strict=True)
+            project, cred_db, cred_ctx = self._resolve_project_and_db(cluster)
+            try:
+                # strict=True: CredentialUnavailableError propagates when SSO
+                # keys are absent or expired — intentionally NOT caught below
+                # so test_connection returns success:false with a credential
+                # message rather than masking it as a 401.
+                aws_env = get_cloud_credentials_env(project, cred_db, strict=True)
+            finally:
+                if cred_ctx is not None:
+                    cred_ctx.__exit__(None, None, None)
             logger.info(f"Loaded AWS credentials for EKS cluster {cluster.name}")
 
             # Generate a bearer token via boto3 STS presigned URL (same mechanism
@@ -166,8 +291,12 @@ class KubernetesServiceBase:
         elif cluster.cloud_provider in ["gke", "gcp"]:
             from services.credentials_service import get_gcp_service_account_info
 
-            project = cluster.project
-            sa_info = get_gcp_service_account_info(project, self.db)
+            project, cred_db, cred_ctx = self._resolve_project_and_db(cluster)
+            try:
+                sa_info = get_gcp_service_account_info(project, cred_db)
+            finally:
+                if cred_ctx is not None:
+                    cred_ctx.__exit__(None, None, None)
 
             if not sa_info:
                 logger.warning(
@@ -198,8 +327,12 @@ class KubernetesServiceBase:
         elif cluster.cloud_provider in ["azure", "aks"]:
             from services.credentials_service import get_azure_service_principal_info
 
-            project = cluster.project
-            azure_info = get_azure_service_principal_info(project, self.db)
+            project, cred_db, cred_ctx = self._resolve_project_and_db(cluster)
+            try:
+                azure_info = get_azure_service_principal_info(project, cred_db)
+            finally:
+                if cred_ctx is not None:
+                    cred_ctx.__exit__(None, None, None)
 
             if not azure_info:
                 logger.warning(
@@ -220,23 +353,94 @@ class KubernetesServiceBase:
                 except Exception as e:
                     logger.warning("Failed to generate Azure AKS token for %s: %s", cluster.name, e)
 
-        # Load config directly from memory dictionary
-        k8s_config.load_kube_config_from_dict(kubeconfig_dict, context=cluster.context)
+        raw_cid = getattr(cluster, "id", None)
+        proxy_env = "|".join(
+            os.environ.get(k, "")
+            for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")
+        )
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {"kc": kubeconfig_dict, "ctx": getattr(cluster, "context", None), "proxy": proxy_env},
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        cache_key = (
+            (raw_cid, fingerprint)
+            if pooled and isinstance(raw_cid, int) and not isinstance(raw_cid, bool)
+            else None
+        )
 
-        # Disable urllib3 retries on the returned ApiClient. The kubernetes-client
-        # default is to inherit urllib3's 3-retry policy, which silently amplifies
-        # a single broken request into ~75s of blocking. The breaker assumes one
-        # call = one wire attempt; per-call _request_timeout enforces the upper
-        # bound on the wire attempt itself.
-        import urllib3.util
+        now = time.monotonic()
+        stale_clients: list[client.ApiClient] = []
+        if cache_key is not None:
+            with self._shared_api_clients_lock:
+                expired_keys = [
+                    k for k, (ts, _) in self._shared_api_clients.items() if (now - ts) >= _API_CLIENT_TTL_SECONDS
+                ]
+                for k in expired_keys:
+                    _, old_ac = self._shared_api_clients.pop(k)
+                    stale_clients.append(old_ac)
+                hit = self._shared_api_clients.get(cache_key)
+                if hit is not None:
+                    self._shared_api_clients.move_to_end(cache_key)
+                    cached_ac = hit[1]
+                else:
+                    cached_ac = None
+            for old_ac in stale_clients:
+                _close_api_client_quietly(old_ac)
+            if cached_ac is not None:
+                return cached_ac
 
-        cfg = client.Configuration.get_default_copy()
-        cfg.retries = urllib3.util.Retry(total=0, connect=0, read=0, redirect=0)
-        cfg.connection_pool_maxsize = 128
-        api_client = client.ApiClient(cfg)
-        setattr(api_client, "_forge_cluster_id", cluster.id)
-        if api_clients is not None and client_cache_key[0] is not None:
-            api_clients[client_cache_key] = api_client
+        # Load into an explicit Configuration instance (never mutating global Configuration._default).
+        cfg = client.Configuration()
+        k8s_config.load_kube_config_from_dict(
+            kubeconfig_dict,
+            context=cluster.context,
+            client_configuration=cfg,
+            persist_config=False,
+        )
+        # Connect-only retry on fresh ephemeral port so Dual-WAN ECMP re-hashes onto
+        # the healthy WAN in <3s without ever retrying non-idempotent reads/writes.
+        cfg.retries = urllib3.util.Retry(
+            total=2,
+            connect=2,
+            read=0,
+            redirect=0,
+            status=0,
+            other=0,
+            backoff_factor=0.15,
+        )
+        if not pooled:
+            cfg.connection_pool_maxsize = 4
+            unpooled_client = client.ApiClient(configuration=cfg, pool_threads=1)
+            setattr(unpooled_client, "_forge_cluster_id", raw_cid)
+            return unpooled_client
+
+        cfg.connection_pool_maxsize = 24
+        api_client = _BoundedApiClient(cfg)
+        setattr(api_client, "_forge_cluster_id", raw_cid)
+
+        if cache_key is not None:
+            evicted: list[client.ApiClient] = []
+            with self._shared_api_clients_lock:
+                existing = self._shared_api_clients.get(cache_key)
+                if existing is not None and (now - existing[0]) < _API_CLIENT_TTL_SECONDS:
+                    self._shared_api_clients.move_to_end(cache_key)
+                    winner = existing[1]
+                    evicted.append(api_client)
+                    api_client = winner
+                else:
+                    if existing is not None:
+                        evicted.append(existing[1])
+                    self._shared_api_clients[cache_key] = (now, api_client)
+                    self._shared_api_clients.move_to_end(cache_key)
+                    while len(self._shared_api_clients) > _API_CLIENT_MAX_ENTRIES:
+                        _, old_ac = self._shared_api_clients.popitem(last=False)
+                        evicted.append(old_ac)
+            for old_ac in evicted:
+                _close_api_client_quietly(old_ac)
+
         return api_client
 
     @staticmethod
@@ -329,7 +533,13 @@ class KubernetesServiceBase:
             )
 
         if role_arn:
-            sts = session.client("sts", region_name=region)
+            from botocore.config import Config
+
+            sts = session.client(
+                "sts",
+                region_name=region,
+                config=Config(connect_timeout=3, read_timeout=8, retries={"max_attempts": 2}),
+            )
             assumed = sts.assume_role(
                 RoleArn=role_arn,
                 RoleSessionName="bnk-forge-eks",
@@ -567,10 +777,9 @@ class KubernetesServiceBase:
         Raises on failure so the breaker records it (test_connection itself
         returns a failure dict, which the breaker would count as a success).
         """
-        # Bound the wire attempt: connect=5s, read=15s. Without _request_timeout
-        # a kubernetes-client call inherits the OS TCP timeout (75s+).
-        client.CoreV1Api(api_client).list_namespace(limit=1, _request_timeout=(5, 15))
-        return client.VersionApi(api_client).get_code(_request_timeout=(5, 15))
+        # Bound the wire attempt: connect=3s, read=8s.
+        client.CoreV1Api(api_client).list_namespace(limit=1, _request_timeout=DEFAULT_K8S_TIMEOUT)
+        return client.VersionApi(api_client).get_code(_request_timeout=DEFAULT_K8S_TIMEOUT)
 
     def list_namespaces(self, cluster_id: int, force: bool = False) -> list[str]:
         """List all namespaces in a cluster."""
@@ -584,7 +793,7 @@ class KubernetesServiceBase:
         api_client = self.load_kubeconfig(cluster)
         v1 = client.CoreV1Api(api_client)
 
-        namespaces = v1.list_namespace()
+        namespaces = v1.list_namespace(_request_timeout=DEFAULT_K8S_TIMEOUT)
         result = [ns.metadata.name for ns in namespaces.items]
         cache.set(cache_key, result, ttl_seconds=60)
         return result
@@ -601,7 +810,10 @@ class KubernetesServiceBase:
         api_client = self.load_kubeconfig(cluster)
         v1 = client.CoreV1Api(api_client)
 
-        nodes = v1.list_node()
+        nodes = v1.list_node(_request_timeout=DEFAULT_K8S_TIMEOUT)
         result = len(nodes.items)
         cache.set(cache_key, result, ttl_seconds=60)
         return result
+
+
+atexit.register(KubernetesServiceBase.clear_api_client_cache)
