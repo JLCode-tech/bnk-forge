@@ -155,7 +155,7 @@ def merge_crd_with_registry(
 class CrdDiscoveryService(KubernetesServiceBase):
     """Discover CRDs installed in a cluster and merge with the static registry."""
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session | None = None):
         super().__init__(db)
 
     @with_breaker("cluster", target_id_arg="cluster_id")
@@ -426,7 +426,7 @@ class CrdDiscoveryService(KubernetesServiceBase):
         try:
             api_client = self.load_kubeconfig(cluster)
             ext_api = client.ApiextensionsV1Api(api_client)
-            result = ext_api.list_custom_resource_definition(_request_timeout=(5, 15))
+            result = ext_api.list_custom_resource_definition(_request_timeout=(3, 8))
             raw = []
             for item in result.items or []:
                 if hasattr(item, "to_dict"):

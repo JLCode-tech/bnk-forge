@@ -628,18 +628,15 @@ def cleanup_stale_state_step():
 
 
 def start_scheduler_step(scheduler):
-    """Start APScheduler with credential refresh + project stats recompute + stale-execution janitor jobs."""
+    """Start APScheduler with multi-worker advisory-locked singleton periodic jobs."""
     from apscheduler.triggers.interval import IntervalTrigger
 
-    from services.credential_refresh_service import CredentialRefreshService
-    refresh_service = CredentialRefreshService()
-
     scheduler.add_job(
-        func=refresh_service.check_and_refresh_all,
+        func=_credential_refresh_job,
         trigger=IntervalTrigger(minutes=5),
         id='credential_refresh',
         name='Automatic credential refresh',
-        replace_existing=True
+        replace_existing=True,
     )
 
     scheduler.add_job(
@@ -681,6 +678,47 @@ def start_scheduler_step(scheduler):
     logger.info("  Stale entity lock sweep every 2m")
 
 
+def _try_advisory_xact_lock(db, lock_key: int) -> bool:
+    """Acquire non-blocking Postgres transaction advisory lock (no-op True on SQLite)."""
+    import sqlalchemy as sa
+
+    bind = getattr(db, "bind", None)
+    dialect = getattr(getattr(bind, "dialect", None), "name", None)
+    if dialect != "postgresql":
+        return True
+    return bool(db.execute(sa.text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": lock_key}).scalar())
+
+
+def _credential_refresh_job():
+    """Singleton credential refresh job guarded by session-level Postgres advisory lock."""
+    import sqlalchemy as sa
+
+    from database import engine
+    from services.credential_refresh_service import CredentialRefreshService
+
+    lock_key = 0x424E4B4A4F01
+    dialect = getattr(getattr(engine, "dialect", None), "name", None)
+    if dialect == "postgresql":
+        try:
+            with engine.connect() as lock_conn:
+                acquired = bool(
+                    lock_conn.execute(sa.text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}).scalar()
+                )
+                if not acquired:
+                    return
+                try:
+                    CredentialRefreshService().check_and_refresh_all()
+                finally:
+                    lock_conn.execute(sa.text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+        except Exception as e:
+            logger.warning(f"Credential refresh job failed: {e}")
+        return
+    try:
+        CredentialRefreshService().check_and_refresh_all()
+    except Exception as e:
+        logger.warning(f"Credential refresh job failed: {e}")
+
+
 def _recompute_project_stats_job():
     """APScheduler entry point — owns its DB session lifecycle."""
     from database import get_db_context
@@ -688,6 +726,8 @@ def _recompute_project_stats_job():
 
     try:
         with get_db_context() as db:
+            if not _try_advisory_xact_lock(db, 0x424E4B4A4F02):
+                return
             result = recompute_all_project_counts(db)
         if result.get("projects_repaired"):
             logger.info(
@@ -706,17 +746,15 @@ def _stale_execution_janitor_job():
 
     try:
         with get_db_context() as db:
+            if not _try_advisory_xact_lock(db, 0x424E4B4A4F03):
+                return
             reset_stale_executions(db)
     except Exception as e:
         logger.warning(f"Stale-execution janitor job failed: {e}")
 
 
 def _benchmark_reaper_job():
-    """APScheduler entry point — reconciles benchmark agent/run status.
-
-    Runs in the backend process because only it holds the live agent WebSocket
-    registry (which agents can actually take and report runs).
-    """
+    """APScheduler entry point — reconciles benchmark agent/run status."""
     from database import get_db_context
     from routes.benchmarks import _DISPATCHING, _agent_ws_connections, _run_owner
     from services.benchmark_service import BenchmarkService
@@ -725,6 +763,8 @@ def _benchmark_reaper_job():
         live = set(list(_agent_ws_connections))
         in_flight = {rid for rid, owner in list(_run_owner.items()) if owner is _DISPATCHING}
         with get_db_context() as db:
+            if not _try_advisory_xact_lock(db, 0x424E4B4A4F04):
+                return
             BenchmarkService(db).reap_stale_state(live, in_flight)
             db.commit()
     except Exception as e:
@@ -738,9 +778,55 @@ def _stale_entity_lock_sweep_job():
 
     try:
         with get_db_context() as db:
+            if not _try_advisory_xact_lock(db, 0x424E4B4A4F05):
+                return
             sweep_stale_entity_locks(db)
     except Exception as e:
         logger.warning(f"Stale entity lock sweep job failed: {e}")
+
+
+def run_one_shot_init() -> None:
+    """Execute fatal schema checks and idempotent DB/token seeding once before multi-worker uvicorn fork."""
+    from core.maintenance import clear_maintenance_mode
+
+    logger.info("=" * 60)
+    logger.info("BNK-Forge One-Shot Pre-Fork Initialization")
+    logger.info("=" * 60)
+
+    try:
+        clear_maintenance_mode()
+    except Exception as e:
+        logger.warning(f"Could not clear maintenance mode: {e}")
+
+    for name, step in (
+        ("Database", init_database_step),
+        ("Schema drift", assert_metadata_matches_db_step),
+        ("Lock columns", assert_lock_columns_step),
+    ):
+        try:
+            step()
+            logger.info(f"✓ {name}")
+        except Exception as e:
+            logger.critical(f"✗ {name}: {e}")
+            raise SystemExit(f"Cannot start without {name}: {e}")
+
+    for name, step in (
+        ("System defaults", seed_defaults_step),
+        ("BNK deployable releases", seed_deployable_releases_step),
+        ("Python module catalog", seed_python_modules_step),
+        ("k8s builtin modules", seed_k8s_builtin_modules_step),
+        ("Module catalog sync", sync_module_catalog_step),
+        ("cli-bnkctl modules", seed_cli_bnkctl_modules_step),
+        ("Stack templates", seed_stack_templates_step),
+        ("Auth", seed_auth_step),
+        ("Built-in agent token", mint_builtin_agent_token_step),
+        ("Stale state cleanup", cleanup_stale_state_step),
+    ):
+        try:
+            step()
+            logger.info(f"✓ {name}")
+        except Exception as e:
+            logger.error(f"✗ {name}: {e}")
 
 
 def init_ssh_tunnel_manager_step():

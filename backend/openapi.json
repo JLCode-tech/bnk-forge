@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.6.2"
+    "version": "4.6.3"
   },
   "paths": {
     "/": {
@@ -18412,6 +18412,26 @@
         }
       }
     },
+    "/api/system/upgrade/status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get Upgrade Status",
+        "description": "Get persisted upgrade state (UP-003).\n\nAccessible to any authenticated session so global UI banners never emit 403\nnoise; detailed upgrade log lines are included only for admin users.",
+        "operationId": "get_upgrade_status_api_system_upgrade_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/system/queue-metrics": {
       "get": {
         "tags": [
@@ -18948,26 +18968,6 @@
         "summary": "Get System Version",
         "description": "Get current and available system versions, plus upgrade readiness.",
         "operationId": "get_system_version_api_system_version_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/system/upgrade/status": {
-      "get": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Get Upgrade Status",
-        "description": "Get persisted upgrade state (UP-003).\n\nReturns the last/current upgrade state from the DB.\nThe frontend uses this to recover state after a page refresh or\nreconnection during an upgrade.",
-        "operationId": "get_upgrade_status_api_system_upgrade_status_get",
         "responses": {
           "200": {
             "description": "Successful Response",

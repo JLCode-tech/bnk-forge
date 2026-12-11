@@ -79,6 +79,7 @@ import {
 import {
   useLlmHistogram,
   useLlmFilterData,
+  useLlmLogs,
   useLlmProviderUsage,
   useLlmRankings,
   useLlmStats,
@@ -97,11 +98,59 @@ import type {
   AiGatewayGovernanceOverview as AiGatewayGovernanceOverviewResponse,
   ClickHouseRequestAuditItem as AiGatewayRequestLogItem,
   LlmHistogramMetric,
+  LlmLogRow,
   LlmObservabilityParams,
   LlmProviderMetric,
   LlmRankingRow,
   LlmSeries,
 } from "@/types/llm-observability";
+
+function mapLlmLogRowToAudit(row: LlmLogRow, idx: number): AiGatewayRequestLogItem {
+  let reqObj: Record<string, unknown> = {};
+  try {
+    if (row.req_body && row.req_body.startsWith("{")) {
+      reqObj = JSON.parse(row.req_body) as Record<string, unknown>;
+    }
+  } catch {
+    // ignore redacted or plain-text body
+  }
+  const msgMatch = /^\[([^/\]]+)\/([^\]]+)\]\s+\S+\s*->\s*([^\s(]+)/.exec(row.message || "");
+  const orgName = String(reqObj.org_id ?? msgMatch?.[1] ?? "default");
+  const principalName = String(reqObj.principal_id ?? msgMatch?.[2] ?? "anonymous");
+  const teamName = String(reqObj.team_id ?? "default");
+  const rawProv = String(reqObj.provider ?? msgMatch?.[3] ?? inferProvider(row.model));
+  const statusCode = Number(row.status) || 200;
+  const isCacheHit = Number(reqObj.cached_tokens ?? 0) > 0 || (row.message || "").includes("CACHE HIT");
+  const id = String(reqObj.request_id || `${row.cluster_id ?? 0}-${row.ts}-${idx}`);
+  return {
+    id,
+    request_id: id,
+    timestamp: row.ts,
+    cluster_id: row.cluster_id ?? 0,
+    cluster_name: row.cluster_name ?? "",
+    tenant: String(reqObj.tenant ?? "default"),
+    route_name: "llm-chat-route",
+    org_name: orgName,
+    team_name: teamName,
+    principal_name: principalName,
+    virtual_key_id: String(reqObj.vk_id ?? ""),
+    virtual_key_name: String(reqObj.vk_id ?? ""),
+    method: "POST",
+    path: "/v1/chat/completions",
+    model_id: row.model,
+    model: row.model,
+    provider_name: rawProv,
+    provider: rawProv,
+    status_code: statusCode,
+    latency_ms: row.latency_ms,
+    prompt_tokens: row.prompt_tk,
+    completion_tokens: row.comp_tk,
+    total_tokens: row.total_tk,
+    cost_usd: row.cost,
+    semantic_cache_status: isCacheHit ? "HIT" : "MISS",
+    failover_triggered: false,
+  };
+}
 
 const sumSeries = (series: LlmSeries[]): number =>
   series.reduce((acc, s) => acc + s.points.reduce((a, p) => a + p.value, 0), 0);
@@ -706,12 +755,61 @@ export default function LlmDashboard() {
     },
   });
 
-  // Synthesize unified Loki + AI Gateway telemetry
+  // Synthesize unified Loki/ClickHouse + AI Gateway telemetry without double-counting
   const filteredAuditLogs = useMemo(
     () =>
       filterAuditLogs(govOverview?.request_audit_logs ?? [], f.model, f.status),
     [govOverview?.request_audit_logs, f.model, f.status],
   );
+
+  const [auditCursor, setAuditCursor] = useState<string | undefined>(undefined);
+  const [olderAuditRows, setOlderAuditRows] = useState<AiGatewayRequestLogItem[]>([]);
+  useEffect(() => {
+    setAuditCursor(undefined);
+    setOlderAuditRows([]);
+  }, [f.clusterId, f.range, f.model, f.status]);
+
+  const { data: auditLogsPage, isFetching: auditLogsFetching } = useLlmLogs(
+    f.clusterId,
+    {
+      range: f.range,
+      ...(f.model ? { model: f.model } : {}),
+      ...(f.status ? { status: f.status } : {}),
+      limit: 100,
+      ...(auditCursor ? { end: auditCursor } : {}),
+    },
+    { enabled: f.tab === "audit" },
+  );
+
+  useEffect(() => {
+    if (!auditCursor || !auditLogsPage?.rows?.length) return;
+    const mapped = auditLogsPage.rows.map((r, i) => mapLlmLogRowToAudit(r, i));
+    setOlderAuditRows((prev) => {
+      const seen = new Set(prev.map((x) => x.id));
+      const merged = [...prev];
+      for (const item of mapped) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          merged.push(item);
+        }
+      }
+      return merged;
+    });
+  }, [auditCursor, auditLogsPage?.rows]);
+
+  const combinedAuditLogs = useMemo(() => {
+    const liveMapped = !auditCursor
+      ? (auditLogsPage?.rows ?? []).map((r, i) => mapLlmLogRowToAudit(r, i))
+      : [];
+    const byId = new Map<string, AiGatewayRequestLogItem>();
+    for (const item of [...filteredAuditLogs, ...liveMapped, ...olderAuditRows]) {
+      if (!item.model_id || item.model_id === "unknown") continue;
+      if (!byId.has(item.id)) byId.set(item.id, item);
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      (b.timestamp || "").localeCompare(a.timestamp || ""),
+    );
+  }, [auditCursor, auditLogsPage?.rows, filteredAuditLogs, olderAuditRows]);
 
   const govStats = useMemo(() => {
     const count = filteredAuditLogs.length;
@@ -742,35 +840,11 @@ export default function LlmDashboard() {
 
   const lokiLive = llmStats?.available ? llmStats : undefined;
   const unifiedLive = useMemo(() => {
-    if (
-      lokiLive &&
-      lokiLive.total_requests > 0 &&
-      govStats &&
-      govStats.total_requests > 0
-    ) {
-      const totalReqs = lokiLive.total_requests + govStats.total_requests;
-      const totalToks = lokiLive.total_tokens + govStats.total_tokens;
-      const totalCost = lokiLive.total_cost + govStats.total_cost;
-      const weightedSuccess =
-        (lokiLive.success_rate * lokiLive.total_requests +
-          govStats.success_rate * govStats.total_requests) /
-        totalReqs;
-      const weightedLatency =
-        (lokiLive.avg_latency_ms * lokiLive.total_requests +
-          govStats.avg_latency_ms * govStats.total_requests) /
-        totalReqs;
+    if (lokiLive && lokiLive.total_requests > 0) {
       return {
         ...lokiLive,
-        total_requests: totalReqs,
-        total_tokens: totalToks,
-        total_cost: totalCost,
-        success_rate: weightedSuccess,
-        avg_latency_ms: weightedLatency,
-        models: Math.max(lokiLive.models, govStats.models),
+        models: Math.max(lokiLive.models, govStats?.models ?? 0),
       };
-    }
-    if (lokiLive && lokiLive.total_requests > 0) {
-      return lokiLive;
     }
     if (govStats) {
       return govStats;
@@ -2596,7 +2670,7 @@ export default function LlmDashboard() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredAuditLogs.length === 0 ? (
+                {combinedAuditLogs.length === 0 ? (
                   <TableRow>
                     <TableCell
                       colSpan={7}
@@ -2606,7 +2680,7 @@ export default function LlmDashboard() {
                     </TableCell>
                   </TableRow>
                 ) : (
-                  filteredAuditLogs.map((log) => (
+                  combinedAuditLogs.map((log) => (
                     <TableRow key={log.id}>
                       <TableCell className="text-xs font-mono text-muted-foreground">
                         {log.id}
@@ -2667,6 +2741,21 @@ export default function LlmDashboard() {
                 )}
               </TableBody>
             </Table>
+            {auditLogsPage?.next_end && (
+              <div className="flex items-center justify-between pt-3 border-t border-border mt-2">
+                <span className="text-xs text-muted-foreground">
+                  Showing {combinedAuditLogs.length.toLocaleString()} audit events in {f.range} window
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={auditLogsFetching}
+                  onClick={() => setAuditCursor(auditLogsPage.next_end ?? undefined)}
+                >
+                  {auditLogsFetching ? "Loading…" : "Load older"}
+                </Button>
+              </div>
+            )}
           </SectionCard>
         </TabsContent>
 
@@ -2925,14 +3014,22 @@ function HistogramCard({
   );
 
   const lokiSeries = useMemo(() => data?.series ?? [], [data?.series]);
+  const lokiHasNonZero = useMemo(
+    () => lokiSeries.some((s) => s.points.some((p) => p.value > 0)),
+    [lokiSeries],
+  );
   const auditSeries = useMemo(
     () => buildHistogramSeriesFromAuditLogs(auditLogs, metric),
     [auditLogs, metric],
   );
   const series = useMemo(() => {
-    const raw = lokiSeries.length > 0 ? lokiSeries : auditSeries;
+    const raw = lokiHasNonZero
+      ? lokiSeries
+      : auditSeries.length > 0
+        ? auditSeries
+        : lokiSeries;
     return raw.filter((s) => s.name && s.name !== "unknown");
-  }, [lokiSeries, auditSeries]);
+  }, [lokiHasNonZero, lokiSeries, auditSeries]);
   const available = (data?.available ?? true) || auditSeries.length > 0;
   const colors = series.map((s, i) =>
     colorFor ? colorFor(s.name) : seriesColor(i),

@@ -155,6 +155,7 @@ async def operator_websocket(
                     break
 
             msg_type = message.get("type")
+            operator_connections.touch(operator_id)
 
             if msg_type == "heartbeat":
                 # Lightweight heartbeat — update in-memory + periodic DB flush
@@ -223,15 +224,15 @@ async def operator_websocket(
     except Exception as e:
         logger.error(f"Operator {operator_id} WebSocket error: {e}")
     finally:
-        # Clean up
-        await operator_connections.unregister(operator_id, reason="websocket_closed")
-
-        db = SessionLocal()
-        try:
-            mark_operator_disconnected(db, operator_id, reason="websocket_closed")
-        except Exception as e:
-            logger.error(f"Error marking operator disconnected: {e}")
-        finally:
-            db.close()
+        # Clean up — only mark DB disconnected if no sibling worker superseded this operator
+        still_global_owner = await operator_connections.unregister(operator_id, reason="websocket_closed")
+        if still_global_owner:
+            db = SessionLocal()
+            try:
+                mark_operator_disconnected(db, operator_id, reason="websocket_closed")
+            except Exception as e:
+                logger.error(f"Error marking operator disconnected: {e}")
+            finally:
+                db.close()
 
         logger.info(f"Operator {operator_id} session ended")

@@ -169,6 +169,7 @@ services:
     environment:
       <<: *backend-env
       BNK_FORGE_DEPLOY_MODE: ${BNK_FORGE_DEPLOY_MODE:-server}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-4}
       # Host repo path for GUI upgrade (System > Upgrade Now)
       HOST_REPO_PATH: ${HOST_REPO_PATH:-}
     volumes:

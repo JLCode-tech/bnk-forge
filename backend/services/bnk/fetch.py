@@ -6,7 +6,10 @@ modules (health, topology, etc.) consume the dict returned by
 ``fetch_all_bnk_data`` and are pure data transformations.
 """
 
+import json
 import logging
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
@@ -33,10 +36,11 @@ from services.scanner.nodes import parse_node
 # across clusters. A 60-second TTL prevents redundant expensive K8s API bursts
 # when the user navigates/polls, while keeping staleness acceptable for views.
 _BNK_DATA_CACHE_TTL = 60
+_BNK_PARTIAL_CACHE_TTL = 15
+_BNK_LAST_GOOD_TTL = 300
 _BNK_POD_DISCOVERY_CACHE_TTL = 60
 # Overall budget for one fetch burst (queue time on the shared pool included).
-# Covers the slowest wrapped call: pod discovery with the sweep, ~25s.
-_BNK_FETCH_DEADLINE_SECONDS = 30
+_BNK_FETCH_DEADLINE_SECONDS = 12
 
 # Shared executor for BNK CRD/pod fetches. A per-request executor with
 # max_workers=20 explodes the process thread count when multiple BNK pages
@@ -91,7 +95,7 @@ def _fetch_nodes(api_client) -> tuple[dict[str, dict[str, Any]], bool]:
     """Fetch cluster nodes and return a name-indexed enrichment map and success flag."""
     try:
         v1 = k8s_client.CoreV1Api(api_client)
-        nodes = v1.list_node(_request_timeout=(5, 15)).items or []
+        nodes = v1.list_node(_request_timeout=(3, 8)).items or []
         result: dict[str, dict[str, Any]] = {}
         for node in nodes:
             enriched = _node_enrichment(node)
@@ -105,6 +109,45 @@ def _fetch_nodes(api_client) -> tuple[dict[str, dict[str, Any]], bool]:
 
 def _bnk_data_cache_key(cluster_id: int, namespace: str | None, include_nodes: bool) -> str:
     return f"bnk:data:{cluster_id}:{namespace or 'all'}:{include_nodes}"
+
+
+def _bnk_last_good_key(cluster_id: int, namespace: str | None, include_nodes: bool) -> str:
+    return f"bnk_data:last_good:{cluster_id}:{namespace or 'all'}:{include_nodes}"
+
+
+_BNK_LAST_GOOD_MEM: dict[str, tuple[float, dict[str, Any]]] = {}
+_BNK_LAST_GOOD_LOCK = threading.Lock()
+
+
+def _save_last_good(key: str, data: dict[str, Any]) -> None:
+    if hasattr(cache, "_mock_name"):
+        return
+    now = time.monotonic()
+    with _BNK_LAST_GOOD_LOCK:
+        stale = [k for k, (ts, _) in _BNK_LAST_GOOD_MEM.items() if (now - ts) >= _BNK_LAST_GOOD_TTL]
+        for k in stale:
+            _BNK_LAST_GOOD_MEM.pop(k, None)
+        _BNK_LAST_GOOD_MEM[key] = (now, data)
+    r = getattr(cache, "redis", None)
+    if r is not None and not hasattr(r, "_mock_name"):
+        try:
+            r.setex(key, _BNK_LAST_GOOD_TTL, json.dumps(data, default=str))
+        except Exception:
+            pass
+
+
+def _load_last_good(key: str) -> dict[str, Any] | None:
+    cached = cache.get(key)
+    if isinstance(cached, dict):
+        return cached
+    if hasattr(cache, "_mock_name"):
+        return None
+    now = time.monotonic()
+    with _BNK_LAST_GOOD_LOCK:
+        entry = _BNK_LAST_GOOD_MEM.get(key)
+        if entry is not None and (now - entry[0]) < _BNK_LAST_GOOD_TTL:
+            return entry[1]
+    return None
 
 
 def _cached_discover_f5_pods(
@@ -158,13 +201,23 @@ def fetch_all_bnk_data(
       - cluster_id, namespace
     """
     cache_key = _bnk_data_cache_key(cluster_id, namespace, include_nodes)
+    last_good_key = _bnk_last_good_key(cluster_id, namespace, include_nodes)
     if not force:
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
 
-    cluster = k8s_service.get_cluster(cluster_id)
-    api_client = k8s_service.load_kubeconfig(cluster)
+    try:
+        cluster = k8s_service.get_cluster(cluster_id)
+        api_client = k8s_service.load_kubeconfig(cluster)
+    except Exception:
+        if not force:
+            last_good = _load_last_good(last_good_key)
+            if isinstance(last_good, dict):
+                stale_res = {**last_good, "partial": True, "stale": True}
+                cache.set(cache_key, stale_res, ttl_seconds=_BNK_PARTIAL_CACHE_TTL)
+                return stale_res
+        raise
 
     # Seed BNK pod discovery with namespaces the scanner has previously
     # observed F5 components in. This lets the fast-path phase find pods
@@ -227,7 +280,7 @@ def fetch_all_bnk_data(
                 jobs = batch_api.list_namespaced_job(
                     namespace=ns,
                     label_selector=_CRD_INSTALLER_LABEL,
-                    _request_timeout=(5, 15),
+                    _request_timeout=(3, 8),
                 ).items
                 if jobs:
                     job = jobs[0]
@@ -261,26 +314,35 @@ def fetch_all_bnk_data(
     if not_done:
         had_error = True
 
+    failed_rts: set[str] = set()
+    succeeded_rts = 0
     resources = {}
     for rt, fut in crd_futures.items():
         if fut in not_done:
             resources[rt] = []
+            failed_rts.add(rt)
             had_error = True
             continue
         try:
             items, failed = fut.result()
             resources[rt] = items
             if failed:
+                failed_rts.add(rt)
                 had_error = True
+            else:
+                succeeded_rts += 1
         except Exception as e:
             logger.warning("Unexpected exception fetching %s: %s", rt, e)
             resources[rt] = []
+            failed_rts.add(rt)
             had_error = True
 
     tenant_pods, utils_pods = [], []
+    pods_ok = False
     if pods_future not in not_done:
         try:
             tenant_pods, utils_pods = pods_future.result()
+            pods_ok = True
         except Exception as e:
             logger.warning("Unexpected exception during pod discovery: %s", e)
             had_error = True
@@ -288,6 +350,7 @@ def fetch_all_bnk_data(
         had_error = True
 
     crd_installer_job = None
+    job_failed = False
     if job_future not in not_done:
         try:
             crd_installer_job, job_failed = job_future.result()
@@ -295,11 +358,14 @@ def fetch_all_bnk_data(
                 had_error = True
         except Exception as e:
             logger.warning("Unexpected exception fetching crd installer job: %s", e)
+            job_failed = True
             had_error = True
     else:
+        job_failed = True
         had_error = True
 
     nodes: dict[str, dict[str, Any]] = {}
+    nodes_failed = False
     if nodes_future is not None:
         if nodes_future not in not_done:
             try:
@@ -308,9 +374,26 @@ def fetch_all_bnk_data(
                     had_error = True
             except Exception as e:
                 logger.warning("Unexpected exception fetching nodes: %s", e)
+                nodes_failed = True
                 had_error = True
         else:
+            nodes_failed = True
             had_error = True
+
+    last_good = _load_last_good(last_good_key) if had_error else None
+    if isinstance(last_good, dict):
+        prev_res = last_good.get("resources")
+        if isinstance(prev_res, dict):
+            for rt in failed_rts:
+                if rt in prev_res:
+                    resources[rt] = prev_res[rt]
+        if not pods_ok and isinstance(last_good.get("pods"), dict):
+            tenant_pods = last_good["pods"].get("tenant", [])
+            utils_pods = last_good["pods"].get("utils", [])
+        if job_failed and last_good.get("crd_installer_job") is not None:
+            crd_installer_job = last_good["crd_installer_job"]
+        if nodes_failed and isinstance(last_good.get("nodes"), dict):
+            nodes = last_good["nodes"]
 
     classified = classify_f5_pods(tenant_pods, utils_pods)
 
@@ -326,8 +409,13 @@ def fetch_all_bnk_data(
     }
     if had_error:
         result["partial"] = True
-    if not had_error:
-        cache.set(cache_key, result, ttl_seconds=_BNK_DATA_CACHE_TTL)
+        if isinstance(last_good, dict):
+            result["stale"] = True
+        if (pods_ok and succeeded_rts > 0) or isinstance(last_good, dict):
+            cache.set(cache_key, result, ttl_seconds=_BNK_PARTIAL_CACHE_TTL)
+        else:
+            logger.warning("Skipped caching BNK data for cluster %s due to partial fetch failures", cluster_id)
     else:
-        logger.warning("Skipped caching BNK data for cluster %s due to partial fetch failures", cluster_id)
+        _save_last_good(last_good_key, result)
+        cache.set(cache_key, result, ttl_seconds=_BNK_DATA_CACHE_TTL)
     return result

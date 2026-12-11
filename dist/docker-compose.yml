@@ -230,6 +230,7 @@ services:
     environment:
       <<: *backend-env
       BNK_FORGE_DEPLOY_MODE: ${BNK_FORGE_DEPLOY_MODE:-server}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-4}
       HOST_REPO_PATH: ${HOST_REPO_PATH:-}
     volumes:
       - module_catalog:/tmp/bnk-forge-modules

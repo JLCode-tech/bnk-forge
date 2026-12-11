@@ -498,3 +498,33 @@ class TestPodLogsFlow:
         ) as ws:
             msg = ws.receive_json()
             assert msg["type"] == "error"
+
+    @patch("routes.k8s_websocket.KubernetesService")
+    def test_logs_follow_uses_unbounded_stream_read_timeout(
+        self, mock_k8s_cls, client, sample_user, sample_project, make_k8s_cluster
+    ):
+        """Pod log follow through _BoundedApiClient preserves 3s connect timeout with None read timeout."""
+        from kubernetes import client as k8s_client
+
+        from services.kubernetes._base import _BoundedApiClient
+
+        cluster = make_k8s_cluster(project=sample_project, name="logs-timeout-test")
+        cfg = k8s_client.Configuration()
+        cfg.host = "https://k8s.example.invalid:6443"
+        bounded_ac = _BoundedApiClient(cfg)
+        mock_resp = MagicMock()
+        mock_resp.stream = lambda **kw: iter([b"still-alive\n"])
+        captured_timeouts: list = []
+        bounded_ac.rest_client.request = lambda *a, **kw: (captured_timeouts.append(kw.get("_request_timeout")) or mock_resp)
+        mock_k8s = MagicMock()
+        mock_k8s_cls.return_value = mock_k8s
+        mock_k8s.get_cluster.return_value = cluster
+        mock_k8s.load_kubeconfig.return_value = bounded_ac
+
+        token = _make_token("admin")
+        with client.websocket_connect(
+            f"/ws/k8s/clusters/{cluster.id}/pods/my-pod/logs/follow?namespace=default&token={token}"
+        ) as ws:
+            assert ws.receive_json()["type"] == "connected"
+            assert ws.receive_json()["data"] == "still-alive"
+        assert captured_timeouts == [(3, None)]

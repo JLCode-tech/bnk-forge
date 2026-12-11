@@ -112,7 +112,7 @@ def batch_connectivity_check(db: Session = Depends(get_db)):
     """Probe connectivity for all clusters in parallel. Fast, lightweight network check."""
     from services.connectivity_probe_service import ConnectivityProbeService
 
-    return ConnectivityProbeService(db).probe_all_clusters()
+    return ConnectivityProbeService(db, release_session=True).probe_all_clusters()
 
 
 @router.get(
@@ -125,7 +125,7 @@ def project_batch_connectivity_check(project_id: int, db: Session = Depends(get_
     """Probe connectivity for all clusters in a project in parallel."""
     from services.connectivity_probe_service import ConnectivityProbeService
 
-    return ConnectivityProbeService(db).probe_project_clusters(project_id)
+    return ConnectivityProbeService(db, release_session=True).probe_project_clusters(project_id)
 
 
 @router.get(
@@ -273,7 +273,7 @@ def check_cluster_connectivity(cluster_id: int, db: Session = Depends(get_db)):
     """Probe connectivity to a single cluster. Tests ICMP, TCP port, and K8s API."""
     from services.connectivity_probe_service import ConnectivityProbeService
 
-    return ConnectivityProbeService(db).probe_cluster(cluster_id)
+    return ConnectivityProbeService(db, release_session=True).probe_cluster(cluster_id)
 
 
 # ============================================================================

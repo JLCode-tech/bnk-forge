@@ -38,118 +38,145 @@ def _get_redis():
         return None
 
 
-def _get_cluster_health(cluster_id: int, db) -> dict[str, Any] | None:
+def _get_cluster_health(cluster_id: int, db=None) -> dict[str, Any] | None:
     """
-    Fetch current BNK health for a cluster.
-    Reuses the same logic as the /f5bnk/health API endpoint.
-
-    Uses kubeconfig_for_cluster context manager to guarantee temp file cleanup.
+    Fetch current BNK health for a cluster using bounded shared Kubernetes ApiClient.
+    Releases DB session before performing any remote Kubernetes API probes.
     """
     try:
-        import kr8s
+        from kubernetes import client as k8s_client
 
         from models import KubernetesCluster
-        from services.cluster_utils import kubeconfig_for_cluster
-
-        cluster = db.query(KubernetesCluster).filter(
-            KubernetesCluster.id == cluster_id
-        ).first()
-        if not cluster:
-            return None
-
-        if not cluster.kubeconfig_encrypted:
-            return None
-
+        from services.kubernetes._base import DEFAULT_K8S_TIMEOUT
         from services.kubernetes_service import KubernetesService
 
-        k8s_svc = KubernetesService(db)
-        conn_res = k8s_svc.test_connection(cluster_id)
-        if not isinstance(conn_res, dict) or not conn_res.get("success"):
+        def _load_client(session):
+            row = session.query(KubernetesCluster).filter(
+                KubernetesCluster.id == cluster_id
+            ).first()
+            if not row or not row.kubeconfig_encrypted:
+                return None, None
+            svc = KubernetesService(session)
+            return row.name, svc.load_kubeconfig(row)
+
+        if db is not None:
+            cluster_name, api_client = _load_client(db)
+        else:
+            with get_db_context() as session:
+                cluster_name, api_client = _load_client(session)
+
+        if not cluster_name or api_client is None:
+            return None
+
+        core_v1 = k8s_client.CoreV1Api(api_client)
+        custom_api = k8s_client.CustomObjectsApi(api_client)
+        try:
+            core_v1.list_namespace(limit=1, _request_timeout=DEFAULT_K8S_TIMEOUT)
+        except Exception:
             logger.debug(
-                f"Skipping health check for unreachable cluster {cluster.name} (id={cluster_id})"
+                f"Skipping health check for unreachable cluster {cluster_name} (id={cluster_id})"
             )
             return None
 
-        with kubeconfig_for_cluster(cluster, db) as kubeconfig_path:
-            api = kr8s.api(kubeconfig=kubeconfig_path)
+        health: dict[str, Any] = {
+            "cluster_id": cluster_id,
+            "cluster_name": cluster_name,
+            "timestamp": datetime.now(UTC).isoformat(),
+            "components": {},
+        }
 
-            # Quick health check — just look at key indicators
-            health = {
-                "cluster_id": cluster_id,
-                "cluster_name": cluster.name,
-                "timestamp": datetime.now(UTC).isoformat(),
-                "components": {},
+        # Check FLO operator
+        try:
+            pods = (
+                core_v1.list_namespaced_pod(
+                    namespace="f5-operator",
+                    label_selector="app.kubernetes.io/name=f5-lifecycle-operator",
+                    _request_timeout=DEFAULT_K8S_TIMEOUT,
+                ).items
+                or []
+            )
+            running = sum(1 for p in pods if getattr(p.status, "phase", None) == "Running")
+            health["components"]["flo"] = {
+                "total": len(pods),
+                "running": running,
+                "severity": HealthSeverity.HEALTHY if running > 0 else HealthSeverity.UNHEALTHY,
             }
+        except Exception:
+            health["components"]["flo"] = {"total": 0, "running": 0, "severity": HealthSeverity.UNKNOWN}
 
-            # Check FLO operator
-            try:
-                pods = api.get("pods", namespace="f5-operator", label_selector="app.kubernetes.io/name=f5-lifecycle-operator")
-                running = sum(1 for p in pods if p.status.phase == "Running")
-                health["components"]["flo"] = {
-                    "total": len(pods),
-                    "running": running,
-                    "severity": HealthSeverity.HEALTHY if running > 0 else HealthSeverity.UNHEALTHY,
-                }
-            except Exception:
-                health["components"]["flo"] = {"total": 0, "running": 0, "severity": HealthSeverity.UNKNOWN}
-
-            # Check TMM pods
-            try:
-                pods = api.get("pods", namespace="*", label_selector="app=f5-tmm")
-                running = sum(1 for p in pods if p.status.phase == "Running")
-                total = len(pods)
-                if total == 0:
-                    sev = HealthSeverity.UNKNOWN
-                elif running == total:
-                    sev = HealthSeverity.HEALTHY
-                elif running > 0:
-                    sev = HealthSeverity.DEGRADED
-                else:
-                    sev = HealthSeverity.UNHEALTHY
-                health["components"]["tmm"] = {
-                    "total": total,
-                    "running": running,
-                    "severity": sev,
-                }
-            except Exception:
-                health["components"]["tmm"] = {"total": 0, "running": 0, "severity": HealthSeverity.UNKNOWN}
-
-            # Check Gateways
-            try:
-                gateways = api.get("gateways", namespace="*")
-                programmed = sum(1 for g in gateways if any(
-                    c.get("type") == "Programmed" and c.get("status") == "True"
-                    for c in (g.status.get("conditions", []) if hasattr(g.status, 'get') else [])
-                ))
-                total = len(gateways)
-                if total == 0:
-                    sev = HealthSeverity.UNKNOWN
-                elif programmed == total:
-                    sev = HealthSeverity.HEALTHY
-                elif programmed > 0:
-                    sev = HealthSeverity.DEGRADED
-                else:
-                    sev = HealthSeverity.UNHEALTHY
-                health["components"]["gateways"] = {
-                    "total": total,
-                    "programmed": programmed,
-                    "severity": sev,
-                }
-            except Exception:
-                health["components"]["gateways"] = {"total": 0, "programmed": 0, "severity": HealthSeverity.UNKNOWN}
-
-            # Overall severity — worst component wins
-            severities = [c["severity"] for c in health["components"].values()]
-            if HealthSeverity.UNHEALTHY in severities:
-                health["overall_severity"] = HealthSeverity.UNHEALTHY
-            elif HealthSeverity.DEGRADED in severities:
-                health["overall_severity"] = HealthSeverity.DEGRADED
-            elif all(s == HealthSeverity.UNKNOWN for s in severities):
-                health["overall_severity"] = HealthSeverity.UNKNOWN
+        # Check TMM pods
+        try:
+            pods = (
+                core_v1.list_pod_for_all_namespaces(
+                    label_selector="app=f5-tmm",
+                    _request_timeout=DEFAULT_K8S_TIMEOUT,
+                ).items
+                or []
+            )
+            running = sum(1 for p in pods if getattr(p.status, "phase", None) == "Running")
+            total = len(pods)
+            if total == 0:
+                sev = HealthSeverity.UNKNOWN
+            elif running == total:
+                sev = HealthSeverity.HEALTHY
+            elif running > 0:
+                sev = HealthSeverity.DEGRADED
             else:
-                health["overall_severity"] = HealthSeverity.HEALTHY
+                sev = HealthSeverity.UNHEALTHY
+            health["components"]["tmm"] = {
+                "total": total,
+                "running": running,
+                "severity": sev,
+            }
+        except Exception:
+            health["components"]["tmm"] = {"total": 0, "running": 0, "severity": HealthSeverity.UNKNOWN}
 
-            return health
+        # Check Gateways
+        try:
+            gw_resp = custom_api.list_cluster_custom_object(
+                group="gateway.networking.k8s.io",
+                version="v1",
+                plural="gateways",
+                _request_timeout=DEFAULT_K8S_TIMEOUT,
+            )
+            gateways = gw_resp.get("items", []) if isinstance(gw_resp, dict) else []
+            programmed = sum(
+                1
+                for g in gateways
+                if any(
+                    c.get("type") == "Programmed" and c.get("status") == "True"
+                    for c in ((g.get("status") or {}).get("conditions") or [])
+                )
+            )
+            total = len(gateways)
+            if total == 0:
+                sev = HealthSeverity.UNKNOWN
+            elif programmed == total:
+                sev = HealthSeverity.HEALTHY
+            elif programmed > 0:
+                sev = HealthSeverity.DEGRADED
+            else:
+                sev = HealthSeverity.UNHEALTHY
+            health["components"]["gateways"] = {
+                "total": total,
+                "programmed": programmed,
+                "severity": sev,
+            }
+        except Exception:
+            health["components"]["gateways"] = {"total": 0, "programmed": 0, "severity": HealthSeverity.UNKNOWN}
+
+        # Overall severity — worst component wins
+        severities = [c["severity"] for c in health["components"].values()]
+        if HealthSeverity.UNHEALTHY in severities:
+            health["overall_severity"] = HealthSeverity.UNHEALTHY
+        elif HealthSeverity.DEGRADED in severities:
+            health["overall_severity"] = HealthSeverity.DEGRADED
+        elif all(s == HealthSeverity.UNKNOWN for s in severities):
+            health["overall_severity"] = HealthSeverity.UNKNOWN
+        else:
+            health["overall_severity"] = HealthSeverity.HEALTHY
+
+        return health
 
     except Exception as e:
         logger.error(f"Failed to get health for cluster {cluster_id}: {e}")
@@ -162,16 +189,17 @@ def check_cluster_health():
     Periodic task: check health of all clusters with active projects.
     Fires alerts when health severity changes.
     """
+    from types import SimpleNamespace
+
     redis = _get_redis()
 
-    with get_db_context() as db:
-        try:
-            from sqlalchemy import or_
+    try:
+        from sqlalchemy import or_
 
-            from models import KubernetesCluster, Project
+        from models import KubernetesCluster, Project
 
-            # Get all clusters that have kubeconfig credentials or belong to active projects
-            clusters = db.query(KubernetesCluster).outerjoin(
+        with get_db_context() as db:
+            rows = db.query(KubernetesCluster).outerjoin(
                 Project, KubernetesCluster.project_id == Project.id
             ).filter(
                 or_(
@@ -180,63 +208,65 @@ def check_cluster_health():
                     Project.deployed_count > 0,
                 )
             ).all()
+            clusters = [
+                SimpleNamespace(id=c.id, name=c.name, project_id=c.project_id)
+                for c in rows
+            ]
 
-            if not clusters:
-                return {"checked": 0, "alerts_fired": 0}
+        if not clusters:
+            return {"checked": 0, "alerts_fired": 0}
 
-            alerts_fired = 0
+        alerts_fired = 0
 
-            for cluster in clusters:
-                try:
-                    current_health = _get_cluster_health(cluster.id, db)
-                    if not current_health:
-                        continue
+        for cluster in clusters:
+            try:
+                current_health = _get_cluster_health(cluster.id)
+                if not current_health:
+                    continue
 
-                    current_severity = current_health.get("overall_severity", "unknown")
+                current_severity = current_health.get("overall_severity", "unknown")
 
-                    # Get previous health from Redis
-                    previous_severity = None
-                    if redis:
-                        cache_key = f"{HEALTH_STATE_PREFIX}{cluster.id}"
-                        previous_state = redis.get(cache_key)
-                        if previous_state:
-                            try:
-                                prev = json.loads(previous_state)
-                                previous_severity = prev.get("overall_severity")
-                            except json.JSONDecodeError:
-                                pass
+                # Get previous health from Redis
+                previous_severity = None
+                if redis:
+                    cache_key = f"{HEALTH_STATE_PREFIX}{cluster.id}"
+                    previous_state = redis.get(cache_key)
+                    if previous_state:
+                        try:
+                            prev = json.loads(previous_state)
+                            previous_severity = prev.get("overall_severity")
+                        except json.JSONDecodeError:
+                            pass
 
-                        # Store current state
-                        redis.setex(
-                            cache_key,
-                            3600,  # 1 hour TTL
-                            json.dumps(current_health),
-                        )
+                    redis.setex(
+                        cache_key,
+                        3600,
+                        json.dumps(current_health),
+                    )
 
-                    # Fire alert if severity changed
-                    if previous_severity and current_severity != previous_severity:
+                if previous_severity and current_severity != previous_severity:
+                    with get_db_context() as alert_db:
                         _fire_health_alert(
-                            db, cluster, current_health, current_severity, previous_severity
+                            alert_db, cluster, current_health, current_severity, previous_severity
                         )
-                        db.commit()
-                        alerts_fired += 1
-
-                    # Also alert if unhealthy (even if not changed) — first detection
-                    elif previous_severity is None and current_severity == HealthSeverity.UNHEALTHY:
+                        alert_db.commit()
+                    alerts_fired += 1
+                elif previous_severity is None and current_severity == HealthSeverity.UNHEALTHY:
+                    with get_db_context() as alert_db:
                         _fire_health_alert(
-                            db, cluster, current_health, current_severity, "unknown"
+                            alert_db, cluster, current_health, current_severity, "unknown"
                         )
-                        db.commit()
-                        alerts_fired += 1
+                        alert_db.commit()
+                    alerts_fired += 1
 
-                except Exception as e:
-                    logger.error(f"Health check failed for cluster {cluster.id} ({cluster.name}): {e}")
+            except Exception as e:
+                logger.error(f"Health check failed for cluster {cluster.id} ({cluster.name}): {e}")
 
-            return {"checked": len(clusters), "alerts_fired": alerts_fired}
+        return {"checked": len(clusters), "alerts_fired": alerts_fired}
 
-        except Exception as e:
-            logger.error(f"Health monitor task failed: {e}")
-            return {"error": str(e)}
+    except Exception as e:
+        logger.error(f"Health monitor task failed: {e}")
+        return {"error": str(e)}
 
 
 def _fire_health_alert(

@@ -127,6 +127,14 @@ class _Breaker:
             self.opened_at = time.monotonic()
 
 
+def _is_non_reachability_client_error(exc: BaseException) -> bool:
+    """True for 4xx responses (e.g. 404 absent CRD, 409 conflict, 422 invalid) that do NOT mean target is down."""
+    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+    if isinstance(status, int) and 400 <= status < 500 and status not in (401, 403, 408, 429):
+        return True
+    return False
+
+
 def categorize_exception(exc: BaseException) -> ErrorCategory:
     """Best-effort classification of an arbitrary exception.
 
@@ -247,14 +255,17 @@ def with_breaker(target_type: str, *, target_id_arg: str = "cluster_id") -> Call
                 try:
                     result = await fn(*args, **kwargs)
                 except BaseException as exc:
-                    latency_ms = (time.monotonic() - start) * 1000
-                    category = categorize_exception(exc)
-                    reg.record_real_call(
-                        target_type, target_id,
-                        success=False,
-                        error_category=category,
-                        latency_ms=latency_ms,
-                    )
+                    if not _is_non_reachability_client_error(exc):
+                        latency_ms = (time.monotonic() - start) * 1000
+                        category = categorize_exception(exc)
+                        reg.record_real_call(
+                            target_type, target_id,
+                            success=False,
+                            error_category=category,
+                            latency_ms=latency_ms,
+                        )
+                    else:
+                        reg.clear_half_open_inflight(target_type, target_id)
                     raise
                 latency_ms = (time.monotonic() - start) * 1000
                 reg.record_real_call(
@@ -277,14 +288,17 @@ def with_breaker(target_type: str, *, target_id_arg: str = "cluster_id") -> Call
                 try:
                     result = fn(*args, **kwargs)
                 except BaseException as exc:
-                    latency_ms = (time.monotonic() - start) * 1000
-                    category = categorize_exception(exc)
-                    reg.record_real_call(
-                        target_type, target_id,
-                        success=False,
-                        error_category=category,
-                        latency_ms=latency_ms,
-                    )
+                    if not _is_non_reachability_client_error(exc):
+                        latency_ms = (time.monotonic() - start) * 1000
+                        category = categorize_exception(exc)
+                        reg.record_real_call(
+                            target_type, target_id,
+                            success=False,
+                            error_category=category,
+                            latency_ms=latency_ms,
+                        )
+                    else:
+                        reg.clear_half_open_inflight(target_type, target_id)
                     raise
                 latency_ms = (time.monotonic() - start) * 1000
                 reg.record_real_call(

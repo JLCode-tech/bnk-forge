@@ -26,10 +26,13 @@ inside BNK-Forge:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -219,13 +222,31 @@ def _build_profile_providers_spec(route: dict[str, Any]) -> list[dict[str, Any]]
 
 _CLUSTER_STATE: dict[int, dict[str, Any]] = {}
 _REDIS_STATE_TTL = 86400
+_OVERVIEW_CACHE_TTL_SEC = 25
+_OVERVIEW_CLUSTER_TIMEOUT_SEC = 6.0
 _DB_STATE_KEY_PREFIX = "aigw.governance.state.v4."
 _DB_STATE_CATEGORY = "ai_governance"
+_SHORT_LIVED_DB = object()
 
 
 def _is_real_db_session(db: Any) -> bool:
-    """Return True only for a genuine SQLAlchemy Session (not test MagicMocks)."""
-    return isinstance(db, Session)
+    """Return True for a genuine SQLAlchemy Session or short-lived pool sentinel (not test MagicMocks)."""
+    return db is _SHORT_LIVED_DB or isinstance(db, Session)
+
+
+@contextmanager
+def _db_scope(db: Any):
+    """Yield an active SQLAlchemy Session for fast <5ms DB operations, releasing pooled sessions promptly."""
+    if db is _SHORT_LIVED_DB:
+        from database import get_db_context
+
+        with get_db_context() as session:
+            yield session
+        return
+    if isinstance(db, Session):
+        yield db
+        return
+    yield None
 
 
 def _state_has_data(state: dict[str, Any]) -> bool:
@@ -250,64 +271,73 @@ def _state_has_data(state: dict[str, Any]) -> bool:
     )
 
 
-def _load_cluster_state_from_db(db: Session | None, cluster_id: int) -> dict[str, Any] | None:
+def _load_cluster_state_from_db(db: Any, cluster_id: int) -> dict[str, Any] | None:
     if not _is_real_db_session(db):
         return None
     key = f"{_DB_STATE_KEY_PREFIX}{cluster_id}"
-    try:
-        setting = db.query(ApplicationSetting).filter(ApplicationSetting.key == key).first()
-        if setting and isinstance(setting.value, str) and setting.value.strip():
-            parsed = json.loads(setting.value)
-            if isinstance(parsed, dict) and "tenants" in parsed:
-                return parsed
-    except Exception as exc:
-        logger.debug("PostgreSQL read skipped for AI governance state %s: %s", cluster_id, exc)
+    with _db_scope(db) as session:
+        if session is None:
+            return None
         try:
-            db.rollback()
-        except Exception:
-            pass
+            setting = session.query(ApplicationSetting).filter(ApplicationSetting.key == key).first()
+            if setting and isinstance(setting.value, str) and setting.value.strip():
+                parsed = json.loads(setting.value)
+                if isinstance(parsed, dict) and "tenants" in parsed:
+                    return parsed
+        except Exception as exc:
+            logger.debug("PostgreSQL read skipped for AI governance state %s: %s", cluster_id, exc)
+            try:
+                session.rollback()
+            except Exception:
+                pass
     return None
 
 
-def _has_persisted_db_state(db: Session | None, cluster_id: int) -> bool:
+def _has_persisted_db_state(db: Any, cluster_id: int) -> bool:
     if not _is_real_db_session(db):
         return False
     key = f"{_DB_STATE_KEY_PREFIX}{cluster_id}"
-    try:
-        return db.query(ApplicationSetting.id).filter(ApplicationSetting.key == key).first() is not None
-    except Exception:
-        return False
+    with _db_scope(db) as session:
+        if session is None:
+            return False
+        try:
+            return session.query(ApplicationSetting.id).filter(ApplicationSetting.key == key).first() is not None
+        except Exception:
+            return False
 
 
-def _save_cluster_state_to_db(db: Session | None, cluster_id: int, state: dict[str, Any]) -> None:
+def _save_cluster_state_to_db(db: Any, cluster_id: int, state: dict[str, Any]) -> None:
     if not _is_real_db_session(db):
         return
     key = f"{_DB_STATE_KEY_PREFIX}{cluster_id}"
-    try:
-        serialized = json.dumps(state, default=str)
-        setting = db.query(ApplicationSetting).filter(ApplicationSetting.key == key).first()
-        if setting is not None:
-            setting.value = serialized
-            setting.value_type = "json"
-            setting.category = _DB_STATE_CATEGORY
-            setting.updated_at = datetime.now(UTC)
-        else:
-            db.add(
-                ApplicationSetting(
-                    key=key,
-                    value=serialized,
-                    value_type="json",
-                    category=_DB_STATE_CATEGORY,
-                    description=f"Durable AI Gateway & DSSM governance state for cluster {cluster_id}",
-                )
-            )
-        db.commit()
-    except Exception as exc:
-        logger.debug("PostgreSQL write failed for AI governance state %s: %s", cluster_id, exc)
+    with _db_scope(db) as session:
+        if session is None:
+            return
         try:
-            db.rollback()
-        except Exception:
-            pass
+            serialized = json.dumps(state, default=str)
+            setting = session.query(ApplicationSetting).filter(ApplicationSetting.key == key).first()
+            if setting is not None:
+                setting.value = serialized
+                setting.value_type = "json"
+                setting.category = _DB_STATE_CATEGORY
+                setting.updated_at = datetime.now(UTC)
+            else:
+                session.add(
+                    ApplicationSetting(
+                        key=key,
+                        value=serialized,
+                        value_type="json",
+                        category=_DB_STATE_CATEGORY,
+                        description=f"Durable AI Gateway & DSSM governance state for cluster {cluster_id}",
+                    )
+                )
+            session.commit()
+        except Exception as exc:
+            logger.debug("PostgreSQL write failed for AI governance state %s: %s", cluster_id, exc)
+            try:
+                session.rollback()
+            except Exception:
+                pass
 
 
 def _sync_derived_fields(state: dict[str, Any]) -> dict[str, Any]:
@@ -396,12 +426,20 @@ def _sync_derived_fields(state: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
-def _save_cluster_state(cluster_id: int, state: dict[str, Any], db: Session | None = None) -> None:
+def _save_cluster_state(
+    cluster_id: int,
+    state: dict[str, Any],
+    db: Any = None,
+    *,
+    invalidate_overview: bool = True,
+) -> None:
     _sync_derived_fields(state)
     _CLUSTER_STATE[cluster_id] = state
     _save_cluster_state_to_db(db, cluster_id, state)
     try:
         cache.set(f"aigw:gov:state:v4:{cluster_id}", state, ttl_seconds=_REDIS_STATE_TTL)
+        if invalidate_overview and db is not None:
+            cache.delete_pattern("aigw:gov:overview:*")
     except Exception:
         logger.debug("Redis cache unavailable for AI governance state %s", cluster_id)
 
@@ -832,12 +870,23 @@ def _build_k8s_custom_resources_from_state(state: dict[str, Any]) -> dict[str, l
 class AiGatewayGovernanceService:
     """Multi-cluster BNK 2.4.1 AI Gateway & DSSM Governance orchestrator."""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: Any = _SHORT_LIVED_DB) -> None:
         self.db = db
-        self._k8s = KubernetesService(db)
+        self._k8s = KubernetesService(None if db is _SHORT_LIVED_DB else db)
 
     def _target_clusters(self, cluster_id: int | None = None, project_id: int | None = None) -> list[tuple[int, str]]:
-        if self.db is not None:
+        if self.db is _SHORT_LIVED_DB:
+            with _db_scope(self.db) as session:
+                if session is not None:
+                    q = session.query(KubernetesCluster).filter(KubernetesCluster.status == "active")
+                    if cluster_id is not None:
+                        q = q.filter(KubernetesCluster.id == cluster_id)
+                    if project_id is not None:
+                        q = q.filter(KubernetesCluster.project_id == project_id)
+                    rows = list(q.order_by(KubernetesCluster.name.asc()).all() or [])
+                    if rows:
+                        return [(int(c.id), str(c.name)) for c in rows]
+        elif self.db is not None:
             q = self.db.query(KubernetesCluster).filter(KubernetesCluster.status == "active")
             if cluster_id is not None:
                 q = q.filter(KubernetesCluster.id == cluster_id)
@@ -850,17 +899,29 @@ class AiGatewayGovernanceService:
         fallback_id = cluster_id or 1
         return [(fallback_id, f"bnk-cluster-{fallback_id}")]
 
-    def _sync_live_cluster_resources(self, cid: int, cname: str, state: dict[str, Any]) -> None:
+    def _sync_live_cluster_resources(
+        self,
+        cid: int,
+        cname: str,
+        state: dict[str, Any],
+        *,
+        persist: bool = True,
+    ) -> None:
         """Best-effort sync of live BNK 2.4.1 AI Gateway & CNF CRDs from the cluster when reachable."""
-        # Skip live K8s API calls if no real cluster rows exist in DB (e.g. unit test MagicMock)
         if self.db is None:
             return
         now_ts = time.time()
         if now_ts - float(state.get("_last_live_sync_ts") or 0.0) < 60.0:
             return
         try:
-            row = self.db.query(KubernetesCluster).filter(KubernetesCluster.id == cid).first()
-            if not row or not isinstance(getattr(row, "id", None), int):
+            if self.db is _SHORT_LIVED_DB:
+                with _db_scope(self.db) as session:
+                    row = session.query(KubernetesCluster).filter(KubernetesCluster.id == cid).first() if session else None
+                    has_real_cluster = bool(row and isinstance(getattr(row, "id", None), int))
+            else:
+                row = self.db.query(KubernetesCluster).filter(KubernetesCluster.id == cid).first()
+                has_real_cluster = bool(row and isinstance(getattr(row, "id", None), int))
+            if not has_real_cluster:
                 return
         except Exception:
             return
@@ -1265,7 +1326,7 @@ class AiGatewayGovernanceService:
                 _provider_for,
             )
 
-            obs_svc = LlmObservabilityService(self.db)
+            obs_svc = LlmObservabilityService(None if self.db is _SHORT_LIVED_DB else self.db)
             api_client = obs_svc._client(cid)
             if api_client is not None:
                 ch_rows, _ = obs_svc._ch_query(
@@ -1293,7 +1354,7 @@ class AiGatewayGovernanceService:
                     WHERE if(model != '', model, if(served_model != '', served_model, '')) != ''
                       AND toUInt16OrZero(toString(http_status)) > 0
                     ORDER BY ts_ms DESC
-                    LIMIT 30
+                    LIMIT 100
                     """,
                 )
                 if ch_rows:
@@ -1432,10 +1493,11 @@ class AiGatewayGovernanceService:
             pass
 
         state["_last_live_sync_ts"] = time.time()
-        if _state_has_data(state) or _has_persisted_db_state(self.db, cid):
-            _save_cluster_state(cid, state, db=self.db)
-        else:
-            _save_cluster_state(cid, state, db=None)
+        if persist:
+            if _state_has_data(state) or _has_persisted_db_state(self.db, cid):
+                _save_cluster_state(cid, state, db=self.db, invalidate_overview=False)
+            else:
+                _save_cluster_state(cid, state, db=None, invalidate_overview=False)
 
     def _build_readiness_checks(self, state: dict[str, Any]) -> list[AiReadinessCheckItem]:
         cid = state["cluster_id"]
@@ -1595,7 +1657,68 @@ class AiGatewayGovernanceService:
         namespace: str | None = None,
     ) -> AiGovernanceOverviewResponse:
         """Aggregate multi-cluster AI Gateway catalog, routes, DSSM governance, readiness, and Dependency Fabric topology."""
+        overview_cache_key = f"aigw:gov:overview:v1:{cluster_id}:{project_id}:{namespace or 'all'}"
+        if self.db is _SHORT_LIVED_DB:
+            cached_ov = cache.get(overview_cache_key)
+            if isinstance(cached_ov, dict):
+                return AiGovernanceOverviewResponse(**cached_ov)
+
         targets = self._target_clusters(cluster_id=cluster_id, project_id=project_id)
+
+        # Load persisted / cached baseline per cluster on the calling thread (<5ms total),
+        # releasing any pooled DB session before parallel remote cluster sync.
+        states_by_cid: dict[int, dict[str, Any]] = {}
+        for cid, cname in targets:
+            states_by_cid[cid] = copy.deepcopy(_ensure_cluster_seed(cid, cname, db=self.db))
+
+        now_ts = time.time()
+        if self.db is _SHORT_LIVED_DB and targets:
+            stale_targets = [
+                (cid, cname)
+                for cid, cname in targets
+                if now_ts - float(states_by_cid[cid].get("_last_live_sync_ts") or 0.0) >= 60.0
+            ]
+            if stale_targets:
+                def _sync_worker(c_id: int, c_name: str, working_state: dict[str, Any]) -> dict[str, Any]:
+                    worker_svc = AiGatewayGovernanceService(db=_SHORT_LIVED_DB)
+                    worker_svc._sync_live_cluster_resources(c_id, c_name, working_state, persist=False)
+                    return working_state
+
+                ex = ThreadPoolExecutor(max_workers=min(len(stale_targets), 4))
+                try:
+                    fut_map = {
+                        ex.submit(_sync_worker, cid, cname, copy.deepcopy(states_by_cid[cid])): (cid, cname)
+                        for cid, cname in stale_targets
+                    }
+                    done, _ = wait(fut_map.keys(), timeout=_OVERVIEW_CLUSTER_TIMEOUT_SEC)
+                    for fut, (cid, cname) in fut_map.items():
+                        if fut in done:
+                            try:
+                                synced = fut.result()
+                                states_by_cid[cid] = synced
+                                if _state_has_data(synced) or _has_persisted_db_state(self.db, cid):
+                                    _save_cluster_state(cid, synced, db=self.db, invalidate_overview=False)
+                                else:
+                                    _save_cluster_state(cid, synced, db=None, invalidate_overview=False)
+                                continue
+                            except Exception as exc:
+                                logger.warning("AI governance sync failed for cluster %s (%s): %s", cname, cid, exc)
+                        else:
+                            logger.warning(
+                                "AI governance sync timed out after %.1fs for cluster %s (%s); using persisted state",
+                                _OVERVIEW_CLUSTER_TIMEOUT_SEC,
+                                cname,
+                                cid,
+                            )
+                        # Fall back to persisted state loaded from DB / cache and apply brief retry cooldown
+                        fallback_state = states_by_cid[cid]
+                        fallback_state["_last_live_sync_ts"] = time.time() - 45.0
+                        _CLUSTER_STATE[cid] = fallback_state
+                finally:
+                    ex.shutdown(wait=False, cancel_futures=True)
+        else:
+            for cid, cname in targets:
+                self._sync_live_cluster_resources(cid, cname, states_by_cid[cid])
 
         tenants: list[AiTenantSummary] = []
         providers: list[AiProviderSummary] = []
@@ -1611,8 +1734,7 @@ class AiGatewayGovernanceService:
         all_edges: list[dict[str, Any]] = []
 
         for cid, cname in targets:
-            state = _ensure_cluster_seed(cid, cname, db=self.db)
-            self._sync_live_cluster_resources(cid, cname, state)
+            state = _sync_derived_fields(states_by_cid[cid])
             ns_providers = self._filter_by_namespace(state["providers"], namespace)
             ns_models = self._filter_by_namespace(state["models"], namespace)
             ns_routes = self._filter_by_namespace(state["routes"], namespace)
@@ -1695,7 +1817,9 @@ class AiGatewayGovernanceService:
                 ed["target"] = f"{prefix}{ed['target']}"
                 all_edges.append(ed)
 
-        return AiGovernanceOverviewResponse(
+        request_audit_logs.sort(key=lambda item: item.timestamp or "", reverse=True)
+
+        resp = AiGovernanceOverviewResponse(
             available=True,
             endpoint="https://f5-cne-controller-api.f5-bnk.svc:8443/api/v1/tenants",
             updated_at=_now_iso(),
@@ -1713,6 +1837,12 @@ class AiGatewayGovernanceService:
             topology_nodes=all_nodes,
             topology_edges=all_edges,
         )
+        if self.db is _SHORT_LIVED_DB:
+            try:
+                cache.set(overview_cache_key, resp.model_dump(mode="json"), ttl_seconds=_OVERVIEW_CACHE_TTL_SEC)
+            except Exception:
+                pass
+        return resp
 
     def create_tenant(self, req: CreateAiTenantRequest) -> AiGovernanceMutationResponse:
         targets = self._target_clusters(cluster_id=req.cluster_id)

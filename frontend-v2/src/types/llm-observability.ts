@@ -11,8 +11,8 @@
  * of crashing when Loki is unreachable.
  */
 
-/** Time-range presets mapped to Loki start/end nanosecond bounds server-side. */
-export type LlmTimeRange = "1h" | "6h" | "24h" | "7d";
+/** Time-range presets mapped to ClickHouse / Loki start/end bounds server-side. */
+export type LlmTimeRange = "1h" | "6h" | "24h" | "7d" | "30d";
 
 /** Shared degradation envelope on every observability response. */
 export interface LlmEnvelope {

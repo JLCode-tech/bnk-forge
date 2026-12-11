@@ -15,10 +15,9 @@ from services.reachability import with_breaker
 
 logger = logging.getLogger(__name__)
 
-# (connect, read) timeout for resource list calls. The ApiClient has retries
-# disabled, so this bounds how long one unreachable cluster can hold a worker.
-_LIST_REQUEST_TIMEOUT = (5, 15)
-_CUSTOM_LIST_REQUEST_TIMEOUT = (5, 30)
+# (connect, read) timeout for resource list calls.
+_LIST_REQUEST_TIMEOUT = (3, 8)
+_CUSTOM_LIST_REQUEST_TIMEOUT = (3, 8)
 
 # Single source-of-truth: api_group → typed client class.
 # Anything NOT in this map falls through to CustomObjectsApi.

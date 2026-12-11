@@ -153,39 +153,41 @@ async def lifespan(app: FastAPI):
     logger.info("BNK-Forge Startup")
     logger.info("=" * 60)
 
-    # Database init and lock-column assertion are fatal — everything else is best-effort.
-    # assert_lock_columns_step calls sys.exit(1) if migration hasn't been run.
-    FATAL_STEPS = [
-        ("Database", init_database_step),
-        # Repo-wide ORM-vs-DB drift gate (#161): fails loud if the DB is missing a
-        # table/column the code expects. assert_lock_columns_step stays as a
-        # targeted, fast check for the four lock columns — the general gate is the
-        # net for everything else.
-        ("Schema drift", assert_metadata_matches_db_step),
-        ("Lock columns", assert_lock_columns_step),
-    ]
-    # Clear any stale maintenance mode flag from previous crash/restart
-    try:
-        clear_maintenance_mode()
-        logger.info("Cleared any stale maintenance mode flag")
-    except Exception as e:
-        logger.warning(f"Could not clear maintenance mode (Redis may be unavailable): {e}")
+    one_shot_done = os.getenv("BNK_ONE_SHOT_INIT_DONE") == "1"
+    if one_shot_done:
+        FATAL_STEPS = [("Database", init_database_step)]
+        BEST_EFFORT_STEPS = [
+            ("Scheduler", lambda: start_scheduler_step(scheduler)),
+            ("SSH tunnel manager", init_ssh_tunnel_manager_step),
+            ("Service registry", populate_service_registry_step),
+        ]
+    else:
+        FATAL_STEPS = [
+            ("Database", init_database_step),
+            ("Schema drift", assert_metadata_matches_db_step),
+            ("Lock columns", assert_lock_columns_step),
+        ]
+        try:
+            clear_maintenance_mode()
+            logger.info("Cleared any stale maintenance mode flag")
+        except Exception as e:
+            logger.warning(f"Could not clear maintenance mode (Redis may be unavailable): {e}")
 
-    BEST_EFFORT_STEPS = [
-        ("System defaults", seed_defaults_step),
-        ("BNK deployable releases", seed_deployable_releases_step),
-        ("Python module catalog", seed_python_modules_step),
-        ("k8s builtin modules", seed_k8s_builtin_modules_step),
-        ("Module catalog sync", sync_module_catalog_step),
-        ("cli-bnkctl modules", seed_cli_bnkctl_modules_step),
-        ("Stack templates", seed_stack_templates_step),
-        ("Auth", seed_auth_step),
-        ("Built-in agent token", mint_builtin_agent_token_step),
-        ("Stale state cleanup", cleanup_stale_state_step),
-        ("Scheduler", lambda: start_scheduler_step(scheduler)),
-        ("SSH tunnel manager", init_ssh_tunnel_manager_step),
-        ("Service registry", populate_service_registry_step),
-    ]
+        BEST_EFFORT_STEPS = [
+            ("System defaults", seed_defaults_step),
+            ("BNK deployable releases", seed_deployable_releases_step),
+            ("Python module catalog", seed_python_modules_step),
+            ("k8s builtin modules", seed_k8s_builtin_modules_step),
+            ("Module catalog sync", sync_module_catalog_step),
+            ("cli-bnkctl modules", seed_cli_bnkctl_modules_step),
+            ("Stack templates", seed_stack_templates_step),
+            ("Auth", seed_auth_step),
+            ("Built-in agent token", mint_builtin_agent_token_step),
+            ("Stale state cleanup", cleanup_stale_state_step),
+            ("Scheduler", lambda: start_scheduler_step(scheduler)),
+            ("SSH tunnel manager", init_ssh_tunnel_manager_step),
+            ("Service registry", populate_service_registry_step),
+        ]
 
     for name, step in FATAL_STEPS:
         try:
@@ -207,16 +209,21 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.error(f"✗ {name}: {e}")
 
-    # Start WebSocket service (async — can't be a sync step)
+    # Start WebSocket service + cross-worker WS relay (async — can't be a sync step)
     subscriber_task = None
     keepalive_task = None
+    ws_relay_task = None
     try:
+        from routes import benchmarks as _bench_routes
         from services.websocket_service import keepalive_task as keepalive_fn
         from services.websocket_service import start_redis_subscriber
+        from services.ws_worker_relay import start_ws_worker_relay
 
+        _bench_routes._main_loop = asyncio.get_running_loop()
         subscriber_task = asyncio.create_task(start_redis_subscriber())
         keepalive_task = asyncio.create_task(keepalive_fn())
-        logger.info("✓ WebSocket service (Redis subscriber + keepalive)")
+        ws_relay_task = asyncio.create_task(start_ws_worker_relay())
+        logger.info("✓ WebSocket service (Redis subscriber + keepalive + multi-worker relay)")
     except Exception as e:
         logger.error(f"✗ WebSocket service: {e}")
 
@@ -274,6 +281,12 @@ async def lifespan(app: FastAPI):
         keepalive_task.cancel()
         try:
             await keepalive_task
+        except asyncio.CancelledError:
+            pass
+    if ws_relay_task:
+        ws_relay_task.cancel()
+        try:
+            await ws_relay_task
         except asyncio.CancelledError:
             pass
 

@@ -102,7 +102,18 @@ else
 fi
 echo "Database ready"
 
+# Run one-shot DB/token/catalog initialization once before forking uvicorn workers
+if [ "$1" = "uvicorn" ]; then
+    echo "Running one-shot startup initialization..."
+    python -c "from startup_steps import run_one_shot_init; run_one_shot_init()"
+    export BNK_ONE_SHOT_INIT_DONE=1
+    case " $* " in
+        *" --workers "*|*" --reload "*) ;;
+        *) set -- "$@" --workers "${UVICORN_WORKERS:-4}" ;;
+    esac
+fi
+
 # Execute CMD from Dockerfile
 echo ""
-echo "Starting application..."
+echo "Starting application ($*)..."
 exec "$@"

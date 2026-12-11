@@ -6955,6 +6955,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/upgrade/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Upgrade Status
+         * @description Get persisted upgrade state (UP-003).
+         *
+         *     Accessible to any authenticated session so global UI banners never emit 403
+         *     noise; detailed upgrade log lines are included only for admin users.
+         */
+        get: operations["get_upgrade_status_api_system_upgrade_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system/queue-metrics": {
         parameters: {
             query?: never;
@@ -7300,30 +7323,6 @@ export interface paths {
          * @description Get current and available system versions, plus upgrade readiness.
          */
         get: operations["get_system_version_api_system_version_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/system/upgrade/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Upgrade Status
-         * @description Get persisted upgrade state (UP-003).
-         *
-         *     Returns the last/current upgrade state from the DB.
-         *     The frontend uses this to recover state after a page refresh or
-         *     reconnection during an upgrade.
-         */
-        get: operations["get_upgrade_status_api_system_upgrade_status_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -40347,6 +40346,26 @@ export interface operations {
             };
         };
     };
+    get_upgrade_status_api_system_upgrade_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
     get_queue_metrics_api_system_queue_metrics_get: {
         parameters: {
             query?: never;
@@ -40795,26 +40814,6 @@ export interface operations {
         };
     };
     get_system_version_api_system_version_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    get_upgrade_status_api_system_upgrade_status_get: {
         parameters: {
             query?: never;
             header?: never;
