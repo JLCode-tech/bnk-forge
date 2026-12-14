@@ -6,11 +6,13 @@ Extracted from the monolithic kubernetes.py to avoid duplication.
 
 import logging
 import subprocess
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, model_validator
 
 from models import KubernetesCluster
+from services.kubernetes.auth_lifecycle import introspect_cluster_auth
 from services.platform_context_service import PlatformContextService
 from utils.provider_config import normalize_cloud_provider
 from utils.validators import (
@@ -49,6 +51,13 @@ def serialize_cluster(
     are the surfaces that actually consume it).
     """
     platform_context = PlatformContextService.serialize_cluster_context(cluster)
+    steady_state_auth_mode, ephemeral_exec_command = introspect_cluster_auth(cluster)
+    meta = getattr(cluster, "meta_data", None)
+    auth_handoff_warning = (
+        meta.get("auth_handoff_warning")
+        if isinstance(meta, dict) and isinstance(meta.get("auth_handoff_warning"), str)
+        else None
+    )
 
     result = {
         "id": cluster.id,
@@ -72,6 +81,9 @@ def serialize_cluster(
         "integration_status": cluster.integration_status,
         "zones": list(cluster.zones or []),
         "access_method": cluster.access_method,
+        "steady_state_auth_mode": steady_state_auth_mode,
+        "ephemeral_exec_command": ephemeral_exec_command,
+        "auth_handoff_warning": auth_handoff_warning,
         "last_synced_at": cluster.last_synced_at.isoformat() if cluster.last_synced_at else None,
         "created_at": cluster.created_at.isoformat() if cluster.created_at else None,
         # SSH tunnel per-cluster config
@@ -173,11 +185,12 @@ def run_kubectl(cmd, timeout: int = 30):
 class ClusterCreateRequest(BaseModel):
     """Request model for creating a Kubernetes cluster configuration."""
     name: str
-    kubeconfig: str  # Base64 encoded kubeconfig YAML
+    kubeconfig: str | None = None  # Base64 encoded kubeconfig YAML (optional when outbound_agent)
     cloud_provider: str | None = None  # aws, azure, gcp, ibm, on-prem, other
     region: str | None = None
     context: str | None = None  # kubectl context name (optional, will auto-detect)
     default_namespace: str | None = "default"
+    steady_state_mode: Literal["service_account", "outbound_agent", "keep_kubeconfig"] = "service_account"
     # SSH tunnel: opt-in per-cluster toggle + remote K8s endpoint
     ssh_tunnel_enabled: bool | None = False
     ssh_remote_k8s_host: str | None = "localhost"
@@ -189,6 +202,8 @@ class ClusterCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_region(self):
+        if self.steady_state_mode != "outbound_agent" and not self.kubeconfig:
+            raise ValueError("kubeconfig is required unless steady_state_mode is 'outbound_agent'")
         # Canonicalize provider case so "IBM" == "ibm" everywhere downstream.
         self.cloud_provider = normalize_cloud_provider(self.cloud_provider)
         if self.cloud_provider in {"aws", "eks"}:
@@ -210,6 +225,7 @@ class ClusterUpdateRequest(BaseModel):
     region: str | None = None
     context: str | None = None
     default_namespace: str | None = None
+    steady_state_mode: Literal["service_account", "outbound_agent", "keep_kubeconfig"] | None = None
     # SSH tunnel
     ssh_tunnel_enabled: bool | None = None
     ssh_remote_k8s_host: str | None = None
@@ -234,6 +250,11 @@ class ClusterUpdateRequest(BaseModel):
         if self.cloud_provider == "gcp":
             validate_gcp_region(self.region, field_name="region")
         return self
+
+
+class DetectClustersRequest(BaseModel):
+    """Optional steady-state auth handoff preference for cloud/module cluster discovery."""
+    steady_state_mode: Literal["service_account", "outbound_agent", "keep_kubeconfig"] = "service_account"
 
 
 # ============================================================================

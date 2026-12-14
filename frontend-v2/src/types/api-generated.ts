@@ -654,6 +654,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/k8s/clusters/{cluster_id}/bootstrap-service-account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bootstrap Cluster Service Account
+         * @description Upgrade a cluster credential to a 24/7 static K8s ServiceAccount token (mutable access required).
+         */
+        post: operations["bootstrap_cluster_service_account_api_k8s_clusters__cluster_id__bootstrap_service_account_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/k8s/clusters/{cluster_id}/rotate-service-account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate Cluster Service Account
+         * @description Zero-downtime rotate a cluster's 24/7 K8s ServiceAccount token (mutable access required).
+         */
+        post: operations["rotate_cluster_service_account_api_k8s_clusters__cluster_id__rotate_service_account_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/k8s/clusters/{cluster_id}/test": {
         parameters: {
             query?: never;
@@ -17739,7 +17779,7 @@ export interface components {
             /** Name */
             name: string;
             /** Kubeconfig */
-            kubeconfig: string;
+            kubeconfig?: string | null;
             /** Cloud Provider */
             cloud_provider?: string | null;
             /** Region */
@@ -17751,6 +17791,12 @@ export interface components {
              * @default default
              */
             default_namespace: string | null;
+            /**
+             * Steady State Mode
+             * @default service_account
+             * @enum {string}
+             */
+            steady_state_mode: "service_account" | "outbound_agent" | "keep_kubeconfig";
             /**
              * Ssh Tunnel Enabled
              * @default false
@@ -17814,6 +17860,20 @@ export interface components {
              * @default false
              */
             is_protected: boolean;
+            /** Access Method */
+            access_method?: string | null;
+            /** Integration Status */
+            integration_status?: string | null;
+            /**
+             * Steady State Auth Mode
+             * @default static_kubeconfig
+             * @enum {string}
+             */
+            steady_state_auth_mode: "outbound_agent" | "service_account" | "static_kubeconfig" | "ephemeral_exec";
+            /** Ephemeral Exec Command */
+            ephemeral_exec_command?: string | null;
+            /** Auth Handoff Warning */
+            auth_handoff_warning?: string | null;
         };
         /** ClusterDeployResult */
         ClusterDeployResult: {
@@ -17910,6 +17970,16 @@ export interface components {
             zones?: string[];
             /** Access Method */
             access_method?: string | null;
+            /**
+             * Steady State Auth Mode
+             * @default static_kubeconfig
+             * @enum {string}
+             */
+            steady_state_auth_mode: "outbound_agent" | "service_account" | "static_kubeconfig" | "ephemeral_exec";
+            /** Ephemeral Exec Command */
+            ephemeral_exec_command?: string | null;
+            /** Auth Handoff Warning */
+            auth_handoff_warning?: string | null;
             /** Deployable Release Id */
             deployable_release_id?: number | null;
             /** Running Release Id */
@@ -18160,6 +18230,16 @@ export interface components {
             zones?: string[];
             /** Access Method */
             access_method?: string | null;
+            /**
+             * Steady State Auth Mode
+             * @default static_kubeconfig
+             * @enum {string}
+             */
+            steady_state_auth_mode: "outbound_agent" | "service_account" | "static_kubeconfig" | "ephemeral_exec";
+            /** Ephemeral Exec Command */
+            ephemeral_exec_command?: string | null;
+            /** Auth Handoff Warning */
+            auth_handoff_warning?: string | null;
             /** Deployable Release Id */
             deployable_release_id?: number | null;
             /** Running Release Id */
@@ -18188,6 +18268,8 @@ export interface components {
             context?: string | null;
             /** Default Namespace */
             default_namespace?: string | null;
+            /** Steady State Mode */
+            steady_state_mode?: ("service_account" | "outbound_agent" | "keep_kubeconfig") | null;
             /** Ssh Tunnel Enabled */
             ssh_tunnel_enabled?: boolean | null;
             /** Ssh Remote K8S Host */
@@ -19790,6 +19872,18 @@ export interface components {
              * @default false
              */
             force_destroy: boolean;
+        };
+        /**
+         * DetectClustersRequest
+         * @description Optional steady-state auth handoff preference for cloud/module cluster discovery.
+         */
+        DetectClustersRequest: {
+            /**
+             * Steady State Mode
+             * @default service_account
+             * @enum {string}
+             */
+            steady_state_mode: "service_account" | "outbound_agent" | "keep_kubeconfig";
         };
         /**
          * DeviceAS3PreviewRequest
@@ -26496,6 +26590,42 @@ export interface components {
             timeout: number;
         };
         /**
+         * ServiceAccountHandoffResponse
+         * @description Response for POST /api/k8s/clusters/{id}/(bootstrap|rotate)-service-account.
+         */
+        ServiceAccountHandoffResponse: {
+            /**
+             * Success
+             * @default true
+             */
+            success: boolean;
+            /** Message */
+            message: string;
+            /** Cluster Id */
+            cluster_id: number;
+            /** Cluster Name */
+            cluster_name: string;
+            /**
+             * Steady State Auth Mode
+             * @default service_account
+             * @enum {string}
+             */
+            steady_state_auth_mode: "outbound_agent" | "service_account" | "static_kubeconfig" | "ephemeral_exec";
+            /** Service Account Name */
+            service_account_name: string;
+            /** Service Account Namespace */
+            service_account_namespace: string;
+            /** Secret Name */
+            secret_name: string;
+            /**
+             * Previous Secret Deleted
+             * @default false
+             */
+            previous_secret_deleted: boolean;
+            /** Kubernetes Version */
+            kubernetes_version?: string | null;
+        };
+        /**
          * ServiceHealth
          * @description Health status of an individual service.
          */
@@ -29592,7 +29722,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DetectClustersRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -29623,7 +29757,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DetectClustersRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -29929,6 +30067,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClusterRefreshResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bootstrap_cluster_service_account_api_k8s_clusters__cluster_id__bootstrap_service_account_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceAccountHandoffResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_cluster_service_account_api_k8s_clusters__cluster_id__rotate_service_account_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceAccountHandoffResponse"];
                 };
             };
             /** @description Validation Error */

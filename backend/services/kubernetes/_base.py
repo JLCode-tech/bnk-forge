@@ -231,11 +231,19 @@ class KubernetesServiceBase:
                 c["cluster"].pop("certificate-authority-data", None)
                 c["cluster"].pop("certificate-authority", None)
 
+        # Once a cluster carries static K8s credentials (ServiceAccount bearer token or
+        # inline client cert/key with no exec block), bypass cloud IAM/SSO token lookup
+        # and overwrite across AWS/EKS, GCP/GKE, and Azure/AKS so steady-state auth
+        # survives cloud SSO expiry with zero cloud IAM calls.
+        from services.kubernetes.auth_lifecycle import has_static_k8s_credentials
+
+        has_static_creds = has_static_k8s_credentials(kubeconfig_dict, getattr(cluster, "context", None))
+
         # For EKS/AWS clusters, generate a bearer token using boto3 (Python-native)
         # so the API container does not need the AWS CLI binary. The worker
         # containers have `aws` and can use the exec-plugin kubeconfig directly,
         # but the slim API image intentionally omits heavy CLI tools.
-        if cluster.cloud_provider in ["eks", "aws"]:
+        if not has_static_creds and cluster.cloud_provider in ["eks", "aws"]:
             from services.credentials_service import (
                 CredentialUnavailableError,
                 get_cloud_credentials_env,
@@ -288,7 +296,7 @@ class KubernetesServiceBase:
         # key via google-auth (Python-native) and rewrite the kubeconfig user to
         # use it as a static token. Mirrors the EKS path: avoids needing
         # gke-gcloud-auth-plugin or gcloud inside the container.
-        elif cluster.cloud_provider in ["gke", "gcp"]:
+        elif not has_static_creds and cluster.cloud_provider in ["gke", "gcp"]:
             from services.credentials_service import get_gcp_service_account_info
 
             project, cred_db, cred_ctx = self._resolve_project_and_db(cluster)
@@ -324,7 +332,7 @@ class KubernetesServiceBase:
         # via pure Python OAuth2 token exchange and rewrite the kubeconfig user to
         # use it as a static token. Mirrors the EKS and GKE paths: avoids needing
         # `az` CLI or `kubelogin` inside the container and prevents token expiration.
-        elif cluster.cloud_provider in ["azure", "aks"]:
+        elif not has_static_creds and cluster.cloud_provider in ["azure", "aks"]:
             from services.credentials_service import get_azure_service_principal_info
 
             project, cred_db, cred_ctx = self._resolve_project_and_db(cluster)

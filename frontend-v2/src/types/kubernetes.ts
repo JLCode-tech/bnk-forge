@@ -88,6 +88,30 @@ export interface K8sRolloutStatus {
   message?: string;
 }
 
+export type SteadyStateMode =
+  | 'service_account'
+  | 'outbound_agent'
+  | 'keep_kubeconfig';
+
+export type SteadyStateAuthMode =
+  | 'outbound_agent'
+  | 'service_account'
+  | 'static_kubeconfig'
+  | 'ephemeral_exec';
+
+export interface ServiceAccountHandoffResponse {
+  success: boolean;
+  message: string;
+  cluster_id: number;
+  cluster_name: string;
+  steady_state_auth_mode: SteadyStateAuthMode;
+  service_account_name: string;
+  service_account_namespace: string;
+  secret_name: string;
+  previous_secret_deleted: boolean;
+  kubernetes_version?: string | null;
+}
+
 export interface K8sCluster {
   id: number;
   name: string;
@@ -105,6 +129,11 @@ export interface K8sCluster {
   project_id: number;
   is_protected?: boolean;
   node_count?: number | null;
+  access_method?: string | null;
+  integration_status?: string | null;
+  steady_state_auth_mode?: SteadyStateAuthMode;
+  ephemeral_exec_command?: string | null;
+  auth_handoff_warning?: string | null;
   last_synced_at?: string;
   created_at?: string;
   updated_at?: string;
@@ -156,11 +185,12 @@ export interface BnkClusterMemberAssignResponse {
 
 export interface K8sClusterCreateRequest {
   name: string;
-  kubeconfig: string; // Base64 encoded kubeconfig YAML
+  kubeconfig?: string | null; // Base64 encoded kubeconfig YAML (optional when outbound_agent)
   cloud_provider?: string;
   region?: string;
   context?: string;
   default_namespace?: string;
+  steady_state_mode?: SteadyStateMode;
   // SSH tunnel (opt-in per cluster)
   ssh_tunnel_enabled?: boolean;
   ssh_remote_k8s_host?: string;
@@ -176,6 +206,7 @@ export interface K8sClusterUpdateRequest {
   region?: string;
   context?: string;
   default_namespace?: string;
+  steady_state_mode?: SteadyStateMode | null;
   // SSH tunnel
   ssh_tunnel_enabled?: boolean;
   ssh_remote_k8s_host?: string;

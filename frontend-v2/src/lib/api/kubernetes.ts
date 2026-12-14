@@ -57,6 +57,8 @@ import type {
   BnkClusterConfigCreateRequest,
   BnkClusterMemberAssignRequest,
   BnkClusterMemberAssignResponse,
+  ServiceAccountHandoffResponse,
+  SteadyStateMode,
 } from "@/types";
 import type {
   ApiClusterCreateRequest,
@@ -123,7 +125,21 @@ export const kubernetesApi = {
       .post<K8sClusterTestResult>(`/api/k8s/clusters/${clusterId}/test`)
       .then((res) => res.data),
 
-  detectEKSClusters: (projectId: number) =>
+  bootstrapClusterServiceAccount: (clusterId: number) =>
+    apiClient
+      .post<ServiceAccountHandoffResponse>(
+        `/api/k8s/clusters/${clusterId}/bootstrap-service-account`,
+      )
+      .then((res) => res.data),
+
+  rotateClusterServiceAccount: (clusterId: number) =>
+    apiClient
+      .post<ServiceAccountHandoffResponse>(
+        `/api/k8s/clusters/${clusterId}/rotate-service-account`,
+      )
+      .then((res) => res.data),
+
+  detectEKSClusters: (projectId: number, steadyStateMode?: SteadyStateMode) =>
     apiClient
       .post<{
         success: boolean;
@@ -133,13 +149,21 @@ export const kubernetesApi = {
           name: string;
           module_id: number;
           status: string;
+          steady_state_auth_mode?: string;
+          warning?: string;
         }>;
         skipped: Array<{ module_id: number; reason: string }>;
         errors: Array<{ module_id: number; error: string }>;
-      }>(`/api/projects/${projectId}/k8s/clusters/detect-eks`)
+      }>(
+        `/api/projects/${projectId}/k8s/clusters/detect-eks`,
+        steadyStateMode ? { steady_state_mode: steadyStateMode } : undefined,
+      )
       .then((res) => res.data),
 
-  detectManagedClusters: (projectId: number) =>
+  detectManagedClusters: (
+    projectId: number,
+    steadyStateMode?: SteadyStateMode,
+  ) =>
     apiClient
       .post<{
         success: boolean;
@@ -149,13 +173,21 @@ export const kubernetesApi = {
           name: string;
           module_id: number;
           status: string;
+          steady_state_auth_mode?: string;
+          warning?: string;
         }>;
         skipped: Array<{ module_id: number; reason: string }>;
         errors: Array<{ module_id: number; error: string }>;
-      }>(`/api/projects/${projectId}/k8s/clusters/detect-eks`)
+      }>(
+        `/api/projects/${projectId}/k8s/clusters/detect-eks`,
+        steadyStateMode ? { steady_state_mode: steadyStateMode } : undefined,
+      )
       .then((res) => res.data),
 
-  detectClustersFromCredentials: (projectId: number) =>
+  detectClustersFromCredentials: (
+    projectId: number,
+    steadyStateMode?: SteadyStateMode,
+  ) =>
     apiClient
       .post<{
         success: boolean;
@@ -166,20 +198,33 @@ export const kubernetesApi = {
           name: string;
           provider: string;
           status: string;
+          steady_state_auth_mode?: string;
+          warning?: string;
         }>;
         skipped: Array<{ name: string; provider: string; reason: string }>;
         errors: Array<{ provider: string; name: string | null; error: string }>;
-      }>(`/api/projects/${projectId}/k8s/clusters/detect-credentials`)
+      }>(
+        `/api/projects/${projectId}/k8s/clusters/detect-credentials`,
+        steadyStateMode ? { steady_state_mode: steadyStateMode } : undefined,
+      )
       .then((res) => res.data),
 
   /**
    * Module outputs first, so clusters this project deployed stay linked to their module,
    * then the bound credential template (names already registered are skipped).
    */
-  detectClusters: async (projectId: number) => {
-    const fromModules = await kubernetesApi.detectManagedClusters(projectId);
-    const fromCredentials =
-      await kubernetesApi.detectClustersFromCredentials(projectId);
+  detectClusters: async (
+    projectId: number,
+    steadyStateMode?: SteadyStateMode,
+  ) => {
+    const fromModules = await kubernetesApi.detectManagedClusters(
+      projectId,
+      steadyStateMode,
+    );
+    const fromCredentials = await kubernetesApi.detectClustersFromCredentials(
+      projectId,
+      steadyStateMode,
+    );
     return {
       message: [fromModules.message, fromCredentials.message].join(". "),
       registered: [...fromModules.registered, ...fromCredentials.registered],
