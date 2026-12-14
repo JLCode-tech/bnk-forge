@@ -118,6 +118,7 @@ import {
   EstateSummaryBar,
 } from "@/components/fleet/FleetTrafficLights";
 import { AddClusterFlowDialog } from "@/components/k8s/AddClusterFlowDialog";
+import { ClusterAuthModeBadge } from "@/components/k8s/ClusterAuthModeControl";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
 import { useBnkConsumption } from "@/hooks/useSystem";
 import { BnkResourcesPanel } from "@/components/system/BnkResourcesPanel";
@@ -343,6 +344,7 @@ function AggregateStats({
 
 interface ClusterRowProps {
   op: FleetOperatorHealth;
+  cluster?: K8sCluster;
   selected: boolean;
   onToggleSelect: (operatorId: number) => void;
   onViewHealth: (op: FleetOperatorHealth) => void;
@@ -352,6 +354,7 @@ interface ClusterRowProps {
 
 const ClusterRow = memo(function ClusterRow({
   op,
+  cluster,
   selected,
   onToggleSelect,
   onViewHealth,
@@ -415,6 +418,15 @@ const ClusterRow = memo(function ClusterRow({
           <ClusterStatusBadge
             cluster={{ id: op.cluster_id, name: op.cluster_name }}
             showStatusLabel={isOffline || isReachUnreachable}
+          />
+          <ClusterAuthModeBadge
+            cluster={
+              cluster ?? {
+                id: op.cluster_id,
+                name: op.cluster_name,
+              }
+            }
+            showActions
           />
           {/* Three rendering modes for the BNK severity:
               1. Operator offline → hide entirely (no signal to report).
@@ -1172,6 +1184,7 @@ function OverviewView({ fleetId }: { fleetId?: number }) {
             <ClusterRow
               key={op.operator_uuid}
               op={op}
+              cluster={clustersById.get(op.cluster_id)}
               selected={selectedIds.includes(op.operator_id)}
               onToggleSelect={toggleSelect}
               onViewHealth={handleViewHealth}

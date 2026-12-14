@@ -198,12 +198,16 @@ def _write_kubeconfig(cluster: KubernetesCluster, db: Session) -> str:
         # CA allows it, legacy skip only as a fallback (#7).
         kubeconfig_content = rewrite_kubeconfig_for_tunnel(kubeconfig_content, tunnel_port)
 
+    from services.kubernetes.auth_lifecycle import has_static_k8s_credentials
+
+    has_static_creds = has_static_k8s_credentials(kubeconfig_content, getattr(cluster, "context", None))
+
     # For EKS/AWS clusters, mint a short-lived k8s-aws-v1 bearer token via boto3
     # STS presigned URL and rewrite the kubeconfig user to a static token
     # (mirroring the GKE path below and KubernetesService.load_kubeconfig).
     # This eliminates dependence on host `~/.aws` profiles (`--profile`), `--role-arn`
     # CLI flags, and thread-unsafe process-global `os.environ` mutations for helm/tofu.
-    if cluster.cloud_provider in ["eks", "aws"]:
+    if not has_static_creds and cluster.cloud_provider in ["eks", "aws"]:
         import yaml as yaml_lib
 
         from services.credentials_service import get_cloud_credentials_env
@@ -226,7 +230,7 @@ def _write_kubeconfig(cluster: KubernetesCluster, db: Session) -> str:
     # rewrite done by KubernetesService, so they hit the kubeconfig's
     # `gke-gcloud-auth-plugin` exec block which isn't installed in the
     # backend container.  Mirrors the EKS token-rewrite path on KubernetesService.
-    if cluster.cloud_provider in ["gke", "gcp"]:
+    elif not has_static_creds and cluster.cloud_provider in ["gke", "gcp"]:
         from services.credentials_service import get_gcp_service_account_info
         project = cluster.project
         sa_info = get_gcp_service_account_info(project, db)
@@ -257,6 +261,26 @@ def _write_kubeconfig(cluster: KubernetesCluster, db: Session) -> str:
                     "Failed to generate google-auth GCP token for %s, "
                     "falling back to exec plugin: %s", cluster.name, e,
                 )
+    elif not has_static_creds and cluster.cloud_provider in ["azure", "aks"]:
+        from services.credentials_service import get_azure_service_principal_info
+        from services.kubernetes._base import KubernetesServiceBase
+
+        project = cluster.project
+        azure_info = get_azure_service_principal_info(project, db)
+        if azure_info:
+            try:
+                tenant_id, client_id, client_secret = azure_info
+                token = KubernetesServiceBase._generate_azure_token(tenant_id, client_id, client_secret)
+                if token:
+                    import yaml as yaml_lib
+                    kubeconfig_dict = yaml_lib.safe_load(kubeconfig_content) or {}
+                    for user_entry in kubeconfig_dict.get("users", []):
+                        if isinstance(user_entry, dict):
+                            user_entry["user"] = {"token": token}
+                    kubeconfig_content = yaml_lib.dump(kubeconfig_dict, default_flow_style=False)
+                    logger.info("Injected Azure AKS OAuth bearer token into temp kubeconfig for %s", cluster.name)
+            except Exception as e:
+                logger.warning("Failed to generate Azure AKS token for %s: %s", cluster.name, e)
 
     # Create temporary kubeconfig file
     fd, kubeconfig_path = tempfile.mkstemp(suffix='.yaml', prefix='kubeconfig-')
@@ -272,6 +296,9 @@ def _write_kubeconfig(cluster: KubernetesCluster, db: Session) -> str:
         _cleanup_kubeconfig(kubeconfig_path)
         raise
     return kubeconfig_path
+
+
+write_temp_kubeconfig = _write_kubeconfig
 
 
 def _cleanup_kubeconfig(kubeconfig_path: str | None) -> None:

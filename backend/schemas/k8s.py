@@ -88,6 +88,14 @@ class BnkClusterMemberAssignResponse(BaseModel):
     bnk_config: BnkClusterConfigSummary
 
 
+SteadyStateAuthMode = Literal[
+    "outbound_agent",
+    "service_account",
+    "static_kubeconfig",
+    "ephemeral_exec",
+]
+
+
 class ClusterSummary(BaseModel):
     """Single cluster in list response."""
 
@@ -121,6 +129,9 @@ class ClusterSummary(BaseModel):
     integration_status: str | None = None
     zones: list[str] = Field(default_factory=list)
     access_method: str | None = None
+    steady_state_auth_mode: SteadyStateAuthMode = "static_kubeconfig"
+    ephemeral_exec_command: str | None = None
+    auth_handoff_warning: str | None = None
     # ADR-478/494: release FK ids — deployable = intent (set at deploy time);
     # running = observed (set by discovery scan). Both nullable.
     deployable_release_id: int | None = None
@@ -170,6 +181,9 @@ class ClusterDetailResponse(BaseModel):
     integration_status: str | None = None
     zones: list[str] = Field(default_factory=list)
     access_method: str | None = None
+    steady_state_auth_mode: SteadyStateAuthMode = "static_kubeconfig"
+    ephemeral_exec_command: str | None = None
+    auth_handoff_warning: str | None = None
     # ADR-478/494: release FK ids — deployable = intent (set at deploy time);
     # running = observed (set by discovery scan). Both nullable.
     deployable_release_id: int | None = None
@@ -196,6 +210,26 @@ class ClusterCreateResponse(BaseModel):
     status: str = "active"
     project_id: int | None = None
     is_protected: bool = False
+    access_method: str | None = None
+    integration_status: str | None = None
+    steady_state_auth_mode: SteadyStateAuthMode = "static_kubeconfig"
+    ephemeral_exec_command: str | None = None
+    auth_handoff_warning: str | None = None
+
+
+class ServiceAccountHandoffResponse(BaseModel):
+    """Response for POST /api/k8s/clusters/{id}/(bootstrap|rotate)-service-account."""
+
+    success: bool = True
+    message: str
+    cluster_id: int
+    cluster_name: str
+    steady_state_auth_mode: SteadyStateAuthMode = "service_account"
+    service_account_name: str
+    service_account_namespace: str
+    secret_name: str
+    previous_secret_deleted: bool = False
+    kubernetes_version: str | None = None
 
 
 class ClusterOperationResponse(BaseModel):

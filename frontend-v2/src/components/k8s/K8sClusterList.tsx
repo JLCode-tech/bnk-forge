@@ -39,10 +39,15 @@ import {
 import { ClusterStatusBadge } from "@/components/ui/StatusBadge";
 
 import { ClusterConfigDialog } from "./ClusterConfigDialog";
+import { ClusterAuthModeBadge } from "./ClusterAuthModeControl";
 import { ClusterPrerequisitesDialog } from "./ClusterPrerequisitesDialog";
 import { BnkClusterMemberDialog } from "./BnkClusterMemberDialog";
 import { DetectClustersConfirmDialog } from "./DetectClustersConfirmDialog";
-import type { K8sCluster, ClusterConnectivityResult } from "@/types";
+import type {
+  K8sCluster,
+  ClusterConnectivityResult,
+  SteadyStateMode,
+} from "@/types";
 import { api } from "@/lib/api";
 import { notify } from "@/lib/notify";
 import {
@@ -242,8 +247,10 @@ export function K8sClusterList({
     await refreshKubeconfigMutation.mutateAsync(cluster.id);
   };
 
-  const handleDetectManagedClusters = () => {
-    detectEKSMutation.mutate(projectId);
+  const handleDetectManagedClusters = (steadyStateMode?: SteadyStateMode) => {
+    detectEKSMutation.mutate(
+      steadyStateMode ? { projectId, steadyStateMode } : projectId,
+    );
   };
 
   const getCloudProviderIcon = (provider?: string) => {
@@ -519,6 +526,7 @@ export function K8sClusterList({
               {/* Status + Connectivity */}
               <div className="flex items-center gap-2 flex-wrap">
                 <ClusterStatusBadge cluster={cluster} />
+                <ClusterAuthModeBadge cluster={cluster} showActions />
                 {cluster.version && (
                   <Badge variant="secondary" className="text-xs">
                     v{cluster.version}

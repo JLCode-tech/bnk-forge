@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.6.5"
+    "version": "4.6.7"
   },
   "paths": {
     "/": {
@@ -1004,6 +1004,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DetectClustersRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1045,6 +1062,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DetectClustersRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1461,6 +1495,92 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ClusterRefreshResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/k8s/clusters/{cluster_id}/bootstrap-service-account": {
+      "post": {
+        "tags": [
+          "k8s-clusters"
+        ],
+        "summary": "Bootstrap Cluster Service Account",
+        "description": "Upgrade a cluster credential to a 24/7 static K8s ServiceAccount token (mutable access required).",
+        "operationId": "bootstrap_cluster_service_account_api_k8s_clusters__cluster_id__bootstrap_service_account_post",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceAccountHandoffResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/k8s/clusters/{cluster_id}/rotate-service-account": {
+      "post": {
+        "tags": [
+          "k8s-clusters"
+        ],
+        "summary": "Rotate Cluster Service Account",
+        "description": "Zero-downtime rotate a cluster's 24/7 K8s ServiceAccount token (mutable access required).",
+        "operationId": "rotate_cluster_service_account_api_k8s_clusters__cluster_id__rotate_service_account_post",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceAccountHandoffResponse"
                 }
               }
             }
@@ -46862,7 +46982,14 @@
             "title": "Name"
           },
           "kubeconfig": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Kubeconfig"
           },
           "cloud_provider": {
@@ -46909,6 +47036,16 @@
             ],
             "title": "Default Namespace",
             "default": "default"
+          },
+          "steady_state_mode": {
+            "type": "string",
+            "enum": [
+              "service_account",
+              "outbound_agent",
+              "keep_kubeconfig"
+            ],
+            "title": "Steady State Mode",
+            "default": "service_account"
           },
           "ssh_tunnel_enabled": {
             "anyOf": [
@@ -46971,8 +47108,7 @@
         },
         "type": "object",
         "required": [
-          "name",
-          "kubeconfig"
+          "name"
         ],
         "title": "ClusterCreateRequest",
         "description": "Request model for creating a Kubernetes cluster configuration."
@@ -47078,6 +47214,61 @@
             "type": "boolean",
             "title": "Is Protected",
             "default": false
+          },
+          "access_method": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Access Method"
+          },
+          "integration_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Integration Status"
+          },
+          "steady_state_auth_mode": {
+            "type": "string",
+            "enum": [
+              "outbound_agent",
+              "service_account",
+              "static_kubeconfig",
+              "ephemeral_exec"
+            ],
+            "title": "Steady State Auth Mode",
+            "default": "static_kubeconfig"
+          },
+          "ephemeral_exec_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ephemeral Exec Command"
+          },
+          "auth_handoff_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Handoff Warning"
           }
         },
         "type": "object",
@@ -47418,6 +47609,39 @@
               }
             ],
             "title": "Access Method"
+          },
+          "steady_state_auth_mode": {
+            "type": "string",
+            "enum": [
+              "outbound_agent",
+              "service_account",
+              "static_kubeconfig",
+              "ephemeral_exec"
+            ],
+            "title": "Steady State Auth Mode",
+            "default": "static_kubeconfig"
+          },
+          "ephemeral_exec_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ephemeral Exec Command"
+          },
+          "auth_handoff_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Handoff Warning"
           },
           "deployable_release_id": {
             "anyOf": [
@@ -48213,6 +48437,39 @@
             ],
             "title": "Access Method"
           },
+          "steady_state_auth_mode": {
+            "type": "string",
+            "enum": [
+              "outbound_agent",
+              "service_account",
+              "static_kubeconfig",
+              "ephemeral_exec"
+            ],
+            "title": "Steady State Auth Mode",
+            "default": "static_kubeconfig"
+          },
+          "ephemeral_exec_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ephemeral Exec Command"
+          },
+          "auth_handoff_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Handoff Warning"
+          },
           "deployable_release_id": {
             "anyOf": [
               {
@@ -48344,6 +48601,22 @@
               }
             ],
             "title": "Default Namespace"
+          },
+          "steady_state_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "service_account",
+                  "outbound_agent",
+                  "keep_kubeconfig"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steady State Mode"
           },
           "ssh_tunnel_enabled": {
             "anyOf": [
@@ -53113,6 +53386,23 @@
         "type": "object",
         "title": "DestroyAllRequest",
         "description": "Request body for POST /api/projects/{id}/destroy-all."
+      },
+      "DetectClustersRequest": {
+        "properties": {
+          "steady_state_mode": {
+            "type": "string",
+            "enum": [
+              "service_account",
+              "outbound_agent",
+              "keep_kubeconfig"
+            ],
+            "title": "Steady State Mode",
+            "default": "service_account"
+          }
+        },
+        "type": "object",
+        "title": "DetectClustersRequest",
+        "description": "Optional steady-state auth handoff preference for cloud/module cluster discovery."
       },
       "DeviceAS3PreviewRequest": {
         "properties": {
@@ -71425,6 +71715,77 @@
           "action"
         ],
         "title": "SendCommandRequest"
+      },
+      "ServiceAccountHandoffResponse": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "cluster_id": {
+            "type": "integer",
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "steady_state_auth_mode": {
+            "type": "string",
+            "enum": [
+              "outbound_agent",
+              "service_account",
+              "static_kubeconfig",
+              "ephemeral_exec"
+            ],
+            "title": "Steady State Auth Mode",
+            "default": "service_account"
+          },
+          "service_account_name": {
+            "type": "string",
+            "title": "Service Account Name"
+          },
+          "service_account_namespace": {
+            "type": "string",
+            "title": "Service Account Namespace"
+          },
+          "secret_name": {
+            "type": "string",
+            "title": "Secret Name"
+          },
+          "previous_secret_deleted": {
+            "type": "boolean",
+            "title": "Previous Secret Deleted",
+            "default": false
+          },
+          "kubernetes_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kubernetes Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "cluster_id",
+          "cluster_name",
+          "service_account_name",
+          "service_account_namespace",
+          "secret_name"
+        ],
+        "title": "ServiceAccountHandoffResponse",
+        "description": "Response for POST /api/k8s/clusters/{id}/(bootstrap|rotate)-service-account."
       },
       "ServiceHealth": {
         "properties": {

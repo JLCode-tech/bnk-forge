@@ -8,7 +8,7 @@ import logging
 import time
 from threading import Lock
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -22,6 +22,7 @@ from routes.auth import (
     effective_role,
     is_cluster_readable,
     require_cluster_explore,
+    require_cluster_mutable,
     require_cluster_owner,
     require_cluster_read_access,
     require_project_owner,
@@ -32,6 +33,7 @@ from routes.k8s._shared import (
     AdaptiveModuleRequest,
     ClusterCreateRequest,
     ClusterUpdateRequest,
+    DetectClustersRequest,
 )
 from schemas.k8s import (
     BatchConnectivityResponse,
@@ -55,6 +57,7 @@ from schemas.k8s import (
     NodeReadinessProbeRequest,
     NodeReadinessProbeResponse,
     ResourceTypeCatalogResponse,
+    ServiceAccountHandoffResponse,
 )
 from services.cluster_discovery_service import ClusterDiscoveryService
 from services.cluster_management_service import ClusterManagementService
@@ -74,19 +77,29 @@ router = APIRouter(prefix="/api", tags=["k8s-clusters"])
 @router.post("/projects/{project_id}/k8s/clusters/detect-eks")
 @handle_route_errors("detect managed clusters")
 def detect_and_register_eks_clusters(
-    project_id: int, user: User = Depends(require_project_owner), db: Session = Depends(get_db)
+    project_id: int,
+    request: DetectClustersRequest | None = Body(default=None),
+    user: User = Depends(require_project_owner),
+    db: Session = Depends(get_db),
 ):
     """Detect deployed managed-cluster modules in the project and register them (owner or admin only)."""
-    return ClusterManagementService(db).detect_managed_clusters(project_id)
+    mode = request.steady_state_mode if request else "service_account"
+    result = ClusterManagementService(db).detect_managed_clusters(project_id, steady_state_mode=mode)
+    db.commit()
+    return result
 
 
 @router.post("/projects/{project_id}/k8s/clusters/detect-credentials")
 @handle_route_errors("detect clusters from credentials")
 def detect_and_register_clusters_from_credentials(
-    project_id: int, user: User = Depends(require_project_owner), db: Session = Depends(get_db)
+    project_id: int,
+    request: DetectClustersRequest | None = Body(default=None),
+    user: User = Depends(require_project_owner),
+    db: Session = Depends(get_db),
 ):
     """Discover Kubernetes clusters via the project's bound cloud credential template."""
-    result = ClusterDiscoveryService(db).detect_clusters_from_credentials(project_id)
+    mode = request.steady_state_mode if request else "service_account"
+    result = ClusterDiscoveryService(db).detect_clusters_from_credentials(project_id, steady_state_mode=mode)
     db.commit()
     for cluster in result["registered"]:
         enqueue_cluster_scan(cluster["id"])
@@ -230,6 +243,40 @@ def refresh_cluster_kubeconfig(
 ):
     """Refresh kubeconfig — EKS via AWS CLI or on-prem via SSH probe (owner or admin only)."""
     result = ClusterManagementService(db).refresh_kubeconfig(cluster_id)
+    db.commit()
+    enqueue_cluster_scan(cluster_id)
+    return result
+
+
+@router.post(
+    "/k8s/clusters/{cluster_id}/bootstrap-service-account",
+    response_model=ServiceAccountHandoffResponse,
+)
+@handle_route_errors("bootstrap cluster service account")
+def bootstrap_cluster_service_account(
+    cluster_id: int,
+    user: User = Depends(require_cluster_mutable),
+    db: Session = Depends(get_db),
+):
+    """Upgrade a cluster credential to a 24/7 static K8s ServiceAccount token (mutable access required)."""
+    result = ClusterManagementService(db).bootstrap_service_account(cluster_id)
+    db.commit()
+    enqueue_cluster_scan(cluster_id)
+    return result
+
+
+@router.post(
+    "/k8s/clusters/{cluster_id}/rotate-service-account",
+    response_model=ServiceAccountHandoffResponse,
+)
+@handle_route_errors("rotate cluster service account")
+def rotate_cluster_service_account(
+    cluster_id: int,
+    user: User = Depends(require_cluster_mutable),
+    db: Session = Depends(get_db),
+):
+    """Zero-downtime rotate a cluster's 24/7 K8s ServiceAccount token (mutable access required)."""
+    result = ClusterManagementService(db).rotate_service_account(cluster_id)
     db.commit()
     enqueue_cluster_scan(cluster_id)
     return result
