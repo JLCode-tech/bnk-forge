@@ -8,7 +8,15 @@ FROM nginxinc/nginx-unprivileged:1.30-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb
 # for self-signed cert generation. The proxy terminates inbound TLS, so keep its openssl current.
 # Must run as root for apk/openssl — switch back to nginx user afterwards.
 USER root
-RUN apk --no-cache upgrade && apk add --no-cache openssl
+RUN printf '%s\n' 'https://nginx.org/packages/alpine/v3.24/main' >> /etc/apk/repositories && \
+    sed -i 's/^nginx=.*/nginx/; s/^nginx-module-geoip=.*/nginx-module-geoip/; s/^nginx-module-image-filter=.*/nginx-module-image-filter/; s/^nginx-module-njs=.*/nginx-module-njs/; s/^nginx-module-xslt=.*/nginx-module-xslt/' /etc/apk/world && \
+    apk --no-cache upgrade && \
+    apk add --no-cache openssl && \
+    sed -i '/nginx\.org/d' /etc/apk/repositories && \
+    rm -f /etc/nginx/*.apk-new /etc/nginx/conf.d/*.apk-new && \
+    ln -sf /dev/stdout /var/log/nginx/access.log && \
+    ln -sf /dev/stderr /var/log/nginx/error.log && \
+    chown -R nginx:nginx /var/cache/nginx /etc/nginx/conf.d
 
 # Remove default nginx config
 RUN rm -f /etc/nginx/conf.d/default.conf
