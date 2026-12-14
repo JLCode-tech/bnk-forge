@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.7.0 (2026-12-14) — minor bump
+
+- Merge pull request #49 from JLCode-tech/staging
+- feat(k8s): add 2-phase cluster steady-state auth handoff and SA rotation (#48)
+
 ## v4.6.7 (2026-12-14) — patch bump
 
 - promote(staging): v4.6.7 passive License CR/DB fallback, header layout, RBAC CTAs & AI empty states (#47)
