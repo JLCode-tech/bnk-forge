@@ -530,7 +530,12 @@ class ContainerRegistryService:
         password = base64.b64encode(sa_json.encode("utf-8")).decode("ascii")
         url = f"https://{reg.registry_host}/v2/"
         try:
-            resp = requests.get(url, auth=(FAR_BASIC_USERNAME, password), timeout=15)
+            resp = requests.get(
+                url,
+                auth=(FAR_BASIC_USERNAME, password),
+                allow_redirects=False,
+                timeout=(5, 15),
+            )
         except requests.RequestException as exc:
             return {"success": False, "error": f"Connection to {reg.registry_host} failed: {exc}"}
 
@@ -735,12 +740,15 @@ class ContainerRegistryService:
             )
 
         try:
+            from core.aws_config import adaptive_retry_config
+
             client = boto3.client(
                 "ecr",
                 region_name=region,
                 aws_access_key_id=access_key,
                 aws_secret_access_key=secret_key,
                 aws_session_token=session_token,
+                config=adaptive_retry_config(),
             )
             resp = client.get_authorization_token()
         except Exception as exc:  # boto3 / AWS API failures → structured error

@@ -422,8 +422,10 @@ def _cluster_has_dpf_api_groups(
 # Uses Redis (TTL 15s) with in-process dict fallback when Redis is unavailable.
 # Keyed by (sorted cluster IDs tuple, max updated_at) so create/update/delete
 # of a cluster naturally invalidates the cache without needing explicit hooks.
-_FLEET_HEALTH_REDIS_TTL_SEC = 15
-_FLEET_HEALTH_TTL_SEC = 30.0
+_FLEET_HEALTH_REDIS_TTL_SEC = 60
+_FLEET_HEALTH_DEGRADED_TTL_SEC = 30
+_FLEET_HEALTH_SWR_HARD_TTL_SEC = 300
+_FLEET_HEALTH_TTL_SEC = 60.0
 _fleet_health_cache: dict[tuple, tuple[float, dict]] = {}
 _fleet_health_lock = Lock()
 
@@ -528,13 +530,24 @@ def _query_cluster_health(
 
     def _do_query(session: Session | None) -> dict:
         try:
+            from core.cache import cache
+
             k8s_service = KubernetesService(session)
-            # Quick reachability check via K8s API before expensive BNK fetch
-            conn_res = k8s_service.test_connection(cluster.id)
-            if not isinstance(conn_res, dict) or not conn_res.get("success"):
-                err_msg = conn_res.get("message") if isinstance(conn_res, dict) else "connection failed"
-                logger.warning(f"Fleet: cluster {cluster.name} (id={cluster.id}) K8s API unreachable: {err_msg}")
-                return {**_OFFLINE_RESULT}
+            # Prefer ReachabilityRegistry's Redis state snapshot; fall back to
+            # synchronous test_connection() only when no snapshot has been recorded yet.
+            reach_snap = cache.get(f"reachability:state:cluster:{cluster.id}")
+            if isinstance(reach_snap, dict) and reach_snap.get("state"):
+                if reach_snap.get("state") == "unreachable":
+                    logger.info(
+                        f"Fleet: cluster {cluster.name} (id={cluster.id}) marked unreachable in ReachabilityRegistry"
+                    )
+                    return {**_OFFLINE_RESULT}
+            else:
+                conn_res = k8s_service.test_connection(cluster.id)
+                if not isinstance(conn_res, dict) or not conn_res.get("success"):
+                    err_msg = conn_res.get("message") if isinstance(conn_res, dict) else "connection failed"
+                    logger.warning(f"Fleet: cluster {cluster.name} (id={cluster.id}) K8s API unreachable: {err_msg}")
+                    return {**_OFFLINE_RESULT}
 
             # Cheap short-circuits: one discovery call (cached) answers both
             # "does this cluster have BNK?" and "does it have DPF?". Skip the
@@ -548,7 +561,7 @@ def _query_cluster_health(
                 return {**_BNK_NOT_INSTALLED_RESULT, **dpf_summary}
 
             try:
-                data = fetch_all_bnk_data(k8s_service, cluster.id)
+                data = fetch_all_bnk_data(k8s_service, cluster.id, include_nodes=True)
                 health = analyze_health(data)
                 status = _derive_status_from_health(health)
                 metrics = _extract_health_metrics(health, data)
@@ -578,51 +591,29 @@ def _query_cluster_health(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/fleet-health", response_model=FleetHealthResponse, dependencies=[Depends(require_viewer)])
-def get_fleet_health(db: Session = Depends(get_db)):
-    """
-    Aggregate fleet health for all clusters via kubeconfig (D3).
-
-    Queries every KubernetesCluster record in parallel using
-    bnk_data_service.analyze_health() — no operator required.
-    If an operator is linked to a cluster, its metadata is included.
-
-    Returns status, BNK version, route/TMM/gateway counts, and health
-    summary for each cluster. Used by the Fleet Dashboard (UX-012).
-
-    Cached per-process for ~15s; the cache key includes the sorted cluster
-    ID set + max updated_at so cluster create/update/delete invalidate
-    naturally without needing explicit cache-busting hooks.
-    """
+def _compute_fleet_health(db: Session, *, force_refresh: bool = False) -> dict:
     from core.cache import cache
 
     clusters = db.query(KubernetesCluster).all()
 
-    # Cache lookup — key on (cluster IDs, max updated_at). A changed cluster
-    # set or any cluster row update produces a new key, bypassing stale cache.
-    max_updated = max(
-        (c.updated_at for c in clusters if c.updated_at is not None),
-        default=None,
-    )
+    # Key strictly on sorted cluster IDs (drop max_updated_at so background heartbeat/probe
+    # updates to cluster rows do not bust the cache key on every request).
     cluster_ids = tuple(sorted(int(c.id) for c in clusters))
-    max_updated_str = max_updated.isoformat() if max_updated else "none"
-    user_scope = f"{','.join(str(cid) for cid in cluster_ids)}:{max_updated_str}"
-    redis_key = f"fleet:health:{user_scope}"
-
-    cached_redis = cache.get(redis_key)
-    if cached_redis is not None:
-        return cached_redis
-
-    cache_key = (
-        cluster_ids,
-        max_updated.isoformat() if max_updated else None,
-    )
+    ids_scope = ",".join(str(cid) for cid in cluster_ids) or "empty"
+    redis_key = f"fleet:health:{ids_scope}"
+    cache_key = cluster_ids
     now_mono = time.monotonic()
-    if not cache.is_available():
-        with _fleet_health_lock:
-            cached = _fleet_health_cache.get(cache_key)
-            if cached and (now_mono - cached[0]) < _FLEET_HEALTH_TTL_SEC:
-                return cached[1]
+
+    if not force_refresh:
+        cached_redis = cache.get(redis_key)
+        if cached_redis is not None:
+            return cached_redis
+
+        if not cache.is_available():
+            with _fleet_health_lock:
+                cached = _fleet_health_cache.get(cache_key)
+                if cached and (now_mono - cached[0]) < _FLEET_HEALTH_TTL_SEC:
+                    return cached[1]
 
     if not clusters:
         empty_response = {
@@ -641,7 +632,12 @@ def get_fleet_health(db: Session = Depends(get_db)):
                 "support_semantics": [],
             },
         }
-        if not cache.set(redis_key, empty_response, _FLEET_HEALTH_REDIS_TTL_SEC):
+        if not cache.set_swr(
+            redis_key,
+            empty_response,
+            soft_ttl=_FLEET_HEALTH_REDIS_TTL_SEC,
+            hard_ttl=_FLEET_HEALTH_SWR_HARD_TTL_SEC,
+        ):
             with _fleet_health_lock:
                 _fleet_health_cache[cache_key] = (now_mono, empty_response)
         return empty_response
@@ -787,15 +783,34 @@ def get_fleet_health(db: Session = Depends(get_db)):
         "operators": operators_out,
         "platform_context": fleet_platform_context,
     }
-    if not had_timeout and not cache.set(redis_key, response, _FLEET_HEALTH_REDIS_TTL_SEC):
+    soft_ttl = _FLEET_HEALTH_DEGRADED_TTL_SEC if had_timeout else _FLEET_HEALTH_REDIS_TTL_SEC
+    hard_ttl = 120 if had_timeout else _FLEET_HEALTH_SWR_HARD_TTL_SEC
+    if not cache.set_swr(redis_key, response, soft_ttl=soft_ttl, hard_ttl=hard_ttl):
         with _fleet_health_lock:
-            # Opportunistically trim stale entries so the cache can't grow unbounded
-            # if cluster sets churn a lot (each distinct key would accumulate).
-            stale_cutoff = now_mono - _FLEET_HEALTH_TTL_SEC
+            stale_cutoff = now_mono - soft_ttl
             for key in [k for k, (t, _) in _fleet_health_cache.items() if t < stale_cutoff]:
                 _fleet_health_cache.pop(key, None)
             _fleet_health_cache[cache_key] = (now_mono, response)
     return response
+
+
+@router.get("/fleet-health", response_model=FleetHealthResponse, dependencies=[Depends(require_viewer)])
+def get_fleet_health(db: Session = Depends(get_db)):
+    """
+    Aggregate fleet health for all clusters via kubeconfig (D3).
+
+    Queries every KubernetesCluster record in parallel using
+    bnk_data_service.analyze_health() — no operator required.
+    If an operator is linked to a cluster, its metadata is included.
+
+    Returns status, BNK version, route/TMM/gateway counts, and health
+    summary for each cluster. Used by the Fleet Dashboard (UX-012).
+
+    Cached per-process for ~15s; the cache key includes the sorted cluster
+    ID set + max updated_at so cluster create/update/delete invalidate
+    naturally without needing explicit cache-busting hooks.
+    """
+    return _compute_fleet_health(db, force_refresh=False)
 
 
 @router.post(

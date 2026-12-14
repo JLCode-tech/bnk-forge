@@ -208,7 +208,7 @@ class TestFleetHealth:
 
     @patch("routes.operators.fleet.as_completed")
     @patch("routes.operators.fleet._query_cluster_health")
-    def test_fleet_health_does_not_cache_partial_timeout(
+    def test_fleet_health_caches_partial_timeout_with_short_ttl(
         self,
         mock_query_health,
         mock_as_completed,
@@ -217,7 +217,7 @@ class TestFleetHealth:
         all_test_users,
         db,
     ):
-        """Partial-timeout responses must not be cached in Redis or in-process."""
+        """Partial-timeout responses are SWR-cached with a short 30s soft TTL."""
         from routes.operators import fleet as fleet_mod
 
         _make_cluster(db, name="slow-cluster")
@@ -226,7 +226,7 @@ class TestFleetHealth:
 
         with (
             patch("core.cache.cache.get", return_value=None),
-            patch("core.cache.cache.set") as mock_cache_set,
+            patch("core.cache.cache.set_swr", return_value=True) as mock_set_swr,
         ):
             response = client.get("/api/operators/fleet-health", headers=viewer_headers)
 
@@ -234,8 +234,8 @@ class TestFleetHealth:
         data = response.json()
         assert data["offline"] == 1
         assert data["operators"][0]["status"] == "offline"
-        mock_cache_set.assert_not_called()
-        assert fleet_mod._fleet_health_cache == {}
+        mock_set_swr.assert_called_once()
+        assert mock_set_swr.call_args.kwargs["soft_ttl"] == 30
 
 
 class TestFleetCompare:

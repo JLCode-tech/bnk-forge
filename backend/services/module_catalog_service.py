@@ -261,60 +261,69 @@ def sync_module_catalog(db: Session, force: bool = False):
         repo_name = url_path.split("/")[-1] if url_path else "modules"
         repo_path = os.path.join(catalog_path, repo_name)
 
-        # Clone or pull repository
+        import fcntl
+
+        # Clone or pull repository under exclusive cross-worker file lock
+        # (do NOT call release_db_session(db) here: boot sync holds pg_try_advisory_xact_lock on db)
         git_ref = repo_config["ref"]
-        if os.path.exists(repo_path):
-            # Check if it's a valid git repository
+        lock_file_path = os.path.join(catalog_path, f"{repo_name}.lock")
+        with open(lock_file_path, "w", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             try:
-                logger.info(f"Pulling latest from {repo_name} (ref: {git_ref})...")
-                repo = git.Repo(repo_path)
+                if os.path.exists(repo_path):
+                    # Check if it's a valid git repository
+                    try:
+                        logger.info(f"Pulling latest from {repo_name} (ref: {git_ref})...")
+                        repo = git.Repo(repo_path)
 
-                # Update remote URL in case credentials (PAT) have changed
-                current_url = repo.remotes.origin.url
-                new_url = repo_config["url"]
-                if current_url != new_url:
-                    logger.info("Updating remote URL (credentials changed)")
-                    repo.remotes.origin.set_url(new_url)
+                        # Update remote URL in case credentials (PAT) have changed
+                        current_url = repo.remotes.origin.url
+                        new_url = repo_config["url"]
+                        if current_url != new_url:
+                            logger.info("Updating remote URL (credentials changed)")
+                            repo.remotes.origin.set_url(new_url)
 
-                # Fetch all branches
-                repo.remotes.origin.fetch(env=git_env, kill_after_timeout=CATALOG_GIT_TIMEOUT_SECONDS)
+                        # Fetch all branches
+                        repo.remotes.origin.fetch(env=git_env, kill_after_timeout=CATALOG_GIT_TIMEOUT_SECONDS)
 
-                # Checkout the correct branch
-                try:
-                    repo.git.checkout(git_ref)
-                except git.exc.GitCommandError:
-                    # Branch doesn't exist locally, create tracking branch
-                    repo.git.checkout("-b", git_ref, f"origin/{git_ref}")
+                        # Checkout the correct branch
+                        try:
+                            repo.git.checkout(git_ref)
+                        except git.exc.GitCommandError:
+                            # Branch doesn't exist locally, create tracking branch
+                            repo.git.checkout("-b", git_ref, f"origin/{git_ref}")
 
-                # Pull latest changes
-                repo.remotes.origin.pull(git_ref, env=git_env, kill_after_timeout=CATALOG_GIT_TIMEOUT_SECONDS)
+                        # Pull latest changes
+                        repo.remotes.origin.pull(git_ref, env=git_env, kill_after_timeout=CATALOG_GIT_TIMEOUT_SECONDS)
 
-                logger.info(f"Checked out branch '{git_ref}', latest commit: {repo.head.commit.hexsha[:8]}")
-            except (git.exc.InvalidGitRepositoryError, git.exc.NoSuchPathError):
-                # Directory exists but is not a valid git repo - remove and clone fresh
-                logger.warning(f"Invalid git repository at {repo_path}, removing and cloning fresh")
-                import shutil
+                        logger.info(f"Checked out branch '{git_ref}', latest commit: {repo.head.commit.hexsha[:8]}")
+                    except (git.exc.InvalidGitRepositoryError, git.exc.NoSuchPathError):
+                        # Directory exists but is not a valid git repo - remove and clone fresh
+                        logger.warning(f"Invalid git repository at {repo_path}, removing and cloning fresh")
+                        import shutil
 
-                shutil.rmtree(repo_path)
-                logger.info(f"Cloning {repo_name} (ref: {git_ref})...")
-                repo = git.Repo.clone_from(
-                    repo_config["url"],
-                    repo_path,
-                    branch=git_ref,
-                    env=git_env,
-                    kill_after_timeout=CATALOG_GIT_TIMEOUT_SECONDS,
-                )
-                logger.info(f"Cloned branch '{git_ref}', commit: {repo.head.commit.hexsha[:8]}")
-        else:
-            logger.info(f"Cloning {repo_name} (ref: {git_ref})...")
-            repo = git.Repo.clone_from(
-                repo_config["url"],
-                repo_path,
-                branch=git_ref,
-                env=git_env,
-                kill_after_timeout=CATALOG_GIT_TIMEOUT_SECONDS,
-            )
-            logger.info(f"Cloned branch '{git_ref}', commit: {repo.head.commit.hexsha[:8]}")
+                        shutil.rmtree(repo_path)
+                        logger.info(f"Cloning {repo_name} (ref: {git_ref})...")
+                        repo = git.Repo.clone_from(
+                            repo_config["url"],
+                            repo_path,
+                            branch=git_ref,
+                            env=git_env,
+                            kill_after_timeout=CATALOG_GIT_TIMEOUT_SECONDS,
+                        )
+                        logger.info(f"Cloned branch '{git_ref}', commit: {repo.head.commit.hexsha[:8]}")
+                else:
+                    logger.info(f"Cloning {repo_name} (ref: {git_ref})...")
+                    repo = git.Repo.clone_from(
+                        repo_config["url"],
+                        repo_path,
+                        branch=git_ref,
+                        env=git_env,
+                        kill_after_timeout=CATALOG_GIT_TIMEOUT_SECONDS,
+                    )
+                    logger.info(f"Cloned branch '{git_ref}', commit: {repo.head.commit.hexsha[:8]}")
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
         # Read VERSION file from cloned repo if it exists
         version_file = os.path.join(repo_path, "VERSION")

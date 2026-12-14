@@ -233,8 +233,13 @@ export default function CNF() {
 
   const { data: crdsData } = useCrds(selectedCluster ?? 0, {
     group: ["k8s.f5net.com"],
-    enabled: !!selectedCluster && isClusterReachable && view === "overview",
+    enabled: !!selectedCluster && isClusterReachable,
   });
+
+  const discoveredCrdPlurals = useMemo(
+    () => new Set((crdsData?.crds ?? []).map((c) => c.plural)),
+    [crdsData],
+  );
 
   const { data: dnsAppsData, isLoading: dnsAppsLoading } = useClusterResources(
     selectedCluster ?? 0,
@@ -244,6 +249,7 @@ export default function CNF() {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
+        discoveredCrdPlurals.has("f5bigdnsapps") &&
         (view === "overview" || view === "dns" || view === "network-graph"),
     },
   );
@@ -257,6 +263,7 @@ export default function CNF() {
         enabled:
           !!selectedCluster &&
           isClusterReachable &&
+          discoveredCrdPlurals.has("f5bigdnsresolvercaches") &&
           (view === "overview" || view === "dns"),
       },
     );
@@ -266,6 +273,7 @@ export default function CNF() {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
+        discoveredCrdPlurals.has("f5bigdnszones") &&
         (view === "overview" || view === "dns"),
     });
 
@@ -277,6 +285,7 @@ export default function CNF() {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
+        discoveredCrdPlurals.has("f5bigcgnats") &&
         (view === "overview" || view === "telco" || view === "network-graph"),
     },
   );
@@ -286,6 +295,7 @@ export default function CNF() {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
+        discoveredCrdPlurals.has("f5bigdiameters") &&
         (view === "overview" || view === "telco" || view === "network-graph"),
     });
 
@@ -297,6 +307,7 @@ export default function CNF() {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
+        discoveredCrdPlurals.has("f5bigipams") &&
         (view === "overview" || view === "telco"),
     },
   );

@@ -106,10 +106,11 @@ x-logging: &default-logging
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: bnk-forge-postgres
     network_mode: host
     logging: *default-logging
+    command: postgres -c listen_addresses=127.0.0.1
     environment:
       POSTGRES_USER: bnkforge
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bnkforge_dev_password}
@@ -139,7 +140,7 @@ services:
     logging: *default-logging
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:-bnkforge_redis_dev}
-    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-bnkforge_redis_dev}
+    command: redis-server --bind 127.0.0.1 --maxmemory 512mb --maxmemory-policy volatile-lru --appendonly yes --requirepass ${REDIS_PASSWORD:-bnkforge_redis_dev}
     volumes:
       - redis_data:/data
     restart: unless-stopped
@@ -152,7 +153,7 @@ services:
       resources:
         limits:
           cpus: '0.5'
-          memory: 256M
+          memory: 640M
         reservations:
           cpus: '0.1'
           memory: 64M
@@ -166,10 +167,13 @@ services:
     container_name: bnk-forge-backend
     network_mode: host
     logging: *default-logging
+    command: ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
     environment:
       <<: *backend-env
       BNK_FORGE_DEPLOY_MODE: ${BNK_FORGE_DEPLOY_MODE:-server}
       UVICORN_WORKERS: ${UVICORN_WORKERS:-4}
+      DB_POOL_SIZE: "4"
+      DB_MAX_OVERFLOW: "6"
       # Host repo path for GUI upgrade (System > Upgrade Now)
       HOST_REPO_PATH: ${HOST_REPO_PATH:-}
     volumes:
@@ -231,9 +235,11 @@ services:
     logging: *default-logging
     # S15-025: Worker-1 handles orchestrator queue (lightweight dispatch+wait tasks)
     # plus opentofu queue for actual module operations, and cli queue for bnkctl dispatch
-    command: celery -A celery_app worker --loglevel=info --concurrency=4 --queues=default,opentofu,orchestrator,cli
+    command: celery -A celery_app worker -n worker1@%h --loglevel=info --concurrency=4 --queues=default,opentofu,orchestrator,cli
     environment:
       <<: *backend-env
+      DB_POOL_SIZE: "2"
+      DB_MAX_OVERFLOW: "4"
       # Artifact (container-image) engine talks to the daemon through the
       # scoped socket proxy — never the raw host socket. Sibling containers
       # bind-mount the workspace volume by its host path (see WORKSPACE_HOST_BASE).
@@ -247,9 +253,9 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
-    # OPS-001: Health check via celery inspect ping — detects zombie workers
+    # OPS-001: Health check via Redis worker heartbeat (avoids pidbox reply queue leaks)
     healthcheck:
-      test: ["CMD-SHELL", "celery -A celery_app inspect ping --destination celery@$$HOSTNAME --timeout 5 2>/dev/null | grep -q 'pong' || exit 1"]
+      test: ["CMD-SHELL", "python -c \"from core.worker_heartbeat import heartbeat; import socket, sys; sys.exit(0 if heartbeat.redis and heartbeat.redis.exists(f'worker:heartbeat:worker1@{socket.gethostname()}') else 1)\""]
       interval: 60s
       timeout: 10s
       retries: 3
@@ -278,7 +284,7 @@ services:
   # you trust every module image you run; real per-module scoping needs a
   # separate artifact network per capability tier (not built).
   docker-socket-proxy-infra:
-    image: tecnativa/docker-socket-proxy:0.3.0
+    image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     container_name: bnk-forge-docker-socket-proxy-infra
     profiles: ["docker-infra"]
     ports:
@@ -311,7 +317,7 @@ services:
   # containers sub-API (create/start/logs/wait) so a misbehaving artifact image
   # cannot reach host bind mounts, the network/volume APIs, or privileged ops.
   docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.0
+    image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     container_name: bnk-forge-docker-socket-proxy
     # NOT network_mode: host — under host networking the proxy would bind
     # 0.0.0.0:2375 on the server (a root-equivalent surface) and the service
@@ -372,9 +378,11 @@ services:
     container_name: bnk-forge-celery-worker-2
     network_mode: host
     logging: *default-logging
-    command: celery -A celery_app worker --loglevel=info --concurrency=4 --queues=default,opentofu,cli
+    command: celery -A celery_app worker -n worker2@%h --loglevel=info --concurrency=4 --queues=default,opentofu,cli
     environment:
       <<: *backend-env
+      DB_POOL_SIZE: "2"
+      DB_MAX_OVERFLOW: "4"
       DOCKER_HOST: tcp://127.0.0.1:2375
     volumes: *worker-volumes
     depends_on:
@@ -385,9 +393,9 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
-    # OPS-001: Health check via celery inspect ping — detects zombie workers
+    # OPS-001: Health check via Redis worker heartbeat (avoids pidbox reply queue leaks)
     healthcheck:
-      test: ["CMD-SHELL", "celery -A celery_app inspect ping --destination celery@$$HOSTNAME --timeout 5 2>/dev/null | grep -q 'pong' || exit 1"]
+      test: ["CMD-SHELL", "python -c \"from core.worker_heartbeat import heartbeat; import socket, sys; sys.exit(0 if heartbeat.redis and heartbeat.redis.exists(f'worker:heartbeat:worker2@{socket.gethostname()}') else 1)\""]
       interval: 60s
       timeout: 10s
       retries: 3
@@ -412,6 +420,8 @@ services:
     logging: *default-logging
     environment:
       <<: *backend-env
+      DB_POOL_SIZE: "1"
+      DB_MAX_OVERFLOW: "2"
     depends_on:
       postgres:
         condition: service_healthy
@@ -522,6 +532,7 @@ services:
       # 'mcp' service account with the same value and reconciles its hash on every
       # startup so backend and MCP always stay in sync.
       BNK_FORGE_PASSWORD: ${MCP_SERVICE_PASSWORD:-${MCP_PASSWORD:-}}
+      MCP_HOST: "127.0.0.1"
       MCP_PORT: "8081"
       MCP_LOG_LEVEL: INFO
     depends_on:
@@ -600,7 +611,7 @@ services:
   # Runs pg_dump daily at 2 AM and retains 7 days of backups
   # Backups stored in Docker volume (can also mount ./backups for easy access)
   postgres-backup:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: bnk-forge-postgres-backup
     network_mode: host
     logging: *default-logging

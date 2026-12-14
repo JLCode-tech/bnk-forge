@@ -522,13 +522,16 @@ def _discover_enabled_aws_regions(session: Any, fallback_region: str | None) -> 
         return list(dict.fromkeys([r for r in base_regions if r] or [probe_region]))
 
 
-def _list_eks_in_region(session: Any, region: str) -> list[dict[str, Any]]:
+def _list_eks_in_region(session: Any, region: str, *, eks_client: Any = None) -> list[dict[str, Any]]:
     """List and describe all EKS clusters in a single *region* using paginated API calls."""
     from botocore.config import Config
     from botocore.exceptions import BotoCoreError, ClientError
 
-    cfg = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2, "mode": "adaptive"})
-    eks = session.client("eks", region_name=region, config=cfg)
+    if eks_client is not None:
+        eks = eks_client
+    else:
+        cfg = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2, "mode": "adaptive"})
+        eks = session.client("eks", region_name=region, config=cfg)
 
     cluster_names: list[str] = []
     try:
@@ -600,10 +603,21 @@ def list_eks_clusters_from_template(
     if len(target_regions) == 1:
         return _list_eks_in_region(session, target_regions[0])
 
+    from botocore.config import Config
+
+    cfg = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 2, "mode": "adaptive"})
+    eks_clients = {
+        region: session.client("eks", region_name=region, config=cfg)
+        for region in target_regions
+    }
+
     clusters: list[dict[str, Any]] = []
     region_errors: list[tuple[str, Exception]] = []
     with ThreadPoolExecutor(max_workers=min(8, len(target_regions))) as pool:
-        futures = {region: pool.submit(_list_eks_in_region, session, region) for region in target_regions}
+        futures = {
+            region: pool.submit(_list_eks_in_region, session, region, eks_client=eks_clients[region])
+            for region in target_regions
+        }
         for region, fut in futures.items():
             try:
                 clusters.extend(fut.result())

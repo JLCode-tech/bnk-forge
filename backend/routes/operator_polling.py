@@ -421,6 +421,8 @@ def wait_for_result(
     """
     import time
     start = time.time()
+    bind = getattr(db, "bind", None) or db.get_bind()
+    is_sqlite = getattr(getattr(bind, "dialect", None), "name", None) == "sqlite"
 
     while time.time() - start < timeout:
         cmd = db.query(OperatorCommandQueue).filter(
@@ -446,8 +448,11 @@ def wait_for_result(
                 "error_message": "Command expired",
             }
 
+        if is_sqlite:
+            db.expire(cmd)
+        else:
+            db.rollback()
         time.sleep(poll_interval)
-        db.expire(cmd)  # Force re-read from DB
 
     return {
         "success": False,
@@ -456,15 +461,6 @@ def wait_for_result(
     }
 
 
-# In-memory notification bridge (for future: connect polling results to WS futures)
-_result_callbacks: dict[str, callable] = {}
-
-
-def _notify_command_result(command_id: str, result: dict):
-    """Notify any registered callback that a command result is available."""
-    callback = _result_callbacks.pop(command_id, None)
-    if callback:
-        try:
-            callback(result)
-        except Exception as e:
-            logger.warning(f"Result callback error for {command_id}: {e}")
+def _notify_command_result(command_id: str, result: dict) -> None:
+    """No-op hook retained for polling route compatibility across workers."""
+    return None

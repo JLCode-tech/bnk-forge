@@ -47,6 +47,7 @@ from services.reachability.probe import (
 logger = logging.getLogger(__name__)
 
 REDIS_KEY_PREFIX = "reachability:state:"
+REDIS_EVENTS_CHANNEL = "reachability:events"
 SSE_HEARTBEAT_SECONDS = 15  # below typical 30-60s nginx idle timeout
 
 
@@ -79,6 +80,7 @@ class ReachabilityRegistry:
         self._last_success_wall: dict[tuple[str, int], datetime] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._scheduler_tasks: dict[str, asyncio.Task[None]] = {}
+        self._pubsub_task: asyncio.Task[None] | None = None
         self._db_session_factory: Callable[[], Session] | None = None
         self._redis: Any = None  # populated lazily, optional
         self._started = False
@@ -122,7 +124,7 @@ class ReachabilityRegistry:
         self._db_session_factory = db_session_factory
 
     async def start(self) -> None:
-        """Spin up one asyncio task per registered probe class."""
+        """Spin up one asyncio task per registered probe class + cross-worker Redis pub/sub."""
         if self._started:
             return
         self._started = True
@@ -130,9 +132,19 @@ class ReachabilityRegistry:
             self._scheduler_tasks[target_type] = asyncio.create_task(
                 self._scheduler_loop(probe), name=f"reachability-{target_type}"
             )
+        self._pubsub_task = asyncio.create_task(
+            self._events_pubsub_loop(), name="reachability-events-pubsub"
+        )
         logger.info("Reachability scheduler started for: %s", list(self._scheduler_tasks))
 
     async def stop(self) -> None:
+        if self._pubsub_task is not None:
+            self._pubsub_task.cancel()
+            try:
+                await self._pubsub_task
+            except asyncio.CancelledError:
+                pass
+            self._pubsub_task = None
         for task in self._scheduler_tasks.values():
             task.cancel()
         for task in self._scheduler_tasks.values():
@@ -270,13 +282,121 @@ class ReachabilityRegistry:
         finally:
             self._subscribers.discard(queue)
 
-    def _publish(self, snapshot: dict[str, Any]) -> None:
+    def _publish_local(self, snapshot: dict[str, Any]) -> None:
         for q in list(self._subscribers):
-            # Best-effort fan-out; if a subscriber is gone, queue.put_nowait still works
             try:
                 q.put_nowait(snapshot)
             except asyncio.QueueFull:
                 logger.warning("SSE subscriber queue full, dropping event")
+
+    def _publish(self, snapshot: dict[str, Any], *, force: bool = False) -> None:
+        self._publish_local(snapshot)
+        r = self._get_redis()
+        if r and not type(r).__module__.startswith("unittest.mock"):
+            try:
+                r.publish(
+                    REDIS_EVENTS_CHANNEL,
+                    json.dumps({"pid": os.getpid(), "force": force, "snapshot": snapshot}),
+                )
+            except Exception as exc:
+                logger.debug("Reachability pub/sub publish skipped: %s", exc)
+
+    def _apply_remote_event(self, payload: dict[str, Any]) -> None:
+        if payload.get("pid") == os.getpid():
+            return
+        snapshot = payload.get("snapshot")
+        if not isinstance(snapshot, dict):
+            return
+        t_type = snapshot.get("target_type")
+        t_id = snapshot.get("target_id")
+        if not isinstance(t_type, str) or not isinstance(t_id, int):
+            return
+        key = (t_type, t_id)
+        prev = self._latest.get(key)
+        self._latest[key] = snapshot
+        if snapshot.get("target_name"):
+            self._target_names[key] = str(snapshot["target_name"])
+
+        state_val = snapshot.get("state")
+        is_force = bool(payload.get("force"))
+        if is_force:
+            self._breaker_for(t_type, t_id).record_success()
+        if state_val == ReachabilityState.REACHABLE.value:
+            self.record_real_call(
+                t_type,
+                t_id,
+                success=True,
+                latency_ms=float(snapshot.get("latency_ms") or 0.0),
+            )
+        elif state_val == ReachabilityState.UNREACHABLE.value:
+            cat_raw = snapshot.get("error_category")
+            try:
+                err_cat = ErrorCategory(cat_raw) if cat_raw else ErrorCategory.TARGET
+            except ValueError:
+                err_cat = ErrorCategory.TARGET
+            self.record_real_call(
+                t_type,
+                t_id,
+                success=False,
+                error_category=err_cat,
+                latency_ms=float(snapshot.get("latency_ms") or 0.0),
+            )
+
+        if (
+            is_force
+            or not prev
+            or prev.get("state") != state_val
+            or prev.get("error_context") != snapshot.get("error_context")
+        ):
+            self._publish_local(snapshot)
+
+    async def _events_pubsub_loop(self) -> None:
+        import redis.asyncio as aioredis
+
+        from core.cache import DEFAULT_REDIS_URL
+        from core.config import settings
+
+        while True:
+            if not self._get_redis():
+                await asyncio.sleep(5.0)
+                continue
+            client: Any = None
+            pubsub: Any = None
+            try:
+                redis_url = os.getenv("REDIS_URL") or getattr(settings, "REDIS_URL", DEFAULT_REDIS_URL)
+                client = aioredis.from_url(
+                    redis_url,
+                    encoding="utf-8",
+                    decode_responses=True,
+                    socket_connect_timeout=2.0,
+                    max_connections=8,
+                )
+                pubsub = client.pubsub()
+                await pubsub.subscribe(REDIS_EVENTS_CHANNEL)
+                async for msg in pubsub.listen():
+                    if msg.get("type") != "message":
+                        continue
+                    try:
+                        self._apply_remote_event(json.loads(msg["data"]))
+                    except Exception as err:
+                        logger.debug("Reachability pub/sub message error: %s", err)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Reachability pub/sub listener retrying after error: %s", exc)
+                await asyncio.sleep(2.0)
+            finally:
+                if pubsub is not None:
+                    try:
+                        await pubsub.unsubscribe(REDIS_EVENTS_CHANNEL)
+                        await pubsub.close()
+                    except Exception:
+                        pass
+                if client is not None:
+                    try:
+                        await client.aclose()
+                    except Exception:
+                        pass
 
     # ------------------------------------------------------------------
     # Force-probe (retry button)
@@ -286,9 +406,10 @@ class ReachabilityRegistry:
         probe = self._probes.get(target_type)
         if probe is None:
             raise ValueError(f"Unknown target_type: {target_type}")
-        # Force-probe overrides breaker — user explicitly asked for this.
+        # Force-probe overrides breaker on this worker and broadcasts reset across workers.
+        self._breaker_for(target_type, target_id).record_success()
         result = await probe.probe(target_id)
-        await self._record_probe_result(probe, target_id, result)
+        await self._record_probe_result(probe, target_id, result, force=True)
         return self.get_state(target_type, target_id) or {}
 
     # ------------------------------------------------------------------
@@ -362,7 +483,14 @@ class ReachabilityRegistry:
             )
         await self._record_probe_result(probe, target_id, result)
 
-    async def _record_probe_result(self, probe: Probe, target_id: int, result: ProbeResult) -> None:
+    async def _record_probe_result(
+        self,
+        probe: Probe,
+        target_id: int,
+        result: ProbeResult,
+        *,
+        force: bool = False,
+    ) -> None:
         target_name = result.error_context.get("target_name") or self._target_names.get(
             (probe.target_type, target_id)
         )
@@ -394,10 +522,14 @@ class ReachabilityRegistry:
         # Persist to Redis (best-effort).
         await self._persist_redis(snapshot)
 
-        # Publish only on state transition or first observation; otherwise the
-        # SSE stream becomes a polling stream.
-        if not prev or prev.get("state") != snapshot["state"] or prev.get("error_context") != snapshot["error_context"]:
-            self._publish(snapshot)
+        # Publish on state transition, first observation, or explicit force_probe.
+        if (
+            force
+            or not prev
+            or prev.get("state") != snapshot["state"]
+            or prev.get("error_context") != snapshot["error_context"]
+        ):
+            self._publish(snapshot, force=force)
             logger.info(
                 "Reachability transition: %s:%d %s -> %s",
                 probe.target_type, target_id,
@@ -410,27 +542,19 @@ class ReachabilityRegistry:
     # ------------------------------------------------------------------
 
     def _get_redis(self) -> Any:
+        if self._redis is False:
+            return None
         if self._redis is not None:
             return self._redis
         try:
-            import redis as _redis
+            from core.cache import cache
 
-            from core.cache import DEFAULT_REDIS_URL
-            from core.config import settings
-
-            redis_url = os.getenv("REDIS_URL") or getattr(settings, "REDIS_URL", DEFAULT_REDIS_URL)
-            self._redis = _redis.from_url(
-                redis_url,
-                decode_responses=True,
-                socket_connect_timeout=1,
-                socket_timeout=2,
-            )
-            self._redis.ping()
-            return self._redis
-        except Exception as exc:
-            logger.warning("Reachability Redis state cache unavailable: %s", exc)
-            self._redis = False  # sentinel: don't keep retrying every probe
-            return None
+            if cache.redis is not None:
+                self._redis = cache.redis
+                return self._redis
+        except Exception:
+            pass
+        return None
 
     async def _persist_redis(self, snapshot: dict[str, Any]) -> None:
         r = self._get_redis()

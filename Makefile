@@ -1681,10 +1681,8 @@ docker-verify:
 # Gate: pip-audit exits non-zero on HIGH+CRITICAL; npm audit gates on all deps (prod+dev) — #303.
 # Requires pip-audit to be installed (CI installs it; locally: pip install pip-audit).
 #
-# PYSEC-2026-1325: ecdsa is a transitive dep of python-jose[cryptography]==3.5.0 (not bumped in this PR); no fix version available yet.
-# CVE-2026-85394: python-jose algorithm confusion bypass; no fix version available yet; decode_token locks algorithms=["HS256"].
-# (fastapi/starlette/paramiko CVEs previously deferred have been fixed by this PR's bumps.)
-PIP_AUDIT_DEFER = --ignore-vuln PYSEC-2026-1325 --ignore-vuln CVE-2026-85394
+# python-jose + transitive ecdsa removed in v4.6.5 (migrated to PyJWT).
+PIP_AUDIT_DEFER =
 security-audit:
 	@echo ""
 	@echo "=== Security Audit ==="

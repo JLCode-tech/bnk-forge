@@ -8,8 +8,8 @@
 # syntax=docker/dockerfile:1
 
 # Build stage
-# node:20-alpine — digest-pinned (Slice B / #300); re-pin when bumping the tag.
-FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS build
+# node:22-alpine — digest-pinned; re-pin when bumping the tag.
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS build
 WORKDIR /app
 # Copy VERSION file from repo root
 COPY VERSION ./VERSION
@@ -27,13 +27,20 @@ RUN npm run build
 
 # Runtime stage — tiny nginx image (~40MB)
 # Slice 3 / #306: nginx-unprivileged — runs as uid 101 (non-root), listens on 8080.
-# nginxinc/nginx-unprivileged:1.27-alpine — digest-pinned (2026-06-29); re-pin when bumping the tag.
-FROM nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+# nginxinc/nginx-unprivileged:1.30-alpine — digest-pinned; re-pin when bumping the tag.
+FROM nginxinc/nginx-unprivileged:1.30-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
 # Slice D / #300: patch base OS packages. The pinned base ships openssl 3.3.3-r0 with the
 # CRITICAL CVE-2026-31789; `apk upgrade` pulls the fixed 3.3.7-r0 — keeps the Trivy CRITICAL gate green.
 # Must run as root for apk — the image drops back to USER nginx after setup.
 USER root
-RUN apk --no-cache upgrade
+RUN printf '%s\n' 'https://nginx.org/packages/alpine/v3.24/main' >> /etc/apk/repositories && \
+    sed -i 's/^nginx=.*/nginx/; s/^nginx-module-geoip=.*/nginx-module-geoip/; s/^nginx-module-image-filter=.*/nginx-module-image-filter/; s/^nginx-module-njs=.*/nginx-module-njs/; s/^nginx-module-xslt=.*/nginx-module-xslt/' /etc/apk/world && \
+    apk --no-cache upgrade && \
+    sed -i '/nginx\.org/d' /etc/apk/repositories && \
+    rm -f /etc/nginx/*.apk-new /etc/nginx/conf.d/*.apk-new && \
+    ln -sf /dev/stdout /var/log/nginx/access.log && \
+    ln -sf /dev/stderr /var/log/nginx/error.log && \
+    chown -R nginx:nginx /var/cache/nginx /etc/nginx/conf.d
 RUN rm -f /etc/nginx/conf.d/default.conf
 COPY frontend-v2/nginx.conf /etc/nginx/conf.d/
 COPY --from=build /app/dist /usr/share/nginx/html/

@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
+from core.cache import cache, invalidate_cache
 from core.errors import BadRequestError, ConflictError, NotFoundError
-from models import BlueprintRelease, BlueprintSource
+from models import ApplicationSetting, BlueprintRelease, BlueprintSource
 from models.blueprint_catalog import _MUTABLE_BLUEPRINT_RELEASE_LIFECYCLE_FIELDS
 from models.enums import BlueprintReleaseState, BlueprintValidationState, ModuleSyncStatus
 from services.blueprint_default_source_service import is_default_blueprint_source, set_default_blueprint_source
@@ -22,6 +24,27 @@ logger = logging.getLogger(__name__)
 ALLOWED_BLUEPRINT_SOURCE_TYPES = {"git", "builtin"}
 ALLOWED_BLUEPRINT_RELEASE_STATES = set(BlueprintReleaseState)
 ALLOWED_BLUEPRINT_VALIDATION_STATES = set(BlueprintValidationState)
+BLUEPRINT_CATALOG_SOFT_TTL_SECONDS = 300
+BLUEPRINT_CATALOG_HARD_TTL_SECONDS = 1800
+
+
+def _invalidate_blueprint_catalog_cache(*_args: Any) -> None:
+    invalidate_cache("blueprint_catalog:*")
+
+
+for _bp_model in (BlueprintRelease, BlueprintSource):
+    for _bp_evt in ("after_insert", "after_update", "after_delete"):
+        event.listen(_bp_model, _bp_evt, _invalidate_blueprint_catalog_cache)
+
+
+def _invalidate_blueprint_setting_cache(_mapper: Any, _connection: Any, target: ApplicationSetting) -> None:
+    key = getattr(target, "key", "") or ""
+    if key.startswith(("blueprint", "catalog.")):
+        invalidate_cache("blueprint_catalog:*")
+
+
+for _setting_evt in ("after_insert", "after_update", "after_delete"):
+    event.listen(ApplicationSetting, _setting_evt, _invalidate_blueprint_setting_cache)
 
 
 def _normalize_enum_value(value: str | None, *, field_name: str, allowed: set[str], default: str) -> str:
@@ -45,12 +68,24 @@ class BlueprintCatalogService:
     # source CRUD/list/detail
     # ------------------------------------------------------------------
 
-    def list_sources(self, source_type: str | None = None, is_active: bool | None = None) -> list[dict[str, Any]]:
+    def list_sources(
+        self,
+        source_type: str | None = None,
+        is_active: bool | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
         if source_type is not None and source_type not in ALLOWED_BLUEPRINT_SOURCE_TYPES:
             raise BadRequestError(
                 f"Unsupported source_type '{source_type}'",
                 code="INVALID_SOURCE_TYPE",
             )
+
+        cache_key = f"blueprint_catalog:sources:{source_type}:{is_active}"
+        if not force_refresh:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
 
         query = self.db.query(BlueprintSource)
         if source_type is not None:
@@ -58,7 +93,14 @@ class BlueprintCatalogService:
         if is_active is not None:
             query = query.filter(BlueprintSource.is_active == is_active)
         sources = query.order_by(BlueprintSource.created_at.desc()).all()
-        return [self._serialize_source(source) for source in sources]
+        result = [self._serialize_source(source) for source in sources]
+        cache.set_swr(
+            cache_key,
+            result,
+            soft_ttl=BLUEPRINT_CATALOG_SOFT_TTL_SECONDS,
+            hard_ttl=BLUEPRINT_CATALOG_HARD_TTL_SECONDS,
+        )
+        return result
 
     def get_source(self, source_id: int) -> dict[str, Any]:
         return self._serialize_source(self._get_source(source_id))
@@ -177,6 +219,8 @@ class BlueprintCatalogService:
         validation_state: str | None = None,
         is_active: bool | None = None,
         include_uncurated: bool = True,
+        *,
+        force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
         normalized_release_state = (
             _normalize_enum_value(
@@ -199,6 +243,15 @@ class BlueprintCatalogService:
             else None
         )
 
+        cache_key = (
+            f"blueprint_catalog:releases:{source_id}:{blueprint_id}:"
+            f"{normalized_release_state}:{normalized_validation_state}:{is_active}:{include_uncurated}"
+        )
+        if not force_refresh:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
+
         query = self.db.query(BlueprintRelease)
         if not include_uncurated:
             from utils.catalog_lifecycle import effective_enabled_blueprint_ids, get_catalog_curation_policy
@@ -207,6 +260,12 @@ class BlueprintCatalogService:
             if policy.get("curated_mode"):
                 allowed_ids = effective_enabled_blueprint_ids(self.db, policy)
                 if not allowed_ids:
+                    cache.set_swr(
+                        cache_key,
+                        [],
+                        soft_ttl=BLUEPRINT_CATALOG_SOFT_TTL_SECONDS,
+                        hard_ttl=BLUEPRINT_CATALOG_HARD_TTL_SECONDS,
+                    )
                     return []
                 query = query.filter(BlueprintRelease.blueprint_id.in_(allowed_ids))
         if source_id is not None:
@@ -224,7 +283,14 @@ class BlueprintCatalogService:
 
         releases = query.order_by(BlueprintRelease.imported_at.desc()).all()
         ga_versions = preload_active_bnk_ga_versions(self.db)
-        return [self._serialize_release(release, ga_versions=ga_versions) for release in releases]
+        result = [self._serialize_release(release, ga_versions=ga_versions) for release in releases]
+        cache.set_swr(
+            cache_key,
+            result,
+            soft_ttl=BLUEPRINT_CATALOG_SOFT_TTL_SECONDS,
+            hard_ttl=BLUEPRINT_CATALOG_HARD_TTL_SECONDS,
+        )
+        return result
 
     def get_release(self, release_id: int) -> dict[str, Any]:
         return self._serialize_release(self._get_release(release_id))

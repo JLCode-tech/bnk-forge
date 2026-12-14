@@ -60,12 +60,19 @@ class UserModuleService:
             logger.info(f"Validating git source: {git_url} (ref: {git_ref})")
 
             # Clone repository
+            from services.git_auth_service import GitAuthService
+
+            git_env = GitAuthService.build_git_env()
             try:
-                repo = git.Repo.clone_from(git_url, temp_path, depth=1, branch=git_ref)
+                repo = git.Repo.clone_from(
+                    git_url, temp_path, depth=1, branch=git_ref, env=git_env, kill_after_timeout=60
+                )
             except git.exc.GitCommandError:
                 # Try cloning without specific branch first
                 try:
-                    repo = git.Repo.clone_from(git_url, temp_path, depth=1)
+                    repo = git.Repo.clone_from(
+                        git_url, temp_path, depth=1, env=git_env, kill_after_timeout=60
+                    )
                 except git.exc.GitCommandError as clone_error:
                     result['error'] = f"Failed to clone repository: {str(clone_error)}"
                     return result
@@ -74,7 +81,7 @@ class UserModuleService:
             try:
                 # Fetch all refs
                 origin = repo.remotes.origin
-                origin.fetch()
+                origin.fetch(env=git_env, kill_after_timeout=60)
 
                 # Get branches
                 branches = [ref.name.replace('origin/', '') for ref in origin.refs
@@ -171,11 +178,18 @@ class UserModuleService:
             temp_path = tempfile.mkdtemp(dir=self.temp_dir)
             logger.info(f"Extracting metadata from: {git_url} (ref: {git_ref})")
 
+            from services.git_auth_service import GitAuthService
+
+            git_env = GitAuthService.build_git_env()
             try:
-                git.Repo.clone_from(git_url, temp_path, depth=1, branch=git_ref)
+                git.Repo.clone_from(
+                    git_url, temp_path, depth=1, branch=git_ref, env=git_env, kill_after_timeout=60
+                )
             except git.exc.GitCommandError:
                 # Try without branch
-                git.Repo.clone_from(git_url, temp_path, depth=1)
+                git.Repo.clone_from(
+                    git_url, temp_path, depth=1, env=git_env, kill_after_timeout=60
+                )
 
             # Determine module directory
             module_dir = os.path.join(temp_path, module_path) if module_path else temp_path
@@ -447,12 +461,17 @@ class UserModuleService:
             temp_path = tempfile.mkdtemp(dir=self.temp_dir)
             logger.info(f"Listing versions for: {git_url}")
 
+            from services.git_auth_service import GitAuthService
+
+            git_env = GitAuthService.build_git_env()
             # Clone repository (shallow clone)
-            repo = git.Repo.clone_from(git_url, temp_path, depth=1)
+            repo = git.Repo.clone_from(
+                git_url, temp_path, depth=1, env=git_env, kill_after_timeout=60
+            )
 
             # Fetch all refs
             origin = repo.remotes.origin
-            origin.fetch()
+            origin.fetch(env=git_env, kill_after_timeout=60)
 
             # Get branches
             branches = []

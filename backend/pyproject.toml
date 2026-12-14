@@ -4,24 +4,41 @@ line-length = 120
 src = [".", "backend"]
 
 [tool.ruff.lint]
-# E = pycodestyle errors, F = pyflakes, I = isort, N = pep8-naming, W = pycodestyle warnings, UP = pyupgrade
-select = ["E", "F", "I", "N", "W", "UP"]
-# Ignore rules that conflict with existing codebase style
+# E = pycodestyle errors, F = pyflakes, I = isort, N = pep8-naming, W = pycodestyle warnings, UP = pyupgrade, S = flake8-bandit SAST
+select = ["E", "F", "I", "N", "W", "UP", "S"]
+# Ignore rules that conflict with existing codebase style or noisy SAST false positives
+# (high-signal SAST rules remain active: S102, S103, S202, S301-S307, S314-S320, S324, S506, S602, S604-S606)
 ignore = [
     "E501",   # line too long (handled by line-length, but many existing long lines)
     "N802",   # function name should be lowercase (some existing camelCase in models)
     "N806",   # variable in function should be lowercase (e.g. FATAL_STEPS)
     "N815",   # mixedCase variable in class scope (existing patterns)
     "N999",   # invalid module name (existing module names)
+    "S101",   # assert used for mypy type narrowing
+    "S104",   # CIDR/netmask 0.0.0.0 literals and container bridge bindings
+    "S105",   # false positives on token prefix / enum constants (Gitleaks gates real secrets)
+    "S106",   # false positives on auth_type / role keyword arguments
+    "S107",   # false positives on empty default parameter strings
+    "S108",   # managed container volume paths under /tmp/bnk-forge-*
+    "S110",   # intentional best-effort cleanup try/except/pass blocks
+    "S112",   # intentional best-effort loop try/except/continue blocks
+    "S310",   # urllib.request to validated HTTPS / internal endpoints
+    "S311",   # non-crypto jitter random.uniform in probe loops
+    "S501",   # BMC Redfish / iControl self-signed appliance TLS
+    "S507",   # Paramiko user-configured host-key policy
+    "S603",   # explicit argv list subprocess calls without shell=True
+    "S607",   # standard container PATH binaries (git, helm, tofu, kubectl, oras)
+    "S608",   # internal constant-table SQL strings
+    "S701",   # non-HTML Jinja2 templates (bf.conf, YAML manifests)
 ]
 
 [tool.ruff.lint.per-file-ignores]
 # Tests can have more relaxed rules (unused vars common in fixtures/side-effect assertions)
-"tests/*" = ["E402", "F401", "F811", "F841"]
-"backend/tests/*" = ["E402", "F401", "F811", "F841"]
+"tests/*" = ["E402", "F401", "F811", "F841", "S"]
+"backend/tests/*" = ["E402", "F401", "F811", "F841", "S"]
 # Alembic migrations have their own style (bare excepts in constraint drops are intentional)
-"alembic/*" = ["E402", "F401", "E722"]
-"backend/alembic/*" = ["E402", "F401", "E722"]
+"alembic/*" = ["E402", "F401", "E722", "S"]
+"backend/alembic/*" = ["E402", "F401", "E722", "S"]
 # __init__.py files commonly have unused imports for re-export
 "__init__.py" = ["F401", "E402"]
 # Entry points with sys.path manipulation need imports after path setup

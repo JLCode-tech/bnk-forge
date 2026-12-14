@@ -1289,6 +1289,9 @@ class BenchmarkService(BaseService):
             )
         )
         if result == 1:
+            from services.ws_worker_relay import register_dispatching_run
+
+            register_dispatching_run(run_id)
             self._record_model_server_start(run_id)
         return result == 1
 
@@ -1314,6 +1317,9 @@ class BenchmarkService(BaseService):
         object is stale and an attribute write would be a no-op. The WHERE guard
         keeps this safe — it only reverts a row still in RUNNING.
         """
+        from services.ws_worker_relay import clear_dispatching_run
+
+        clear_dispatching_run(run_id)
         self.db.query(BenchmarkRun).filter(
             BenchmarkRun.id == run_id,
             BenchmarkRun.status == BenchmarkRunStatus.RUNNING,

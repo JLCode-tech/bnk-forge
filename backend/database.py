@@ -31,11 +31,11 @@ if DATABASE_URL.startswith("sqlite"):
     )
 else:
     # PostgreSQL with multi-worker-safe connection pooling:
-    # 4 uvicorn workers * (6 + 10) = 64 max backend connections (< 100 max_connections)
+    # 4 uvicorn * (4 + 6) + 2 celery * (2 + 4) + 1 beat * (1 + 2) = 55 max (< 100 max_connections)
     engine = create_engine(
         DATABASE_URL,
-        pool_size=int(os.getenv("DB_POOL_SIZE", "6")),
-        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "10")),
+        pool_size=int(os.getenv("DB_POOL_SIZE", "4")),
+        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "6")),
         pool_recycle=int(os.getenv("DB_POOL_RECYCLE", "1800")),
         pool_pre_ping=True,
         pool_timeout=int(os.getenv("DB_POOL_TIMEOUT", "10")),

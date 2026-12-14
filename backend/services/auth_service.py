@@ -8,8 +8,9 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from jose import JWTError, jwt
-from passlib.context import CryptContext
+import bcrypt
+import jwt
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,22 +20,72 @@ from models import User
 
 logger = logging.getLogger(__name__)
 
-# Password hashing
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
 # JWT settings
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = 24
+_USER_STATE_CACHE_TTL_SEC = 30
+
+
+def _user_cache_key(username: str) -> str:
+    return f"auth:user:{username}"
+
+
+def invalidate_user_auth_cache(username: str | None) -> None:
+    if not username:
+        return
+    try:
+        from core.cache import cache
+
+        cache.delete(_user_cache_key(username))
+    except Exception:
+        pass
+
+
+@event.listens_for(Session, "before_flush")
+def _track_mutated_users(session: Session, _flush_context: Any, _instances: Any) -> None:
+    from sqlalchemy import inspect as sa_inspect
+
+    pending: set[str] = session.info.setdefault("_auth_invalidated_users", set())
+    for obj in (*session.new, *session.dirty, *session.deleted):
+        if isinstance(obj, User):
+            uname = getattr(obj, "username", None)
+            if uname:
+                pending.add(str(uname))
+            try:
+                hist = sa_inspect(obj).attrs.username.history
+                for old_uname in hist.deleted or ():
+                    if old_uname:
+                        pending.add(str(old_uname))
+            except Exception:
+                pass
+
+
+@event.listens_for(Session, "after_commit")
+def _invalidate_mutated_users_after_commit(session: Session) -> None:
+    pending: set[str] | None = session.info.pop("_auth_invalidated_users", None)
+    if pending:
+        for uname in pending:
+            invalidate_user_auth_cache(uname)
+
+
+@event.listens_for(Session, "after_rollback")
+def _clear_mutated_users_after_rollback(session: Session) -> None:
+    session.info.pop("_auth_invalidated_users", None)
 
 
 def hash_password(password: str) -> str:
-    """Hash a plaintext password."""
-    return cast(str, pwd_context.hash(password))
+    """Hash a plaintext password using bcrypt (72-byte RFC limit compatible with $2a$/$2b$)."""
+    return bcrypt.hashpw(password.encode("utf-8")[:72], bcrypt.gensalt()).decode("utf-8")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a plaintext password against a hash."""
-    return cast(bool, pwd_context.verify(plain_password, hashed_password))
+    """Verify a plaintext password against a bcrypt hash."""
+    if not hashed_password:
+        return False
+    try:
+        return bcrypt.checkpw(plain_password.encode("utf-8")[:72], hashed_password.encode("utf-8"))
+    except ValueError:
+        return False
 
 
 def holds_known_default_password(user: User) -> bool:
@@ -115,8 +166,8 @@ def decode_token(token: str) -> dict[str, Any]:
         if username is None:
             raise UnauthorizedError("Invalid token: missing subject")
         return payload
-    except JWTError as e:
-        raise UnauthorizedError(f"Invalid token: {e}")
+    except (jwt.ExpiredSignatureError, jwt.PyJWTError) as e:
+        raise UnauthorizedError(f"Invalid token: {e}") from e
 
 
 def authenticate_user(db: Session, username: str, password: str) -> User:
@@ -160,11 +211,55 @@ def token_user_state(token: str) -> User | None:
     then fail closed with no obvious cause -- read must_change_password here, or
     disable expire_on_commit, if that changes.
     """
+    from core.cache import cache
     from database import get_db_context
 
     try:
+        payload = decode_token(token)
+        if payload.get("role") == "agent":
+            return None
+        username = payload.get("sub")
+        if not isinstance(username, str) or not username:
+            return None
+        cached_row = cache.get(_user_cache_key(username))
+        if isinstance(cached_row, dict):
+            if not cached_row.get("is_active"):
+                return None
+            cached_user = User(
+                id=cached_row.get("id"),
+                username=cached_row["username"],
+                email=cached_row.get("email"),
+                role=cached_row["role"],
+                is_active=True,
+                must_change_password=bool(cached_row.get("must_change_password", False)),
+                is_service_account=bool(cached_row.get("is_service_account", False)),
+            )
+            token_role = payload.get("role")
+            if isinstance(token_role, str) and token_role in {"admin", "operator", "viewer"}:
+                from services.api_token_service import clamp_role
+
+                cached_user.request_role = clamp_role(token_role, cached_user.role)
+            scoped_projects = _extract_scoped_project_ids(payload)
+            if scoped_projects is not None:
+                cached_user.request_project_ids = scoped_projects
+            return cached_user
+
         with get_db_context() as db:
-            return get_user_from_token(db, token)
+            user = get_user_from_token(db, token)
+            cache.set(
+                _user_cache_key(username),
+                {
+                    "id": user.id,
+                    "username": user.username,
+                    "email": user.email,
+                    "role": user.role,
+                    "is_active": bool(user.is_active),
+                    "must_change_password": bool(getattr(user, "must_change_password", False)),
+                    "is_service_account": bool(getattr(user, "is_service_account", False)),
+                },
+                ttl_seconds=_USER_STATE_CACHE_TTL_SEC,
+            )
+            return user
     except Exception:
         return None
 
@@ -513,6 +608,7 @@ def _rotate_known_default_admin(db: Session) -> None:
         admin.hashed_password = hash_password(configured)  # type: ignore[assignment]
         admin.must_change_password = True  # type: ignore[assignment]
         db.commit()
+        invalidate_user_auth_cache("admin")
         logger.warning(
             "Existing 'admin' still held a known shipped default password; "
             "OVERWROTE it with DEFAULT_ADMIN_PASSWORD (the published default no "
@@ -530,6 +626,7 @@ def _rotate_known_default_admin(db: Session) -> None:
     admin.hashed_password = hash_password(new_password)  # type: ignore[assignment]
     admin.must_change_password = True  # type: ignore[assignment]
     db.commit()
+    invalidate_user_auth_cache("admin")
     logger.warning(
         "Existing 'admin' still held a known shipped default password; "
         "OVERWROTE it with a generated secret (the published default no longer "
@@ -619,6 +716,7 @@ def seed_admin_user(db: Session) -> User | None:
 
     # ENG-006: Startup seed manages its own transaction
     db.commit()
+    invalidate_user_auth_cache("admin")
     # bonnyr-f5 #193 (log/logic consistency): the must-change gate is
     # settings.DEFAULT_ADMIN_MUST_CHANGE (passed to create_user above), and an e2e /
     # ephemeral deployment sets it false. The log must not promise "you must change
@@ -756,6 +854,7 @@ def ensure_service_user(db: Session, username: str, password: str | None, role: 
         svc.is_service_account = True  # type: ignore[assignment]  # provenance (#188)
         # ENG-006: Startup seed manages its own transaction
         db.commit()
+        invalidate_user_auth_cache(username)
         logger.info(f"Created service account: {username} (role={role})")
         return
 
@@ -806,6 +905,7 @@ def ensure_service_user(db: Session, username: str, password: str | None, role: 
     user.is_active = True  # type: ignore[assignment]  # revive a disabled-stale row
     user.is_service_account = True  # type: ignore[assignment]  # adopt a backfilled/legacy row
     db.commit()  # ENG-006: Startup seed manages its own transaction
+    invalidate_user_auth_cache(username)
     logger.info(f"Reconciled service account: {username}")
 
 
@@ -886,7 +986,10 @@ def disable_stale_service_user(
         # goes through ensure_service_user, which reconciles the hash to
         # MCP_SERVICE_PASSWORD, so overwriting it here loses nothing recoverable.
         user.hashed_password = hash_password(secrets.token_urlsafe(32))  # type: ignore[assignment]
+    stale_usernames = [str(u.username) for u in rows if getattr(u, "username", None)]
     db.commit()
+    for uname in stale_usernames:
+        invalidate_user_auth_cache(uname)
     for user in rows:
         if password_configured:
             logger.warning(

@@ -26,8 +26,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
 from core.errors import BadRequestError, handle_route_errors
+from database import get_db, release_db_session
 from routes.auth import require_viewer
 from services.reachability import registry
 from services.reachability.registry import SSE_HEARTBEAT_SECONDS
@@ -75,12 +77,17 @@ def get_state() -> StateListResponse:
     response_model=ReachabilityStateResponse,
 )
 @handle_route_errors("force connectivity probe")
-async def force_probe(target_type: str, target_id: int) -> ReachabilityStateResponse:
+async def force_probe(
+    target_type: str,
+    target_id: int,
+    db: Session = Depends(get_db),
+) -> ReachabilityStateResponse:
     """Run an immediate probe (bypassing the breaker) and return the new state.
 
     Used by the frontend "retry" button so the user gets fast feedback rather
     than waiting up to ``probe_interval_seconds`` for the next scheduled tick.
     """
+    release_db_session(db)
     try:
         snapshot = await registry.force_probe(target_type, target_id)
     except ValueError as exc:
@@ -89,12 +96,13 @@ async def force_probe(target_type: str, target_id: int) -> ReachabilityStateResp
 
 
 @router.get("/watch")
-async def watch(request: Request) -> StreamingResponse:
+async def watch(request: Request, db: Session = Depends(get_db)) -> StreamingResponse:
     """SSE stream of state-change events.
 
     Replays current snapshot on connect, then yields one ``data: <json>`` event
     per state transition. Heartbeats keep the connection open through proxies.
     """
+    release_db_session(db)
 
     async def _event_source():
         # SSE event format: ``data: <line>\n\n`` (one JSON object per event).

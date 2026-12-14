@@ -1,0 +1,2 @@
+# Suppress ShellCheck 0.12+ SC2337 (pipefail + grep -q exit-code race) across pre-existing scripts
+disable=SC2337

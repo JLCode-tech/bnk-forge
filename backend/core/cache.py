@@ -5,9 +5,11 @@ Provides simple interface for caching frequently accessed data
 import json
 import logging
 import os
+import time
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import redis
 
@@ -15,6 +17,20 @@ logger = logging.getLogger(__name__)
 
 # Get Redis URL from environment (includes password if configured)
 DEFAULT_REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+
+
+def _redact_redis_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        if parts.password is None:
+            return url
+        user = parts.username or ""
+        host = parts.hostname or "localhost"
+        port_suffix = f":{parts.port}" if parts.port else ""
+        netloc = f"{user}:***@{host}{port_suffix}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except Exception:
+        return "redis://***"
 
 
 class CacheService:
@@ -32,15 +48,19 @@ class CacheService:
         self._connect()
 
     def _connect(self) -> Any:
-        import time
-
         self._last_attempt_ts = time.monotonic()
         try:
-            client = redis.from_url(self._redis_url, decode_responses=True)
+            client = redis.from_url(
+                self._redis_url,
+                decode_responses=True,
+                socket_connect_timeout=1.0,
+                socket_timeout=2.0,
+                max_connections=16,
+            )
             client.ping()
             self._redis = client
             self._pid = os.getpid()
-            logger.info(f"✅ Redis cache connected: {self._redis_url}")
+            logger.info(f"✅ Redis cache connected: {_redact_redis_url(self._redis_url)}")
         except Exception as e:
             logger.error(f"❌ Redis cache connection failed: {e}")
             self._redis = None
@@ -71,11 +91,7 @@ class CacheService:
         """Return True if the Redis client is connected and available."""
         return self.redis is not None
 
-    def get(self, key: str) -> Any | None:
-        """
-        Get value from cache
-        Returns None if key doesn't exist or cache is unavailable
-        """
+    def _get_raw(self, key: str) -> Any | None:
         client = self.redis
         if not client:
             return None
@@ -93,6 +109,16 @@ class CacheService:
         except Exception as e:
             logger.warning(f"Cache GET error for key '{key}': {e}")
             return None
+
+    def get(self, key: str) -> Any | None:
+        """
+        Get value from cache (unwrapping SWR envelopes transparently).
+        Returns None if key doesn't exist or cache is unavailable
+        """
+        parsed = self._get_raw(key)
+        if isinstance(parsed, dict) and "_swr_ts" in parsed and "data" in parsed:
+            return parsed["data"]
+        return parsed
 
     def set(self, key: str, value: Any, ttl_seconds: int = 300) -> bool:
         """
@@ -115,6 +141,35 @@ class CacheService:
         except Exception as e:
             logger.warning(f"Cache SET error for key '{key}': {e}")
             return False
+
+    def set_swr(self, key: str, value: Any, soft_ttl: int, hard_ttl: int) -> bool:
+        """Store `value` with Stale-While-Revalidate soft and hard TTLs."""
+        envelope = {
+            "_swr_ts": time.time(),
+            "_swr_soft": max(1, int(soft_ttl)),
+            "data": value,
+        }
+        return self.set(key, envelope, ttl_seconds=max(int(soft_ttl), int(hard_ttl)))
+
+    def get_swr(self, key: str, refresh: bool = False) -> tuple[Any | None, bool]:
+        """Read an SWR entry, returning `(data, is_stale)`.
+
+        When `refresh=True` or the key is absent, returns `(None, True)`.
+        Legacy plain cached values without an SWR envelope return `(raw, False)`.
+        """
+        if refresh:
+            return None, True
+        raw = self._get_raw(key)
+        if raw is None:
+            return None, True
+        if isinstance(raw, dict) and "_swr_ts" in raw and "data" in raw:
+            try:
+                age = max(0.0, time.time() - float(raw.get("_swr_ts") or 0.0))
+                soft = float(raw.get("_swr_soft") or 0.0)
+                return raw["data"], age >= soft
+            except (TypeError, ValueError):
+                return raw["data"], True
+        return raw, False
 
     def delete(self, key: str) -> bool:
         """
