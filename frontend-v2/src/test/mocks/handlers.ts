@@ -1120,6 +1120,10 @@ export const handlers = [
     });
   }),
 
+  http.get("*/api/k8s/clusters/:clusterId/scan", () => {
+    return HttpResponse.json(null);
+  }),
+
   http.post("*/api/k8s/clusters/:clusterId/scan", () => {
     return HttpResponse.json({
       success: true,

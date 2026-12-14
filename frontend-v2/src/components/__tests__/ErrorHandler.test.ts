@@ -148,7 +148,7 @@ describe('parseApiError', () => {
     });
 
     expect(parsed.title).toBe('Permission Denied');
-    expect(parsed.action?.route).toBe('/system');
+    expect(parsed.action).toBeUndefined();
   });
 
   it('handles 403 Forbidden', () => {
@@ -157,7 +157,7 @@ describe('parseApiError', () => {
 
     expect(parsed.title).toBe('Permission Denied');
     expect(parsed.severity).toBe('error');
-    expect(parsed.action?.route).toBe('/system');
+    expect(parsed.action).toBeUndefined();
   });
 
   it('handles 404 Not Found', () => {
@@ -203,7 +203,7 @@ describe('parseApiError', () => {
 
     expect(parsed.title).toBe('Service Unavailable');
     expect(parsed.severity).toBe('warning');
-    expect(parsed.action?.route).toBe('/system');
+    expect(parsed.action).toBeUndefined();
   });
 
   // =========================================================================

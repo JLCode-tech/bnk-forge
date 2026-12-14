@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from core.errors import handle_route_errors
 from database import get_db
 from models import User
-from routes.auth import require_operator, require_project_owner, require_viewer
+from routes.auth import require_admin, require_project_owner, require_project_read_access, require_viewer
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +173,7 @@ credentials_router = APIRouter(
 # ---------------------------------------------------------------------------
 
 
-@devices_router.get("", response_model=list[F5DeviceResponse], dependencies=[Depends(require_viewer)])
+@devices_router.get("", response_model=list[F5DeviceResponse], dependencies=[Depends(require_project_read_access)])
 @handle_route_errors("list F5 BIG-IP devices")
 def list_devices(
     project_id: int,
@@ -199,7 +199,7 @@ def register_and_probe(
     return result
 
 
-@devices_router.get("/{device_id}", response_model=F5DeviceResponse, dependencies=[Depends(require_viewer)])
+@devices_router.get("/{device_id}", response_model=F5DeviceResponse, dependencies=[Depends(require_project_read_access)])
 @handle_route_errors("get F5 BIG-IP device")
 def get_device(
     project_id: int,
@@ -300,7 +300,7 @@ def list_credentials(db: Session = Depends(get_db)) -> list[F5CredentialResponse
 @handle_route_errors("create F5 credential")
 def create_credential(
     data: F5CredentialCreate,
-    _user: User = Depends(require_operator),
+    _user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> F5CredentialResponse:
     """Create a new F5 credential."""
@@ -323,7 +323,7 @@ def get_credential(credential_id: int, db: Session = Depends(get_db)) -> F5Crede
 def update_credential(
     credential_id: int,
     data: F5CredentialUpdate,
-    _user: User = Depends(require_operator),
+    _user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> F5CredentialResponse:
     """Update an F5 credential."""
@@ -337,7 +337,7 @@ def update_credential(
 @handle_route_errors("delete F5 credential")
 def delete_credential(
     credential_id: int,
-    _user: User = Depends(require_operator),
+    _user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> None:
     """Delete an F5 credential."""
@@ -351,7 +351,7 @@ def delete_credential(
 def test_credential(
     credential_id: int,
     data: F5CredentialTestRequest,
-    _user: User = Depends(require_operator),
+    _user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> F5CredentialTestResponse:
     """Test a BIG-IP credential by attempting to authenticate and fetching version info."""

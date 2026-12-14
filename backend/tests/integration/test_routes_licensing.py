@@ -2,6 +2,16 @@
 
 from unittest.mock import patch
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _seed_licensing_clusters(db, all_test_users, make_project):
+    from models import KubernetesCluster
+    proj = make_project(name="lic-proj", user_id=all_test_users["operator"].id, visibility="public")
+    db.add_all([KubernetesCluster(id=cid, name=f"lic-c{cid}", context=f"ctx-{cid}", project_id=proj.id) for cid in (10, 999)])
+    db.commit()
+
 
 class TestLicensingStatusContracts:
     """Contract tests for typed licensing responses."""
@@ -45,6 +55,7 @@ class TestLicensingStatusContracts:
         mock_dispatch,
         mock_legacy_status,
         client,
+        operator_headers,
         viewer_headers,
         all_test_users,
     ):
@@ -80,10 +91,10 @@ class TestLicensingStatusContracts:
             allow_create_pod=False,
         )
 
-        # Active call with create_client_pod=true bypasses passive cache and sets allow_create_pod=True
+        # Active call with operator + create_client_pod=true bypasses passive cache and sets allow_create_pod=True
         resp_active = client.get(
             "/api/licensing/999/status?create_client_pod=true",
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert resp_active.status_code == 200
         assert resp_active.json()["client_pod_running"] is True

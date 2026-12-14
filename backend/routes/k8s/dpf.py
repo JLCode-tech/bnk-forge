@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
-from routes.auth import require_viewer
+from routes.auth import require_cluster_read_access
 from services.dpf import analyze_dpf_health, detect_dpf, fetch_all_dpf_data
 from services.kubernetes_service import KubernetesService
 
@@ -30,7 +30,7 @@ router = APIRouter(prefix="/api", tags=["k8s-dpf"])
 
 @router.get(
     "/k8s/clusters/{cluster_id}/dpf/detect",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("detect DPF")
 def get_dpf_detect(
@@ -54,7 +54,7 @@ def get_dpf_detect(
 
 @router.get(
     "/k8s/clusters/{cluster_id}/dpf/data",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("fetch DPF data")
 def get_dpf_data(
@@ -84,7 +84,7 @@ def get_dpf_data(
 
 @router.get(
     "/k8s/clusters/{cluster_id}/dpf/health",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get DPF health")
 def get_dpf_health(

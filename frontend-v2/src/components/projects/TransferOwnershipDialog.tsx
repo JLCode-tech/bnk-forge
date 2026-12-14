@@ -44,7 +44,10 @@ export function TransferOwnershipDialog({
   project,
 }: TransferOwnershipDialogProps) {
   const currentUser = useAuthStore((s) => s.user);
-  const { data: usersData, isLoading: usersLoading } = useUsers();
+  const isAdmin = currentUser?.role === 'admin';
+  const { data: usersData, isLoading: usersLoading } = useUsers({
+    enabled: open && isAdmin,
+  });
   const transferMutation = useTransferOwnership();
 
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null);

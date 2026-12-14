@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.6.3"
+    "version": "4.6.4"
   },
   "paths": {
     "/": {
@@ -194,7 +194,7 @@
           "api"
         ],
         "summary": "Get Settings",
-        "description": "Get all application settings",
+        "description": "Get all application settings (sensitive values masked)",
         "operationId": "get_settings_api_settings_get",
         "responses": {
           "200": {
@@ -1167,7 +1167,7 @@
           "k8s-clusters"
         ],
         "summary": "List All Clusters",
-        "description": "List all Kubernetes clusters (global).",
+        "description": "List all readable Kubernetes clusters (global).",
         "operationId": "list_all_clusters_api_k8s_clusters_get",
         "responses": {
           "200": {
@@ -1189,7 +1189,7 @@
           "k8s-clusters"
         ],
         "summary": "Batch Connectivity Check",
-        "description": "Probe connectivity for all clusters in parallel. Fast, lightweight network check.",
+        "description": "Probe connectivity for all readable clusters in parallel. Fast, lightweight network check.",
         "operationId": "batch_connectivity_check_api_k8s_clusters_connectivity_get",
         "responses": {
           "200": {
@@ -1484,7 +1484,7 @@
           "k8s-clusters"
         ],
         "summary": "Test Cluster Connection",
-        "description": "Test connection to Kubernetes cluster (owner or admin only).",
+        "description": "Test connection to Kubernetes cluster (SA-SE or admin on readable cluster).",
         "operationId": "test_cluster_connection_api_k8s_clusters__cluster_id__test_post",
         "parameters": [
           {
@@ -1693,12 +1693,61 @@
       }
     },
     "/api/k8s/clusters/{cluster_id}/scan": {
+      "get": {
+        "tags": [
+          "k8s-clusters"
+        ],
+        "summary": "Get Cluster Scan",
+        "description": "Return last stored scan results for a readable cluster without triggering a live scan.",
+        "operationId": "get_cluster_scan_api_k8s_clusters__cluster_id__scan_get",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ClusterScanEnvelope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Get Cluster Scan Api K8S Clusters  Cluster Id  Scan Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "k8s-clusters"
         ],
         "summary": "Scan Cluster",
-        "description": "Scan a cluster to detect installed prerequisites and BNK components (owner or admin only).\n\nResults are cached per cluster for ~2 minutes. Pass `?force=true` to bypass\nthe cache and run a fresh scan (used by the \"Rescan\" action in the UI).",
+        "description": "Scan a cluster to detect installed prerequisites and BNK components (SA-SE or admin on readable cluster).\n\nResults are cached per cluster for ~10 minutes. Pass `?force=true` to bypass\nthe cache and run a fresh scan (used by the \"Rescan\" action in the UI).",
         "operationId": "scan_cluster_api_k8s_clusters__cluster_id__scan_post",
         "parameters": [
           {
@@ -1751,7 +1800,7 @@
           "k8s-clusters"
         ],
         "summary": "Get Adaptive Module Plan",
-        "description": "Scan a cluster and produce an adaptive deployment plan (owner or admin only).",
+        "description": "Scan a cluster and produce an adaptive deployment plan (SA-SE or admin on readable cluster).",
         "operationId": "get_adaptive_module_plan_api_k8s_clusters__cluster_id__adaptive_modules_post",
         "parameters": [
           {
@@ -1855,7 +1904,7 @@
           "k8s-clusters"
         ],
         "summary": "Probe Node Readiness",
-        "description": "Probe every node for CNI delegate plugins + core_pattern (owner or admin only).\n\nOn-demand, privileged detection (issue #387 part A) \u2014 NOT part of the\nnormal cluster scan. Dispatches a one-shot Kubernetes Job (one pod per\nnode, all nodes) and waits for it to complete before reading pod logs.",
+        "description": "Probe every node for CNI delegate plugins + core_pattern (SA-SE or admin on readable cluster).\n\nOn-demand, privileged detection (issue #387 part A) \u2014 NOT part of the\nnormal cluster scan. Dispatches a one-shot Kubernetes Job (one pod per\nnode, all nodes) and waits for it to complete before reading pod logs.",
         "operationId": "probe_node_readiness_api_k8s_clusters__cluster_id__node_readiness_probe_post",
         "parameters": [
           {
@@ -2252,7 +2301,7 @@
           "k8s-resources"
         ],
         "summary": "Get Cluster Resources",
-        "description": "Generic endpoint to get any Kubernetes resource type.\nWorks with all cloud providers (EKS, AKS, GKE, on-prem).\n\nFor unregistered CRDs, resolution falls back to live cluster discovery.\nUse the optional ``?group=`` parameter to disambiguate when the same plural\nexists in multiple API groups (e.g. ``analyzers`` on ``k8s.f5.com``).\nNote: ``?group=`` here is single-group disambiguation for an ambiguous\nbare-plural CRD name \u2014 it is not a multi-value filter.  Contrast with\n``GET /crds?group=`` which accepts multiple group values.\n\nExamples:\n- /k8s/clusters/1/resources/service?namespace=default\n- /k8s/clusters/1/resources/pod?namespace=kube-system\n- /k8s/clusters/1/resources/analyzers.k8s.f5.com  (FQ name, no ambiguity)\n- /k8s/clusters/1/resources/analyzers?group=k8s.f5.com",
+        "description": "Generic endpoint to get any Kubernetes resource type.\nWorks with all cloud providers (EKS, AKS, GKE, on-prem).",
         "operationId": "get_cluster_resources_api_k8s_clusters__cluster_id__resources__resource_type__get",
         "parameters": [
           {
@@ -12501,7 +12550,7 @@
           "k8s-recovery"
         ],
         "summary": "Resync Cwc Certs",
-        "description": "Re-sync cwc-license-certs from cert-manager and restart CWC.\n\nThis is the recovery action for the CWC SSL cert mismatch that\noccurs after cluster reboots. Steps:\n  1. Read cert-manager server cert (bnk-forge-cwc-rest-api-tls)\n  2. Copy into cwc-license-certs (server-cert, server-key, ca-root-cert)\n  3. Restart CWC pod (so it re-reads the updated secret)\n  4. Clean up stale agent pods (they may have old certs cached)",
+        "description": "Re-sync cwc-license-certs from cert-manager and restart CWC.",
         "operationId": "resync_cwc_certs_api_k8s_clusters__cluster_id__recovery_cwc_certs_post",
         "parameters": [
           {
@@ -12544,7 +12593,7 @@
           "k8s-recovery"
         ],
         "summary": "Platform Restart",
-        "description": "Restart BNK platform components to recover from gRPC sync issues.\n\nAfter cluster reboots, the CNE Controller may fail to push config\nto TMM via gRPC (startup ordering issue). VLANs get stuck as\n\"Programmed: False (Failed)\". Restarting the controller forces a\nfull re-reconcile.\n\nComponents:\n- Controller: Fixes VLAN/route/gateway Programmed=False issues\n- FLO: Fixes lifecycle operator issues\n- TMM: Nuclear option \u2014 restarts the data plane (brief traffic interruption)",
+        "description": "Restart BNK platform components to recover from gRPC sync issues.",
         "operationId": "platform_restart_api_k8s_clusters__cluster_id__recovery_platform_restart_post",
         "parameters": [
           {
@@ -16003,7 +16052,7 @@
           "cloud-auth"
         ],
         "summary": "Get Project Aws Credentials",
-        "description": "Get stored AWS credentials metadata for a project.\n\nReturns credential metadata (never the actual keys).  Considers both the\nproject-level encrypted blob and any bound credential template, so the\n``configured`` field truthfully reflects whether AWS credentials are\navailable to this project.  A ``source`` discriminator indicates where\nthe credentials come from (\"project\" | \"template\" | \"default_template\").",
+        "description": "Get stored AWS credentials metadata for a project.",
         "operationId": "get_project_aws_credentials_api_cloud_auth_aws_credentials__project_id__get",
         "parameters": [
           {
@@ -16405,7 +16454,7 @@
           "cloud-auth"
         ],
         "summary": "Check All Credentials",
-        "description": "Check expiration status for all projects\n\nReturns summary of credential status across all projects",
+        "description": "Check expiration status for all readable projects\n\nReturns summary of credential status across readable projects",
         "operationId": "check_all_credentials_api_cloud_auth_credentials_check_all_get",
         "responses": {
           "200": {
@@ -16813,7 +16862,7 @@
           "notifications"
         ],
         "summary": "Get Notifications",
-        "description": "Get notifications for a user.\n\nReturns a bare list of notifications, newest-first.\nCursor pagination: pass before_id = last_item.id to fetch older pages.\nIteration ends when fewer than `limit` rows are returned.\n\nArgs:\n    request: HTTP request (used to extract JWT username)\n    user: Username override (falls back to JWT username)\n    unread_only: If True, only return unread notifications\n    limit: Maximum number of notifications to return\n    before_id: Cursor \u2014 return only notifications with id < before_id\n    category: Optional category filter\n    severity: Optional severity filter",
+        "description": "Get notifications for a user.\n\nReturns a bare list of notifications, newest-first.\nCursor pagination: pass before_id = last_item.id to fetch older pages.\nIteration ends when fewer than `limit` rows are returned.",
         "operationId": "get_notifications_api_notifications_get",
         "parameters": [
           {
@@ -18412,26 +18461,6 @@
         }
       }
     },
-    "/api/system/upgrade/status": {
-      "get": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Get Upgrade Status",
-        "description": "Get persisted upgrade state (UP-003).\n\nAccessible to any authenticated session so global UI banners never emit 403\nnoise; detailed upgrade log lines are included only for admin users.",
-        "operationId": "get_upgrade_status_api_system_upgrade_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/system/queue-metrics": {
       "get": {
         "tags": [
@@ -18478,7 +18507,7 @@
           "system"
         ],
         "summary": "Get Recent Errors",
-        "description": "Get recent failed tasks and errors.",
+        "description": "Get recent failed tasks and errors, scoped by project readability and role.",
         "operationId": "get_recent_errors_api_system_errors_get",
         "parameters": [
           {
@@ -18528,6 +18557,186 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/containers/status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get Container Status",
+        "description": "Get status of all BNK Forge Docker containers.",
+        "operationId": "get_container_status_api_system_containers_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/defaults": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get System Defaults",
+        "description": "Get all system defaults organized by category.",
+        "operationId": "get_system_defaults_api_system_defaults_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Update System Defaults",
+        "description": "Update multiple system defaults at once.",
+        "operationId": "update_system_defaults_api_system_defaults_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultsUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/defaults/status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get Defaults Status",
+        "description": "Check if all required system defaults are configured.",
+        "operationId": "get_defaults_status_api_system_defaults_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/version": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get System Version",
+        "description": "Get current and available system versions, plus upgrade readiness.",
+        "operationId": "get_system_version_api_system_version_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/upgrade/status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get Upgrade Status",
+        "description": "Get persisted upgrade state (UP-003).\n\nAccessible to any authenticated session so global UI banners never emit 403\nnoise; detailed upgrade log lines are included only for admin users.",
+        "operationId": "get_upgrade_status_api_system_upgrade_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/mcp/status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get Mcp Status",
+        "description": "Check MCP server health and return tool catalog.\n\nProbes the MCP container via JSON-RPC ping with a per-request Bearer token,\nreuses a single HTTP client, tears down any stateful MCP session in finally,\ncaches the catalog in Redis (60s TTL), and releases the DB session early.",
+        "operationId": "get_mcp_status_api_system_mcp_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/backup/status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get Backup Status",
+        "description": "Check whether a backup/restore operation is currently in progress.",
+        "operationId": "get_backup_status_api_system_backup_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupStatusResponse"
+                }
               }
             }
           }
@@ -18812,104 +19021,6 @@
         }
       }
     },
-    "/api/system/containers/status": {
-      "get": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Get Container Status",
-        "description": "Get status of all BNK Forge Docker containers.",
-        "operationId": "get_container_status_api_system_containers_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/system/defaults": {
-      "get": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Get System Defaults",
-        "description": "Get all system defaults organized by category.",
-        "operationId": "get_system_defaults_api_system_defaults_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Update System Defaults",
-        "description": "Update multiple system defaults at once.",
-        "operationId": "update_system_defaults_api_system_defaults_put",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DefaultsUpdateRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/system/defaults/status": {
-      "get": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Get Defaults Status",
-        "description": "Check if all required system defaults are configured.",
-        "operationId": "get_defaults_status_api_system_defaults_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/system/defaults/{key}": {
       "put": {
         "tags": [
@@ -18960,26 +19071,6 @@
         }
       }
     },
-    "/api/system/version": {
-      "get": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Get System Version",
-        "description": "Get current and available system versions, plus upgrade readiness.",
-        "operationId": "get_system_version_api_system_version_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/system/upgrade/verify": {
       "get": {
         "tags": [
@@ -19008,26 +19099,6 @@
         "summary": "Trigger System Upgrade",
         "description": "Trigger a system upgrade with live output streaming via WebSocket.",
         "operationId": "trigger_system_upgrade_api_system_upgrade_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/system/mcp/status": {
-      "get": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Get Mcp Status",
-        "description": "Check MCP server health and return tool catalog.\n\nProbes the MCP container via JSON-RPC ping and returns connection\ninfo, health status, and the full tool catalog grouped by domain.",
-        "operationId": "get_mcp_status_api_system_mcp_status_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -19073,28 +19144,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/system/backup/status": {
-      "get": {
-        "tags": [
-          "system"
-        ],
-        "summary": "Get Backup Status",
-        "description": "Check whether a backup/restore operation is currently in progress.",
-        "operationId": "get_backup_status_api_system_backup_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BackupStatusResponse"
                 }
               }
             }
@@ -21421,7 +21470,7 @@
     "/api/k8s/helm/tasks/{task_id}": {
       "get": {
         "summary": "Get Helm Task Status",
-        "description": "Poll the result of a helm write Celery task by its task ID.\n\nAuthz: the task must have been registered with a cluster_id, and the caller\nmust be able to view that cluster (same project membership check as other\ncluster-scoped routes). Returns 404 for unknown task IDs to avoid leaking\nwhether a task exists in another tenant's cluster.",
+        "description": "Poll the result of a helm write Celery task by its task ID.",
         "operationId": "get_helm_task_status_api_k8s_helm_tasks__task_id__get",
         "parameters": [
           {
@@ -26375,7 +26424,7 @@
           "operators"
         ],
         "summary": "Fleet Compare Configs",
-        "description": "Compare BNK configuration between two clusters.\n\nD3: Uses cluster IDs directly (from the fleet health response's\noperator_id field, which maps to cluster.id for kubeconfig clusters).\nFalls back to operator health report diff if clusters aren't accessible.",
+        "description": "Compare BNK configuration between two clusters (read-only).",
         "operationId": "fleet_compare_configs_api_operators_fleet_compare_post",
         "requestBody": {
           "content": {
@@ -29323,7 +29372,7 @@
           "qkview"
         ],
         "summary": "Download Qkview Endpoint",
-        "description": "Download the QKView tarball.",
+        "description": "Download the QKView tarball (operators & admins on readable clusters only; viewers blocked).",
         "operationId": "download_qkview_endpoint_api_qkview__qkview_id__download_get",
         "parameters": [
           {
@@ -29425,7 +29474,7 @@
           "qkview"
         ],
         "summary": "Cleanup Pods Endpoint",
-        "description": "Clean up all qkview client (ephemeral curl) pods on the cluster.\n\nNote: With operator dispatch (K8S-UX-010), ephemeral pods are no longer\ncreated. This endpoint is for cleaning up legacy pods only.",
+        "description": "Clean up all qkview client (ephemeral curl) pods on the cluster.",
         "operationId": "cleanup_pods_endpoint_api_qkview_cleanup_pods_post",
         "parameters": [
           {
@@ -29620,7 +29669,7 @@
           "snapshots"
         ],
         "summary": "Delete Snapshot",
-        "description": "Delete a config snapshot. Requires admin role.",
+        "description": "Delete a config snapshot (owner on mutable workspace or admin).",
         "operationId": "delete_snapshot_api_snapshots__snapshot_id__delete",
         "parameters": [
           {
@@ -29661,7 +29710,7 @@
           "snapshots"
         ],
         "summary": "Restore Snapshot",
-        "description": "Restore cluster config from a snapshot.\n\nThis re-applies all CRD resources from the snapshot to the cluster\nusing server-side apply. Module state is not modified.\n\nRequires admin role since this is a destructive operation.",
+        "description": "Restore cluster config from a snapshot (owner on mutable workspace or admin).",
         "operationId": "restore_snapshot_api_snapshots__snapshot_id__restore_post",
         "parameters": [
           {
@@ -32292,7 +32341,7 @@
       },
       "post": {
         "summary": "Deploy Proxy",
-        "description": "Deploy a proxy to a target cluster.\n\nCreates the ProxyDeployment record, then dispatches a Celery task\nfor async Helm install. Returns the record immediately with status='pending'.\nThe frontend polls or subscribes to WebSocket for deploy progress.",
+        "description": "Deploy a proxy to a target cluster.",
         "operationId": "deploy_proxy_api_benchmarks_targets__target_id__proxies_post",
         "parameters": [
           {
@@ -32446,7 +32495,7 @@
       },
       "delete": {
         "summary": "Delete Proxy Deployment",
-        "description": "Undeploy (Helm uninstall) a proxy, then delete the record.\n\nDispatches a Celery task for async Helm uninstall. Returns 202 Accepted.\nThe record is kept until uninstall completes (frontend can poll status).",
+        "description": "Undeploy (Helm uninstall) a proxy, then delete the record.",
         "operationId": "delete_proxy_deployment_api_benchmarks_targets__target_id__proxies__proxy_id__delete",
         "parameters": [
           {
@@ -32493,7 +32542,7 @@
     "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/redeploy": {
       "post": {
         "summary": "Redeploy Proxy",
-        "description": "Redeploy a proxy after config change.\n\nResets status to 'pending' and dispatches a fresh Celery deploy task.",
+        "description": "Redeploy a proxy after config change.",
         "operationId": "redeploy_proxy_api_benchmarks_targets__target_id__proxies__proxy_id__redeploy_post",
         "parameters": [
           {
@@ -46981,6 +47030,11 @@
               }
             ],
             "title": "Project Id"
+          },
+          "is_protected": {
+            "type": "boolean",
+            "title": "Is Protected",
+            "default": false
           }
         },
         "type": "object",
@@ -47168,6 +47222,11 @@
               }
             ],
             "title": "Project Id"
+          },
+          "is_protected": {
+            "type": "boolean",
+            "title": "Is Protected",
+            "default": false
           },
           "ssh_tunnel_enabled": {
             "type": "boolean",
@@ -47959,6 +48018,11 @@
               }
             ],
             "title": "Project Id"
+          },
+          "is_protected": {
+            "type": "boolean",
+            "title": "Is Protected",
+            "default": false
           },
           "ssh_tunnel_enabled": {
             "type": "boolean",
@@ -64141,6 +64205,24 @@
             "description": "UI icon",
             "default": ""
           },
+          "visibility": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "private",
+                  "team",
+                  "public"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visibility",
+            "description": "Workspace visibility: private, team, or public",
+            "default": "private"
+          },
           "credential_template_id": {
             "anyOf": [
               {
@@ -64366,6 +64448,11 @@
             ],
             "title": "Visibility",
             "default": "private"
+          },
+          "is_protected": {
+            "type": "boolean",
+            "title": "Is Protected",
+            "default": false
           },
           "project_type": {
             "anyOf": [
@@ -65292,6 +65379,11 @@
             "title": "Visibility",
             "default": "private"
           },
+          "is_protected": {
+            "type": "boolean",
+            "title": "Is Protected",
+            "default": false
+          },
           "project_type": {
             "anyOf": [
               {
@@ -65871,6 +65963,22 @@
               }
             ],
             "title": "Icon"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "private",
+                  "team",
+                  "public"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visibility"
           },
           "target_platform_profile": {
             "anyOf": [

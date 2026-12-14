@@ -43,6 +43,8 @@ import {
 // Note: Server icon is still used inside the SshHostStatusIcon helper below.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { notify, notifyError } from "@/lib/notify";
+import { useAuthStore } from "@/stores/authStore";
+import { useRole } from "@/hooks/useRole";
 import { api } from "@/lib/api";
 import { queryKeys } from "@/lib/queryKeys";
 import type { SSHCredential, SSHCredentialCreate } from "@/types";
@@ -98,6 +100,9 @@ const emptyForm: FormState = {
 
 export default function SSHCredentials() {
   const queryClient = useQueryClient();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isAdmin } = useRole();
+  const canManage = !currentUser || isAdmin;
   const [isCreateDialogOpen, setIsCreateDialogOpen] = useState(false);
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
   const [editingCredential, setEditingCredential] =
@@ -209,11 +214,11 @@ export default function SSHCredentials() {
   // are loaded. Subsequent opens reuse the persisted last_test_status
   // without retesting (Re-test button still works).
   useEffect(() => {
-    if (credentials && credentials.length > 0 && !testAllMutation.isPending) {
+    if (canManage && credentials && credentials.length > 0 && !testAllMutation.isPending) {
       testAllMutation.mutate();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [credentials?.length === undefined]);
+  }, [credentials?.length === undefined, canManage]);
 
   // Test connection mutation
   const testMutation = useAppMutation({
@@ -693,37 +698,39 @@ export default function SSHCredentials() {
         clusters via SSH tunnel.
       </p>
       <div className="space-y-6">
-        <div className="flex items-center gap-2">
-          <Button
-            variant="default"
-            size="sm"
-            onClick={() => {
-              resetForm();
-              setIsCreateDialogOpen(true);
-            }}
-          >
-            <Plus className="h-4 w-4 mr-2" />
-            Add SSH Connection
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => testAllMutation.mutate()}
-            disabled={
-              testAllMutation.isPending ||
-              !credentials ||
-              credentials.length === 0
-            }
-            title="Re-test every SSH credential"
-          >
-            {testAllMutation.isPending ? (
-              <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-            ) : (
-              <TestTube2 className="h-4 w-4 mr-2" />
-            )}
-            Re-test all
-          </Button>
-        </div>
+        {canManage && (
+          <div className="flex items-center gap-2">
+            <Button
+              variant="default"
+              size="sm"
+              onClick={() => {
+                resetForm();
+                setIsCreateDialogOpen(true);
+              }}
+            >
+              <Plus className="h-4 w-4 mr-2" />
+              Add SSH Connection
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => testAllMutation.mutate()}
+              disabled={
+                testAllMutation.isPending ||
+                !credentials ||
+                credentials.length === 0
+              }
+              title="Re-test every SSH credential"
+            >
+              {testAllMutation.isPending ? (
+                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+              ) : (
+                <TestTube2 className="h-4 w-4 mr-2" />
+              )}
+              Re-test all
+            </Button>
+          </div>
+        )}
 
         {isLoading ? (
           <div className="flex items-center justify-center py-8">
@@ -859,53 +866,55 @@ export default function SSHCredentials() {
                       </TableCell>
                       <TableCell>{usedByCounts}</TableCell>
                       <TableCell className="text-right">
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-8 w-8 p-0"
-                              aria-label="SSH connection actions"
-                            >
-                              <MoreVertical className="h-4 w-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem
-                              onClick={() => testMutation.mutate(credential.id)}
-                              disabled={
-                                testMutation.isPending ||
-                                testAllMutation.isPending
-                              }
-                              title="Re-test SSH connection"
-                            >
-                              {isRowTesting ? (
-                                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                              ) : (
-                                <TestTube2 className="h-4 w-4 mr-2" />
-                              )}
-                              Test connection
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onClick={() => handleEdit(credential)}
-                            >
-                              <Edit className="h-4 w-4 mr-2" />
-                              Edit
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onClick={() => handleDelete(credential)}
-                              disabled={inUse}
-                              title={
-                                inUse
-                                  ? "Cannot delete — this connection is in use"
-                                  : undefined
-                              }
-                            >
-                              <Trash2 className="h-4 w-4 mr-2 text-destructive" />
-                              Delete
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
+                        {canManage && (
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-8 w-8 p-0"
+                                aria-label="SSH connection actions"
+                              >
+                                <MoreVertical className="h-4 w-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem
+                                onClick={() => testMutation.mutate(credential.id)}
+                                disabled={
+                                  testMutation.isPending ||
+                                  testAllMutation.isPending
+                                }
+                                title="Re-test SSH connection"
+                              >
+                                {isRowTesting ? (
+                                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                                ) : (
+                                  <TestTube2 className="h-4 w-4 mr-2" />
+                                )}
+                                Test connection
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() => handleEdit(credential)}
+                              >
+                                <Edit className="h-4 w-4 mr-2" />
+                                Edit
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() => handleDelete(credential)}
+                                disabled={inUse}
+                                title={
+                                  inUse
+                                    ? "Cannot delete — this connection is in use"
+                                    : undefined
+                                }
+                              >
+                                <Trash2 className="h-4 w-4 mr-2 text-destructive" />
+                                Delete
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        )}
                       </TableCell>
                     </TableRow>
                   );

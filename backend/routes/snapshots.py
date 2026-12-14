@@ -16,13 +16,18 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from core.errors import BadRequestError, NotFoundError, handle_route_errors
+from core.errors import BadRequestError, ForbiddenError, NotFoundError, handle_route_errors
 from database import get_db
-from models import ConfigSnapshot, Project, User
+from models import ConfigSnapshot, KubernetesCluster, Project, User
 from routes.auth import (
+    ROLE_ADMIN,
     _check_project_token_scope,
+    check_cluster_mutable,
+    check_cluster_read_access,
+    check_project_mutable,
     check_project_read_access,
-    require_admin,
+    effective_role,
+    require_operator,
     require_project_owner,
     require_project_read_access,
     require_viewer,
@@ -93,6 +98,11 @@ def create_snapshot(
     db: Session = Depends(get_db),
 ):
     """Create a manual config snapshot for a project."""
+    if request.cluster_id is not None:
+        cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == request.cluster_id).first()
+        if not cluster:
+            raise NotFoundError("cluster", request.cluster_id)
+        check_cluster_mutable(current_user, cluster, db)
     try:
         service = SnapshotService(db)
         username = current_user.username if hasattr(current_user, "username") else current_user.get("sub", "unknown")
@@ -126,6 +136,7 @@ def create_snapshot(
 # ============================================================================
 
 @router.get("/snapshots/{snapshot_id}")
+@handle_route_errors("get snapshot")
 def get_snapshot(
     snapshot_id: int,
     user: User = Depends(require_viewer),
@@ -142,6 +153,10 @@ def get_snapshot(
         check_project_read_access(user, project)
     elif isinstance(getattr(snapshot, "project_id", None), int):
         _check_project_token_scope(user, snapshot.project_id)
+    if isinstance(getattr(snapshot, "cluster_id", None), int):
+        cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == snapshot.cluster_id).first()
+        if cluster is not None:
+            check_cluster_read_access(user, cluster, db)
 
     return {
         "id": snapshot.id,
@@ -161,26 +176,35 @@ def get_snapshot(
     }
 
 
-@router.post("/snapshots/{snapshot_id}/restore")
-@handle_route_errors("restore snapshot")
-def restore_snapshot(
-    snapshot_id: int,
-    user: User = Depends(require_admin),
-    db: Session = Depends(get_db),
-):
-    """
-    Restore cluster config from a snapshot.
-
-    This re-applies all CRD resources from the snapshot to the cluster
-    using server-side apply. Module state is not modified.
-
-    Requires admin role since this is a destructive operation.
-    """
+def _check_snapshot_mutable(user: User, snapshot_id: int, db: Session) -> None:
     db_snap = db.query(ConfigSnapshot).filter(ConfigSnapshot.id == snapshot_id).first()
     if db_snap is not None:
         _check_project_token_scope(user, db_snap.project_id)
     elif getattr(user, "request_project_ids", None) is not None:
         raise NotFoundError("snapshot", snapshot_id)
+    if effective_role(user) == ROLE_ADMIN:
+        return
+    if db_snap is None or db_snap.project_id is None:
+        raise ForbiddenError("Platform Admin required to modify this snapshot")
+    project = db.query(Project).filter(Project.id == db_snap.project_id).first()
+    if not project:
+        raise ForbiddenError("Platform Admin required to modify this snapshot")
+    check_project_mutable(user, project)
+    if db_snap.cluster_id is not None:
+        cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == db_snap.cluster_id).first()
+        if cluster is not None:
+            check_cluster_mutable(user, cluster, db)
+
+
+@router.post("/snapshots/{snapshot_id}/restore")
+@handle_route_errors("restore snapshot")
+def restore_snapshot(
+    snapshot_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
+    """Restore cluster config from a snapshot (owner on mutable workspace or admin)."""
+    _check_snapshot_mutable(user, snapshot_id, db)
 
     try:
         service = SnapshotService(db)
@@ -210,6 +234,10 @@ def diff_snapshots(
             check_project_read_access(user, proj)
         elif isinstance(getattr(snap, "project_id", None), int):
             _check_project_token_scope(user, snap.project_id)
+        if isinstance(getattr(snap, "cluster_id", None), int):
+            cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == snap.cluster_id).first()
+            if cluster is not None:
+                check_cluster_read_access(user, cluster, db)
 
     try:
         result = service.diff_snapshots(request.snapshot_a_id, request.snapshot_b_id)
@@ -219,17 +247,14 @@ def diff_snapshots(
 
 
 @router.delete("/snapshots/{snapshot_id}")
+@handle_route_errors("delete snapshot")
 def delete_snapshot(
     snapshot_id: int,
-    user: User = Depends(require_admin),
+    user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
-    """Delete a config snapshot. Requires admin role."""
-    db_snap = db.query(ConfigSnapshot).filter(ConfigSnapshot.id == snapshot_id).first()
-    if db_snap is not None:
-        _check_project_token_scope(user, db_snap.project_id)
-    elif getattr(user, "request_project_ids", None) is not None:
-        raise NotFoundError("snapshot", snapshot_id)
+    """Delete a config snapshot (owner on mutable workspace or admin)."""
+    _check_snapshot_mutable(user, snapshot_id, db)
 
     service = SnapshotService(db)
     deleted = service.delete_snapshot(snapshot_id)

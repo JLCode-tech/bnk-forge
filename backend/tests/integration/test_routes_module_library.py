@@ -384,11 +384,14 @@ class TestModuleSync:
 
     @patch("routes.module_library.sync_module_catalog")
     @patch("routes.module_library.invalidate_cache")
-    def test_sync_operator_allowed(self, mock_invalidate, mock_sync, client, operator_headers, all_test_users):
-        """Operator can trigger module catalog sync."""
+    def test_sync_admin_allowed_operator_denied(
+        self, mock_invalidate, mock_sync, client, admin_headers, operator_headers, all_test_users
+    ):
+        """Admin can trigger module catalog sync; operator gets 403."""
         mock_sync.return_value = {"created": 5, "updated": 2, "unchanged": 10}
 
-        response = client.post("/api/module-library/sync", headers=operator_headers)
+        assert client.post("/api/module-library/sync", headers=operator_headers).status_code == 403
+        response = client.post("/api/module-library/sync", headers=admin_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["success"] is True

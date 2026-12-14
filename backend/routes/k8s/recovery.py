@@ -25,8 +25,8 @@ from sqlalchemy.orm import Session
 
 from core.cache import cache
 from core.errors import handle_route_errors
-from database import get_db
-from routes.auth import require_operator
+from database import get_db, release_db_session
+from routes.auth import require_cluster_owner, require_cluster_read_access
 from services.kubernetes_service import KubernetesService
 from services.qkview_service import (
     CWC_LICENSE_CERTS_SECRET,
@@ -328,7 +328,7 @@ def _find_and_restart_pods(
 @router.get(
     "/k8s/clusters/{cluster_id}/recovery/status",
     response_model=RecoveryStatusResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("check recovery status")
 def get_recovery_status(
@@ -347,11 +347,13 @@ def get_recovery_status(
     if not force:
         cached = cache.get(cache_key)
         if cached is not None:
+            release_db_session(db)
             return cached
 
     k8s_service = KubernetesService(db)
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
+    release_db_session(db)
 
     cert_stale, cert_detail, cert_status = _check_cwc_cert_stale(api_client)
     vlans_failed, vlans_detail = _check_vlans_failed(api_client)
@@ -379,7 +381,7 @@ def _invalidate_cwc_caches(cluster_id: int) -> None:
 @router.post(
     "/k8s/clusters/{cluster_id}/recovery/cwc-certs",
     response_model=CWCCertResyncResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 @handle_route_errors("resync CWC certs")
 def resync_cwc_certs(
@@ -388,17 +390,11 @@ def resync_cwc_certs(
 ):
     """
     Re-sync cwc-license-certs from cert-manager and restart CWC.
-
-    This is the recovery action for the CWC SSL cert mismatch that
-    occurs after cluster reboots. Steps:
-      1. Read cert-manager server cert (bnk-forge-cwc-rest-api-tls)
-      2. Copy into cwc-license-certs (server-cert, server-key, ca-root-cert)
-      3. Restart CWC pod (so it re-reads the updated secret)
-      4. Clean up stale agent pods (they may have old certs cached)
     """
     k8s_service = KubernetesService(db)
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
+    release_db_session(db)
 
     cwc_ns = _detect_cwc_namespace(api_client)
     steps: list[dict] = []
@@ -485,7 +481,7 @@ def resync_cwc_certs(
 @router.post(
     "/k8s/clusters/{cluster_id}/recovery/platform-restart",
     response_model=PlatformRestartResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 @handle_route_errors("platform restart")
 def platform_restart(
@@ -495,20 +491,11 @@ def platform_restart(
 ):
     """
     Restart BNK platform components to recover from gRPC sync issues.
-
-    After cluster reboots, the CNE Controller may fail to push config
-    to TMM via gRPC (startup ordering issue). VLANs get stuck as
-    "Programmed: False (Failed)". Restarting the controller forces a
-    full re-reconcile.
-
-    Components:
-    - Controller: Fixes VLAN/route/gateway Programmed=False issues
-    - FLO: Fixes lifecycle operator issues
-    - TMM: Nuclear option — restarts the data plane (brief traffic interruption)
     """
     k8s_service = KubernetesService(db)
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
+    release_db_session(db)
 
     restarted: list[dict] = []
     bnk_ns = _detect_bnk_tenant_namespace(api_client, cluster)

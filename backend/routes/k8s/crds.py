@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
-from routes.auth import require_viewer
+from routes.auth import require_cluster_read_access
 from schemas.k8s import CrdListEnvelope, CrdSchemaResponse
 from services.crd_discovery_service import CrdDiscoveryService
 
@@ -30,7 +30,7 @@ _crd_list_lock = Lock()
 @router.get(
     "/k8s/clusters/{cluster_id}/crds",
     response_model=CrdListEnvelope,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("discover CRDs")
 def get_cluster_crds(
@@ -86,7 +86,7 @@ def get_cluster_crds(
 @router.get(
     "/k8s/clusters/{cluster_id}/crds/{crd_name}/schema",
     response_model=CrdSchemaResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get CRD schema")
 def get_cluster_crd_schema(

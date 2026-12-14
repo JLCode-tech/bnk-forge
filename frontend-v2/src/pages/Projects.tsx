@@ -52,6 +52,7 @@ import {
   AlertTriangle,
   Cloud,
   Globe,
+  Lock,
 } from "lucide-react";
 import { CollapsibleInnerSidebar } from "@/components/layout/InnerSidebar";
 import type { Project } from "@/types";
@@ -63,6 +64,7 @@ import {
 } from "@/lib/cloud-providers";
 import { formatTimeAgo } from "@/lib/time-utils";
 import { useAuthStore } from "@/stores/authStore";
+import { useRole } from "@/hooks/useRole";
 import {
   getPlatformProfileLabel,
   getProjectTargetPlatform,
@@ -167,6 +169,7 @@ export default function Projects() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const currentUser = useAuthStore((s) => s.user);
+  const { isOperator, canMutateProject } = useRole();
   const { data: projects, isLoading, isError, error, refetch } = useProjects();
   const projectDriftCounts = useProjectDriftCounts(20);
 
@@ -356,9 +359,22 @@ export default function Projects() {
                 >
                   <TableCell className="px-4 py-3">
                     <div className="flex flex-col">
-                      <span className="font-medium text-foreground">
-                        {project.name}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-medium text-foreground">
+                          {project.name}
+                        </span>
+                        {project.is_protected && (
+                          <Badge
+                            variant="outline"
+                            data-testid="protected-badge"
+                            className="text-2xs px-1.5 py-0 border-warning/40 text-warning bg-warning/10 inline-flex items-center gap-1"
+                            title="Protected shared workspace — Platform Admin required to modify"
+                          >
+                            <Lock className="h-2.5 w-2.5" />
+                            Protected
+                          </Badge>
+                        )}
+                      </div>
                       {project.description && (
                         <span className="text-xs text-muted-foreground line-clamp-1 mt-0.5">
                           {project.description}
@@ -465,15 +481,17 @@ export default function Projects() {
                           <Eye className="h-4 w-4 mr-2" />
                           View Project
                         </DropdownMenuItem>
-                        <DropdownMenuItem
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            navigate(`/projects/${project.id}?tab=settings`);
-                          }}
-                        >
-                          <Settings className="h-4 w-4 mr-2" />
-                          Settings
-                        </DropdownMenuItem>
+                        {canMutateProject(project) && (
+                          <DropdownMenuItem
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              navigate(`/projects/${project.id}?tab=settings`);
+                            }}
+                          >
+                            <Settings className="h-4 w-4 mr-2" />
+                            Settings
+                          </DropdownMenuItem>
+                        )}
                       </DropdownMenuContent>
                     </DropdownMenu>
                   </TableCell>
@@ -686,16 +704,18 @@ export default function Projects() {
               />
               Refresh
             </Button>
-            <Button
-              variant="default"
-              onClick={() => setCreateDialogOpen(true)}
-              size="sm"
-              className="h-9 shrink-0"
-            >
-              <Plus className="h-4 w-4 mr-1.5" />
-              New Workspace
-              <span className="sr-only">New project</span>
-            </Button>
+            {isOperator && (
+              <Button
+                variant="default"
+                onClick={() => setCreateDialogOpen(true)}
+                size="sm"
+                className="h-9 shrink-0"
+              >
+                <Plus className="h-4 w-4 mr-1.5" />
+                New Workspace
+                <span className="sr-only">New project</span>
+              </Button>
+            )}
           </div>
         </div>
 
@@ -719,12 +739,18 @@ export default function Projects() {
                 ? `No projects match "${searchQuery}"`
                 : selectedProvider !== "all"
                   ? `No projects found for platform '${selectedProvider.toUpperCase()}'.`
-                  : "Create your first project to get started"
+                  : isOperator
+                    ? "Create your first project to get started"
+                    : "No shared workspaces are currently available"
             }
-            action={{
-              label: "Create Project",
-              onClick: () => setCreateDialogOpen(true),
-            }}
+            action={
+              isOperator
+                ? {
+                    label: "Create Project",
+                    onClick: () => setCreateDialogOpen(true),
+                  }
+                : undefined
+            }
           />
         ) : viewLayout === "grouped" ? (
           <div className="space-y-4">
@@ -837,10 +863,12 @@ export default function Projects() {
           </SectionCard>
         )}
 
-        <CreateProjectDialog
-          open={createDialogOpen}
-          onOpenChange={setCreateDialogOpen}
-        />
+        {isOperator && (
+          <CreateProjectDialog
+            open={createDialogOpen}
+            onOpenChange={setCreateDialogOpen}
+          />
+        )}
       </div>
     </div>
   );

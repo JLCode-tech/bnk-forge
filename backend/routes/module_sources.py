@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from core.errors import handle_route_errors
 from database import get_db
 from models import User
-from routes.auth import get_current_user, require_operator, require_viewer
+from routes.auth import get_current_user, require_admin, require_viewer
 from schemas.catalog_lifecycle import ModuleActivationRequest, ModuleActivationResponse
 from schemas.catalog_prune import PruneRequest, PruneResponse
 from services.module_source_service import ModuleSourceService
@@ -148,7 +148,7 @@ def get_module_source(source_id: int, db: Session = Depends(get_db)):
     return ModuleSourceService(db).get_source(source_id)
 
 
-@router.post("", response_model=ModuleSourceResponse, dependencies=[Depends(require_operator)])
+@router.post("", response_model=ModuleSourceResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("create module source")
 def create_module_source(source_data: ModuleSourceCreate, db: Session = Depends(get_db)):
     """Create a new module source."""
@@ -157,7 +157,7 @@ def create_module_source(source_data: ModuleSourceCreate, db: Session = Depends(
     return result
 
 
-@router.put("/{source_id}", response_model=ModuleSourceResponse, dependencies=[Depends(require_operator)])
+@router.put("/{source_id}", response_model=ModuleSourceResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("update module source")
 def update_module_source(source_id: int, source_data: ModuleSourceUpdate, db: Session = Depends(get_db)):
     """Update an existing module source"""
@@ -166,7 +166,7 @@ def update_module_source(source_id: int, source_data: ModuleSourceUpdate, db: Se
     return result
 
 
-@router.delete("/{source_id}", dependencies=[Depends(require_operator)])
+@router.delete("/{source_id}", dependencies=[Depends(require_admin)])
 @handle_route_errors("delete module source")
 def delete_module_source(source_id: int, db: Session = Depends(get_db)):
     """Delete a module source and all its catalog modules."""
@@ -181,7 +181,7 @@ def list_source_modules(source_id: int, db: Session = Depends(get_db)):
     return ModuleSourceService(db).list_source_modules(source_id)
 
 
-@router.post("/{source_id}/modules/activate", response_model=ModuleActivationResponse, dependencies=[Depends(require_operator)])
+@router.post("/{source_id}/modules/activate", response_model=ModuleActivationResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("activate source module")
 def activate_source_module(source_id: int, body: ModuleActivationRequest, db: Session = Depends(get_db)):
     from services.catalog_lifecycle_service import activate_module
@@ -191,7 +191,7 @@ def activate_source_module(source_id: int, body: ModuleActivationRequest, db: Se
     return result
 
 
-@router.post("/{source_id}/sync", dependencies=[Depends(require_operator)])
+@router.post("/{source_id}/sync", dependencies=[Depends(require_admin)])
 def sync_module_source(source_id: int, db: Session = Depends(get_db)):
     """Sync a module source (parse and import modules)."""
     return ModuleSourceService(db).sync_source(source_id)
@@ -200,7 +200,7 @@ def sync_module_source(source_id: int, db: Session = Depends(get_db)):
 @router.post(
     "/{source_id}/validate-credentials",
     response_model=ModuleSourceCredentialValidationResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("validate module source credentials")
 def validate_module_source_credentials(
@@ -217,7 +217,7 @@ def validate_module_source_credentials(
 @router.post(
     "/{source_id}/prune",
     response_model=PruneResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("prune module source")
 def prune_module_source_versions(source_id: int, request: PruneRequest, db: Session = Depends(get_db)):

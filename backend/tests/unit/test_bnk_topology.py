@@ -1224,11 +1224,14 @@ class TestForgeFindingsFixes:
                 return_value={"success": True, "installed": True, "license_state": "Licensed"},
             ) as mock_legacy_status,
         ):
+            from models import User
+
             res_active = asyncio.run(
                 licensing_routes.get_license_status_endpoint(
                     cluster_id=1,
                     force=False,
                     create_client_pod=True,
+                    user=User(id=1, username="admin", role="admin"),
                     db=MagicMock(),
                 )
             )

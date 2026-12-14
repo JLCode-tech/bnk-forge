@@ -150,9 +150,13 @@ class TestAuditSearchDetails:
 
 class TestQKViewLegacyDelete409:
     def test_in_progress_delete_returns_409_not_500(
-        self, client, admin_headers, sample_user
+        self, client, db, admin_headers, sample_user
     ):
+        from models import KubernetesCluster
         from services.qkview_service import QKViewError
+
+        db.add(KubernetesCluster(id=1, name="wo4-c1", context="ctx-1"))
+        db.commit()
 
         async def _no_operator(*args, **kwargs):
             return None  # force the legacy fallback path

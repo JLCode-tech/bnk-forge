@@ -66,6 +66,7 @@ interface K8sResourceTableProps {
   detailedView: boolean;
   nodeOperationsDisabledReason?: string | null;
   networkMutationBoundaryNotice?: string | null;
+  canMutate?: boolean;
   onSelectResource: (resource: K8sResource) => void;
   onAction: (action: ResourceAction) => void;
   borderDefault: string;
@@ -82,6 +83,7 @@ interface K8sResourceRowProps {
   detailedView: boolean;
   nodeOperationsDisabledReason?: string | null;
   networkMutationBoundaryNotice?: string | null;
+  canMutate: boolean;
   onSelectResource: (resource: K8sResource) => void;
   onAction: (action: ResourceAction) => void;
   borderDefault: string;
@@ -94,6 +96,7 @@ const K8sResourceRow = memo(function K8sResourceRow({
   detailedView,
   nodeOperationsDisabledReason,
   networkMutationBoundaryNotice,
+  canMutate,
   onSelectResource,
   onAction,
   borderDefault,
@@ -244,16 +247,18 @@ const K8sResourceRow = memo(function K8sResourceRow({
               <Eye className="h-4 w-4 mr-2" />
               Describe
             </DropdownMenuItem>
-            <DropdownMenuItem
-              onClick={(e) => {
-                e.stopPropagation();
-                onAction({ type: "edit", resource });
-              }}
-            >
-              <Edit className="h-4 w-4 mr-2" />
-              Edit YAML
-            </DropdownMenuItem>
-            {networkMutationBoundaryNotice && (
+            {canMutate && (
+              <DropdownMenuItem
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAction({ type: "edit", resource });
+                }}
+              >
+                <Edit className="h-4 w-4 mr-2" />
+                Edit YAML
+              </DropdownMenuItem>
+            )}
+            {canMutate && networkMutationBoundaryNotice && (
               <DropdownMenuItem
                 disabled
                 className="text-xs whitespace-normal leading-snug"
@@ -263,15 +268,17 @@ const K8sResourceRow = memo(function K8sResourceRow({
             )}
             {selectedResourceType === "pod" && (
               <>
-                <DropdownMenuItem
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onAction({ type: "terminal", resource });
-                  }}
-                >
-                  <Terminal className="h-4 w-4 mr-2" />
-                  Terminal
-                </DropdownMenuItem>
+                {canMutate && (
+                  <DropdownMenuItem
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onAction({ type: "terminal", resource });
+                    }}
+                  >
+                    <Terminal className="h-4 w-4 mr-2" />
+                    Terminal
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem
                   onClick={(e) => {
                     e.stopPropagation();
@@ -281,28 +288,34 @@ const K8sResourceRow = memo(function K8sResourceRow({
                   <FileText className="h-4 w-4 mr-2" />
                   Logs
                 </DropdownMenuItem>
+                {canMutate && (
+                  <DropdownMenuItem
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onAction({ type: "restart", resource });
+                    }}
+                  >
+                    <RotateCw className="h-4 w-4 mr-2" />
+                    Restart
+                  </DropdownMenuItem>
+                )}
+              </>
+            )}
+            {canMutate && (
+              <>
+                <DropdownMenuSeparator />
                 <DropdownMenuItem
+                  className="text-destructive"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onAction({ type: "restart", resource });
+                    onAction({ type: "delete", resource });
                   }}
                 >
-                  <RotateCw className="h-4 w-4 mr-2" />
-                  Restart
+                  <Trash2 className="h-4 w-4 mr-2" />
+                  Delete
                 </DropdownMenuItem>
               </>
             )}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              className="text-destructive"
-              onClick={(e) => {
-                e.stopPropagation();
-                onAction({ type: "delete", resource });
-              }}
-            >
-              <Trash2 className="h-4 w-4 mr-2" />
-              Delete
-            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </TableCell>
@@ -321,6 +334,7 @@ export function K8sResourceTable({
   detailedView,
   nodeOperationsDisabledReason,
   networkMutationBoundaryNotice,
+  canMutate = true,
   onSelectResource,
   onAction,
   borderDefault,
@@ -369,6 +383,7 @@ export function K8sResourceTable({
               detailedView={detailedView}
               nodeOperationsDisabledReason={nodeOperationsDisabledReason}
               networkMutationBoundaryNotice={networkMutationBoundaryNotice}
+              canMutate={canMutate}
               onSelectResource={onSelectResource}
               onAction={onAction}
               borderDefault={borderDefault}

@@ -56,14 +56,17 @@ class TestPodExecAuth:
             msg = ws.receive_json()
             assert msg["type"] == "error"
 
-    def test_exec_valid_viewer_token_accepted(self, client, sample_viewer_user):
-        """Valid viewer JWT passes auth — connection accepted."""
+    def test_exec_viewer_token_rejected_with_4403(self, client, sample_viewer_user):
+        """Viewer JWT is rejected on pod exec with close code 4403."""
+        from starlette.websockets import WebSocketDisconnect
+
         token = _make_token("viewer")
-        with client.websocket_connect(
-            f"/ws/k8s/clusters/999/pods/test-pod/exec?namespace=default&token={token}"
-        ) as ws:
-            msg = ws.receive_json()
-            assert msg["type"] == "error"
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(
+                f"/ws/k8s/clusters/999/pods/test-pod/exec?namespace=default&token={token}"
+            ):
+                pass
+        assert exc_info.value.code == 4403
 
     def test_exec_valid_operator_token_accepted(self, client, sample_operator_user):
         """Valid operator JWT passes auth — connection accepted."""

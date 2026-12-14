@@ -105,6 +105,7 @@ class ClusterSummary(BaseModel):
     region: str | None = None
     default_namespace: str = "default"
     project_id: int | None = None
+    is_protected: bool = False
     ssh_tunnel_enabled: bool = False
     ssh_remote_k8s_host: str | None = None
     ssh_remote_k8s_port: int | None = None
@@ -153,6 +154,7 @@ class ClusterDetailResponse(BaseModel):
     region: str | None = None
     default_namespace: str = "default"
     project_id: int | None = None
+    is_protected: bool = False
     ssh_tunnel_enabled: bool = False
     ssh_remote_k8s_host: str | None = None
     ssh_remote_k8s_port: int | None = None
@@ -193,6 +195,7 @@ class ClusterCreateResponse(BaseModel):
     default_namespace: str = "default"
     status: str = "active"
     project_id: int | None = None
+    is_protected: bool = False
 
 
 class ClusterOperationResponse(BaseModel):

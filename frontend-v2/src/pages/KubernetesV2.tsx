@@ -52,7 +52,10 @@ import {
   SlidersHorizontal,
   MoreVertical,
   ArrowRightLeft,
+  Lock,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { useRole } from "@/hooks/useRole";
 import {
   useProjectClusters,
   useClusterNamespaces,
@@ -613,10 +616,20 @@ export default function KubernetesV2() {
     [helmReleases, debouncedSearchQuery],
   );
 
+  const { canMutateCluster } = useRole();
   const selectedClusterData = useMemo(
     () =>
       visibleClusters.find((c: K8sCluster) => c.id === selectedCluster) ?? null,
     [visibleClusters, selectedCluster],
+  );
+  const selectedClusterProject = useMemo(
+    () =>
+      projects?.find((p) => p.id === selectedClusterData?.project_id) ?? null,
+    [projects, selectedClusterData?.project_id],
+  );
+  const canMutateSelectedCluster = canMutateCluster(
+    selectedClusterData,
+    selectedClusterProject,
   );
 
   const isDetectedOcp =
@@ -902,6 +915,17 @@ export default function KubernetesV2() {
                 {contentCount} {isHelmView ? "releases" : "resources"}
               </span>
             </div>
+            {selectedClusterData?.is_protected && (
+              <Badge
+                variant="outline"
+                data-testid="protected-cluster-badge"
+                className="text-2xs px-1.5 py-0 border-warning/40 text-warning bg-warning/10 inline-flex items-center gap-1"
+                title="Protected shared cluster — Platform Admin required to modify"
+              >
+                <Lock className="h-2.5 w-2.5" />
+                Protected
+              </Badge>
+            )}
           </div>
         )}
 
@@ -1244,18 +1268,20 @@ export default function KubernetesV2() {
                     <Columns className="h-3.5 w-3.5 mr-1.5" />
                     {detailedView ? "Detailed" : "Compact"}
                   </Button>
-                  <Button
-                    size="sm"
-                    className="h-8"
-                    onClick={openCreateDialog}
-                    disabled={
-                      !selectedCluster || !!createResourceDisabledReason
-                    }
-                    title={createResourceDisabledReason ?? undefined}
-                  >
-                    <Plus className="h-3.5 w-3.5 mr-1.5" />
-                    Create
-                  </Button>
+                  {canMutateSelectedCluster && (
+                    <Button
+                      size="sm"
+                      className="h-8"
+                      onClick={openCreateDialog}
+                      disabled={
+                        !selectedCluster || !!createResourceDisabledReason
+                      }
+                      title={createResourceDisabledReason ?? undefined}
+                    >
+                      <Plus className="h-3.5 w-3.5 mr-1.5" />
+                      Create
+                    </Button>
+                  )}
                 </div>
               </div>
 
@@ -1402,6 +1428,7 @@ export default function KubernetesV2() {
                   detailedView={detailedView}
                   nodeOperationsDisabledReason={nodeOperationsDisabledReason}
                   networkMutationBoundaryNotice={ingressMutationBoundaryNotice}
+                  canMutate={canMutateSelectedCluster}
                   onSelectResource={setSelectedResource}
                   onAction={handleResourceAction}
                   borderDefault={borderDefault}
@@ -1437,6 +1464,7 @@ export default function KubernetesV2() {
                 selectedResourceType={selectedResourceType}
                 nodeOperationsDisabledReason={nodeOperationsDisabledReason}
                 networkMutationBoundaryNotice={ingressMutationBoundaryNotice}
+                canMutate={canMutateSelectedCluster}
                 onClose={() => setSelectedResource(null)}
                 onAction={handleResourceAction}
               />

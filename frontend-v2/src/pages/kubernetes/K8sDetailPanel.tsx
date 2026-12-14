@@ -30,6 +30,7 @@ interface K8sDetailPanelProps {
   selectedResourceType: string;
   nodeOperationsDisabledReason?: string | null;
   networkMutationBoundaryNotice?: string | null;
+  canMutate?: boolean;
   onClose: () => void;
   onAction: (action: ResourceAction) => void;
 }
@@ -43,6 +44,7 @@ export function K8sDetailPanel({
   selectedResourceType,
   nodeOperationsDisabledReason,
   networkMutationBoundaryNotice,
+  canMutate = true,
   onClose,
   onAction,
 }: K8sDetailPanelProps) {
@@ -90,7 +92,7 @@ export function K8sDetailPanel({
             Logs
           </Button>
         )}
-        {selectedResourceType === 'pod' && (
+        {canMutate && selectedResourceType === 'pod' && (
           <Button
             variant="outline"
             size="sm"
@@ -101,7 +103,7 @@ export function K8sDetailPanel({
             Terminal
           </Button>
         )}
-        {selectedResourceType === 'pod' && (
+        {canMutate && selectedResourceType === 'pod' && (
           <Button
             variant="outline"
             size="sm"
@@ -112,7 +114,7 @@ export function K8sDetailPanel({
             Restart
           </Button>
         )}
-        {selectedResourceType === 'node' && (
+        {canMutate && selectedResourceType === 'node' && (
           <Button
             variant="outline"
             size="sm"
@@ -125,15 +127,17 @@ export function K8sDetailPanel({
             Node Operations
           </Button>
         )}
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-9 text-xs text-destructive"
-          onClick={() => onAction({ type: 'delete', resource })}
-        >
-          <Trash2 className="h-3.5 w-3.5 mr-1.5" />
-          Delete
-        </Button>
+        {canMutate && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-9 text-xs text-destructive"
+            onClick={() => onAction({ type: 'delete', resource })}
+          >
+            <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+            Delete
+          </Button>
+        )}
       </div>
 
       {selectedResourceType === 'node' && nodeOperationsDisabledReason && (

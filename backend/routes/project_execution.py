@@ -179,7 +179,7 @@ def run_module_action(
 @handle_route_errors("list module reports")
 def list_module_reports(
     module_id: int,
-    user: User = Depends(require_module_owner),
+    user: User = Depends(require_module_read_access),
     db: Session = Depends(get_db),
 ):
     """List the report runs a module's tool wrote into its workspace"""
@@ -191,7 +191,7 @@ def list_module_reports(
 def read_module_report_content(
     module_id: int,
     path: str,
-    user: User = Depends(require_module_owner),
+    user: User = Depends(require_module_read_access),
     db: Session = Depends(get_db),
 ):
     """Read one report file (workspace-relative under the declared reports dir)"""

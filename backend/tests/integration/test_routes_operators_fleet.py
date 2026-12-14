@@ -355,14 +355,24 @@ class TestFleetCompare:
 class TestFleetRBAC:
     """RBAC enforcement for fleet endpoints."""
 
-    def test_viewer_cannot_compare(self, client, viewer_headers, all_test_users):
-        """Viewer cannot compare fleet operators — returns 403."""
-        response = client.post(
+    def test_viewer_compare_enforces_cluster_read_access(
+        self, client, viewer_headers, all_test_users, make_project, make_k8s_cluster
+    ):
+        """Viewer can compare readable clusters, and gets 403 on another user's private cluster."""
+        op = all_test_users["operator"]
+        priv_proj = make_project(name="priv-fleet", user_id=op.id, visibility="private")
+        priv_cluster = make_k8s_cluster(project=priv_proj, name="priv-c")
+        pub_cluster = make_k8s_cluster(name="pub-c")
+        assert client.post(
             "/api/operators/fleet/compare",
-            json={"operator_a_id": 1, "operator_b_id": 2},
+            json={"operator_a_id": priv_cluster.id, "operator_b_id": pub_cluster.id},
             headers=viewer_headers,
-        )
-        assert response.status_code == 403
+        ).status_code == 403
+        assert client.post(
+            "/api/operators/fleet/compare",
+            json={"operator_a_id": 9991, "operator_b_id": 9992},
+            headers=viewer_headers,
+        ).status_code == 200
 
     def test_unauthenticated_fleet_health(self, client):
         """Unauthenticated request to fleet health returns 401."""

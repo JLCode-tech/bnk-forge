@@ -17,10 +17,12 @@ from fastapi import APIRouter, Depends
 from kubernetes import client as k8s_client
 from sqlalchemy.orm import Session
 
+from core.errors import handle_route_errors
 from core.k8s_types import ApiGroups
 from database import get_db
+from models import User
 from models.kubernetes import KubernetesCluster
-from routes.auth import require_operator, require_viewer
+from routes.auth import check_cluster_read_access, require_viewer
 from services.bnk.helpers import extract_bnk_version
 from services.bnk_data_service import analyze_health, fetch_all_bnk_data
 from services.connectivity_probe_service import _parse_api_server, _probe_tcp
@@ -816,22 +818,22 @@ def get_fleet_health(db: Session = Depends(get_db)):
 @router.post(
     "/fleet/compare",
     response_model=FleetCompareClusterResponse | FleetCompareResponse,
-    dependencies=[Depends(require_operator)],
 )
+@handle_route_errors("compare fleet configs")
 def fleet_compare_configs(
     body: FleetCompareRequest,
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """
-    Compare BNK configuration between two clusters.
-
-    D3: Uses cluster IDs directly (from the fleet health response's
-    operator_id field, which maps to cluster.id for kubeconfig clusters).
-    Falls back to operator health report diff if clusters aren't accessible.
+    Compare BNK configuration between two clusters (read-only).
     """
-    # Try direct cluster-based diff first
     cluster_a = db.query(KubernetesCluster).filter(KubernetesCluster.id == body.operator_a_id).first()
     cluster_b = db.query(KubernetesCluster).filter(KubernetesCluster.id == body.operator_b_id).first()
+    if cluster_a is not None:
+        check_cluster_read_access(user, cluster_a, db)
+    if cluster_b is not None:
+        check_cluster_read_access(user, cluster_b, db)
 
     if cluster_a and cluster_b:
         try:

@@ -255,7 +255,7 @@ class TestGetBnkData:
         }
 
         response = client.get(
-            f"/api/k8s/clusters/{cluster.id}/f5bnk/data",
+            f"/api/k8s/clusters/{cluster.id}/f5bnk/data?force=true",
             headers=viewer_headers,
         )
         assert response.status_code == 200

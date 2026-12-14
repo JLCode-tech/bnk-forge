@@ -12,7 +12,9 @@ from kubernetes import client
 from kubernetes.stream import stream
 from sqlalchemy.orm import Session
 
-from database import get_db
+from database import get_db, release_db_session
+from models import KubernetesCluster, User
+from routes.auth import ROLE_ADMIN, effective_role, is_cluster_mutable, is_cluster_readable
 from services.kubernetes_service import KubernetesService
 
 logger = logging.getLogger(__name__)
@@ -20,16 +22,18 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ws/k8s", tags=["kubernetes-websocket"])
 
 
-async def _validate_ws_token(websocket: WebSocket, token: str | None) -> bool:
+async def _validate_ws_token(websocket: WebSocket, token: str | None, db: Session | None = None) -> bool:
     """
     Validate a JWT token for WebSocket connections.
 
-    Returns True if valid (or auth is disabled), False otherwise.
-    When False the caller should return immediately — the WebSocket has
-    already been closed with code 4401.
+    Returns True (and attaches ``websocket.state.ws_user``) when authorized,
+    or False after closing with code 4401.
     """
     from core.config import settings
     if not settings.REQUIRE_AUTH:
+        anon = User(id=0, username="anonymous", role=ROLE_ADMIN, is_active=True, must_change_password=False)
+        if hasattr(websocket, "state") and websocket.state is not None:
+            websocket.state.ws_user = anon
         return True
 
     if not token:
@@ -37,25 +41,24 @@ async def _validate_ws_token(websocket: WebSocket, token: str | None) -> bool:
         return False
 
     try:
-        from services.auth_service import decode_token
+        from services.auth_service import decode_token, get_user_from_token, token_user_state
         payload = decode_token(token)  # raises UnauthorizedError if invalid/expired
         role = payload.get("role", "")
         if role not in ("admin", "operator", "viewer"):
             await websocket.close(code=4401, reason="Unauthorized — insufficient role")
             return False
-        # #184: fail closed on the actual User row -- refuse if it can't be
-        # resolved (deleted/disabled account, DB error) OR still owes a password
-        # change, so a seed-credential admin never reaches pod exec / DPU console.
-        # bonnyr-f5 #186 r5 / #193 (CR-2): token_user_state opens a SYNC DB session;
-        # run it off the event loop so the handshake never blocks it (same treatment
-        # as core/auth_middleware.py).
         from starlette.concurrency import run_in_threadpool
 
-        from services.auth_service import token_user_state
-        ws_user = await run_in_threadpool(token_user_state, token)
+        ws_user = (
+            await run_in_threadpool(get_user_from_token, db, token)
+            if db is not None
+            else await run_in_threadpool(token_user_state, token)
+        )
         if ws_user is None or ws_user.must_change_password:
             await websocket.close(code=4401, reason="Unauthorized")
             return False
+        if hasattr(websocket, "state") and websocket.state is not None:
+            websocket.state.ws_user = ws_user
         return True
     except Exception:
         await websocket.close(code=4401, reason="Unauthorized — invalid or expired token")
@@ -100,22 +103,28 @@ async def pod_exec_websocket(
         };
         ws.send(JSON.stringify({type: 'stdin', data: btoa('ls -la\n')}));
     """
-    # Validate JWT before accepting the WebSocket connection
-    if not await _validate_ws_token(websocket, token):
+    # Validate JWT and cluster write permission before accepting the WebSocket connection
+    if not await _validate_ws_token(websocket, token, db):
+        release_db_session(db)
+        return
+    ws_user = getattr(getattr(websocket, "state", None), "ws_user", None)
+    if ws_user is None or effective_role(ws_user) == "viewer":
+        release_db_session(db)
+        await websocket.close(code=4403, reason="Forbidden — pod exec requires operator or admin role")
+        return
+    cluster_row = db.get(KubernetesCluster, cluster_id)
+    if cluster_row is not None and not is_cluster_mutable(ws_user, cluster_row, db):
+        release_db_session(db)
+        await websocket.close(code=4403, reason="Forbidden — cluster write access required for pod exec")
         return
 
     await websocket.accept()
-
     api_client = None
     try:
-        # Load an isolated unpooled ApiClient so kubernetes.stream.stream() never mutates
-        # a shared pooled _BoundedApiClient, and release the pooled DB session immediately.
         k8s_service = KubernetesService(db)
         cluster = k8s_service.get_cluster(cluster_id)
         cluster_name = cluster.name
         api_client = k8s_service.load_kubeconfig(cluster, pooled=False)
-        from database import release_db_session
-
         release_db_session(db)
         v1 = client.CoreV1Api(api_client)
 
@@ -371,19 +380,23 @@ async def pod_logs_follow_websocket(
         - tail_lines: Number of lines to show from end (default: 100)
         - token: JWT token for authentication (required when auth is enabled)
     """
-    # Validate JWT before accepting the WebSocket connection
-    if not await _validate_ws_token(websocket, token):
+    # Validate JWT and cluster read access before accepting the WebSocket connection
+    if not await _validate_ws_token(websocket, token, db):
+        release_db_session(db)
+        return
+    ws_user = getattr(getattr(websocket, "state", None), "ws_user", None)
+    cluster_row = db.get(KubernetesCluster, cluster_id)
+    if cluster_row is not None and (ws_user is None or not is_cluster_readable(ws_user, cluster_row, db)):
+        release_db_session(db)
+        await websocket.close(code=4403, reason="Forbidden — cluster read access required")
         return
 
     await websocket.accept()
-
     try:
         # Load Kubernetes API client and release pooled DB session before long-lived log stream
         k8s_service = KubernetesService(db)
         cluster = k8s_service.get_cluster(cluster_id)
         api_client = k8s_service.load_kubeconfig(cluster)
-        from database import release_db_session
-
         release_db_session(db)
         v1 = client.CoreV1Api(api_client)
 

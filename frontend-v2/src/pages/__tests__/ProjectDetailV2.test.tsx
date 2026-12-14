@@ -4,13 +4,15 @@
  * Covers: renders project detail, loading state, not found state, tab navigation,
  * module list, action buttons, header content.
  */
-import { describe, it, expect, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { server } from "@/test/mocks/server";
 import { render } from "@/test/test-utils";
 import ProjectDetailV2 from "@/pages/ProjectDetailV2";
+import { useAuthStore } from "@/stores/authStore";
+import { mockUser } from "@/test/test-fixtures";
 
 // Mock useParams to return a project ID
 vi.mock("react-router-dom", async () => {
@@ -24,6 +26,11 @@ vi.mock("react-router-dom", async () => {
 });
 
 describe("ProjectDetailV2", () => {
+  beforeEach(() => {
+    act(() => {
+      useAuthStore.getState().login("mock-admin-jwt", mockUser);
+    });
+  });
   it("renders project name after data loads", async () => {
     render(<ProjectDetailV2 />);
     await waitFor(() => {

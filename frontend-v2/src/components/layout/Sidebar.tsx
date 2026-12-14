@@ -17,6 +17,14 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   ChevronLeft,
   ChevronRight,
   ChevronDown,
@@ -332,8 +340,13 @@ export function Sidebar() {
           })}
         </nav>
 
-        {/* Footer with system status */}
-        {!collapsed && (
+        {/* Footer with system status & user controls */}
+        {collapsed ? (
+          <CollapsedUserFooter
+            systemStatusDotClass={systemStatusDotClass}
+            systemStatusLabel={systemStatusLabel}
+          />
+        ) : (
           <div className="px-3 py-2 border-t border-border">
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -351,6 +364,85 @@ export function Sidebar() {
         )}
       </aside>
     </TooltipProvider>
+  );
+}
+
+function CollapsedUserFooter({
+  systemStatusDotClass,
+  systemStatusLabel,
+}: {
+  systemStatusDotClass: string;
+  systemStatusLabel: string;
+}) {
+  const { user, logout } = useAuthStore();
+  const navigate = useNavigate();
+  const [showChangePassword, setShowChangePassword] = useState(false);
+
+  return (
+    <div className="py-2 border-t border-border flex flex-col items-center gap-2">
+      <Tooltip delayDuration={0}>
+        <TooltipTrigger asChild>
+          <div
+            className={cn("h-2 w-2 rounded-full", systemStatusDotClass)}
+            aria-label={systemStatusLabel}
+          />
+        </TooltipTrigger>
+        <TooltipContent side="right">{systemStatusLabel}</TooltipContent>
+      </Tooltip>
+      {user && (
+        <>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 rounded-full bg-primary/15 text-primary hover:bg-primary/25"
+                aria-label="User menu"
+              >
+                <span className="text-xs font-semibold">
+                  {user.username.charAt(0).toUpperCase()}
+                </span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent side="right" align="end" className="w-48">
+              <DropdownMenuLabel className="font-normal">
+                <div className="flex flex-col space-y-0.5">
+                  <span className="text-xs font-medium truncate">
+                    {user.username}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {user.role === "operator"
+                      ? "SA-SE"
+                      : user.role === "admin"
+                        ? "Admin"
+                        : "Viewer · Read-Only"}
+                  </span>
+                </div>
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => setShowChangePassword(true)}>
+                <KeyRound className="h-3.5 w-3.5 mr-2" />
+                Change password
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className="text-destructive focus:text-destructive"
+                onSelect={() => {
+                  logout();
+                  startTransition(() => navigate("/login"));
+                }}
+              >
+                <LogOut className="h-3.5 w-3.5 mr-2" />
+                Log out
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <ChangePasswordDialog
+            open={showChangePassword}
+            onOpenChange={setShowChangePassword}
+          />
+        </>
+      )}
+    </div>
   );
 }
 

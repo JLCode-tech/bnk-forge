@@ -135,8 +135,8 @@ class TestImportRegistryModule:
     """POST /api/registry/import."""
 
     @patch("routes.registry.RegistryService")
-    def test_import_module(self, mock_svc_cls, client, operator_headers, all_test_users):
-        """Operator can import a module from the registry into the library."""
+    def test_import_module(self, mock_svc_cls, client, admin_headers, operator_headers, all_test_users):
+        """Admin can import a module from the registry; operator gets 403."""
         mock_module = MagicMock()
         mock_module.id = 10
         mock_module.name = "consul"
@@ -151,15 +151,17 @@ class TestImportRegistryModule:
         mock_svc.import_module_from_registry.return_value = mock_module
         mock_svc_cls.return_value = mock_svc
 
+        payload = {
+            "namespace": "hashicorp",
+            "name": "consul",
+            "provider": "aws",
+            "version": "0.11.0",
+        }
+        assert client.post("/api/registry/import", json=payload, headers=operator_headers).status_code == 403
         response = client.post(
             "/api/registry/import",
-            json={
-                "namespace": "hashicorp",
-                "name": "consul",
-                "provider": "aws",
-                "version": "0.11.0",
-            },
-            headers=operator_headers,
+            json=payload,
+            headers=admin_headers,
         )
         assert response.status_code == 200
         data = response.json()

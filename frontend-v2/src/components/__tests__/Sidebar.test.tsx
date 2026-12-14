@@ -158,14 +158,14 @@ describe("Sidebar", () => {
     expect(screen.queryByText("Auth & SSO")).not.toBeInTheDocument();
   });
 
-  it("shows Credentials & Registries for viewer while hiding admin-only links", () => {
+  it("hides Settings & Access section and operator/admin links for viewer", () => {
     act(() => {
       useAuthStore.getState().login("token", mockViewer);
     });
     render(<Sidebar />);
 
-    expect(screen.getByText("Settings & Access")).toBeInTheDocument();
-    expect(screen.getByText("Credentials & Registries")).toBeInTheDocument();
+    expect(screen.queryByText("Settings & Access")).not.toBeInTheDocument();
+    expect(screen.queryByText("Credentials & Registries")).not.toBeInTheDocument();
     expect(screen.queryByText("Users")).not.toBeInTheDocument();
   });
 

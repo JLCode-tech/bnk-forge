@@ -1089,52 +1089,52 @@ class TestCredentialRouteAuthz:
                 return dep_names
         return []
 
-    def test_create_credential_uses_require_operator(self):
-        """POST /api/f5-credentials must depend on require_operator, not require_project_owner."""
+    def test_create_credential_uses_require_admin(self):
+        """POST /api/f5-credentials must depend on require_admin."""
         import inspect
 
-        from routes.auth import require_operator, require_project_owner
+        from routes.auth import require_admin, require_project_owner
         from routes.f5_devices import create_credential
         sig = inspect.signature(create_credential)
         deps = [p.default.dependency for p in sig.parameters.values() if hasattr(p.default, "dependency")]
 
-        assert require_operator in deps, "create_credential must use require_operator"
-        assert require_project_owner not in deps, "create_credential must NOT use require_project_owner"
+        assert require_admin in deps, "create_credential must use require_admin"
+        assert require_project_owner not in deps
 
-    def test_update_credential_uses_require_operator(self):
-        """PUT /api/f5-credentials/{id} must depend on require_operator."""
+    def test_update_credential_uses_require_admin(self):
+        """PUT /api/f5-credentials/{id} must depend on require_admin."""
         import inspect
 
-        from routes.auth import require_operator, require_project_owner
+        from routes.auth import require_admin, require_project_owner
         from routes.f5_devices import update_credential
         sig = inspect.signature(update_credential)
         deps = [p.default.dependency for p in sig.parameters.values() if hasattr(p.default, "dependency")]
 
-        assert require_operator in deps
+        assert require_admin in deps
         assert require_project_owner not in deps
 
-    def test_delete_credential_uses_require_operator(self):
-        """DELETE /api/f5-credentials/{id} must depend on require_operator."""
+    def test_delete_credential_uses_require_admin(self):
+        """DELETE /api/f5-credentials/{id} must depend on require_admin."""
         import inspect
 
-        from routes.auth import require_operator, require_project_owner
+        from routes.auth import require_admin, require_project_owner
         from routes.f5_devices import delete_credential
         sig = inspect.signature(delete_credential)
         deps = [p.default.dependency for p in sig.parameters.values() if hasattr(p.default, "dependency")]
 
-        assert require_operator in deps
+        assert require_admin in deps
         assert require_project_owner not in deps
 
-    def test_test_credential_uses_require_operator(self):
-        """POST /api/f5-credentials/{id}/test must depend on require_operator."""
+    def test_test_credential_uses_require_admin(self):
+        """POST /api/f5-credentials/{id}/test must depend on require_admin."""
         import inspect
 
-        from routes.auth import require_operator, require_project_owner
+        from routes.auth import require_admin, require_project_owner
         from routes.f5_devices import test_credential
         sig = inspect.signature(test_credential)
         deps = [p.default.dependency for p in sig.parameters.values() if hasattr(p.default, "dependency")]
 
-        assert require_operator in deps
+        assert require_admin in deps
         assert require_project_owner not in deps
 
     def test_credentials_router_prefix_has_no_project_id_segment(self):

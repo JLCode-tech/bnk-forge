@@ -83,6 +83,21 @@ def _operator_user_exists(request, db):
         db.commit()
 
 
+@pytest.fixture()
+def make_k8s_cluster(db, make_project):
+    from models import Project
+    from tests.factories import KubernetesClusterFactory
+
+    def _create(**kwargs):
+        if "project" not in kwargs and "project_id" not in kwargs:
+            op = db.query(User).filter(User.username == "testoperator").first()
+            if op is not None:
+                kwargs["project"] = db.query(Project).filter_by(name="_bench_op_proj").first() or make_project(name="_bench_op_proj", user_id=op.id)
+        return KubernetesClusterFactory(db, **kwargs)
+
+    return _create
+
+
 # ---------------------------------------------------------------------------
 # Helper factories — create DB rows directly for test setup
 # ---------------------------------------------------------------------------

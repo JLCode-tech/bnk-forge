@@ -14,9 +14,16 @@ from sqlalchemy.orm import Session
 
 from core.encryption import decrypt_value, encrypt_value
 from core.errors import AppError, BadRequestError, NotFoundError, ServiceError, handle_exception, handle_route_errors
-from database import get_db
-from models import CloudCredentialTemplate, Project
-from routes.auth import require_operator
+from database import get_db, release_db_session
+from models import CloudCredentialTemplate, Project, User
+from routes.auth import (
+    check_project_mutable,
+    check_project_read_access,
+    is_project_readable,
+    require_operator,
+    require_project_mutable,
+    require_viewer,
+)
 from services.aws_auth_service import AWSAuthService
 from services.credential_refresh_service import CredentialRefreshService
 from services.ibm_cloud_service import IBMCloudService
@@ -25,7 +32,7 @@ from utils.validators import validate_aws_region
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/cloud-auth", tags=["cloud-auth"], dependencies=[Depends(require_operator)])
+router = APIRouter(prefix="/api/cloud-auth", tags=["cloud-auth"])
 
 
 # ============================================================
@@ -130,19 +137,20 @@ class CloudRegionsResponse(BaseModel):
 # ============================================================
 
 
-@router.post("/regions/query", response_model=CloudRegionsResponse)
+@router.post("/regions/query", response_model=CloudRegionsResponse, dependencies=[Depends(require_operator)])
 @handle_route_errors("query cloud regions")
 def query_cloud_regions(request: CloudRegionsQueryRequest, db: Session = Depends(get_db)):
     """Query available regions from a cloud provider using raw credentials."""
     if request.provider != "ibm":
         raise BadRequestError(f"Cloud region query is not supported for provider '{request.provider}'")
 
+    release_db_session(db)
     service = IBMCloudService(db)
     regions = service.list_regions(request.ibmcloud_api_key or "")
     return {"provider": "ibm", "regions": regions}
 
 
-@router.get("/ibm/regions", response_model=CloudRegionsResponse)
+@router.get("/ibm/regions", response_model=CloudRegionsResponse, dependencies=[Depends(require_viewer)])
 @handle_route_errors("list IBM Cloud regions")
 def list_ibm_regions(template_id: int | None = None, db: Session = Depends(get_db)):
     """List IBM Cloud regions using either a selected IBM template or the default IBM template."""
@@ -151,18 +159,19 @@ def list_ibm_regions(template_id: int | None = None, db: Session = Depends(get_d
     return {"provider": "ibm", "regions": regions}
 
 
-@router.get("/regions/ibm", response_model=CloudRegionsResponse, include_in_schema=False)
+@router.get(
+    "/regions/ibm",
+    response_model=CloudRegionsResponse,
+    include_in_schema=False,
+    dependencies=[Depends(require_viewer)],
+)
 @handle_route_errors("list IBM Cloud regions (legacy path)")
 def list_ibm_regions_legacy(template_id: int | None = None, db: Session = Depends(get_db)):
-    """Backward-compat alias for the old /regions/ibm path. Will be removed.
-
-    Forwards to the canonical /ibm/regions handler so any caller still on
-    the old path keeps working until the frontend rolls forward.
-    """
+    """Backward-compat alias for the old /regions/ibm path."""
     return list_ibm_regions(template_id=template_id, db=db)
 
 
-@router.get("/aws/regions", response_model=CloudRegionsResponse)
+@router.get("/aws/regions", response_model=CloudRegionsResponse, dependencies=[Depends(require_viewer)])
 @handle_route_errors("list AWS regions")
 def list_aws_regions():
     """List AWS regions in the canonical {value, label} shape.
@@ -219,7 +228,7 @@ def list_aws_regions():
     return {"provider": "aws", "regions": regions}
 
 
-@router.get("/azure/regions", response_model=CloudRegionsResponse)
+@router.get("/azure/regions", response_model=CloudRegionsResponse, dependencies=[Depends(require_viewer)])
 @handle_route_errors("list Azure regions")
 def list_azure_regions():
     """List Azure regions in the canonical {value, label} shape."""
@@ -230,10 +239,11 @@ def list_azure_regions():
     return {"provider": "azure", "regions": regions}
 
 
-@router.post("/ibm/cos-instances/query", response_model=IBCosInstancesResponse)
+@router.post("/ibm/cos-instances/query", response_model=IBCosInstancesResponse, dependencies=[Depends(require_operator)])
 @handle_route_errors("query IBM COS instances")
 def query_ibm_cos_instances(request: IBCosInstancesQueryRequest, db: Session = Depends(get_db)):
     """List IBM COS instances for a raw IBM API key."""
+    release_db_session(db)
     service = IBMCloudService(db)
     instances = service.list_cos_instances(request.ibmcloud_api_key)
     return {"instances": instances}
@@ -246,14 +256,24 @@ def query_ibm_cos_instances(request: IBCosInstancesQueryRequest, db: Session = D
 
 @router.post("/aws/sso/initiate")
 @handle_route_errors("initiate AWS SSO")
-def initiate_aws_sso(request: AWSSSOInitiateRequest, db: Session = Depends(get_db)):
+def initiate_aws_sso(
+    request: AWSSSOInitiateRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """
     Initiate AWS SSO device authorization flow
 
     Returns device code and verification URL for user to complete authorization
     """
-    auth_service = AWSAuthService()
+    if request.project_id:
+        project = db.query(Project).filter(Project.id == request.project_id).first()
+        if not project:
+            raise NotFoundError("project", request.project_id)
+        check_project_mutable(user, project)
+    release_db_session(db)
 
+    auth_service = AWSAuthService()
     result = auth_service.initiate_device_authorization(start_url=request.start_url, region=request.region)
 
     logger.info(f"AWS SSO device authorization initiated for {request.start_url}")
@@ -267,7 +287,6 @@ def initiate_aws_sso(request: AWSSSOInitiateRequest, db: Session = Depends(get_d
             "verification_uri_complete": result["verification_uri_complete"],
             "expires_in": result["expires_in"],
             "interval": result["interval"],
-            # These are needed for polling (don't expose to frontend, return as session data)
             "client_id": result["client_id"],
             "client_secret": result["client_secret"],
             "device_code": result["device_code"],
@@ -277,13 +296,24 @@ def initiate_aws_sso(request: AWSSSOInitiateRequest, db: Session = Depends(get_d
 
 
 @router.post("/aws/sso/poll")
-def poll_aws_sso_token(request: AWSSSOPollRequest, db: Session = Depends(get_db)):
+def poll_aws_sso_token(
+    request: AWSSSOPollRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """
     Poll for AWS SSO access token after user completes device authorization
 
     Should be called periodically until authorization is complete
     """
     try:
+        if request.project_id:
+            project_check = db.query(Project).filter(Project.id == request.project_id).first()
+            if not project_check:
+                raise NotFoundError("project", request.project_id)
+            check_project_mutable(user, project_check)
+        release_db_session(db)
+
         auth_service = AWSAuthService()
 
         token_data = auth_service.poll_for_token(
@@ -291,14 +321,12 @@ def poll_aws_sso_token(request: AWSSSOPollRequest, db: Session = Depends(get_db)
             client_secret=request.client_secret,
             device_code=request.device_code,
             region=request.region,
-            max_attempts=1,  # Single poll attempt (frontend will retry)
+            max_attempts=1,
         )
 
-        # If project_id provided, store the access token
         if request.project_id:
             project = db.query(Project).filter(Project.id == request.project_id).first()
             if project:
-                # Store SSO session data encrypted
                 sso_session = {
                     "access_token": token_data["access_token"],
                     "refresh_token": token_data.get("refresh_token"),
@@ -331,7 +359,6 @@ def poll_aws_sso_token(request: AWSSSOPollRequest, db: Session = Depends(get_db)
     except Exception as e:
         error_msg = str(e)
 
-        # Return specific status for pending authorization
         if "Authorization pending" in error_msg or "AuthorizationPendingException" in error_msg:
             return JSONResponse(
                 status_code=202, content={"success": False, "message": "Authorization pending", "pending": True}
@@ -341,7 +368,7 @@ def poll_aws_sso_token(request: AWSSSOPollRequest, db: Session = Depends(get_db)
         handle_exception(e, "poll AWS SSO token")
 
 
-@router.post("/aws/accounts")
+@router.post("/aws/accounts", dependencies=[Depends(require_operator)])
 @handle_route_errors("list AWS accounts")
 def list_aws_accounts(request: AWSListAccountsRequest):
     """List AWS accounts available to the authenticated user"""
@@ -352,7 +379,7 @@ def list_aws_accounts(request: AWSListAccountsRequest):
     return {"success": True, "accounts": accounts, "count": len(accounts)}
 
 
-@router.post("/aws/accounts/roles")
+@router.post("/aws/accounts/roles", dependencies=[Depends(require_operator)])
 @handle_route_errors("list AWS account roles")
 def list_aws_account_roles(request: AWSListRolesRequest):
     """List IAM roles available for a specific AWS account"""
@@ -367,12 +394,22 @@ def list_aws_account_roles(request: AWSListRolesRequest):
 
 @router.post("/aws/credentials")
 @handle_route_errors("get AWS credentials")
-def get_aws_credentials(request: AWSCredentialsRequest, db: Session = Depends(get_db)):
+def get_aws_credentials(
+    request: AWSCredentialsRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """
     Get temporary AWS credentials for a specific account and role
 
     Stores credentials in project for future use
     """
+    project_check = db.query(Project).filter(Project.id == request.project_id).first()
+    if not project_check:
+        raise NotFoundError("project", request.project_id)
+    check_project_mutable(user, project_check)
+    release_db_session(db)
+
     auth_service = AWSAuthService()
 
     credentials = auth_service.get_account_credentials(
@@ -382,12 +419,10 @@ def get_aws_credentials(request: AWSCredentialsRequest, db: Session = Depends(ge
         region=request.region,
     )
 
-    # Store credentials in project
     project = db.query(Project).filter(Project.id == request.project_id).first()
     if not project:
         raise NotFoundError("project", request.project_id)
 
-    # Encrypt and store credentials
     cred_data = {
         "access_key_id": credentials["access_key_id"],
         "secret_access_key": credentials["secret_access_key"],
@@ -418,12 +453,22 @@ def get_aws_credentials(request: AWSCredentialsRequest, db: Session = Depends(ge
 
 @router.post("/aws/assume-role")
 @handle_route_errors("assume AWS role")
-def assume_aws_role(request: AWSAssumeRoleRequest, db: Session = Depends(get_db)):
+def assume_aws_role(
+    request: AWSAssumeRoleRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """
     Assume an IAM role using STS
 
     Useful for cross-account access or role chaining
     """
+    project_check = db.query(Project).filter(Project.id == request.project_id).first()
+    if not project_check:
+        raise NotFoundError("project", request.project_id)
+    check_project_mutable(user, project_check)
+    release_db_session(db)
+
     auth_service = AWSAuthService()
 
     credentials = auth_service.assume_role(
@@ -433,12 +478,10 @@ def assume_aws_role(request: AWSAssumeRoleRequest, db: Session = Depends(get_db)
         region=request.region,
     )
 
-    # Store credentials in project
     project = db.query(Project).filter(Project.id == request.project_id).first()
     if not project:
         raise NotFoundError("project", request.project_id)
 
-    # Encrypt and store credentials
     cred_data = {
         "access_key_id": credentials["access_key_id"],
         "secret_access_key": credentials["secret_access_key"],
@@ -464,19 +507,18 @@ def assume_aws_role(request: AWSAssumeRoleRequest, db: Session = Depends(get_db)
 
 @router.get("/aws/credentials/{project_id}")
 @handle_route_errors("get AWS credentials metadata")
-def get_project_aws_credentials(project_id: int, db: Session = Depends(get_db)):
+def get_project_aws_credentials(
+    project_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """
     Get stored AWS credentials metadata for a project.
-
-    Returns credential metadata (never the actual keys).  Considers both the
-    project-level encrypted blob and any bound credential template, so the
-    ``configured`` field truthfully reflects whether AWS credentials are
-    available to this project.  A ``source`` discriminator indicates where
-    the credentials come from ("project" | "template" | "default_template").
     """
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise NotFoundError("project", project_id)
+    check_project_read_access(user, project)
 
     # --- Source 1: project-level encrypted blob (legacy / project-SSO flow) ---
     if project.cloud_credentials_encrypted:
@@ -568,7 +610,7 @@ def get_project_aws_credentials(project_id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.delete("/aws/credentials/{project_id}")
+@router.delete("/aws/credentials/{project_id}", dependencies=[Depends(require_project_mutable)])
 @handle_route_errors("delete AWS credentials")
 def delete_project_aws_credentials(project_id: int, db: Session = Depends(get_db)):
     """Remove AWS credentials from a project"""
@@ -632,15 +674,21 @@ class SSHKeyGenerateRequest(BaseModel):
 
 @router.post("/ssh/configure")
 @handle_route_errors("configure SSH")
-def configure_ssh(request: SSHConfigureRequest, db: Session = Depends(get_db)):
+def configure_ssh(
+    request: SSHConfigureRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """
     Configure SSH credentials for a project
 
     Stores encrypted SSH credentials for infrastructure access
     """
-    project = db.query(Project).filter(Project.id == request.project_id).first()
-    if not project:
+    project_check = db.query(Project).filter(Project.id == request.project_id).first()
+    if not project_check:
         raise NotFoundError("project", request.project_id)
+    check_project_mutable(user, project_check)
+    release_db_session(db)
 
     # Validate SSH connection first
     ssh_service = SSHService()
@@ -656,6 +704,10 @@ def configure_ssh(request: SSHConfigureRequest, db: Session = Depends(get_db)):
 
     if not success:
         raise BadRequestError(f"SSH connection test failed: {message}")
+
+    project = db.query(Project).filter(Project.id == request.project_id).first()
+    if not project:
+        raise NotFoundError("project", request.project_id)
 
     # Store encrypted credentials
     project.infra_enabled = True
@@ -694,7 +746,7 @@ def configure_ssh(request: SSHConfigureRequest, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/ssh/test")
+@router.post("/ssh/test", dependencies=[Depends(require_operator)])
 @handle_route_errors("test SSH connection")
 def test_ssh_connection(request: SSHTestRequest):
     """
@@ -722,7 +774,11 @@ def test_ssh_connection(request: SSHTestRequest):
 
 @router.post("/ssh/execute")
 @handle_route_errors("execute SSH command")
-def execute_ssh_command(request: SSHExecuteRequest, db: Session = Depends(get_db)):
+def execute_ssh_command(
+    request: SSHExecuteRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """
     Execute a command on remote host using project's SSH credentials
 
@@ -731,22 +787,24 @@ def execute_ssh_command(request: SSHExecuteRequest, db: Session = Depends(get_db
     project = db.query(Project).filter(Project.id == request.project_id).first()
     if not project:
         raise NotFoundError("project", request.project_id)
+    check_project_mutable(user, project)
 
     if not project.infra_enabled:
         raise BadRequestError("SSH not configured for this project")
 
-    # Decrypt credentials
+    infra_host = project.infra_host
+    infra_port = project.infra_ssh_port
+    infra_username = project.infra_ssh_username
+    infra_auth_type = project.infra_auth_type
+
     password = None
     private_key = None
     passphrase = None
 
-    if project.infra_auth_type == "password":
+    if infra_auth_type == "password":
         password = decrypt_value(project.infra_ssh_password_encrypted)
-
-    elif project.infra_auth_type == "key":
+    elif infra_auth_type == "key":
         private_key = decrypt_value(project.infra_ssh_key_encrypted)
-
-        # Get passphrase if stored
         if project.cloud_credentials_encrypted:
             metadata_json = decrypt_value(project.cloud_credentials_encrypted)
             if metadata_json:
@@ -756,14 +814,15 @@ def execute_ssh_command(request: SSHExecuteRequest, db: Session = Depends(get_db
                 except (json.JSONDecodeError, TypeError, KeyError):
                     pass
 
-    # Execute command
+    release_db_session(db)
+
     ssh_service = SSHService()
     result = ssh_service.execute_command(
-        host=project.infra_host,
-        port=project.infra_ssh_port,
-        username=project.infra_ssh_username,
+        host=infra_host,
+        port=infra_port,
+        username=infra_username,
         command=request.command,
-        auth_type=project.infra_auth_type,
+        auth_type=infra_auth_type,
         password=password,
         private_key=private_key,
         passphrase=passphrase,
@@ -781,7 +840,7 @@ def execute_ssh_command(request: SSHExecuteRequest, db: Session = Depends(get_db
         raise ServiceError("ssh", result["error"])
 
 
-@router.post("/ssh/generate-key")
+@router.post("/ssh/generate-key", dependencies=[Depends(require_operator)])
 @handle_route_errors("generate SSH key")
 def generate_ssh_key(request: SSHKeyGenerateRequest):
     """
@@ -798,7 +857,11 @@ def generate_ssh_key(request: SSHKeyGenerateRequest):
 
 @router.get("/ssh/credentials/{project_id}")
 @handle_route_errors("get SSH credentials metadata")
-def get_ssh_credentials_metadata(project_id: int, db: Session = Depends(get_db)):
+def get_ssh_credentials_metadata(
+    project_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """
     Get SSH credentials metadata for a project
 
@@ -807,6 +870,7 @@ def get_ssh_credentials_metadata(project_id: int, db: Session = Depends(get_db))
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise NotFoundError("project", project_id)
+    check_project_read_access(user, project)
 
     if not project.infra_enabled:
         return {"success": True, "configured": False, "message": "SSH not configured for this project"}
@@ -825,7 +889,7 @@ def get_ssh_credentials_metadata(project_id: int, db: Session = Depends(get_db))
     }
 
 
-@router.delete("/ssh/credentials/{project_id}")
+@router.delete("/ssh/credentials/{project_id}", dependencies=[Depends(require_project_mutable)])
 @handle_route_errors("delete SSH credentials")
 def delete_ssh_credentials(project_id: int, db: Session = Depends(get_db)):
     """Remove SSH credentials from a project"""
@@ -855,7 +919,11 @@ def delete_ssh_credentials(project_id: int, db: Session = Depends(get_db)):
 
 @router.get("/credentials/status/{project_id}")
 @handle_route_errors("get credential status")
-def get_credential_status(project_id: int, db: Session = Depends(get_db)):
+def get_credential_status(
+    project_id: int,
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+):
     """
     Get credential expiration status for a project
 
@@ -864,6 +932,7 @@ def get_credential_status(project_id: int, db: Session = Depends(get_db)):
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise NotFoundError("project", project_id)
+    check_project_read_access(user, project)
 
     refresh_service = CredentialRefreshService()
     status = refresh_service.get_credential_status(project)
@@ -874,7 +943,7 @@ def get_credential_status(project_id: int, db: Session = Depends(get_db)):
     return {"success": True, "configured": True, "status": status}
 
 
-@router.post("/credentials/refresh/{project_id}")
+@router.post("/credentials/refresh/{project_id}", dependencies=[Depends(require_project_mutable)])
 @handle_route_errors("refresh credentials")
 def refresh_credentials(project_id: int, db: Session = Depends(get_db)):
     """
@@ -885,6 +954,7 @@ def refresh_credentials(project_id: int, db: Session = Depends(get_db)):
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise NotFoundError("project", project_id)
+    release_db_session(db)
 
     refresh_service = CredentialRefreshService()
     success = refresh_service.force_refresh_project(project_id)
@@ -897,13 +967,20 @@ def refresh_credentials(project_id: int, db: Session = Depends(get_db)):
 
 @router.get("/credentials/check-all")
 @handle_route_errors("check all credentials")
-def check_all_credentials(db: Session = Depends(get_db)):
+def check_all_credentials(
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+):
     """
-    Check expiration status for all projects
+    Check expiration status for all readable projects
 
-    Returns summary of credential status across all projects
+    Returns summary of credential status across readable projects
     """
-    projects = db.query(Project).filter(Project.cloud_credentials_encrypted.isnot(None)).all()
+    projects = [
+        p
+        for p in db.query(Project).filter(Project.cloud_credentials_encrypted.isnot(None)).all()
+        if is_project_readable(user, p)
+    ]
 
     refresh_service = CredentialRefreshService()
     results = []

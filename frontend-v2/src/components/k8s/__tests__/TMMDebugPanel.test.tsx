@@ -21,6 +21,7 @@ import { render, screen, waitFor } from '@/test/test-utils';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
+import { useAuthStore } from '@/stores/authStore';
 import { TMMDebugPanel } from '../TMMDebugPanel';
 
 // Radix Select relies on pointer-capture APIs that jsdom doesn't implement.
@@ -157,6 +158,7 @@ function setupHandlers(opts: {
 describe('TMMDebugPanel', () => {
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    useAuthStore.getState().login('test-session', { id: 1, username: 'admin', email: 'a@b.c', role: 'admin', is_active: true });
   });
 
   // afterEach is handled by the test-utils cleanup

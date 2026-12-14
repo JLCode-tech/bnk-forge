@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from schemas.dpu import (
     BluefieldSoftwareImageCreate,
     BluefieldSoftwareImageResponse,
@@ -59,7 +59,7 @@ def get_bluefield_image(image_id: int, db: Session = Depends(get_db)):
     "",
     response_model=BluefieldSoftwareImageResponse,
     status_code=201,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("create Bluefield image")
 def create_bluefield_image(
@@ -74,7 +74,7 @@ def create_bluefield_image(
 @router.patch(
     "/{image_id}",
     response_model=BluefieldSoftwareImageResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("update Bluefield image")
 def update_bluefield_image(
@@ -91,7 +91,7 @@ def update_bluefield_image(
 @router.delete(
     "/{image_id}",
     status_code=204,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("delete Bluefield image")
 def delete_bluefield_image(image_id: int, db: Session = Depends(get_db)):

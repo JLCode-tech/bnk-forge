@@ -302,18 +302,14 @@ class TestFQNameDisambiguates:
 
 
 # ---------------------------------------------------------------------------
-# (f) Neither registered nor installed → 404 NotFoundError (not 400)
+# (f) Neither registered nor installed → 200 empty list (zero-404 /cnf guard)
 # ---------------------------------------------------------------------------
 
-class TestNotInstalledReturns404:
-    def test_not_installed_returns_404_not_400(
+class TestNotInstalledReturnsEmptyList:
+    def test_not_installed_returns_empty_200_not_400(
         self, client, admin_headers, sample_user, make_k8s_cluster, sample_project
     ):
-        """Not in registry + not in cluster → 404 structured error, NOT 400.
-
-        This is the key regression guard: a bare ValueError becoming 400 would
-        be a regression (the gate we're removing). NotFoundError must be 404.
-        """
+        """Not in registry + not in cluster → 200 empty list (never 400 or 404 storm)."""
         cluster = make_k8s_cluster(project=sample_project, name="absent-cluster")
 
         with patch("services.kubernetes._resources.get_resource_type", side_effect=ValueError("not in registry")), \
@@ -326,14 +322,11 @@ class TestNotInstalledReturns404:
                 headers=admin_headers,
             )
 
-        assert resp.status_code == 404, resp.text
+        assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert body["error"]["code"].endswith("_NOT_FOUND"), \
-            f"Expected *_NOT_FOUND error code, got: {body['error']['code']}"
-        # Explicit regression guard: must NOT be 400
-        assert resp.status_code != 400, "REGRESSION: ValueError leaked as 400"
+        assert body["resources"] == [] and body["count"] == 0
 
-    def test_fq_name_not_installed_returns_404(
+    def test_fq_name_not_installed_returns_empty_200(
         self, client, admin_headers, sample_user, make_k8s_cluster, sample_project
     ):
         cluster = make_k8s_cluster(project=sample_project, name="absent-fq-cluster")
@@ -347,7 +340,8 @@ class TestNotInstalledReturns404:
                 headers=admin_headers,
             )
 
-        assert resp.status_code == 404, resp.text
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["resources"] == [] and resp.json()["count"] == 0
 
 
 # ---------------------------------------------------------------------------

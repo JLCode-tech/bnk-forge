@@ -3,6 +3,16 @@
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _seed_recovery_cluster(db, all_test_users, make_project):
+    from models import KubernetesCluster
+    proj = make_project(name="rec-proj", user_id=all_test_users["operator"].id)
+    db.add(KubernetesCluster(id=1, name="rec-c1", context="ctx-1", project_id=proj.id))
+    db.commit()
+
 
 class TestRecoveryStatusEndpoint:
     """Tests for GET /api/k8s/clusters/{id}/recovery/status."""

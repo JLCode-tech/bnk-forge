@@ -23,6 +23,7 @@ class Project(Base):
     owner = Column(String(255))  # Display name (legacy, kept for backward compat)
     team = Column(String(255))
     visibility = Column(String(50), default="private")  # private, team, public
+    is_protected = Column(Boolean, default=False, nullable=False, server_default="false")
 
     # MU-001: Project ownership — FK to users table
     user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)

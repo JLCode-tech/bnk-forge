@@ -319,8 +319,8 @@ class TestAllModulesEndpoint:
 
     def test_all_modules_filter_by_project(self, client, viewer_headers, all_test_users, make_project, make_project_module):
         """GET /api/projects/modules/all?project_id=X filters correctly."""
-        proj1 = make_project(name="proj-filter-1")
-        proj2 = make_project(name="proj-filter-2")
+        proj1 = make_project(name="proj-filter-1", visibility="public")
+        proj2 = make_project(name="proj-filter-2", visibility="public")
         make_project_module(project=proj1)
         make_project_module(project=proj2)
 

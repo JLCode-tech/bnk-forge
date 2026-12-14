@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_project_mutable, require_project_read_access
 from schemas.dpu import (
     DpuCreate,
     DpuListResponse,
@@ -37,7 +37,7 @@ router = APIRouter(prefix="/api/projects/{project_id}", tags=["dpus"])
 @router.get(
     "/dpus",
     response_model=DpuListResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("list DPUs")
 def list_dpus(project_id: int, db: Session = Depends(get_db)):
@@ -48,7 +48,7 @@ def list_dpus(project_id: int, db: Session = Depends(get_db)):
     "/dpus",
     response_model=DpuResponse,
     status_code=201,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("create DPU")
 def create_dpu(project_id: int, data: DpuCreate, db: Session = Depends(get_db)):
@@ -68,7 +68,7 @@ def create_dpu(project_id: int, data: DpuCreate, db: Session = Depends(get_db)):
 @router.post(
     "/dpus/connectivity-matrix/run",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("run DPU connectivity matrix")
 def run_dpu_connectivity_matrix(project_id: int, db: Session = Depends(get_db)):
@@ -92,7 +92,7 @@ def run_dpu_connectivity_matrix(project_id: int, db: Session = Depends(get_db)):
 
 @router.get(
     "/dpus/connectivity-matrix",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("get DPU connectivity matrix")
 def get_dpu_connectivity_matrix(
@@ -106,7 +106,7 @@ def get_dpu_connectivity_matrix(
 @router.get(
     "/dpus/{dpu_id}",
     response_model=DpuResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("get DPU")
 def get_dpu(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -116,7 +116,7 @@ def get_dpu(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
 @router.patch(
     "/dpus/{dpu_id}",
     response_model=DpuResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("update DPU")
 def update_dpu(
@@ -130,7 +130,7 @@ def update_dpu(
 @router.delete(
     "/dpus/{dpu_id}",
     status_code=204,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("delete DPU")
 def delete_dpu(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -141,7 +141,7 @@ def delete_dpu(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
 
 @router.get(
     "/dpus/{dpu_id}/inventory",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("get DPU inventory")
 def get_dpu_inventory(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -163,7 +163,7 @@ def get_dpu_inventory(project_id: int, dpu_id: int, db: Session = Depends(get_db
 @router.post(
     "/dpus/{dpu_id}/discover",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("discover DPU")
 def discover_dpu(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -246,7 +246,7 @@ class RshimInstallQueuedResponse(BaseModel):
 @router.get(
     "/dpus/{dpu_id}/rshim-status",
     response_model=RshimStatusResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("probe rshim status")
 def rshim_status(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -268,7 +268,7 @@ def rshim_status(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
     "/dpus/{dpu_id}/install-rshim",
     response_model=RshimInstallQueuedResponse,
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("install rshim")
 def install_rshim(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -296,7 +296,7 @@ def install_rshim(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
     "/dpus/{dpu_id}/disable-rshim",
     response_model=RshimInstallQueuedResponse,
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("disable rshim")
 def disable_rshim(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -320,7 +320,7 @@ def disable_rshim(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
     "/dpus/{dpu_id}/enable-rshim-on-bmc",
     response_model=RshimInstallQueuedResponse,
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("enable rshim on BMC")
 def enable_rshim_on_bmc(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -347,7 +347,7 @@ def enable_rshim_on_bmc(project_id: int, dpu_id: int, db: Session = Depends(get_
     "/dpus/{dpu_id}/convert-to-ethernet",
     response_model=RshimInstallQueuedResponse,
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("convert DPU to Ethernet")
 def convert_dpu_to_ethernet(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -409,7 +409,7 @@ class RegisterDpuHostResponse(BaseModel):
     "/dpus/{dpu_id}/register-host",
     response_model=RegisterDpuHostResponse,
     status_code=201,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("register DPU host as bare-metal host")
 def register_dpu_host(
@@ -432,7 +432,7 @@ def register_dpu_host(
 
 @router.post(
     "/dpus/auto-assign-vlan-ips",
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("auto-assign VLAN IPs")
 def auto_assign_vlan_ips(project_id: int, db: Session = Depends(get_db)):
@@ -445,7 +445,7 @@ def auto_assign_vlan_ips(project_id: int, db: Session = Depends(get_db)):
 @router.post(
     "/dpus/discover-all",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("discover all DPUs")
 def discover_all_dpus(project_id: int, db: Session = Depends(get_db)):
@@ -466,7 +466,7 @@ def discover_all_dpus(project_id: int, db: Session = Depends(get_db)):
 @router.post(
     "/dpus/{dpu_id}/reset",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("reset DPU ARM CPU")
 def reset_dpu(
@@ -485,7 +485,7 @@ def reset_dpu(
 @router.post(
     "/dpus/{dpu_id}/reset-nic",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("reset DPU NIC silicon")
 def reset_dpu_nic(
@@ -510,7 +510,7 @@ def reset_dpu_nic(
 @router.post(
     "/dpus/{dpu_id}/reset-to-defaults",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("reset DPU to defaults")
 def reset_dpu_to_defaults(
@@ -541,7 +541,7 @@ def reset_dpu_to_defaults(
 @router.post(
     "/dpus/{dpu_id}/probe-dpu-os",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("probe DPU OS")
 def probe_dpu_os(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -560,7 +560,7 @@ def probe_dpu_os(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
 @router.post(
     "/dpus/probe-dpu-os-all",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("probe DPU OS all DPUs")
 def probe_dpu_os_all(project_id: int, db: Session = Depends(get_db)):
@@ -581,7 +581,7 @@ def probe_dpu_os_all(project_id: int, db: Session = Depends(get_db)):
 @router.post(
     "/dpus/{dpu_id}/flash",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("flash DPU")
 def flash_dpu(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -620,7 +620,7 @@ def flash_dpu(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
 @router.post(
     "/dpus/flash-all",
     status_code=202,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("flash all DPUs")
 def flash_all_dpus(project_id: int, db: Session = Depends(get_db)):
@@ -671,7 +671,7 @@ def flash_all_dpus(project_id: int, db: Session = Depends(get_db)):
 
 @router.post(
     "/dpus/{dpu_id}/render-bf-conf",
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("render DPU bf.conf")
 def render_dpu_bf_conf(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -695,7 +695,7 @@ def render_dpu_bf_conf(project_id: int, dpu_id: int, db: Session = Depends(get_d
 
 @router.get(
     "/dpus/{dpu_id}/rendered-bf-conf",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("get rendered DPU bf.conf")
 def get_rendered_dpu_bf_conf(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -718,7 +718,7 @@ def get_rendered_dpu_bf_conf(project_id: int, dpu_id: int, db: Session = Depends
 @router.delete(
     "/dpus/{dpu_id}/flash",
     status_code=200,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("cancel DPU flash")
 def cancel_flash(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
@@ -756,7 +756,7 @@ def cancel_flash(project_id: int, dpu_id: int, db: Session = Depends(get_db)):
 @router.get(
     "/dpu-settings",
     response_model=ProjectDpuSettingsResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("get DPU settings")
 def get_dpu_settings(project_id: int, db: Session = Depends(get_db)):
@@ -769,7 +769,7 @@ def get_dpu_settings(project_id: int, db: Session = Depends(get_db)):
 @router.patch(
     "/dpu-settings",
     response_model=ProjectDpuSettingsResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("update DPU settings")
 def update_dpu_settings(
@@ -786,7 +786,7 @@ def update_dpu_settings(
 
 @router.get(
     "/dpu-settings/reveal-oob-password",
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("reveal default BMC password")
 def reveal_default_oob_password(project_id: int, db: Session = Depends(get_db)):
@@ -795,7 +795,7 @@ def reveal_default_oob_password(project_id: int, db: Session = Depends(get_db)):
 
 @router.get(
     "/dpu-settings/reveal-os-password",
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("reveal default OS password")
 def reveal_default_os_password(project_id: int, db: Session = Depends(get_db)):
@@ -804,7 +804,7 @@ def reveal_default_os_password(project_id: int, db: Session = Depends(get_db)):
 
 @router.get(
     "/dpus/{dpu_id}/reveal-bmc-password",
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_project_mutable)],
 )
 @handle_route_errors("reveal DPU BMC password")
 def reveal_dpu_bmc_password(project_id: int, dpu_id: int, db: Session = Depends(get_db)):

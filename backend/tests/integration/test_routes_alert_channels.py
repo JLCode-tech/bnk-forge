@@ -54,8 +54,8 @@ class TestListAlertChannels:
 class TestCreateAlertChannel:
     """POST /api/alert-channels."""
 
-    def test_create_channel(self, client, operator_headers, all_test_users):
-        """Operator can create a webhook alert channel."""
+    def test_create_channel(self, client, admin_headers, all_test_users):
+        """Admin can create a webhook alert channel."""
         response = client.post(
             "/api/alert-channels",
             json={
@@ -65,7 +65,7 @@ class TestCreateAlertChannel:
                 "event_types": ["deploy_success"],
                 "description": "Deployment notifications",
             },
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -74,12 +74,12 @@ class TestCreateAlertChannel:
         assert data["enabled"] is True
         assert data["url"] == "https://hooks.example.com/deploy"
 
-    def test_create_channel_invalid_type(self, client, operator_headers, all_test_users):
+    def test_create_channel_invalid_type(self, client, admin_headers, all_test_users):
         """Creating a channel with invalid type returns 400."""
         response = client.post(
             "/api/alert-channels",
             json={"name": "bad-channel", "channel_type": "carrier_pigeon"},
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 400
 
@@ -118,8 +118,8 @@ class TestGetAlertChannelDetail:
 class TestToggleAlertChannel:
     """POST /api/alert-channels/{id}/toggle."""
 
-    def test_toggle_channel(self, client, operator_headers, all_test_users, db):
-        """Operator can toggle an alert channel enabled/disabled."""
+    def test_toggle_channel(self, client, admin_headers, all_test_users, db):
+        """Admin can toggle an alert channel enabled/disabled."""
         ch = AlertChannel(
             name="toggle-me",
             channel_type="webhook",
@@ -133,7 +133,7 @@ class TestToggleAlertChannel:
         # First toggle — enabled=True -> enabled=False
         response = client.post(
             f"/api/alert-channels/{ch.id}/toggle",
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -143,7 +143,7 @@ class TestToggleAlertChannel:
         # Second toggle — enabled=False -> enabled=True
         response = client.post(
             f"/api/alert-channels/{ch.id}/toggle",
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -153,8 +153,8 @@ class TestToggleAlertChannel:
 class TestDeleteAlertChannel:
     """DELETE /api/alert-channels/{id}."""
 
-    def test_delete_channel(self, client, operator_headers, all_test_users, db):
-        """Operator can delete an alert channel."""
+    def test_delete_channel(self, client, admin_headers, all_test_users, db):
+        """Admin can delete an alert channel."""
         ch = AlertChannel(
             name="delete-me",
             channel_type="webhook",
@@ -167,7 +167,7 @@ class TestDeleteAlertChannel:
 
         response = client.delete(
             f"/api/alert-channels/{channel_id}",
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -176,7 +176,7 @@ class TestDeleteAlertChannel:
         # Verify channel is gone
         response = client.get(
             f"/api/alert-channels/{channel_id}",
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 404
 
