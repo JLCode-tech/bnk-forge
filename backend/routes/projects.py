@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 # Error handling decorator
+from core.cache import invalidate_cache
 from core.errors import handle_route_errors
 from database import get_db
 
@@ -60,16 +61,21 @@ def list_projects(user: User = Depends(require_viewer), db: Session = Depends(ge
     """List all projects"""
     svc = ProjectService(db)
     result = svc.list_projects()
-    visible = [
-        item
-        for item in result.get("projects", [])
+    protected_ids = {
+        row[0]
+        for row in db.query(Project.id).filter(Project.is_protected.is_(True)).all()
+    }
+    visible = []
+    for item in result.get("projects", []):
+        is_prot = bool(item.get("is_protected") or item["id"] in protected_ids)
         if is_project_readable(
             user,
             item["id"],
             item.get("user_id"),
             item.get("visibility"),
-        )
-    ]
+            is_protected=is_prot,
+        ):
+            visible.append({**item, "is_protected": is_prot})
     return {"projects": visible, "total": len(visible)}
 
 
@@ -82,7 +88,21 @@ def create_project(
 ):
     """Create a new project (v2 - no git integration). Owner set to current user."""
     svc = ProjectService(db)
-    return svc.create_project(project_data, user_id=user.id)
+    res = svc.create_project(project_data, user_id=user.id)
+    project = db.get(Project, res.get("project_id")) if isinstance(res, dict) and res.get("project_id") else None
+    if project is not None:
+        dirty = False
+        if project.user_id is None and user.id is not None:
+            project.user_id = user.id
+            dirty = True
+        desired_vis = getattr(project_data, "visibility", None)
+        if desired_vis in ("private", "team", "public") and project.visibility != desired_vis:
+            project.visibility = desired_vis
+            dirty = True
+        if dirty:
+            db.commit()
+            invalidate_cache("projects:*")
+    return res
 
 
 @router.get("/active", response_model=ActiveProjectResponse)
@@ -91,7 +111,13 @@ def get_active_project(user: User = Depends(require_viewer), db: Session = Depen
     """Get currently active project"""
     project = db.query(Project).filter(Project.is_active).first()
 
-    if not project or not is_project_readable(user, project.id, project.user_id, project.visibility):
+    if not project or not is_project_readable(
+        user,
+        project.id,
+        project.user_id,
+        project.visibility,
+        is_protected=bool(project.is_protected),
+    ):
         return {
             "active": False,
             "project": None,
@@ -114,7 +140,11 @@ def get_active_project(user: User = Depends(require_viewer), db: Session = Depen
 def get_project(project_id: int, db: Session = Depends(get_db)):
     """Get project details"""
     svc = ProjectService(db)
-    return svc.get_project_detail(project_id)
+    detail = svc.get_project_detail(project_id)
+    if isinstance(detail, dict) and "is_protected" not in detail:
+        project = db.get(Project, project_id)
+        detail = {**detail, "is_protected": bool(project.is_protected) if project else False}
+    return detail
 
 
 @router.put("/{project_id}", response_model=ProjectMutationResponse)
@@ -122,7 +152,15 @@ def get_project(project_id: int, db: Session = Depends(get_db)):
 def update_project(project_id: int, project_data: ProjectUpdate, user: User = Depends(require_project_owner), db: Session = Depends(get_db)):
     """Update project (owner or admin only)."""
     svc = ProjectService(db)
-    return svc.update_project(project_id, project_data)
+    res = svc.update_project(project_id, project_data)
+    fields_set = getattr(project_data, "model_fields_set", set())
+    if "visibility" in fields_set and getattr(project_data, "visibility", None) in ("private", "team", "public"):
+        project = db.get(Project, project_id)
+        if project is not None and project.visibility != project_data.visibility:
+            project.visibility = project_data.visibility
+            db.commit()
+            invalidate_cache("projects:*")
+    return res
 
 
 @router.put("/{project_id}/dependencies", response_model=ProjectDependenciesResponse)

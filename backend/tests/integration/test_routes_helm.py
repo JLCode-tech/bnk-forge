@@ -355,8 +355,8 @@ class TestHelmRepositories:
         mock_svc.remove_repository.assert_called_once_with("bitnami")
 
     @patch("routes.helm.HelmService")
-    def test_update_repositories(self, mock_helm_svc_cls, client, operator_headers, all_test_users):
-        """Operator can update all repositories."""
+    def test_update_repositories(self, mock_helm_svc_cls, client, admin_headers, operator_headers, all_test_users):
+        """Admin can update all repositories; operator gets 403."""
         mock_svc = MagicMock()
         mock_svc.update_repositories.return_value = {
             "success": True,
@@ -364,7 +364,8 @@ class TestHelmRepositories:
         }
         mock_helm_svc_cls.return_value = mock_svc
 
-        response = client.post("/api/helm/repositories/update", headers=operator_headers)
+        assert client.post("/api/helm/repositories/update", headers=operator_headers).status_code == 403
+        response = client.post("/api/helm/repositories/update", headers=admin_headers)
         assert response.status_code == 200
         mock_svc.update_repositories.assert_called_once()
 

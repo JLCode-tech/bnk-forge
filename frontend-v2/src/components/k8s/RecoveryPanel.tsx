@@ -40,6 +40,10 @@ import {
 } from "lucide-react";
 import type { RecoveryStep, PlatformRestartResult } from "@/types";
 import { useAppMutation } from "@/hooks/lib/useAppMutation";
+import { useAuthStore } from "@/stores/authStore";
+import { useRole } from "@/hooks/useRole";
+import { useAllClusters } from "@/hooks/useK8sClusters";
+import { useProjects } from "@/hooks/useProjects";
 
 interface RecoveryPanelProps {
   clusterId: number;
@@ -144,6 +148,19 @@ function RestartResultList({ results }: { results: PlatformRestartResult[] }) {
 
 export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
   const queryClient = useQueryClient();
+  const currentUser = useAuthStore((s) => s.user);
+  const { canMutateCluster } = useRole();
+  const { data: allClustersData } = useAllClusters();
+  const { data: projectsData } = useProjects();
+  const clusterObj =
+    allClustersData?.clusters?.find((c) => c.id === clusterId) ?? null;
+  const projectObj =
+    projectsData?.find((p) => p.id === clusterObj?.project_id) ?? null;
+  const canMutate =
+    !currentUser ||
+    (clusterObj
+      ? canMutateCluster(clusterObj, projectObj)
+      : currentUser.role === "admin");
 
   // Platform restart options
   const [restartController, setRestartController] = useState(true);
@@ -358,22 +375,24 @@ export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
             </div>
           )}
 
-          <Button
-            onClick={() => cwcResync.mutate()}
-            disabled={
-              cwcResync.isPending ||
-              status?.cwc_cert_status === "not_applicable"
-            }
-            variant={status?.cwc_cert_stale ? "default" : "outline"}
-            size="sm"
-          >
-            {cwcResync.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-            ) : (
-              <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
-            )}
-            {cwcResync.isPending ? "Re-syncing..." : "Re-sync CWC Certs"}
-          </Button>
+          {canMutate && (
+            <Button
+              onClick={() => cwcResync.mutate()}
+              disabled={
+                cwcResync.isPending ||
+                status?.cwc_cert_status === "not_applicable"
+              }
+              variant={status?.cwc_cert_stale ? "default" : "outline"}
+              size="sm"
+            >
+              {cwcResync.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              {cwcResync.isPending ? "Re-syncing..." : "Re-sync CWC Certs"}
+            </Button>
+          )}
 
           {cwcResync.data && <StepList steps={cwcResync.data.steps} />}
         </CardContent>
@@ -496,24 +515,26 @@ export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
             )}
           </div>
 
-          <Button
-            onClick={() => platformRestart.mutate()}
-            disabled={
-              platformRestart.isPending ||
-              (!restartController && !restartFlo && !restartTmm)
-            }
-            variant={status?.vlans_failed ? "default" : "outline"}
-            size="sm"
-          >
-            {platformRestart.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-            ) : (
-              <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
-            )}
-            {platformRestart.isPending
-              ? "Restarting..."
-              : "Restart Selected Components"}
-          </Button>
+          {canMutate && (
+            <Button
+              onClick={() => platformRestart.mutate()}
+              disabled={
+                platformRestart.isPending ||
+                (!restartController && !restartFlo && !restartTmm)
+              }
+              variant={status?.vlans_failed ? "default" : "outline"}
+              size="sm"
+            >
+              {platformRestart.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              {platformRestart.isPending
+                ? "Restarting..."
+                : "Restart Selected Components"}
+            </Button>
+          )}
 
           {platformRestart.data && (
             <RestartResultList results={platformRestart.data.restarted} />

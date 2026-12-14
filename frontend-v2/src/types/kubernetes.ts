@@ -103,6 +103,7 @@ export interface K8sCluster {
   status: string;
   version?: string;
   project_id: number;
+  is_protected?: boolean;
   node_count?: number | null;
   last_synced_at?: string;
   created_at?: string;

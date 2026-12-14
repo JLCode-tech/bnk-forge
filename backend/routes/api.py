@@ -172,11 +172,22 @@ def get_sync_status(db: Session = Depends(get_db)):
     return ApiService(db).get_sync_status()
 
 
-@router.get("/api/settings", response_model=SettingsResponse, dependencies=[Depends(require_admin)])
+@router.get("/api/settings", response_model=SettingsResponse, dependencies=[Depends(require_viewer)])
 @handle_route_errors("get settings")
 def get_settings(db: Session = Depends(get_db)):
-    """Get all application settings"""
-    return ApiService(db).get_settings()
+    """Get all application settings (sensitive values masked)"""
+    res = ApiService(db).get_settings()
+    if isinstance(res, dict) and isinstance(res.get("settings"), dict):
+        for items in res["settings"].values():
+            if isinstance(items, list):
+                for item in items:
+                    key_lower = str(item.get("key") or "").lower()
+                    if item.get("is_encrypted") or any(
+                        tok in key_lower for tok in ("secret", "password", "token", "private_key", "api_key")
+                    ):
+                        item["value"] = None
+                        item["is_encrypted"] = True
+    return res
 
 
 @router.put("/api/settings/{key}", dependencies=[Depends(require_admin)])

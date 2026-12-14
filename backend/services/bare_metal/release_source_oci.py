@@ -246,13 +246,27 @@ class OciRegistrySession:
                 www_auth = err.headers.get("WWW-Authenticate", "")
                 realm_m = re.search(r'realm="([^"]+)"', www_auth)
                 if realm_m:
+                    realm_url = realm_m.group(1)
+                    parsed_realm = urllib.parse.urlparse(realm_url)
+                    realm_host = (parsed_realm.hostname or "").lower()
+                    expected_host = self._host.split(":", 1)[0].lower()
+                    host_parts = expected_host.split(".")
+                    parent_suffix = "." + ".".join(host_parts[-2:]) if len(host_parts) >= 2 else ""
+                    trusted_realm = parsed_realm.scheme == "https" and bool(realm_host) and (
+                        realm_host == expected_host
+                        or (bool(parent_suffix) and realm_host.endswith(parent_suffix))
+                    )
+                    if not trusted_realm:
+                        raise RuntimeError(
+                            f"Refusing to send credentials to untrusted OCI auth realm {realm_url!r}"
+                        ) from err
                     params = {}
                     for key in ("service", "scope"):
                         km = re.search(rf'{key}="([^"]+)"', www_auth)
                         if km:
                             params[key] = km.group(1)
-                    sep = "&" if "?" in realm_m.group(1) else "?"
-                    dyn_url = realm_m.group(1) + (sep + urllib.parse.urlencode(params) if params else "")
+                    sep = "&" if "?" in realm_url else "?"
+                    dyn_url = realm_url + (sep + urllib.parse.urlencode(params) if params else "")
                     dyn_req = urllib.request.Request(dyn_url, headers={"Authorization": basic_hdr})
                     with urllib.request.urlopen(dyn_req, timeout=_TAGS_TIMEOUT) as resp:
                         tok_data = json.loads(resp.read().decode("utf-8"))

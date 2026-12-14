@@ -7,9 +7,13 @@ and error mapping. All MCP tools delegate to this client.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -17,6 +21,23 @@ import httpx
 from .config import MCPConfig
 
 logger = logging.getLogger(__name__)
+
+_request_bearer_token: ContextVar[str | None] = ContextVar("mcp_request_bearer_token", default=None)
+_http_request_scope: ContextVar[bool] = ContextVar("mcp_http_request_scope", default=False)
+_VERIFIED_TOKEN_TTL_SEC = 15.0
+_VERIFIED_TOKEN_MAX = 256
+
+
+@contextmanager
+def bind_request_bearer_token(token: str) -> Iterator[None]:
+    """Bind a validated per-request Bearer token for all backend calls in this async task."""
+    scope_tok = _http_request_scope.set(True)
+    bearer_tok = _request_bearer_token.set(token)
+    try:
+        yield
+    finally:
+        _request_bearer_token.reset(bearer_tok)
+        _http_request_scope.reset(scope_tok)
 
 
 class APIError(Exception):
@@ -86,14 +107,60 @@ class BNKForgeClient:
     def __init__(self, config: MCPConfig) -> None:
         self._config = config
         self._token: str = config.api_token
+        self._verified_tokens: dict[str, float] = {}
         self._http = httpx.AsyncClient(
             base_url=config.api_base_url,
             timeout=httpx.Timeout(config.api_timeout),
             verify=config.verify_ssl,
         )
 
+    @staticmethod
+    def _token_digest(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    async def verify_request_token(self, token: str) -> bool:
+        """Validate an incoming per-request Bearer token against backend ``/api/auth/me``."""
+        cleaned = token.strip()
+        if not cleaned:
+            return False
+
+        now = time.monotonic()
+        digest = self._token_digest(cleaned)
+        exp = self._verified_tokens.get(digest)
+        if exp is not None and exp > now:
+            return True
+
+        try:
+            resp = await self._http.get(
+                "/api/auth/me",
+                headers={"Authorization": f"Bearer {cleaned}"},
+            )
+        except Exception as exc:
+            logger.warning("Failed to validate incoming MCP bearer token against backend: %s", exc)
+            self._verified_tokens.pop(digest, None)
+            return False
+
+        if resp.status_code != 200:
+            self._verified_tokens.pop(digest, None)
+            return False
+
+        if len(self._verified_tokens) >= _VERIFIED_TOKEN_MAX:
+            expired_keys = [k for k, v in self._verified_tokens.items() if v <= now]
+            for k in expired_keys:
+                self._verified_tokens.pop(k, None)
+            if len(self._verified_tokens) >= _VERIFIED_TOKEN_MAX:
+                self._verified_tokens.pop(next(iter(self._verified_tokens)), None)
+
+        self._verified_tokens[digest] = now + _VERIFIED_TOKEN_TTL_SEC
+        return True
+
     async def _ensure_auth(self) -> None:
         """Ensure we have a valid JWT token, logging in if needed."""
+        if _http_request_scope.get():
+            if not _request_bearer_token.get():
+                raise APIError(401, "Missing per-request Authorization: Bearer token")
+            return
+
         if self._token:
             return
 
@@ -120,6 +187,9 @@ class BNKForgeClient:
 
     def _auth_headers(self) -> dict[str, str]:
         """Return authorization headers."""
+        if _http_request_scope.get():
+            req_token = _request_bearer_token.get()
+            return {"Authorization": f"Bearer {req_token}"} if req_token else {}
         if self._token:
             return {"Authorization": f"Bearer {self._token}"}
         return {}
@@ -310,8 +380,12 @@ class BNKForgeClient:
             **kwargs,
         )
 
-        # Handle token expiry — re-login once and retry
-        if resp.status_code == 401 and self._config.has_credentials:
+        # Handle token expiry — re-login once and retry (non-HTTP-request-scoped callers only)
+        if resp.status_code == 401 and _http_request_scope.get():
+            req_token = _request_bearer_token.get()
+            if req_token:
+                self._verified_tokens.pop(self._token_digest(req_token), None)
+        elif resp.status_code == 401 and self._config.has_credentials:
             logger.info("Token expired, re-authenticating...")
             self._token = ""
             await self._ensure_auth()

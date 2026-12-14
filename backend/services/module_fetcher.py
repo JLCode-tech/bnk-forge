@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 OPENTOFU_REGISTRY = "https://registry.opentofu.org/v1"
 TERRAFORM_REGISTRY = "https://registry.terraform.io/v1"
-DEFAULT_TIMEOUT = 30
+DEFAULT_TIMEOUT: tuple[float, float] = (5.0, 20.0)
 USER_AGENT = "BNK-Forge/2.0"
 
 
@@ -61,10 +61,10 @@ def _resolve_registry_download_url(
 ) -> str:
     """Hit /modules/<ns>/<name>/<provider>/<version>/download and follow the X-Terraform-Get header."""
     url = f"{base}/modules/{namespace}/{name}/{provider}/{version}/download"
-    session = _http_session()
-    if auth_header:
-        session.headers.update(auth_header)
-    resp = session.get(url, timeout=DEFAULT_TIMEOUT, allow_redirects=False)
+    with _http_session() as session:
+        if auth_header:
+            session.headers.update(auth_header)
+        resp = session.get(url, timeout=DEFAULT_TIMEOUT, allow_redirects=False)
     if resp.status_code == 204 and "X-Terraform-Get" in resp.headers:
         return resp.headers["X-Terraform-Get"]
     if resp.status_code in (301, 302, 303, 307):
@@ -89,12 +89,12 @@ def _download_archive(url: str, *, auth_header: dict[str, str] | None = None) ->
         ref = qs.split("=", 1)[1]
         return _git_archive(repo_url, ref, subpath=None)
 
-    session = _http_session()
-    if auth_header:
-        session.headers.update(auth_header)
-    resp = session.get(url, timeout=DEFAULT_TIMEOUT, allow_redirects=True)
-    resp.raise_for_status()
-    return resp.content
+    with _http_session() as session:
+        if auth_header:
+            session.headers.update(auth_header)
+        resp = session.get(url, timeout=DEFAULT_TIMEOUT, allow_redirects=True)
+        resp.raise_for_status()
+        return resp.content
 
 
 def _git_archive(url: str, ref: str, subpath: str | None) -> bytes:
@@ -103,6 +103,9 @@ def _git_archive(url: str, ref: str, subpath: str | None) -> bytes:
     `git archive --remote` would be cheaper but most public hosts (GitHub, GitLab) disable
     it, so we fall back to a shallow clone.
     """
+    from services.git_auth_service import GitAuthService
+
+    git_env = GitAuthService.build_git_env()
     with tempfile.TemporaryDirectory(prefix="bnk-forge-git-") as tmp:
         clone_dir = Path(tmp) / "repo"
         try:
@@ -113,22 +116,41 @@ def _git_archive(url: str, ref: str, subpath: str | None) -> bytes:
                 ],
                 check=True,
                 capture_output=True,
-                timeout=120,
+                env=git_env,
+                timeout=60,
             )
         except subprocess.CalledProcessError as exc:
-            # `--branch` only takes named refs; commits need a follow-up checkout.
+            # `--branch` only takes named refs; shallow-fetch exact commit/ref instead of full clone.
+            shutil.rmtree(clone_dir, ignore_errors=True)
+            clone_dir.mkdir(parents=True, exist_ok=True)
             try:
                 subprocess.run(
-                    ["git", "clone", url, str(clone_dir)],
+                    ["git", "-C", str(clone_dir), "init", "-q"],
                     check=True,
                     capture_output=True,
-                    timeout=120,
+                    env=git_env,
+                    timeout=15,
                 )
                 subprocess.run(
-                    ["git", "-C", str(clone_dir), "checkout", ref],
+                    ["git", "-C", str(clone_dir), "remote", "add", "origin", url],
                     check=True,
                     capture_output=True,
+                    env=git_env,
+                    timeout=15,
+                )
+                subprocess.run(
+                    ["git", "-C", str(clone_dir), "fetch", "--depth", "1", "origin", ref],
+                    check=True,
+                    capture_output=True,
+                    env=git_env,
                     timeout=60,
+                )
+                subprocess.run(
+                    ["git", "-C", str(clone_dir), "checkout", "-q", "FETCH_HEAD"],
+                    check=True,
+                    capture_output=True,
+                    env=git_env,
+                    timeout=30,
                 )
             except subprocess.CalledProcessError as exc2:
                 raise ModuleFetchError(

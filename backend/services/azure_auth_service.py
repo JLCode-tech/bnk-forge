@@ -81,7 +81,7 @@ class AzureAuthService:
         }
 
         try:
-            resp = requests.post(device_url, data=payload, timeout=30)
+            resp = requests.post(device_url, data=payload, timeout=(5, 20))
             if not resp.ok:
                 try:
                     err_json = resp.json()
@@ -148,7 +148,7 @@ class AzureAuthService:
         }
 
         try:
-            resp = requests.post(token_url, data=payload, timeout=30)
+            resp = requests.post(token_url, data=payload, timeout=(5, 20))
             data = resp.json()
 
             if resp.status_code != 200:
@@ -208,7 +208,7 @@ class AzureAuthService:
             payload["client_secret"] = client_secret
 
         try:
-            resp = requests.post(token_url, data=payload, timeout=30)
+            resp = requests.post(token_url, data=payload, timeout=(5, 20))
             data = resp.json()
 
             if not resp.ok:
@@ -255,7 +255,7 @@ class AzureAuthService:
         }
 
         try:
-            resp = requests.post(token_url, data=payload, timeout=30)
+            resp = requests.post(token_url, data=payload, timeout=(5, 20))
             data = resp.json()
 
             if not resp.ok:
@@ -286,7 +286,7 @@ class AzureAuthService:
         headers = {"Authorization": f"Bearer {access_token}"}
 
         try:
-            resp = requests.get(url, headers=headers, timeout=30)
+            resp = requests.get(url, headers=headers, timeout=(5, 20))
             if not resp.ok:
                 try:
                     err_json = resp.json()
@@ -322,7 +322,7 @@ class AzureAuthService:
         headers = {"Authorization": f"Bearer {access_token}"}
 
         try:
-            resp = requests.get(url, headers=headers, timeout=30)
+            resp = requests.get(url, headers=headers, timeout=(5, 20))
             if not resp.ok:
                 logger.warning(f"Failed to fetch locations from ARM, falling back to static list: {resp.status_code}")
                 return self.get_common_azure_regions()
@@ -352,7 +352,7 @@ class AzureAuthService:
         headers = {"Authorization": f"Bearer {access_token}"}
 
         try:
-            resp = requests.get(url, headers=headers, timeout=30)
+            resp = requests.get(url, headers=headers, timeout=(5, 20))
             if not resp.ok:
                 try:
                     err_json = resp.json()

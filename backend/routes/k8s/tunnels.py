@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, joinedload
 from core.errors import BadRequestError, NotFoundError, handle_route_errors
 from database import get_db
 from models import KubernetesCluster, User
-from routes.auth import require_admin, require_cluster_owner, require_viewer
+from routes.auth import require_admin, require_cluster_owner, require_cluster_read_access, require_viewer
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ def list_all_tunnels():
     return {"tunnels": mgr.get_all_tunnel_statuses()}
 
 
-@router.get("/k8s/clusters/{cluster_id}/tunnel", dependencies=[Depends(require_viewer)])
+@router.get("/k8s/clusters/{cluster_id}/tunnel", dependencies=[Depends(require_cluster_read_access)])
 def get_tunnel_status(
     cluster_id: int,
     db: Session = Depends(get_db)

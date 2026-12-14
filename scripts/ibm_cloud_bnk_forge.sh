@@ -449,7 +449,7 @@ x-logging: &default-logging
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: bnk-forge-postgres
     network_mode: host
     logging: *default-logging
@@ -490,7 +490,7 @@ services:
   # has a public floating IP). Perms: CONTAINERS/POST/IMAGES/AUTH is exactly
   # what the runner needs (pull, create/start/wait/logs/--rm, volume mounts).
   docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.0
+    image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     container_name: bnk-forge-docker-socket-proxy
     ports:
       - "127.0.0.1:2375:2375"

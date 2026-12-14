@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from core.errors import handle_route_errors
 from database import get_db
 from models import User
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from services.container_registry_service import ContainerRegistryService
 
 logger = logging.getLogger(__name__)
@@ -120,7 +120,7 @@ def get_container_registry(registry_id: int, db: Session = Depends(get_db)):
 def create_container_registry(
     data: ContainerRegistryCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_operator),
+    current_user: User = Depends(require_admin),
 ):
     """Create a new container registry."""
     result = ContainerRegistryService(db).create_registry(data, created_by=current_user.username)
@@ -128,7 +128,7 @@ def create_container_registry(
     return result
 
 
-@router.put("/{registry_id}", response_model=ContainerRegistryResponse, dependencies=[Depends(require_operator)])
+@router.put("/{registry_id}", response_model=ContainerRegistryResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("update container registry")
 def update_container_registry(registry_id: int, data: ContainerRegistryUpdate, db: Session = Depends(get_db)):
     """Update a container registry."""
@@ -137,7 +137,7 @@ def update_container_registry(registry_id: int, data: ContainerRegistryUpdate, d
     return result
 
 
-@router.delete("/{registry_id}", status_code=204, dependencies=[Depends(require_operator)])
+@router.delete("/{registry_id}", status_code=204, dependencies=[Depends(require_admin)])
 @handle_route_errors("delete container registry")
 def delete_container_registry(registry_id: int, db: Session = Depends(get_db)):
     """Delete a container registry."""
@@ -154,7 +154,7 @@ def delete_container_registry(registry_id: int, db: Session = Depends(get_db)):
 @router.post(
     "/{registry_id}/test",
     response_model=ContainerRegistryTestResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("test container registry")
 def test_container_registry(registry_id: int, db: Session = Depends(get_db)):

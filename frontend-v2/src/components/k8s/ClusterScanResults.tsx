@@ -54,10 +54,13 @@ import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   useClusterScan,
+  useClusterSavedScan,
   useAdaptiveModulePlan,
   useDeployHugePages,
   useProbeNodeReadiness,
 } from "@/hooks/useK8s";
+import { useAuthStore } from "@/stores/authStore";
+import { useRole } from "@/hooks/useRole";
 import { queryKeys } from "@/lib/queryKeys";
 import type { BnkDeploymentSize, ClusterScanPrerequisites } from "@/types";
 import { getPlatformProfileLabel } from "@/lib/platform-context";
@@ -143,6 +146,10 @@ export function ClusterScanResults({
   clusterName,
 }: ClusterScanResultsProps) {
   const queryClient = useQueryClient();
+  const currentUser = useAuthStore((s) => s.user);
+  const { canExploreCluster } = useRole();
+  const canExplore = !currentUser || canExploreCluster;
+  const savedScanQuery = useClusterSavedScan(clusterId);
   const scanMutation = useClusterScan();
   const deployHugePages = useDeployHugePages();
   const [hugePagesDialogOpen, setHugePagesDialogOpen] = useState(false);
@@ -182,32 +189,19 @@ export function ClusterScanResults({
     return () => clearInterval(interval);
   }, [scanMutation.isPending]);
 
-  // Prefer the mutation's own data (freshest), fall back to any result that
-  // was cached by a previous visit within the 5-minute staleTime window —
-  // useClusterScan.onSuccess populates queryKeys.k8s.clusters.scan(id).
+  // Prefer the mutation's own data (freshest), fall back to stored GET /scan
+  // or any result cached in React Query — zero POST /scan on mount!
   const cachedScan = queryClient.getQueryData<typeof scanMutation.data>(
     queryKeys.k8s.clusters.scan(clusterId),
   );
-  const scanData = scanMutation.data ?? cachedScan;
+  const scanData =
+    scanMutation.data ?? savedScanQuery.data ?? cachedScan ?? undefined;
   const isScanning = scanMutation.isPending;
 
-  // Auto-trigger the scan on mount when there's nothing cached. Keeps the
-  // Dashboard view from landing on an empty "Scan Cluster" call-to-action —
-  // the user picked a cluster, they want to see its readiness *now*. Users
-  // can still click Rescan once results are shown.
-  useEffect(() => {
-    if (!scanData && !scanMutation.isPending && !scanMutation.isError) {
-      scanMutation.mutate(clusterId);
-    }
-    // Intentionally only runs for this clusterId — mutation state is
-    // captured by closure, and we don't want to re-scan on every render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clusterId]);
-
   // The Rescan button passes force=true so the backend bypasses its per-cluster
-  // scan cache and runs a fresh scan. The auto-scan on mount uses the cached
-  // path (force=false) so tab switches / page reloads stay instant.
+  // scan cache and runs a fresh scan (SA-SE / Admin only).
   const handleScan = () => {
+    if (!canExplore) return;
     scanMutation.mutate({ clusterId, force: true });
   };
 
@@ -284,10 +278,16 @@ export function ClusterScanResults({
                 )}
                 .
               </p>
-              <Button onClick={handleScan} size="lg">
-                <ScanSearch className="h-4 w-4 mr-2" />
-                Scan Cluster
-              </Button>
+              {canExplore ? (
+                <Button onClick={handleScan} size="lg">
+                  <ScanSearch className="h-4 w-4 mr-2" />
+                  Scan Cluster
+                </Button>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  No stored scan results yet — SA-SE or Platform Admin required to run a live scan.
+                </p>
+              )}
             </>
           )}
         </div>

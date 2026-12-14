@@ -42,10 +42,13 @@ class TestSystemAdmin:
         response = client.get("/api/system/version")
         assert response.status_code == 401
 
-    def test_version_viewer_denied(self, client, viewer_headers, all_test_users):
-        """Viewer cannot access admin endpoints."""
-        response = client.get("/api/system/version", headers=viewer_headers)
-        assert response.status_code == 403
+    def test_version_viewer_allowed(self, client, viewer_headers, all_test_users):
+        """Viewer can access read-only system version endpoint."""
+        with patch("routes.system.SystemService") as MockService:
+            MockService.return_value.get_system_version.return_value = {"version": "4.6.4", "build": "test"}
+            MockService.return_value.get_upgrade_readiness.return_value = {"ready": True}
+            response = client.get("/api/system/version", headers=viewer_headers)
+        assert response.status_code == 200
 
     def test_version_admin_allowed(self, client, admin_headers, sample_user):
         """Admin can access version endpoint."""
@@ -175,10 +178,12 @@ class TestRecentErrors:
         response = client.get("/api/system/errors")
         assert response.status_code == 401
 
-    def test_viewer_denied(self, client, viewer_headers, all_test_users):
-        """Viewer cannot access errors endpoint."""
-        response = client.get("/api/system/errors", headers=viewer_headers)
-        assert response.status_code == 403
+    def test_viewer_allowed(self, client, viewer_headers, all_test_users):
+        """Viewer can access read-only recent errors endpoint."""
+        with patch("routes.system.SystemService") as MockService:
+            MockService.return_value.get_recent_errors.return_value = {"errors": [], "count": 0}
+            response = client.get("/api/system/errors", headers=viewer_headers)
+        assert response.status_code == 200
 
     def test_returns_errors(self, client, admin_headers, sample_user):
         """Admin can retrieve recent errors."""

@@ -282,24 +282,59 @@ class ReleaseSourceService:
 
         Returns PullTagsSummary with added / skipped / failed lists.
         """
+        from types import SimpleNamespace
+
+        from database import release_db_session
+
         source = self.get_source(source_id)
         if not source.is_active:
             raise BadRequestError("Release source is inactive", code="SOURCE_INACTIVE")
         source.sync_status = "syncing"
-        self.db.flush()
+        source_snap = SimpleNamespace(
+            id=source.id,
+            name=source.name,
+            kind=source.kind,
+            url=source.url,
+            credential_encrypted=source.credential_encrypted,
+        )
+        bind = getattr(self.db, "bind", None) or self.db.get_bind()
+        is_sqlite = getattr(getattr(bind, "dialect", None), "name", None) == "sqlite"
+        if is_sqlite:
+            self.db.flush()
+        else:
+            self.db.commit()
+            release_db_session(self.db)
 
         added: list[str] = []
         skipped: list[str] = []
         failed: list[FailedTag] = []
+        pulled_manifests: list[tuple[str, str, str | None]] = []
 
         from services.bare_metal.deployable_release_refresh import DeployableReleaseRefreshService
 
+        def _persist_error_state(err_text: str) -> None:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+            src_row = self.get_source(source_id)
+            src_row.sync_status = "error"
+            src_row.sync_error = err_text
+            if is_sqlite:
+                self.db.flush()
+            else:
+                self.db.commit()
+
         try:
-            with registry_session(source) as sess:
+            with registry_session(source_snap) as sess:
                 for tag in sorted(set(tags)):
-                    # Network I/O outside savepoint — a pull failure is recorded in failed[].
+                    # Network I/O outside DB transaction — pull failure is recorded in failed[].
                     try:
                         manifest_yaml = sess.pull_manifest_yaml(tag)
+                        last_digest = getattr(sess, "last_manifest_digest", None)
+                        pulled_manifests.append(
+                            (tag, manifest_yaml, last_digest if isinstance(last_digest, str) else None)
+                        )
                     except Exception as pull_exc:
                         logger.warning(
                             "pull_tags: helm pull failed for tag %r (source %d): %s",
@@ -308,77 +343,76 @@ class ReleaseSourceService:
                             pull_exc,
                         )
                         failed.append(FailedTag(tag=tag, reason="helm/oras pull failed"))
-                        continue
-
-                    # DB upsert inside savepoint for isolation.
-                    try:
-                        from services.bare_metal.deployable_release_refresh import parse_manifest_yaml
-                        from services.release_registry_service import ReleaseRegistryService
-
-                        with self.db.begin_nested():
-                            ReleaseRegistryService(self.db).sync_bnk_releases_from_entries(
-                                parse_manifest_yaml(manifest_yaml),
-                                oci_tag=tag,
-                            )
-                            result = DeployableReleaseRefreshService(
-                                self.db
-                            ).refresh_deployable_releases_from_oci(
-                                manifest_yaml, source_id=source_id, oci_tag=tag,
-                                oci_digest=(getattr(sess, "last_manifest_digest", None)
-                                            if isinstance(getattr(sess, "last_manifest_digest", None), str) else None),
-                            )
-                    except Exception as db_exc:
-                        logger.warning(
-                            "pull_tags: upsert failed for tag %r (source %d): %s",
-                            tag,
-                            source_id,
-                            db_exc,
-                        )
-                        failed.append(FailedTag(tag=tag, reason="manifest processing failed"))
-                        continue
-
-                    # Strict partition: each tag lands in exactly ONE bucket.
-                    # Precedence: added > skipped > failed (service-skipped = FLO missing).
-                    # NOTE: assumes one release entry per pulled tag manifest (F5 tag==internal-
-                    # version convention). Counts would be approximate if a manifest carried
-                    # multiple releases.
-                    if result.get("inserted", 0) > 0:
-                        added.append(tag)
-                    elif result.get("updated", 0) > 0:
-                        skipped.append(tag)
-                    elif result.get("skipped", 0) > 0:
-                        failed.append(
-                            FailedTag(tag=tag, reason="missing f5-lifecycle-operator")
-                        )
-                    else:
-                        failed.append(
-                            FailedTag(tag=tag, reason="no releases found in manifest")
-                        )
-
         except Exception as login_exc:
             # Whole-operation failure (login / credential error).
             logger.error(
                 "pull_tags: registry login failed for source %d: %s", source_id, login_exc
             )
-            source.sync_status = "error"
-            if isinstance(login_exc, DecryptionError):
-                source.sync_error = "credential decryption failed"
-            else:
-                source.sync_error = "Registry login failed"
-            self.db.flush()
+            err_msg = "credential decryption failed" if isinstance(login_exc, DecryptionError) else "Registry login failed"
+            _persist_error_state(err_msg)
             raise
 
-        # Update source stats — mirrors sync_source() tail (release_source_service.py:139-148).
-        now = datetime.now(UTC)
-        source.last_synced_at = now
-        source.sync_status = "success"
-        source.sync_error = None
-        source.release_count = (
-            self.db.query(BnkDeployableRelease)
-            .filter(BnkDeployableRelease.source_id == source_id)
-            .count()
-        )
-        self.db.flush()
+        try:
+            source = self.get_source(source_id)
+            for tag, manifest_yaml, oci_digest in pulled_manifests:
+                # DB upsert inside savepoint for isolation.
+                try:
+                    from services.bare_metal.deployable_release_refresh import parse_manifest_yaml
+                    from services.release_registry_service import ReleaseRegistryService
+
+                    with self.db.begin_nested():
+                        ReleaseRegistryService(self.db).sync_bnk_releases_from_entries(
+                            parse_manifest_yaml(manifest_yaml),
+                            oci_tag=tag,
+                        )
+                        result = DeployableReleaseRefreshService(
+                            self.db
+                        ).refresh_deployable_releases_from_oci(
+                            manifest_yaml,
+                            source_id=source_id,
+                            oci_tag=tag,
+                            oci_digest=oci_digest,
+                        )
+                except Exception as db_exc:
+                    logger.warning(
+                        "pull_tags: upsert failed for tag %r (source %d): %s",
+                        tag,
+                        source_id,
+                        db_exc,
+                    )
+                    failed.append(FailedTag(tag=tag, reason="manifest processing failed"))
+                    continue
+
+                # Strict partition: each tag lands in exactly ONE bucket.
+                # Precedence: added > skipped > failed (service-skipped = FLO missing).
+                if result.get("inserted", 0) > 0:
+                    added.append(tag)
+                elif result.get("updated", 0) > 0:
+                    skipped.append(tag)
+                elif result.get("skipped", 0) > 0:
+                    failed.append(
+                        FailedTag(tag=tag, reason="missing f5-lifecycle-operator")
+                    )
+                else:
+                    failed.append(
+                        FailedTag(tag=tag, reason="no releases found in manifest")
+                    )
+
+            # Update source stats — mirrors sync_source() tail (release_source_service.py:139-148).
+            now = datetime.now(UTC)
+            source.last_synced_at = now
+            source.sync_status = "success"
+            source.sync_error = None
+            source.release_count = (
+                self.db.query(BnkDeployableRelease)
+                .filter(BnkDeployableRelease.source_id == source_id)
+                .count()
+            )
+            self.db.flush()
+        except Exception as post_exc:
+            logger.error("pull_tags: post-pull processing failed for source %d: %s", source_id, post_exc)
+            _persist_error_state(f"Tag sync failed: {post_exc}")
+            raise
 
         return PullTagsSummary(added=added, skipped=skipped, failed=failed)
 

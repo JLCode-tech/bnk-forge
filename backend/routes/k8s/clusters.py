@@ -10,13 +10,24 @@ from threading import Lock
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from core.cache import cache
 from core.errors import NotFoundError, handle_route_errors
 from core.k8s_resource_registry import list_resource_types
 from database import get_db
 from models import KubernetesCluster, User
-from routes.auth import require_cluster_owner, require_project_owner, require_viewer
+from routes.auth import (
+    ROLE_ADMIN,
+    effective_role,
+    is_cluster_readable,
+    require_cluster_explore,
+    require_cluster_owner,
+    require_cluster_read_access,
+    require_project_owner,
+    require_project_read_access,
+    require_viewer,
+)
 from routes.k8s._shared import (
     AdaptiveModuleRequest,
     ClusterCreateRequest,
@@ -94,31 +105,43 @@ def add_cluster_to_project(
     result = ClusterManagementService(db).create_cluster(project_id, cluster_data)
     db.commit()
     enqueue_cluster_scan(result["id"])
+    if isinstance(result, dict) and "is_protected" not in result:
+        result = {**result, "is_protected": False}
     return result
 
 
-@router.get("/k8s/clusters", response_model=ClusterListResponse, dependencies=[Depends(require_viewer)])
+@router.get("/k8s/clusters", response_model=ClusterListResponse)
 @handle_route_errors("list all clusters")
-def list_all_clusters(db: Session = Depends(get_db)):
-    """List all Kubernetes clusters (global)."""
-    return ClusterManagementService(db).list_all_clusters()
+def list_all_clusters(user: User = Depends(require_viewer), db: Session = Depends(get_db)):
+    """List all readable Kubernetes clusters (global)."""
+    result = ClusterManagementService(db).list_all_clusters()
+    if effective_role(user) == ROLE_ADMIN and getattr(user, "request_project_ids", None) is None:
+        return result
+    readable_ids = {
+        c.id
+        for c in db.query(KubernetesCluster).all()
+        if is_cluster_readable(user, c, db)
+    }
+    visible = [item for item in result.get("clusters", []) if item.get("id") in readable_ids]
+    return {"clusters": visible, "count": len(visible)}
 
 
-@router.get(
-    "/k8s/clusters/connectivity", response_model=BatchConnectivityResponse, dependencies=[Depends(require_viewer)]
-)
+@router.get("/k8s/clusters/connectivity", response_model=BatchConnectivityResponse)
 @handle_route_errors("batch connectivity check")
-def batch_connectivity_check(db: Session = Depends(get_db)):
-    """Probe connectivity for all clusters in parallel. Fast, lightweight network check."""
+def batch_connectivity_check(user: User = Depends(require_viewer), db: Session = Depends(get_db)):
+    """Probe connectivity for all readable clusters in parallel. Fast, lightweight network check."""
     from services.connectivity_probe_service import ConnectivityProbeService
 
-    return ConnectivityProbeService(db, release_session=True).probe_all_clusters()
+    if effective_role(user) == ROLE_ADMIN and getattr(user, "request_project_ids", None) is None:
+        return ConnectivityProbeService(db, release_session=True).probe_all_clusters()
+    readable = [c for c in db.query(KubernetesCluster).all() if is_cluster_readable(user, c, db)]
+    return ConnectivityProbeService(db, release_session=True)._probe_clusters_batch(readable)
 
 
 @router.get(
     "/projects/{project_id}/connectivity",
     response_model=BatchConnectivityResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("project batch connectivity check")
 def project_batch_connectivity_check(project_id: int, db: Session = Depends(get_db)):
@@ -129,7 +152,9 @@ def project_batch_connectivity_check(project_id: int, db: Session = Depends(get_
 
 
 @router.get(
-    "/projects/{project_id}/k8s/clusters", response_model=ClusterListResponse, dependencies=[Depends(require_viewer)]
+    "/projects/{project_id}/k8s/clusters",
+    response_model=ClusterListResponse,
+    dependencies=[Depends(require_project_read_access)],
 )
 @handle_route_errors("list project clusters")
 def list_project_clusters(project_id: int, db: Session = Depends(get_db)):
@@ -137,11 +162,19 @@ def list_project_clusters(project_id: int, db: Session = Depends(get_db)):
     return ClusterManagementService(db).list_project_clusters(project_id)
 
 
-@router.get("/k8s/clusters/{cluster_id}", response_model=ClusterDetailResponse, dependencies=[Depends(require_viewer)])
+@router.get(
+    "/k8s/clusters/{cluster_id}",
+    response_model=ClusterDetailResponse,
+    dependencies=[Depends(require_cluster_read_access)],
+)
 @handle_route_errors("get cluster details")
 def get_cluster_details(cluster_id: int, db: Session = Depends(get_db)):
     """Get cluster details."""
-    return ClusterManagementService(db).get_cluster_details(cluster_id)
+    detail = ClusterManagementService(db).get_cluster_details(cluster_id)
+    if isinstance(detail, dict) and "is_protected" not in detail:
+        cluster = db.get(KubernetesCluster, cluster_id)
+        detail = {**detail, "is_protected": bool(cluster.is_protected) if cluster else False}
+    return detail
 
 
 @router.put("/k8s/clusters/{cluster_id}", response_model=ClusterSummary)
@@ -205,16 +238,16 @@ def refresh_cluster_kubeconfig(
 @router.post("/k8s/clusters/{cluster_id}/test", response_model=ClusterConnectionTestResponse)
 @handle_route_errors("test cluster connection")
 def test_cluster_connection(
-    cluster_id: int, user: User = Depends(require_cluster_owner), db: Session = Depends(get_db)
+    cluster_id: int, user: User = Depends(require_cluster_explore), db: Session = Depends(get_db)
 ):
-    """Test connection to Kubernetes cluster (owner or admin only)."""
+    """Test connection to Kubernetes cluster (SA-SE or admin on readable cluster)."""
     return KubernetesService(db).test_connection(cluster_id)
 
 
 @router.get(
     "/k8s/clusters/{cluster_id}/namespaces",
     response_model=NamespaceListResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("list cluster namespaces")
 def list_cluster_namespaces(cluster_id: int, force: bool = False, db: Session = Depends(get_db)):
@@ -226,7 +259,9 @@ def list_cluster_namespaces(cluster_id: int, force: bool = False, db: Session = 
 
 
 @router.get(
-    "/k8s/clusters/{cluster_id}/nodes/count", response_model=NodeCountResponse, dependencies=[Depends(require_viewer)]
+    "/k8s/clusters/{cluster_id}/nodes/count",
+    response_model=NodeCountResponse,
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get cluster node count")
 def get_cluster_node_count(cluster_id: int, force: bool = False, db: Session = Depends(get_db)):
@@ -266,7 +301,7 @@ def list_supported_resource_types():
 @router.get(
     "/k8s/clusters/{cluster_id}/connectivity",
     response_model=ClusterConnectivityResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("cluster connectivity check")
 def check_cluster_connectivity(cluster_id: int, db: Session = Depends(get_db)):
@@ -291,17 +326,44 @@ _scan_cache: dict[int, tuple[float, dict]] = {}
 _scan_cache_lock = Lock()
 
 
+@router.get(
+    "/k8s/clusters/{cluster_id}/scan",
+    response_model=ClusterScanEnvelope | None,
+    dependencies=[Depends(require_cluster_read_access)],
+)
+@handle_route_errors("get cluster scan")
+def get_cluster_scan(cluster_id: int, db: Session = Depends(get_db)):
+    """Return last stored scan results for a readable cluster without triggering a live scan."""
+    now = time.monotonic()
+    with _scan_cache_lock:
+        cached = _scan_cache.get(cluster_id)
+        if cached and (now - cached[0]) < _SCAN_CACHE_TTL_SEC:
+            return cached[1]
+    try:
+        shared_cached = cache.get(f"cluster_scan:{cluster_id}")
+        if isinstance(shared_cached, dict):
+            return shared_cached
+    except Exception:
+        pass
+    cluster = db.get(KubernetesCluster, cluster_id)
+    if cluster is None:
+        raise NotFoundError("cluster", cluster_id)
+    if isinstance(cluster.meta_data, dict) and isinstance(cluster.meta_data.get("last_scan"), dict):
+        return cluster.meta_data["last_scan"]
+    return None
+
+
 @router.post("/k8s/clusters/{cluster_id}/scan", response_model=ClusterScanEnvelope)
 @handle_route_errors("scan cluster")
 def scan_cluster(
     cluster_id: int,
     force: bool = False,
-    user: User = Depends(require_cluster_owner),
+    user: User = Depends(require_cluster_explore),
     db: Session = Depends(get_db),
 ):
-    """Scan a cluster to detect installed prerequisites and BNK components (owner or admin only).
+    """Scan a cluster to detect installed prerequisites and BNK components (SA-SE or admin on readable cluster).
 
-    Results are cached per cluster for ~2 minutes. Pass `?force=true` to bypass
+    Results are cached per cluster for ~10 minutes. Pass `?force=true` to bypass
     the cache and run a fresh scan (used by the "Rescan" action in the UI).
     """
     from services.cluster_scanner import ClusterScanner
@@ -320,6 +382,12 @@ def scan_cluster(
             pass
 
     result = ClusterScanner(db).scan(cluster_id)
+    cluster = db.get(KubernetesCluster, cluster_id)
+    if cluster is not None and isinstance(result, dict):
+        meta = dict(cluster.meta_data or {}) if isinstance(cluster.meta_data, dict) else {}
+        meta["last_scan"] = result
+        cluster.meta_data = meta
+        flag_modified(cluster, "meta_data")
     db.commit()
 
     write_mono = time.monotonic()
@@ -342,10 +410,10 @@ def scan_cluster(
 def get_adaptive_module_plan(
     cluster_id: int,
     request: AdaptiveModuleRequest,
-    user: User = Depends(require_cluster_owner),
+    user: User = Depends(require_cluster_explore),
     db: Session = Depends(get_db),
 ):
-    """Scan a cluster and produce an adaptive deployment plan (owner or admin only)."""
+    """Scan a cluster and produce an adaptive deployment plan (SA-SE or admin on readable cluster)."""
     from services.adaptive_module_selector import AdaptiveModuleSelector
     from services.cluster_scanner import ClusterScanner
 
@@ -400,10 +468,10 @@ def deploy_hugepages(
 def probe_node_readiness(
     cluster_id: int,
     request: NodeReadinessProbeRequest,
-    user: User = Depends(require_cluster_owner),
+    user: User = Depends(require_cluster_explore),
     db: Session = Depends(get_db),
 ):
-    """Probe every node for CNI delegate plugins + core_pattern (owner or admin only).
+    """Probe every node for CNI delegate plugins + core_pattern (SA-SE or admin on readable cluster).
 
     On-demand, privileged detection (issue #387 part A) — NOT part of the
     normal cluster scan. Dispatches a one-shot Kubernetes Job (one pod per
@@ -423,7 +491,7 @@ def probe_node_readiness(
 def get_adaptive_module_plan_from_scan(
     cluster_id: int,
     request: AdaptiveModuleRequest,
-    user: User = Depends(require_cluster_owner),
+    user: User = Depends(require_cluster_explore),
     db: Session = Depends(get_db),
 ):
     """Produce an adaptive deployment plan from cached scan results (owner or admin only)."""

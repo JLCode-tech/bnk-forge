@@ -77,7 +77,7 @@ def test_list_blueprint_sources(mock_service_cls, client, viewer_headers, all_te
 
 
 @patch("routes.blueprint_catalog.BlueprintCatalogService")
-def test_create_blueprint_source(mock_service_cls, client, operator_headers, all_test_users):
+def test_create_blueprint_source(mock_service_cls, client, admin_headers, all_test_users):
     mock_service = MagicMock()
     mock_service.create_source.return_value = _source_response(id=5, name="new-source")
     mock_service_cls.return_value = mock_service
@@ -89,7 +89,7 @@ def test_create_blueprint_source(mock_service_cls, client, operator_headers, all
             "source_type": "git",
             "url": "https://git.example.com/new-source.git",
         },
-        headers=operator_headers,
+        headers=admin_headers,
     )
     assert response.status_code == 200, response.text
     assert response.json()["id"] == 5
@@ -97,12 +97,12 @@ def test_create_blueprint_source(mock_service_cls, client, operator_headers, all
 
 
 @patch("routes.blueprint_catalog.BlueprintCatalogService")
-def test_delete_blueprint_source(mock_service_cls, client, operator_headers, all_test_users):
+def test_delete_blueprint_source(mock_service_cls, client, admin_headers, all_test_users):
     mock_service = MagicMock()
     mock_service.delete_source.return_value = {"success": True, "message": "deleted"}
     mock_service_cls.return_value = mock_service
 
-    response = client.delete("/api/blueprint-catalog/sources/4", headers=operator_headers)
+    response = client.delete("/api/blueprint-catalog/sources/4", headers=admin_headers)
     assert response.status_code == 200, response.text
     assert response.json()["success"] is True
     mock_service.delete_source.assert_called_once_with(4)
@@ -110,7 +110,7 @@ def test_delete_blueprint_source(mock_service_cls, client, operator_headers, all
 
 @patch("routes.blueprint_catalog.BlueprintSyncService")
 @patch("routes.blueprint_catalog.BlueprintCatalogService")
-def test_sync_blueprint_source(mock_catalog_cls, mock_sync_cls, client, operator_headers, all_test_users):
+def test_sync_blueprint_source(mock_catalog_cls, mock_sync_cls, client, admin_headers, all_test_users):
     mock_catalog = MagicMock()
     source = MagicMock()
     source.id = 7
@@ -130,7 +130,7 @@ def test_sync_blueprint_source(mock_catalog_cls, mock_sync_cls, client, operator
     }
     mock_sync_cls.return_value = mock_sync
 
-    response = client.post("/api/blueprint-catalog/sources/7/sync", headers=operator_headers)
+    response = client.post("/api/blueprint-catalog/sources/7/sync", headers=admin_headers)
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["success"] is True
@@ -139,7 +139,7 @@ def test_sync_blueprint_source(mock_catalog_cls, mock_sync_cls, client, operator
 
 
 @patch("routes.blueprint_catalog.BlueprintCatalogService")
-def test_create_blueprint_release(mock_service_cls, client, operator_headers, all_test_users):
+def test_create_blueprint_release(mock_service_cls, client, admin_headers, all_test_users):
     mock_service = MagicMock()
     mock_service.create_release.return_value = _release_response(id=11)
     mock_service_cls.return_value = mock_service
@@ -166,7 +166,7 @@ def test_create_blueprint_release(mock_service_cls, client, operator_headers, al
                 ],
             },
         },
-        headers=operator_headers,
+        headers=admin_headers,
     )
     assert response.status_code == 200, response.text
     assert response.json()["id"] == 11
@@ -174,7 +174,7 @@ def test_create_blueprint_release(mock_service_cls, client, operator_headers, al
 
 
 @patch("routes.blueprint_catalog.BlueprintCatalogService")
-def test_update_release_state(mock_service_cls, client, operator_headers, all_test_users):
+def test_update_release_state(mock_service_cls, client, admin_headers, all_test_users):
     mock_service = MagicMock()
     mock_service.update_release_state.return_value = _release_response(id=9, release_state="approved")
     mock_service_cls.return_value = mock_service
@@ -182,7 +182,7 @@ def test_update_release_state(mock_service_cls, client, operator_headers, all_te
     response = client.patch(
         "/api/blueprint-catalog/releases/9/state",
         json={"release_state": "approved", "state_reason": "review passed"},
-        headers=operator_headers,
+        headers=admin_headers,
     )
     assert response.status_code == 200
     assert response.json()["release_state"] == "approved"
@@ -191,7 +191,7 @@ def test_update_release_state(mock_service_cls, client, operator_headers, all_te
 
 
 @patch("routes.blueprint_catalog.BlueprintCatalogService")
-def test_import_blueprint_release(mock_service_cls, client, operator_headers, all_test_users):
+def test_import_blueprint_release(mock_service_cls, client, admin_headers, all_test_users):
     mock_service = MagicMock()
     mock_service.update_release_state.return_value = _release_response(id=12, release_state="imported", is_active=True)
     mock_service_cls.return_value = mock_service
@@ -199,7 +199,7 @@ def test_import_blueprint_release(mock_service_cls, client, operator_headers, al
     response = client.post(
         "/api/blueprint-catalog/releases/12/import",
         json={"state_reason": "catalog import"},
-        headers=operator_headers,
+        headers=admin_headers,
     )
     assert response.status_code == 200, response.text
     data = response.json()
@@ -208,12 +208,12 @@ def test_import_blueprint_release(mock_service_cls, client, operator_headers, al
 
 
 @patch("routes.blueprint_catalog.BlueprintCatalogService")
-def test_delete_blueprint_release(mock_service_cls, client, operator_headers, all_test_users):
+def test_delete_blueprint_release(mock_service_cls, client, admin_headers, all_test_users):
     mock_service = MagicMock()
     mock_service.delete_release.return_value = {"success": True, "message": "deleted"}
     mock_service_cls.return_value = mock_service
 
-    response = client.delete("/api/blueprint-catalog/releases/12", headers=operator_headers)
+    response = client.delete("/api/blueprint-catalog/releases/12", headers=admin_headers)
     assert response.status_code == 200, response.text
     assert response.json()["success"] is True
     mock_service.delete_release.assert_called_once_with(12)
@@ -366,7 +366,7 @@ def test_curation_prefix_guards_retarget_auto_import_and_adaptive_default(
     (tmp_path / "forge-blueprint.json").write_text(json.dumps({"schema_version": 1, "blueprint": {"id": "aws-eks-existing-cluster", "version": "2.4.0", "name": "EKS"}, "modules": [{"id": "m1", "module": "k8s/cert-manager", "version": "1.0.0", "depends_on": [], "inputs": {}}]}))
     canon = db.query(BlueprintSource).filter_by(name="bnk-forge-modules-shared").one()
     with patch("services.blueprint_sync_service.BlueprintSyncService._clone_repository", return_value=str(tmp_path)), patch("services.blueprint_sync_service.shutil.rmtree"), patch("services.blueprint_sync_service.ModuleSyncService.sync_git_source", return_value={}):
-        assert client.post(f"/api/blueprint-catalog/sources/{canon.id}/sync", headers=operator_headers).status_code == 200
+        assert client.post(f"/api/blueprint-catalog/sources/{canon.id}/sync", headers=admin_headers).status_code == 200
     rel = db.query(BlueprintRelease).filter_by(blueprint_source_id=canon.id, blueprint_id="aws-eks-existing-cluster").one()
     assert rel.release_state == "imported" and rel.is_active is True
     cl = make_k8s_cluster(project=make_project(), name="c1", cloud_provider="aws", region="us-east-1")
@@ -394,10 +394,10 @@ def test_curation_prefix_guards_retarget_auto_import_and_adaptive_default(
     set_operator_removed(db, "blueprint_source", ("https://github.com/org/bnk-forge-catalog-aws-eks", "release/2.4"))
     canon.url = "https://gitlab.example.com/x/y.git"
     db.commit()
-    tp_def = client.post("/api/blueprint-catalog/sources", json={"name": "tp-def", "source_type": "git", "url": "https://gitlab.example.com/tp/blueprints.git", "make_default": True}, headers=operator_headers).json()
+    tp_def = client.post("/api/blueprint-catalog/sources", json={"name": "tp-def", "source_type": "git", "url": "https://gitlab.example.com/tp/blueprints.git", "make_default": True}, headers=admin_headers).json()
     with patch("routes.blueprint_catalog.BlueprintSyncService.sync_git_source", return_value={}) as mock_sync:
-        assert client.post(f"/api/blueprint-catalog/sources/{canon.id}/sync", headers=operator_headers).status_code == 200 and mock_sync.call_args.kwargs == {}
-        assert client.post(f"/api/blueprint-catalog/sources/{tp_def['id']}/sync", headers=operator_headers).status_code == 200 and mock_sync.call_args.kwargs == {}
+        assert client.post(f"/api/blueprint-catalog/sources/{canon.id}/sync", headers=admin_headers).status_code == 200 and mock_sync.call_args.kwargs == {}
+        assert client.post(f"/api/blueprint-catalog/sources/{tp_def['id']}/sync", headers=admin_headers).status_code == 200 and mock_sync.call_args.kwargs == {}
     assert client.put("/api/blueprint-catalog/curation", json={"git_host_prefix": "https://ghe.internal/org1/", "clear_github_app": True, "clear_git_token": True}, headers=admin_headers).status_code == 200
     assert client.put("/api/blueprint-catalog/curation", json={"git_host_prefix": "https://ghe.internal/org2/"}, headers=admin_headers).status_code == 200 and (db.refresh(canon) or True)
     assert canon.url == "https://gitlab.example.com/x/y.git" and operator_removed(db, "blueprint_source", ("https://ghe.internal/org2/bnk-forge-catalog-aws-eks", "release/2.4"))

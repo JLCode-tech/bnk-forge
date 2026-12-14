@@ -349,15 +349,16 @@ def _test_gcp_template(template: Any) -> dict[str, Any]:
             "message": f"GCP service account credentials are not valid JSON: {e}",
         }
     try:
-        from google.auth.transport.requests import Request
         from google.oauth2 import service_account
+
+        from services.gcp_service import gcp_auth_request
 
         credentials = service_account.Credentials.from_service_account_info(
             sa_info,
             scopes=["https://www.googleapis.com/auth/cloud-platform"],
         )
-        session = requests.Session()
-        credentials.refresh(Request(session=session))
+        with gcp_auth_request() as auth_req:
+            credentials.refresh(auth_req)
         if credentials.token:
             client_email = sa_info.get("client_email")
             project_id = sa_info.get("project_id") or template.gcp_project_id

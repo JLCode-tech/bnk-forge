@@ -113,11 +113,15 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
             user.request_project_ids = frozenset({int(tok_proj_id)})
         elif isinstance(tok_proj_ids, (list, tuple, set)):
             user.request_project_ids = frozenset(int(pid) for pid in tok_proj_ids)
+        else:
+            user.request_project_ids = None
         _enforce_password_change(request, user)
+        request.state.user = user
         return user
 
     user = get_user_from_token(db, token)
     _enforce_password_change(request, user)
+    request.state.user = user
     return user
 
 
@@ -170,30 +174,41 @@ def _check_project_token_scope(user: User, project_id: int) -> None:
 
 def is_project_readable(
     user: User,
-    project_id: int,
-    owner_user_id: int | None,
+    project_or_id: Project | int,
+    owner_user_id: int | None = None,
     visibility: str | None = "private",
+    *,
+    is_protected: bool = False,
 ) -> bool:
     """Return True if *user* is permitted to read project metadata/redacted config.
 
     Rules:
     - Scoped tokens with ``request_project_ids`` are strictly restricted to those IDs.
     - Admins (effective role) can read all projects within token scope.
-    - Shared/unowned legacy projects (``owner_user_id is None``) are readable.
+    - Protected flagship workspaces (``is_protected``) are readable by all roles.
+    - Projects marked ``visibility in ("public", "team")`` are readable by all roles.
     - Project owners (``owner_user_id == user.id``) can read their own projects.
-    - Projects explicitly marked ``visibility == "public"`` are readable by viewers/operators.
-    - Private/non-public projects owned by another user are NOT readable.
     """
+    if isinstance(project_or_id, Project):
+        project_id = project_or_id.id
+        owner_user_id = project_or_id.user_id
+        visibility = getattr(project_or_id, "visibility", "private")
+        is_protected = bool(getattr(project_or_id, "is_protected", False))
+    else:
+        project_id = project_or_id
+
     scoped_ids = getattr(user, "request_project_ids", None)
     if scoped_ids is not None and project_id not in scoped_ids:
         return False
     if effective_role(user) == ROLE_ADMIN:
         return True
+    if is_protected:
+        return True
     if owner_user_id is None:
         return True
-    if owner_user_id == user.id:
+    if (visibility or "private") in ("public", "team"):
         return True
-    if (visibility or "private") == "public":
+    if owner_user_id == user.id:
         return True
     return False
 
@@ -201,21 +216,97 @@ def is_project_readable(
 def check_project_read_access(user: User, project: Project) -> None:
     """Raise ForbiddenError if *user* is not authorized to read *project*."""
     _check_project_token_scope(user, project.id)
-    if not is_project_readable(user, project.id, project.user_id, getattr(project, "visibility", "private")):
+    if not is_project_readable(user, project):
         raise ForbiddenError("You do not have permission to view this project")
 
 
-def _check_ownership(user: User, project: Project) -> None:
-    """Raise ForbiddenError if user is not the project owner (admin bypasses within token scope)."""
+def is_project_mutable(user: User, project: Project) -> bool:
+    """Return True if *user* may mutate *project*."""
+    scoped_ids = getattr(user, "request_project_ids", None)
+    if scoped_ids is not None and project.id not in scoped_ids:
+        return False
+    role = effective_role(user)
+    if role == ROLE_ADMIN:
+        return True
+    if getattr(project, "is_protected", False):
+        return False
+    return role == ROLE_OPERATOR and project.user_id is not None and project.user_id == user.id
+
+
+def check_project_mutable(user: User, project: Project) -> None:
+    """Raise ForbiddenError if *user* may not mutate *project*."""
     _check_project_token_scope(user, project.id)
+    role = effective_role(user)
+    if role == ROLE_ADMIN:
+        return
+    if getattr(project, "is_protected", False):
+        raise ForbiddenError("Protected flagship workspace — Platform Admin required")
+    if role == ROLE_OPERATOR and project.user_id is not None and project.user_id == user.id:
+        return
+    owner_label = project.user.username if getattr(project, "user", None) else "platform"
+    raise ForbiddenError(f"You don't have permission to modify this project. Owned by: {owner_label}")
+
+
+# Backward-compatible alias used by older callers
+_check_ownership = check_project_mutable
+
+
+def is_cluster_readable(user: User, cluster: KubernetesCluster, db: Session) -> bool:
+    """Return True if *user* may read *cluster*."""
+    scoped_ids = getattr(user, "request_project_ids", None)
+    if scoped_ids is not None:
+        if cluster.project_id is None or cluster.project_id not in scoped_ids:
+            return False
     if effective_role(user) == ROLE_ADMIN:
-        return  # Admins bypass ownership checks (subject to token project scope above)
-    if project.user_id is None:
-        return  # Legacy projects with no owner — allow until backfilled
-    if project.user_id != user.id:
-        raise ForbiddenError(
-            f"You don't have permission to modify this project. Owned by: {project.user.username if project.user else 'unknown'}"
-        )
+        return True
+    if getattr(cluster, "is_protected", False):
+        return True
+    if cluster.project_id is None:
+        return True
+    project = db.query(Project).filter(Project.id == cluster.project_id).first()
+    if not project:
+        return False
+    return is_project_readable(user, project)
+
+
+def check_cluster_read_access(user: User, cluster: KubernetesCluster, db: Session) -> None:
+    """Raise ForbiddenError if *user* may not read *cluster*."""
+    if not is_cluster_readable(user, cluster, db):
+        raise ForbiddenError("You do not have permission to view this cluster")
+
+
+def is_cluster_mutable(user: User, cluster: KubernetesCluster, db: Session) -> bool:
+    """Return True if *user* may mutate *cluster*."""
+    scoped_ids = getattr(user, "request_project_ids", None)
+    if scoped_ids is not None and (cluster.project_id is None or cluster.project_id not in scoped_ids):
+        return False
+    role = effective_role(user)
+    if role == ROLE_ADMIN:
+        return True
+    if getattr(cluster, "is_protected", False) or cluster.project_id is None:
+        return False
+    project = db.query(Project).filter(Project.id == cluster.project_id).first()
+    if not project:
+        return False
+    return is_project_mutable(user, project)
+
+
+def check_cluster_mutable(user: User, cluster: KubernetesCluster, db: Session) -> None:
+    """Raise ForbiddenError if *user* may not mutate *cluster*."""
+    scoped_ids = getattr(user, "request_project_ids", None)
+    if scoped_ids is not None and (cluster.project_id is None or cluster.project_id not in scoped_ids):
+        raise ForbiddenError("Token is not authorized to access this cluster")
+    role = effective_role(user)
+    if role == ROLE_ADMIN:
+        return
+    if getattr(cluster, "is_protected", False):
+        raise ForbiddenError("Protected shared cluster — Platform Admin required")
+    if cluster.project_id is None:
+        raise ForbiddenError("Platform Admin required to modify unowned cluster")
+    project = db.query(Project).filter(Project.id == cluster.project_id).first()
+    if not project:
+        raise NotFoundError("project", cluster.project_id)
+    check_project_mutable(user, project)
 
 
 def require_project_read_access(
@@ -247,54 +338,78 @@ def require_module_read_access(
     return user
 
 
-def require_project_owner(project_id: int, user: User = Depends(require_operator), db: Session = Depends(get_db)) -> User:
-    """
-    FastAPI dependency: require the current user to be the project owner (or admin).
-
-    Usage (inject into route handler):
-        def my_route(project_id: int, user: User = Depends(require_project_owner)):
-
-    Note: FastAPI matches `project_id` from the path parameter automatically.
-    """
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise NotFoundError("project", project_id)
-    _check_ownership(user, project)
+def require_cluster_read_access(
+    cluster_id: int,
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+) -> User:
+    """FastAPI dependency: require viewer/operator/admin + readable cluster."""
+    cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+    if not cluster:
+        raise NotFoundError("cluster", cluster_id)
+    check_cluster_read_access(user, cluster, db)
     return user
 
 
-def require_module_owner(module_id: int, user: User = Depends(require_operator), db: Session = Depends(get_db)) -> User:
-    """
-    FastAPI dependency: require the current user to own the project that contains this module.
+def require_cluster_explore(
+    cluster_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> User:
+    """FastAPI dependency: require operator/admin + readable cluster (non-destructive scans/probes)."""
+    cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+    if not cluster:
+        raise NotFoundError("cluster", cluster_id)
+    check_cluster_read_access(user, cluster, db)
+    return user
 
-    Usage (inject into route handler):
-        def my_route(module_id: int, user: User = Depends(require_module_owner)):
-    """
+
+def require_project_mutable(
+    project_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> User:
+    """FastAPI dependency: require admin or non-protected project owner."""
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise NotFoundError("project", project_id)
+    check_project_mutable(user, project)
+    return user
+
+
+def require_module_mutable(
+    module_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> User:
+    """FastAPI dependency: require admin or non-protected owning project owner."""
     module = db.query(ProjectModule).filter(ProjectModule.id == module_id).first()
     if not module:
         raise NotFoundError("module", module_id)
     project = db.query(Project).filter(Project.id == module.project_id).first()
     if not project:
         raise NotFoundError("project", module.project_id)
-    _check_ownership(user, project)
+    check_project_mutable(user, project)
     return user
 
 
-def require_cluster_owner(cluster_id: int, user: User = Depends(require_operator), db: Session = Depends(get_db)) -> User:
-    """
-    FastAPI dependency: require the current user to own the project that contains this cluster.
-
-    Usage (inject into route handler):
-        def my_route(cluster_id: int, user: User = Depends(require_cluster_owner)):
-    """
+def require_cluster_mutable(
+    cluster_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> User:
+    """FastAPI dependency: require admin or non-protected cluster/project owner."""
     cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
     if not cluster:
         raise NotFoundError("cluster", cluster_id)
-    project = db.query(Project).filter(Project.id == cluster.project_id).first()
-    if not project:
-        raise NotFoundError("project", cluster.project_id)
-    _check_ownership(user, project)
+    check_cluster_mutable(user, cluster, db)
     return user
+
+
+# Backward-compatible aliases so existing route imports inherit estate protection
+require_project_owner = require_project_mutable
+require_module_owner = require_module_mutable
+require_cluster_owner = require_cluster_mutable
 
 
 # --- Username extraction (shared by execution / orchestration / deployment routes) ---
@@ -524,7 +639,7 @@ class ApiTokenCreateRequest(_PydanticBaseModel):
 @handle_route_errors("create api token")
 def create_api_token(
     body: ApiTokenCreateRequest,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
     """Issue a long-lived API token. Plaintext is returned exactly once."""

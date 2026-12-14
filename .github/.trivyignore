@@ -1,85 +1,39 @@
 # Trivy CVE Ignore List for BNK-Forge v2
-# These CVEs are in third-party Go binaries (helm, kubectl, tofu, infracost)
-# that we install as pre-compiled tools. We cannot fix them until upstream
-# projects rebuild with a patched Go version.
+# These CVEs are in third-party Go binaries (helm, oras, llmtop) or Debian base
+# packages that we install upstream. We cannot fix them until upstream projects
+# rebuild with a patched version.
 #
 # Review this file periodically and remove entries when upstream fixes are available.
 # Each entry carries an `exp:` review-by date — Trivy drops the suppression after it,
 # forcing a re-check. Extend an entry only after re-confirming no upstream fix exists.
+#
+# PRUNED (2026-12-14):
+# - CVE-2024-45337: stale infracost entry (INSTALL_INFRACOST=false; all shipped Go CLIs >= x/crypto 0.31.0)
+# - CVE-2026-33186: fixed by upgrading helm (3.20.0 -> 3.21.4, grpc 1.82.1) & OpenTofu (1.11.5 -> 1.13.11, grpc 1.83.1)
+# - CVE-2026-85394: fixed by removing python-jose in favor of PyJWT
 
 # CVE-2025-68121: Go stdlib crypto/tls - Unexpected session resumption
-# Fixed in Go >= 1.24.13 / 1.25.7 / 1.26.0-rc.3
-# Affects: helm (Go 1.25.0), kubectl, tofu (Go 1.25.6), infracost (Go 1.25.4)
-# All current pinned releases use Go < 1.25.7
-# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
-# Added: 2026-02-23
-CVE-2025-68121 exp:2026-12-31
-
-# CVE-2024-45337: golang.org/x/crypto/ssh - Misuse of ServerConfig.PublicKeyCallback
-# Present in infracost binary's bundled dependencies
-# Not exploitable in our context (we don't run an SSH server via infracost)
-# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
-# Added: 2026-02-23
-CVE-2024-45337 exp:2026-12-31
-
-# CVE-2026-33186: gRPC authorization bypass (google.golang.org/grpc < 1.79.3)
-# Affects: helm and tofu binaries in Docker image (grpc v1.72.2 / v1.76.0)
-# Status: Waiting for upstream helm/tofu CLI bump
-# Tracked: GitHub issue #50
-# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
-# Added: 2026-04-15
-CVE-2026-33186 exp:2026-12-31
+# Fixed in Go >= 1.24.13 / 1.25.7 / 1.26.0
+# helm 3.21.4 (Go 1.26.0), OpenTofu 1.13.11 (Go 1.27.4), and kubectl 1.34.13 are fixed;
+# retained for pre-compiled oras 1.2.2 / llmtop 0.2.0 until upstream rebuilds.
+# REFRESH (2026-12-14): re-verified upstream release status for oras/llmtop
+CVE-2025-68121 exp:2027-03-31
 
 # CVE-2026-60002: openssh-client — memory corruption in SSH client
 # Affects: openssh-client in the python:3.11-slim (Debian trixie) base image
-# No Debian fix available yet (no patched package in trixie or trixie-security).
-# Not exploitable in our context: Forge never invokes the openssh client binary —
-# Python SSH operations use paramiko (pure-Python), and no container exposes an
-# SSH server. openssh-client is present only as a transitive dependency of git.
-# REVISIT: monthly via https://security-tracker.debian.org/tracker/CVE-2026-60002
-#          drop once Debian ships a trixie update with a patched openssh-client.
-# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
-# Added: 2026-07-15
-CVE-2026-60002 exp:2026-12-31
+# No Debian trixie fix available yet.
+# REFRESH (2026-12-14): re-verified Debian security tracker for trixie
+CVE-2026-60002 exp:2027-03-31
 
 # CVE-2026-57433: perl Storable signed-integer flaw (Storable < 3.41)
-# Affects: libperl5.40, perl-base (5.40.1-6) in our Debian Trixie base image.
-# No Debian fix available yet (Trivy "Fixed Version" is blank).
-# Pulled in transitively: base image / git tooling — forge does not execute perl
-# at runtime and never deserializes untrusted Storable-format data, which is the
-# required trigger. The vulnerable code path is present but unreachable.
-# REVISIT: monthly — drop once Debian ships a patched perl (Storable >= 3.41) to
-#          trixie-security. Check: https://security-tracker.debian.org/tracker/CVE-2026-57433
+# Affects: libperl5.40, perl-base in Debian Trixie base image; no Debian fix yet.
 # Tracked: GitHub issue #492
-# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
-# Added: 2026-07-22
-CVE-2026-57433 exp:2026-12-31
+# REFRESH (2026-12-14): re-verified Debian security tracker for trixie
+CVE-2026-57433 exp:2027-03-31
 
-# CVE-2026-56854: golang.org/x/crypto/ssh — authentication bypass due to
-# unenforced source-address restriction (CRITICAL).
-# Affects: the bundled helm binary (helm 3.20.0 embeds x/crypto v0.46.0), plus a
-# second Go binary in the image tree carrying x/crypto v0.31.0. Fixed in
-# golang.org/x/crypto 0.55.0.
-# No upstream STABLE fix available yet: the only helm release carrying x/crypto
-# 0.55.0 is v3.22.0-rc.1 (a prerelease); latest stable v3.21.4 still ships v0.54.0.
-# We do not pin a prerelease helm in production.
-# Not exploitable in our context: the flaw is in the SSH *server* auth path
-# (ssh.ServerConfig source-address enforcement). helm/kubectl/tofu/infracost are
-# CLI tools that never run an SSH server, and no Forge container exposes one
-# (Python SSH uses paramiko). Same class/rationale as CVE-2024-45337 above.
-# REVISIT: drop the moment helm 3.22.0 (stable) is pinnable — bump HELM_VERSION +
-#          re-pin SHA256s in bnk-operator/Dockerfile and backend/Dockerfile, then
-#          remove this entry and re-run the scan. Check:
-#          https://github.com/helm/helm/releases
+# CVE-2026-56854: golang.org/x/crypto/ssh — source-address restriction in ServerConfig
+# OpenTofu 1.13.11 (x/crypto v0.56.0) is fixed; latest stable helm 3.21.4 embeds
+# x/crypto v0.54.0 (fixed in 0.55.0, scheduled for helm 3.22.0 stable).
 # Tracked: GitHub issue #214
-# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
-CVE-2026-56854 exp:2026-12-31
-
-# CVE-2026-85394: python-jose — algorithm confusion guard bypassed by DER-encoded keys
-# Affects: python-jose[cryptography]==3.5.0 in backend API image
-# Not exploitable in our context: auth_service.py explicitly specifies algorithms=[JWT_ALGORITHM] ("HS256")
-# in decode_token, and creates tokens using symmetric secret key (settings.JWT_SECRET_KEY).
-# Upstream: python-jose 3.5.0 has no patched release available yet.
-# REFRESH (2026-11-30): re-verified via Trivy 0.62.1; upstream fix still unavailable for pinned target
-# Added: 2026-10-06
-CVE-2026-85394 exp:2026-12-31
+# REFRESH (2026-12-14): helm 3.21.4 is latest stable; drop when helm 3.22.0 GA ships
+CVE-2026-56854 exp:2027-03-31

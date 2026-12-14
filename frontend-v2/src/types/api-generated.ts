@@ -173,7 +173,7 @@ export interface paths {
         };
         /**
          * Get Settings
-         * @description Get all application settings
+         * @description Get all application settings (sensitive values masked)
          */
         get: operations["get_settings_api_settings_get"];
         /**
@@ -535,7 +535,7 @@ export interface paths {
         };
         /**
          * List All Clusters
-         * @description List all Kubernetes clusters (global).
+         * @description List all readable Kubernetes clusters (global).
          */
         get: operations["list_all_clusters_api_k8s_clusters_get"];
         put?: never;
@@ -555,7 +555,7 @@ export interface paths {
         };
         /**
          * Batch Connectivity Check
-         * @description Probe connectivity for all clusters in parallel. Fast, lightweight network check.
+         * @description Probe connectivity for all readable clusters in parallel. Fast, lightweight network check.
          */
         get: operations["batch_connectivity_check_api_k8s_clusters_connectivity_get"];
         put?: never;
@@ -665,7 +665,7 @@ export interface paths {
         put?: never;
         /**
          * Test Cluster Connection
-         * @description Test connection to Kubernetes cluster (owner or admin only).
+         * @description Test connection to Kubernetes cluster (SA-SE or admin on readable cluster).
          */
         post: operations["test_cluster_connection_api_k8s_clusters__cluster_id__test_post"];
         delete?: never;
@@ -761,13 +761,17 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Get Cluster Scan
+         * @description Return last stored scan results for a readable cluster without triggering a live scan.
+         */
+        get: operations["get_cluster_scan_api_k8s_clusters__cluster_id__scan_get"];
         put?: never;
         /**
          * Scan Cluster
-         * @description Scan a cluster to detect installed prerequisites and BNK components (owner or admin only).
+         * @description Scan a cluster to detect installed prerequisites and BNK components (SA-SE or admin on readable cluster).
          *
-         *     Results are cached per cluster for ~2 minutes. Pass `?force=true` to bypass
+         *     Results are cached per cluster for ~10 minutes. Pass `?force=true` to bypass
          *     the cache and run a fresh scan (used by the "Rescan" action in the UI).
          */
         post: operations["scan_cluster_api_k8s_clusters__cluster_id__scan_post"];
@@ -788,7 +792,7 @@ export interface paths {
         put?: never;
         /**
          * Get Adaptive Module Plan
-         * @description Scan a cluster and produce an adaptive deployment plan (owner or admin only).
+         * @description Scan a cluster and produce an adaptive deployment plan (SA-SE or admin on readable cluster).
          */
         post: operations["get_adaptive_module_plan_api_k8s_clusters__cluster_id__adaptive_modules_post"];
         delete?: never;
@@ -833,7 +837,7 @@ export interface paths {
         put?: never;
         /**
          * Probe Node Readiness
-         * @description Probe every node for CNI delegate plugins + core_pattern (owner or admin only).
+         * @description Probe every node for CNI delegate plugins + core_pattern (SA-SE or admin on readable cluster).
          *
          *     On-demand, privileged detection (issue #387 part A) — NOT part of the
          *     normal cluster scan. Dispatches a one-shot Kubernetes Job (one pod per
@@ -993,19 +997,6 @@ export interface paths {
          * Get Cluster Resources
          * @description Generic endpoint to get any Kubernetes resource type.
          *     Works with all cloud providers (EKS, AKS, GKE, on-prem).
-         *
-         *     For unregistered CRDs, resolution falls back to live cluster discovery.
-         *     Use the optional ``?group=`` parameter to disambiguate when the same plural
-         *     exists in multiple API groups (e.g. ``analyzers`` on ``k8s.f5.com``).
-         *     Note: ``?group=`` here is single-group disambiguation for an ambiguous
-         *     bare-plural CRD name — it is not a multi-value filter.  Contrast with
-         *     ``GET /crds?group=`` which accepts multiple group values.
-         *
-         *     Examples:
-         *     - /k8s/clusters/1/resources/service?namespace=default
-         *     - /k8s/clusters/1/resources/pod?namespace=kube-system
-         *     - /k8s/clusters/1/resources/analyzers.k8s.f5.com  (FQ name, no ambiguity)
-         *     - /k8s/clusters/1/resources/analyzers?group=k8s.f5.com
          */
         get: operations["get_cluster_resources_api_k8s_clusters__cluster_id__resources__resource_type__get"];
         put?: never;
@@ -4249,13 +4240,6 @@ export interface paths {
         /**
          * Resync Cwc Certs
          * @description Re-sync cwc-license-certs from cert-manager and restart CWC.
-         *
-         *     This is the recovery action for the CWC SSL cert mismatch that
-         *     occurs after cluster reboots. Steps:
-         *       1. Read cert-manager server cert (bnk-forge-cwc-rest-api-tls)
-         *       2. Copy into cwc-license-certs (server-cert, server-key, ca-root-cert)
-         *       3. Restart CWC pod (so it re-reads the updated secret)
-         *       4. Clean up stale agent pods (they may have old certs cached)
          */
         post: operations["resync_cwc_certs_api_k8s_clusters__cluster_id__recovery_cwc_certs_post"];
         delete?: never;
@@ -4276,16 +4260,6 @@ export interface paths {
         /**
          * Platform Restart
          * @description Restart BNK platform components to recover from gRPC sync issues.
-         *
-         *     After cluster reboots, the CNE Controller may fail to push config
-         *     to TMM via gRPC (startup ordering issue). VLANs get stuck as
-         *     "Programmed: False (Failed)". Restarting the controller forces a
-         *     full re-reconcile.
-         *
-         *     Components:
-         *     - Controller: Fixes VLAN/route/gateway Programmed=False issues
-         *     - FLO: Fixes lifecycle operator issues
-         *     - TMM: Nuclear option — restarts the data plane (brief traffic interruption)
          */
         post: operations["platform_restart_api_k8s_clusters__cluster_id__recovery_platform_restart_post"];
         delete?: never;
@@ -5885,12 +5859,6 @@ export interface paths {
         /**
          * Get Project Aws Credentials
          * @description Get stored AWS credentials metadata for a project.
-         *
-         *     Returns credential metadata (never the actual keys).  Considers both the
-         *     project-level encrypted blob and any bound credential template, so the
-         *     ``configured`` field truthfully reflects whether AWS credentials are
-         *     available to this project.  A ``source`` discriminator indicates where
-         *     the credentials come from ("project" | "template" | "default_template").
          */
         get: operations["get_project_aws_credentials_api_cloud_auth_aws_credentials__project_id__get"];
         put?: never;
@@ -6072,9 +6040,9 @@ export interface paths {
         };
         /**
          * Check All Credentials
-         * @description Check expiration status for all projects
+         * @description Check expiration status for all readable projects
          *
-         *     Returns summary of credential status across all projects
+         *     Returns summary of credential status across readable projects
          */
         get: operations["check_all_credentials_api_cloud_auth_credentials_check_all_get"];
         put?: never;
@@ -6341,15 +6309,6 @@ export interface paths {
          *     Returns a bare list of notifications, newest-first.
          *     Cursor pagination: pass before_id = last_item.id to fetch older pages.
          *     Iteration ends when fewer than `limit` rows are returned.
-         *
-         *     Args:
-         *         request: HTTP request (used to extract JWT username)
-         *         user: Username override (falls back to JWT username)
-         *         unread_only: If True, only return unread notifications
-         *         limit: Maximum number of notifications to return
-         *         before_id: Cursor — return only notifications with id < before_id
-         *         category: Optional category filter
-         *         severity: Optional severity filter
          */
         get: operations["get_notifications_api_notifications_get"];
         put?: never;
@@ -6955,29 +6914,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/system/upgrade/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Upgrade Status
-         * @description Get persisted upgrade state (UP-003).
-         *
-         *     Accessible to any authenticated session so global UI banners never emit 403
-         *     noise; detailed upgrade log lines are included only for admin users.
-         */
-        get: operations["get_upgrade_status_api_system_upgrade_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/system/queue-metrics": {
         parameters: {
             query?: never;
@@ -7027,7 +6963,7 @@ export interface paths {
         };
         /**
          * Get Recent Errors
-         * @description Get recent failed tasks and errors.
+         * @description Get recent failed tasks and errors, scoped by project readability and role.
          */
         get: operations["get_recent_errors_api_system_errors_get"];
         put?: never;
@@ -7050,6 +6986,157 @@ export interface paths {
          * @description Get detailed database statistics.
          */
         get: operations["get_database_stats_api_system_database_stats_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/containers/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Container Status
+         * @description Get status of all BNK Forge Docker containers.
+         */
+        get: operations["get_container_status_api_system_containers_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get System Defaults
+         * @description Get all system defaults organized by category.
+         */
+        get: operations["get_system_defaults_api_system_defaults_get"];
+        /**
+         * Update System Defaults
+         * @description Update multiple system defaults at once.
+         */
+        put: operations["update_system_defaults_api_system_defaults_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/defaults/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Defaults Status
+         * @description Check if all required system defaults are configured.
+         */
+        get: operations["get_defaults_status_api_system_defaults_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/version": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get System Version
+         * @description Get current and available system versions, plus upgrade readiness.
+         */
+        get: operations["get_system_version_api_system_version_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/upgrade/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Upgrade Status
+         * @description Get persisted upgrade state (UP-003).
+         *
+         *     Accessible to any authenticated session so global UI banners never emit 403
+         *     noise; detailed upgrade log lines are included only for admin users.
+         */
+        get: operations["get_upgrade_status_api_system_upgrade_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/mcp/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Mcp Status
+         * @description Check MCP server health and return tool catalog.
+         *
+         *     Probes the MCP container via JSON-RPC ping with a per-request Bearer token,
+         *     reuses a single HTTP client, tears down any stateful MCP session in finally,
+         *     caches the catalog in Redis (60s TTL), and releases the DB session early.
+         */
+        get: operations["get_mcp_status_api_system_mcp_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/backup/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Backup Status
+         * @description Check whether a backup/restore operation is currently in progress.
+         */
+        get: operations["get_backup_status_api_system_backup_status_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -7227,70 +7314,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/system/containers/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Container Status
-         * @description Get status of all BNK Forge Docker containers.
-         */
-        get: operations["get_container_status_api_system_containers_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/system/defaults": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get System Defaults
-         * @description Get all system defaults organized by category.
-         */
-        get: operations["get_system_defaults_api_system_defaults_get"];
-        /**
-         * Update System Defaults
-         * @description Update multiple system defaults at once.
-         */
-        put: operations["update_system_defaults_api_system_defaults_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/system/defaults/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Defaults Status
-         * @description Check if all required system defaults are configured.
-         */
-        get: operations["get_defaults_status_api_system_defaults_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/system/defaults/{key}": {
         parameters: {
             query?: never;
@@ -7304,26 +7327,6 @@ export interface paths {
          * @description Update a single system default.
          */
         put: operations["update_single_default_api_system_defaults__key__put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/system/version": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get System Version
-         * @description Get current and available system versions, plus upgrade readiness.
-         */
-        get: operations["get_system_version_api_system_version_get"];
-        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -7374,29 +7377,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/system/mcp/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Mcp Status
-         * @description Check MCP server health and return tool catalog.
-         *
-         *     Probes the MCP container via JSON-RPC ping and returns connection
-         *     info, health status, and the full tool catalog grouped by domain.
-         */
-        get: operations["get_mcp_status_api_system_mcp_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/system/backup": {
         parameters: {
             query?: never;
@@ -7411,26 +7391,6 @@ export interface paths {
          * @description Create a backup archive. Returns the archive as a streaming file download.
          */
         post: operations["create_backup_api_system_backup_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/system/backup/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Backup Status
-         * @description Check whether a backup/restore operation is currently in progress.
-         */
-        get: operations["get_backup_status_api_system_backup_status_get"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -8318,11 +8278,6 @@ export interface paths {
         /**
          * Get Helm Task Status
          * @description Poll the result of a helm write Celery task by its task ID.
-         *
-         *     Authz: the task must have been registered with a cluster_id, and the caller
-         *     must be able to view that cluster (same project membership check as other
-         *     cluster-scoped routes). Returns 404 for unknown task IDs to avoid leaking
-         *     whether a task exists in another tenant's cluster.
          */
         get: operations["get_helm_task_status_api_k8s_helm_tasks__task_id__get"];
         put?: never;
@@ -9959,11 +9914,7 @@ export interface paths {
         put?: never;
         /**
          * Fleet Compare Configs
-         * @description Compare BNK configuration between two clusters.
-         *
-         *     D3: Uses cluster IDs directly (from the fleet health response's
-         *     operator_id field, which maps to cluster.id for kubeconfig clusters).
-         *     Falls back to operator health report diff if clusters aren't accessible.
+         * @description Compare BNK configuration between two clusters (read-only).
          */
         post: operations["fleet_compare_configs_api_operators_fleet_compare_post"];
         delete?: never;
@@ -11237,7 +11188,7 @@ export interface paths {
         };
         /**
          * Download Qkview Endpoint
-         * @description Download the QKView tarball.
+         * @description Download the QKView tarball (operators & admins on readable clusters only; viewers blocked).
          */
         get: operations["download_qkview_endpoint_api_qkview__qkview_id__download_get"];
         put?: never;
@@ -11280,9 +11231,6 @@ export interface paths {
         /**
          * Cleanup Pods Endpoint
          * @description Clean up all qkview client (ephemeral curl) pods on the cluster.
-         *
-         *     Note: With operator dispatch (K8S-UX-010), ephemeral pods are no longer
-         *     created. This endpoint is for cleaning up legacy pods only.
          */
         post: operations["cleanup_pods_endpoint_api_qkview_cleanup_pods_post"];
         delete?: never;
@@ -11331,7 +11279,7 @@ export interface paths {
         post?: never;
         /**
          * Delete Snapshot
-         * @description Delete a config snapshot. Requires admin role.
+         * @description Delete a config snapshot (owner on mutable workspace or admin).
          */
         delete: operations["delete_snapshot_api_snapshots__snapshot_id__delete"];
         options?: never;
@@ -11350,12 +11298,7 @@ export interface paths {
         put?: never;
         /**
          * Restore Snapshot
-         * @description Restore cluster config from a snapshot.
-         *
-         *     This re-applies all CRD resources from the snapshot to the cluster
-         *     using server-side apply. Module state is not modified.
-         *
-         *     Requires admin role since this is a destructive operation.
+         * @description Restore cluster config from a snapshot (owner on mutable workspace or admin).
          */
         post: operations["restore_snapshot_api_snapshots__snapshot_id__restore_post"];
         delete?: never;
@@ -12350,10 +12293,6 @@ export interface paths {
         /**
          * Deploy Proxy
          * @description Deploy a proxy to a target cluster.
-         *
-         *     Creates the ProxyDeployment record, then dispatches a Celery task
-         *     for async Helm install. Returns the record immediately with status='pending'.
-         *     The frontend polls or subscribes to WebSocket for deploy progress.
          */
         post: operations["deploy_proxy_api_benchmarks_targets__target_id__proxies_post"];
         delete?: never;
@@ -12383,9 +12322,6 @@ export interface paths {
         /**
          * Delete Proxy Deployment
          * @description Undeploy (Helm uninstall) a proxy, then delete the record.
-         *
-         *     Dispatches a Celery task for async Helm uninstall. Returns 202 Accepted.
-         *     The record is kept until uninstall completes (frontend can poll status).
          */
         delete: operations["delete_proxy_deployment_api_benchmarks_targets__target_id__proxies__proxy_id__delete"];
         options?: never;
@@ -12405,8 +12341,6 @@ export interface paths {
         /**
          * Redeploy Proxy
          * @description Redeploy a proxy after config change.
-         *
-         *     Resets status to 'pending' and dispatches a fresh Celery deploy task.
          */
         post: operations["redeploy_proxy_api_benchmarks_targets__target_id__proxies__proxy_id__redeploy_post"];
         delete?: never;
@@ -17851,6 +17785,11 @@ export interface components {
             status: string;
             /** Project Id */
             project_id?: number | null;
+            /**
+             * Is Protected
+             * @default false
+             */
+            is_protected: boolean;
         };
         /** ClusterDeployResult */
         ClusterDeployResult: {
@@ -17909,6 +17848,11 @@ export interface components {
             default_namespace: string;
             /** Project Id */
             project_id?: number | null;
+            /**
+             * Is Protected
+             * @default false
+             */
+            is_protected: boolean;
             /**
              * Ssh Tunnel Enabled
              * @default false
@@ -18157,6 +18101,11 @@ export interface components {
             default_namespace: string;
             /** Project Id */
             project_id?: number | null;
+            /**
+             * Is Protected
+             * @default false
+             */
+            is_protected: boolean;
             /**
              * Ssh Tunnel Enabled
              * @default false
@@ -23918,6 +23867,12 @@ export interface components {
              */
             icon: string | null;
             /**
+             * Visibility
+             * @description Workspace visibility: private, team, or public
+             * @default private
+             */
+            visibility: ("private" | "team" | "public") | null;
+            /**
              * Credential Template Id
              * @description Credential template ID to use for this project
              */
@@ -24028,6 +23983,11 @@ export interface components {
              * @default private
              */
             visibility: string | null;
+            /**
+             * Is Protected
+             * @default false
+             */
+            is_protected: boolean;
             /** Project Type */
             project_type?: string | null;
             /** Target Platform Profile */
@@ -24273,6 +24233,11 @@ export interface components {
              * @default private
              */
             visibility: string | null;
+            /**
+             * Is Protected
+             * @default false
+             */
+            is_protected: boolean;
             /** Project Type */
             project_type?: string | null;
             /** Target Platform Profile */
@@ -24439,6 +24404,8 @@ export interface components {
             color?: string | null;
             /** Icon */
             icon?: string | null;
+            /** Visibility */
+            visibility?: ("private" | "team" | "public") | null;
             /** Target Platform Profile */
             target_platform_profile?: string | null;
             /** Platform Provider */
@@ -30054,6 +30021,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClusterConnectivityResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cluster_scan_api_k8s_clusters__cluster_id__scan_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterScanEnvelope"] | null;
                 };
             };
             /** @description Validation Error */
@@ -40346,26 +40344,6 @@ export interface operations {
             };
         };
     };
-    get_upgrade_status_api_system_upgrade_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
     get_queue_metrics_api_system_queue_metrics_get: {
         parameters: {
             query?: never;
@@ -40453,6 +40431,179 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_container_status_api_system_containers_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_system_defaults_api_system_defaults_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    update_system_defaults_api_system_defaults_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DefaultsUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_defaults_status_api_system_defaults_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_system_version_api_system_version_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_upgrade_status_api_system_upgrade_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_mcp_status_api_system_mcp_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_backup_status_api_system_backup_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupStatusResponse"];
                 };
             };
         };
@@ -40687,99 +40838,6 @@ export interface operations {
             };
         };
     };
-    get_container_status_api_system_containers_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    get_system_defaults_api_system_defaults_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    update_system_defaults_api_system_defaults_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DefaultsUpdateRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_defaults_status_api_system_defaults_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
     update_single_default_api_system_defaults__key__put: {
         parameters: {
             query: {
@@ -40813,26 +40871,6 @@ export interface operations {
             };
         };
     };
-    get_system_version_api_system_version_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
     verify_post_upgrade_api_system_upgrade_verify_get: {
         parameters: {
             query?: never;
@@ -40854,26 +40892,6 @@ export interface operations {
         };
     };
     trigger_system_upgrade_api_system_upgrade_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    get_mcp_status_api_system_mcp_status_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -40922,26 +40940,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_backup_status_api_system_backup_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BackupStatusResponse"];
                 };
             };
         };

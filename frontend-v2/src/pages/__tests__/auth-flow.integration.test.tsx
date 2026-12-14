@@ -164,7 +164,7 @@ describe("Auth Flow Integration", () => {
   // 5. Viewer cannot see admin-only Settings items
   // -------------------------------------------------------------------------
   describe("viewer navigation restrictions", () => {
-    it("hides admin-only Settings items (System, Users) while keeping Credentials & Registries for viewer users", async () => {
+    it("hides Settings & Access section (Credentials & Registries, MCP Server, System, Users) for viewer users", async () => {
       act(() => {
         useAuthStore.getState().login("mock-jwt-token", mockViewerUser);
       });
@@ -176,9 +176,10 @@ describe("Auth Flow Integration", () => {
         expect(screen.getByText("Workspaces")).toBeInTheDocument();
       });
 
-      // Viewer can see Credentials & Registries under Settings & Access, but not admin-only items
-      expect(screen.getByText("Settings & Access")).toBeInTheDocument();
-      expect(screen.getByText("Credentials & Registries")).toBeInTheDocument();
+      // All Settings & Access routes require at least operator role
+      expect(screen.queryByText("Settings & Access")).not.toBeInTheDocument();
+      expect(screen.queryByText("Credentials & Registries")).not.toBeInTheDocument();
+      expect(screen.queryByText("MCP Server")).not.toBeInTheDocument();
       expect(screen.queryByText("System")).not.toBeInTheDocument();
       expect(screen.queryByText("Users")).not.toBeInTheDocument();
     });

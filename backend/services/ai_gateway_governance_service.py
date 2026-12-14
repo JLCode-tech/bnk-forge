@@ -222,7 +222,8 @@ def _build_profile_providers_spec(route: dict[str, Any]) -> list[dict[str, Any]]
 
 _CLUSTER_STATE: dict[int, dict[str, Any]] = {}
 _REDIS_STATE_TTL = 86400
-_OVERVIEW_CACHE_TTL_SEC = 25
+_OVERVIEW_CACHE_TTL_SEC = 120
+_OVERVIEW_SWR_HARD_TTL_SEC = 600
 _OVERVIEW_CLUSTER_TIMEOUT_SEC = 6.0
 _DB_STATE_KEY_PREFIX = "aigw.governance.state.v4."
 _DB_STATE_CATEGORY = "ai_governance"
@@ -1655,10 +1656,12 @@ class AiGatewayGovernanceService:
         cluster_id: int | None = None,
         project_id: int | None = None,
         namespace: str | None = None,
+        *,
+        force_refresh: bool = False,
     ) -> AiGovernanceOverviewResponse:
         """Aggregate multi-cluster AI Gateway catalog, routes, DSSM governance, readiness, and Dependency Fabric topology."""
         overview_cache_key = f"aigw:gov:overview:v1:{cluster_id}:{project_id}:{namespace or 'all'}"
-        if self.db is _SHORT_LIVED_DB:
+        if self.db is _SHORT_LIVED_DB and not force_refresh:
             cached_ov = cache.get(overview_cache_key)
             if isinstance(cached_ov, dict):
                 return AiGovernanceOverviewResponse(**cached_ov)
@@ -1839,7 +1842,12 @@ class AiGatewayGovernanceService:
         )
         if self.db is _SHORT_LIVED_DB:
             try:
-                cache.set(overview_cache_key, resp.model_dump(mode="json"), ttl_seconds=_OVERVIEW_CACHE_TTL_SEC)
+                cache.set_swr(
+                    overview_cache_key,
+                    resp.model_dump(mode="json"),
+                    soft_ttl=_OVERVIEW_CACHE_TTL_SEC,
+                    hard_ttl=_OVERVIEW_SWR_HARD_TTL_SEC,
+                )
             except Exception:
                 pass
         return resp

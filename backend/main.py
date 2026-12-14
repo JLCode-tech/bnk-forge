@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi import HTTPException as FastAPIHTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -297,10 +298,16 @@ async def lifespan(app: FastAPI):
 # Create FastAPI app with lifespan
 app = FastAPI(title="BNK-Forge API", version=settings.VERSION, lifespan=lifespan)
 
-# Initialize rate limiter
+# Initialize rate limiter (shared across all 4 uvicorn workers via Redis, with in-memory fallback in tests)
 # Limits: 100 requests per minute per IP for general endpoints
 # Health checks and static content are not rate limited
-limiter = Limiter(key_func=get_remote_address, default_limits=["100/minute"])
+limiter = Limiter(
+    key_func=get_remote_address,
+    default_limits=["100/minute"],
+    storage_uri=settings.REDIS_URL,
+    in_memory_fallback_enabled=True,
+    swallow_errors=True,
+)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
@@ -324,7 +331,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 from core.correlation import CorrelationMiddleware
 
 app.add_middleware(CorrelationMiddleware)
-
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(SecurityHeadersMiddleware)
 
 # Enable CORS - Configurable origins for development and production

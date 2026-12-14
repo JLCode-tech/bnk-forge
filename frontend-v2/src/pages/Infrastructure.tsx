@@ -17,6 +17,7 @@ import { CollapsibleInnerSidebar } from "@/components/layout/InnerSidebar";
 import { ClusterPicker } from "@/components/k8s/ClusterPicker";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
 import { useProjects } from "@/hooks/useProjects";
+import { useRole } from "@/hooks/useRole";
 import { STORAGE_KEYS } from "@/lib/storage-keys";
 import { cn } from "@/lib/utils";
 import { CircuitBoard, Network, RefreshCw, Server } from "lucide-react";
@@ -118,10 +119,14 @@ export default function Infrastructure() {
     return () => window.removeEventListener("storage", syncProjectScope);
   }, []);
 
+  const { canMutateProject } = useRole();
   const selectedProjectId: number | null =
     projectScope !== "all" && !Number.isNaN(Number(projectScope))
       ? Number(projectScope)
       : (projects[0]?.id ?? null);
+  const selectedProjectObj =
+    projects.find((p) => p.id === selectedProjectId) ?? null;
+  const canMutateSelectedProject = canMutateProject(selectedProjectObj);
 
   const handleSelectView = useCallback(
     (view: string) => {
@@ -238,7 +243,7 @@ export default function Infrastructure() {
           {selectedProjectId ? (
             <DpuConnectivityMatrixCard
               projectId={selectedProjectId}
-              disabled={false}
+              disabled={!canMutateSelectedProject}
             />
           ) : (
             <SectionCard>
@@ -254,7 +259,10 @@ export default function Infrastructure() {
         <TabsContent value="bare-metal" className="mt-0">
           {selectedProjectId ? (
             <Suspense fallback={<SkeletonTable rows={6} columns={5} />}>
-              <BareMetalPanel projectId={selectedProjectId} isOwner={true} />
+              <BareMetalPanel
+                projectId={selectedProjectId}
+                isOwner={canMutateSelectedProject}
+              />
             </Suspense>
           ) : (
             <SectionCard>
@@ -273,7 +281,10 @@ export default function Infrastructure() {
           />
           {selectedProjectId && (
             <Suspense fallback={<SkeletonTable rows={5} columns={5} />}>
-              <DpuPanel projectId={selectedProjectId} isOwner={true} />
+              <DpuPanel
+                projectId={selectedProjectId}
+                isOwner={canMutateSelectedProject}
+              />
             </Suspense>
           )}
         </TabsContent>

@@ -38,8 +38,11 @@ class MaintenanceMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(allowed) for allowed in ALLOWED_PATHS):
             return await call_next(request)
 
-        # Check maintenance mode
-        status = get_maintenance_status()
+        # Check maintenance mode (1.0s per-worker memoization off the hot path)
+        try:
+            status = get_maintenance_status(use_memo=True)
+        except TypeError:
+            status = get_maintenance_status()
         if status:
             logger.debug(f"Blocked request to {path} during maintenance mode")
             return JSONResponse(

@@ -6,6 +6,7 @@ Sprint 7 — Day 2 Operations.
 """
 import logging
 from datetime import UTC, datetime
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -13,8 +14,8 @@ from sqlalchemy.orm import Session
 
 from core.errors import BadRequestError, NotFoundError
 from database import get_db
-from models import AlertChannel, AlertHistory
-from routes.auth import require_operator, require_viewer
+from models import AlertChannel, AlertHistory, User
+from routes.auth import ROLE_ADMIN, effective_role, require_admin, require_viewer
 from services.alert_service import test_channel
 
 logger = logging.getLogger(__name__)
@@ -58,14 +59,30 @@ class AlertChannelUpdate(BaseModel):
     enabled: bool | None = None
 
 
-def _serialize_channel(channel: AlertChannel) -> dict:
+def _mask_webhook_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlparse(url)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/********"
+    return "********"
+
+
+def _serialize_channel(channel: AlertChannel, *, is_admin: bool = True) -> dict:
+    raw_headers = channel.headers
+    masked_headers = (
+        dict.fromkeys(raw_headers, "********")
+        if (not is_admin and isinstance(raw_headers, dict))
+        else raw_headers
+    )
     return {
         "id": channel.id,
         "name": channel.name,
         "channel_type": channel.channel_type,
         "enabled": channel.enabled,
-        "url": channel.url,
-        "headers": channel.headers,
+        "url": channel.url if is_admin else _mask_webhook_url(channel.url),
+        "headers": masked_headers,
+        "has_secret": bool(channel.secret),
         "event_types": channel.event_types or [],
         "project_ids": channel.project_ids or [],
         "cluster_ids": channel.cluster_ids or [],
@@ -86,10 +103,11 @@ def _serialize_channel(channel: AlertChannel) -> dict:
 # CRUD Endpoints
 # ============================================================
 
-@router.get("", dependencies=[Depends(require_viewer)])
+@router.get("")
 def list_alert_channels(
     enabled: bool | None = Query(None),
     channel_type: str | None = Query(None),
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """List all alert channels, optionally filtered."""
@@ -99,18 +117,23 @@ def list_alert_channels(
     if channel_type:
         query = query.filter(AlertChannel.channel_type == channel_type)
 
+    is_admin = effective_role(user) == ROLE_ADMIN
     channels = query.order_by(AlertChannel.name).all()
-    return [_serialize_channel(c) for c in channels]
+    return [_serialize_channel(c, is_admin=is_admin) for c in channels]
 
 
-@router.get("/{channel_id}", dependencies=[Depends(require_viewer)])
-def get_alert_channel(channel_id: int, db: Session = Depends(get_db)):
+@router.get("/{channel_id}")
+def get_alert_channel(
+    channel_id: int,
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+):
     """Get a single alert channel with recent history."""
     channel = db.query(AlertChannel).filter(AlertChannel.id == channel_id).first()
     if not channel:
         raise NotFoundError("alert_channel", channel_id)
 
-    result = _serialize_channel(channel)
+    result = _serialize_channel(channel, is_admin=(effective_role(user) == ROLE_ADMIN))
 
     # Include recent history (last 20)
     history = db.query(AlertHistory).filter(
@@ -132,7 +155,7 @@ def get_alert_channel(channel_id: int, db: Session = Depends(get_db)):
     return result
 
 
-@router.post("", dependencies=[Depends(require_operator)])
+@router.post("", dependencies=[Depends(require_admin)])
 def create_alert_channel(
     data: AlertChannelCreate,
     request: Request,
@@ -181,7 +204,7 @@ def create_alert_channel(
     return _serialize_channel(channel)
 
 
-@router.put("/{channel_id}", dependencies=[Depends(require_operator)])
+@router.put("/{channel_id}", dependencies=[Depends(require_admin)])
 def update_alert_channel(
     channel_id: int,
     data: AlertChannelUpdate,
@@ -204,7 +227,7 @@ def update_alert_channel(
     return _serialize_channel(channel)
 
 
-@router.delete("/{channel_id}", dependencies=[Depends(require_operator)])
+@router.delete("/{channel_id}", dependencies=[Depends(require_admin)])
 def delete_alert_channel(channel_id: int, db: Session = Depends(get_db)):
     """Delete an alert channel and its history."""
     channel = db.query(AlertChannel).filter(AlertChannel.id == channel_id).first()
@@ -219,7 +242,7 @@ def delete_alert_channel(channel_id: int, db: Session = Depends(get_db)):
     return {"success": True, "message": f"Alert channel '{name}' deleted"}
 
 
-@router.post("/{channel_id}/test", dependencies=[Depends(require_operator)])
+@router.post("/{channel_id}/test", dependencies=[Depends(require_admin)])
 def test_alert_channel(channel_id: int, db: Session = Depends(get_db)):
     """Send a test alert to verify channel configuration."""
     channel = db.query(AlertChannel).filter(AlertChannel.id == channel_id).first()
@@ -246,7 +269,7 @@ def test_alert_channel(channel_id: int, db: Session = Depends(get_db)):
         }
 
 
-@router.post("/{channel_id}/toggle", dependencies=[Depends(require_operator)])
+@router.post("/{channel_id}/toggle", dependencies=[Depends(require_admin)])
 def toggle_alert_channel(channel_id: int, db: Session = Depends(get_db)):
     """Toggle an alert channel enabled/disabled."""
     channel = db.query(AlertChannel).filter(AlertChannel.id == channel_id).first()

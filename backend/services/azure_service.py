@@ -47,7 +47,7 @@ def _azure_management_token(template) -> str:
             "client_secret": creds["client_secret"],
             "scope": "https://management.azure.com/.default",
         },
-        timeout=30,
+        timeout=(5, 20),
     )
     return token_data["access_token"]
 
@@ -73,7 +73,7 @@ def list_aks_clusters_from_template(template) -> list[dict[str, Any]]:
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
         },
-        timeout=30,
+        timeout=(5, 20),
     )
     if response.status_code in {401, 403}:
         raise RuntimeError("Azure credentials are not authorized to list AKS clusters")

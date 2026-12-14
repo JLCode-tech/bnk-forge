@@ -1,12 +1,15 @@
 """
 Maintenance mode management for backup/restore operations.
 
-Uses Redis for multi-worker safe coordination. The maintenance flag has a
-10-minute TTL as a safety net — if a restore crashes, the flag auto-clears.
+Uses the shared bounded Redis client in `core.cache` for multi-worker safe
+coordination without leaking per-request connection pools. The maintenance flag
+has a 10-minute TTL as a safety net — if a restore crashes, the flag auto-clears.
 """
 import json
 import logging
+import time
 from datetime import UTC, datetime
+from typing import Any
 
 import redis
 
@@ -18,27 +21,39 @@ logger = logging.getLogger(__name__)
 MAINTENANCE_KEY = "bnkforge:maintenance_mode"
 MAINTENANCE_TTL_SECONDS = 600  # 10 minutes safety timeout
 
+_MEMO_TTL_SECONDS = 1.0
+_memo_expires_at: float = 0.0
+_memo_value: dict[str, str] | None = None
 
-def _get_redis() -> redis.Redis:
-    """Get Redis connection from settings."""
+
+def invalidate_maintenance_memo() -> None:
+    """Clear the per-worker 1.0s maintenance status memo."""
+    global _memo_expires_at, _memo_value
+    _memo_expires_at = 0.0
+    _memo_value = None
+
+
+def _get_redis() -> Any:
+    """Return shared bounded Redis client from core.cache."""
     if not settings.REDIS_URL:
         raise RuntimeError("REDIS_URL not configured — maintenance mode requires Redis")
-    return redis.from_url(settings.REDIS_URL, decode_responses=True)
+    from core.cache import cache
+
+    client = cache.redis
+    if client is None:
+        raise redis.ConnectionError("Shared Redis client unavailable")
+    return client
 
 
 def set_maintenance_mode(message: str = "System maintenance in progress") -> None:
-    """
-    Enable maintenance mode.
-
-    Args:
-        message: Human-readable message to display to users
-    """
+    """Enable maintenance mode."""
     r = _get_redis()
     data = {
         "message": message,
         "started_at": datetime.now(UTC).isoformat(),
     }
     r.setex(MAINTENANCE_KEY, MAINTENANCE_TTL_SECONDS, json.dumps(data))
+    invalidate_maintenance_memo()
     logger.warning(f"Maintenance mode ENABLED: {message}")
 
 
@@ -46,35 +61,34 @@ def clear_maintenance_mode() -> None:
     """Disable maintenance mode."""
     r = _get_redis()
     r.delete(MAINTENANCE_KEY)
+    invalidate_maintenance_memo()
     logger.info("Maintenance mode CLEARED")
 
 
-def get_maintenance_status() -> dict[str, str] | None:
-    """
-    Get current maintenance mode status.
+def get_maintenance_status(*, use_memo: bool = False) -> dict[str, str] | None:
+    """Get current maintenance mode status, optionally using 1.0s in-proc memoization."""
+    global _memo_expires_at, _memo_value
+    now = time.monotonic()
+    if use_memo and now < _memo_expires_at:
+        return _memo_value
 
-    Returns:
-        dict with {message, started_at} if in maintenance mode, None otherwise.
-        Returns None if Redis is not configured (graceful degradation).
-    """
+    result: dict[str, str] | None = None
     try:
         r = _get_redis()
         raw = r.get(MAINTENANCE_KEY)
         if raw:
-            result: dict[str, str] = json.loads(raw)
-            return result
+            parsed: dict[str, str] = json.loads(raw)
+            result = parsed
     except (RuntimeError, redis.ConnectionError, redis.RedisError):
-        # Redis not configured or unreachable — treat as not in maintenance
-        return None
+        result = None
     except (TypeError, ValueError):
-        # The key held something json.loads() could not read. This function runs
-        # from maintenance_middleware on EVERY request, so letting that escape
-        # turns one bad value into a 500 for the entire API. Degrade to "not in
-        # maintenance", which is what this function already promises to do when
-        # it cannot get an answer from Redis.
         logger.warning("Ignoring unparseable value under %s", MAINTENANCE_KEY)
-        return None
-    return None
+        result = None
+
+    if use_memo:
+        _memo_value = result
+        _memo_expires_at = now + _MEMO_TTL_SECONDS
+    return result
 
 
 def is_maintenance_mode() -> bool:

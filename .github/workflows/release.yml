@@ -492,6 +492,9 @@ jobs:
     name: "E2E Gate"
     needs: preflight
     if: needs.preflight.outputs.release_kind == 'manual' && inputs.run_e2e == true
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/e2e-tests.yml
     with:
       environment: local

@@ -8,16 +8,35 @@
  * main.tsx imports this and passes it to <QueryClientProvider>.
  */
 
-import { QueryClient } from '@tanstack/react-query';
+import { QueryCache, QueryClient } from '@tanstack/react-query';
 import { QUERY_STALE_TIME } from './constants';
 
+function extractHttpStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  return (
+    (error as { response?: { status?: number } }).response?.status ??
+    (error as { status?: number }).status
+  );
+}
+
 export const queryClient = new QueryClient({
+  queryCache: new QueryCache({
+    onError: (error, query) => {
+      const status = extractHttpStatus(error);
+      if (status === 401 || status === 403) {
+        // Stop background refetchInterval loops immediately on 401/403
+        for (const observer of query.observers) {
+          observer.setOptions({ ...observer.options, refetchInterval: false });
+        }
+      }
+    },
+  }),
   defaultOptions: {
     queries: {
       staleTime: QUERY_STALE_TIME.DEFAULT, // 30 seconds
       retry: (failureCount, error) => {
         // Never retry auth errors — the interceptor handles logout
-        const status = (error as { response?: { status?: number } })?.response?.status;
+        const status = extractHttpStatus(error);
         if (status === 401 || status === 403) return false;
         return failureCount < 1;
       },

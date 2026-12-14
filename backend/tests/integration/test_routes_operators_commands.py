@@ -38,9 +38,9 @@ class TestSendCommand:
 
     @patch("routes.operators.commands.operator_connections")
     def test_send_command(
-        self, mock_conns, client, operator_headers, sample_user, sample_operator_user, db
+        self, mock_conns, client, admin_headers, operator_headers, sample_user, sample_operator_user, db
     ):
-        """Sending a command to a connected operator returns success."""
+        """Admin sending a command to a connected operator returns success; operator gets 403."""
         op = _make_operator(db, operator_id="op-cmd-1")
 
         mock_conns.is_connected.return_value = True
@@ -50,10 +50,15 @@ class TestSendCommand:
             "status": "ok",
         })
 
-        response = client.post(
+        assert client.post(
             f"/api/operators/{op.operator_id}/command",
             json={"action": "health-check"},
             headers=operator_headers,
+        ).status_code == 403
+        response = client.post(
+            f"/api/operators/{op.operator_id}/command",
+            json={"action": "health-check"},
+            headers=admin_headers,
         )
         assert response.status_code == 200
 
@@ -64,7 +69,7 @@ class TestSendCommand:
 
     @patch("routes.operators.commands.operator_connections")
     def test_send_command_operator_not_connected(
-        self, mock_conns, client, operator_headers, sample_user, sample_operator_user, db
+        self, mock_conns, client, admin_headers, sample_user, db
     ):
         """Sending a command to a disconnected operator returns 400."""
         op = _make_operator(db, operator_id="op-cmd-offline", is_connected=False)
@@ -73,7 +78,7 @@ class TestSendCommand:
         response = client.post(
             f"/api/operators/{op.operator_id}/command",
             json={"action": "health-check"},
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 400
 
@@ -94,7 +99,7 @@ class TestFanOutCommand:
 
     @patch("routes.operators.commands.operator_connections")
     def test_fan_out_command(
-        self, mock_conns, client, operator_headers, sample_user, sample_operator_user, db
+        self, mock_conns, client, admin_headers, sample_user, db
     ):
         """Fan-out sends commands to multiple operators and aggregates results."""
         _make_operator(db, operator_id="op-fan-1", cluster_name="fan-alpha")
@@ -111,7 +116,7 @@ class TestFanOutCommand:
                 "action": "scan-cluster",
                 "operator_ids": ["op-fan-1", "op-fan-2"],
             },
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 200
 
@@ -125,7 +130,7 @@ class TestFanOutCommand:
 
     @patch("routes.operators.commands.operator_connections")
     def test_fan_out_no_targets(
-        self, mock_conns, client, operator_headers, sample_user, sample_operator_user
+        self, mock_conns, client, admin_headers, sample_user
     ):
         """Fan-out with no matching operators returns success with empty results."""
         mock_conns.get_connected_operator_ids.return_value = []
@@ -133,7 +138,7 @@ class TestFanOutCommand:
         response = client.post(
             "/api/operators/fan-out",
             json={"action": "scan-cluster"},
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 200
 

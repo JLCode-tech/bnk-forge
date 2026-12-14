@@ -68,30 +68,40 @@ jobs:
   check-changes:
     name: "Check for recent changes"
     runs-on: ubuntu-latest
-    # This job always runs; the schedule-skip logic lives in the step below. The
-    # old `if: github.event_name != 'schedule' || true` was a dead condition (the
-    # `|| true` makes it unconditionally true), so it is dropped (bonnyr-f5 #193
-    # minor) — omitting `if:` runs the job on every trigger, same effect, no lie.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
-      - name: Check for commits in last 24 hours
+          fetch-depth: 1
+      - name: Check HEAD against last green nightly
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "should_run=true" >> $GITHUB_OUTPUT
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          RECENT=$(git log --since="24 hours ago" --oneline | head -1)
-          if [ -z "$RECENT" ]; then
-            echo "No commits in last 24h — skipping nightly E2E"
-            echo "should_run=false" >> $GITHUB_OUTPUT
+          CURRENT_SHA="$(git rev-parse HEAD)"
+          LAST_GREEN_SHA="$(gh run list \
+            --workflow=e2e-tests.yml \
+            --event=schedule \
+            --branch="$REF_NAME" \
+            --status=completed \
+            --limit=20 \
+            --json headSha,conclusion \
+            --jq '[.[] | select(.conclusion == "success")][0].headSha // empty' 2>/dev/null || true)"
+          if [ -n "$LAST_GREEN_SHA" ] && [ "$LAST_GREEN_SHA" = "$CURRENT_SHA" ]; then
+            echo "HEAD $CURRENT_SHA already passed nightly E2E — skipping"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Recent commits found — running nightly E2E"
-            echo "should_run=true" >> $GITHUB_OUTPUT
+            echo "HEAD $CURRENT_SHA differs from last green nightly (${LAST_GREEN_SHA:-none}) — running nightly E2E"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
           fi
 
   # ── Start Application (only for local mode) ────────────────────────────────

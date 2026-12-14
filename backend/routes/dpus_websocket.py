@@ -34,6 +34,8 @@ from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
+from models import Project
+from routes.auth import is_project_mutable
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +45,19 @@ router = APIRouter(prefix="/ws", tags=["dpu-websocket"])
 _NVIDIA_DEFAULT_BMC_PASSWORD = "0penBmc"
 
 
-async def _validate_ws_token(websocket: WebSocket, token: str | None) -> bool:
-    """Auth guard matching routes/k8s_websocket.py."""
+def _check_ws_project_mutable(ws_user, project_id: int) -> bool:
+    db: Session = SessionLocal()
+    try:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        if project is None:
+            return False
+        return is_project_mutable(ws_user, project)
+    finally:
+        db.close()
+
+
+async def _validate_ws_token(websocket: WebSocket, token: str | None, project_id: int | None = None) -> bool:
+    """Auth + project mutability guard matching routes/k8s_websocket.py."""
     from core.config import settings
     if not settings.REQUIRE_AUTH:
         return True
@@ -58,12 +71,6 @@ async def _validate_ws_token(websocket: WebSocket, token: str | None) -> bool:
         if role not in ("admin", "operator"):
             await websocket.close(code=4401, reason="Unauthorized — operator role required")
             return False
-        # #184: fail closed on the actual User row (see k8s_websocket) -- refuse
-        # if it can't be resolved or still owes a password change, so a
-        # seed-credential admin never reaches the DPU console / BMC SSH.
-        # bonnyr-f5 #186 r5 / #193 (CR-2): token_user_state opens a SYNC DB session;
-        # run it off the event loop so the handshake never blocks it (same treatment
-        # as core/auth_middleware.py).
         from starlette.concurrency import run_in_threadpool
 
         from services.auth_service import token_user_state
@@ -71,6 +78,11 @@ async def _validate_ws_token(websocket: WebSocket, token: str | None) -> bool:
         if ws_user is None or ws_user.must_change_password:
             await websocket.close(code=4401, reason="Unauthorized")
             return False
+        if project_id is not None:
+            allowed = await run_in_threadpool(_check_ws_project_mutable, ws_user, project_id)
+            if not allowed:
+                await websocket.close(code=4403, reason="Forbidden — project write access required")
+                return False
         return True
     except Exception:
         await websocket.close(code=4401, reason="Unauthorized — invalid token")
@@ -88,7 +100,7 @@ async def dpu_serial_console(
 ):
     await websocket.accept()
 
-    if not await _validate_ws_token(websocket, token):
+    if not await _validate_ws_token(websocket, token, project_id):
         return
 
     # Split by access mode: BMC DPUs SSH to the BMC and cat rshim's console
@@ -157,7 +169,7 @@ async def dpu_ssh_bmc(
 ):
     await websocket.accept()
 
-    if not await _validate_ws_token(websocket, token):
+    if not await _validate_ws_token(websocket, token, project_id):
         return
 
     creds = _load_bmc_credentials(project_id, dpu_id)
@@ -206,7 +218,7 @@ async def dpu_ssh_os(
 ):
     await websocket.accept()
 
-    if not await _validate_ws_token(websocket, token):
+    if not await _validate_ws_token(websocket, token, project_id):
         return
 
     # For in-band DPUs the DPU OS sits on tmfifo (192.168.100.2) which is

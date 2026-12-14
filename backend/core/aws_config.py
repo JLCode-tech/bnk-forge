@@ -28,5 +28,9 @@ def adaptive_retry_config() -> Any:
     global _cached_config
     if _cached_config is None:
         from botocore.config import Config
-        _cached_config = Config(retries={"mode": "adaptive", "max_attempts": 3})
+        _cached_config = Config(
+            connect_timeout=5,
+            read_timeout=15,
+            retries={"mode": "adaptive", "max_attempts": 3},
+        )
     return _cached_config

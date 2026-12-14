@@ -1,14 +1,22 @@
 # Slice 3 / #306: nginx-unprivileged — runs as uid 101 (non-root), listens on 8082/8443
 # under host networking (proxy/nginx.conf); bridge/K8s configs keep 8080/8443
 # since each has its own network namespace.
-# nginxinc/nginx-unprivileged:1.27-alpine — digest-pinned (2026-06-29); re-pin when bumping the tag.
-FROM nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+# nginxinc/nginx-unprivileged:1.30-alpine — digest-pinned; re-pin when bumping the tag.
+FROM nginxinc/nginx-unprivileged:1.30-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
 
 # Slice D / #300: patch base OS packages (openssl CVE-2026-31789 etc.), then install openssl
 # for self-signed cert generation. The proxy terminates inbound TLS, so keep its openssl current.
 # Must run as root for apk/openssl — switch back to nginx user afterwards.
 USER root
-RUN apk --no-cache upgrade && apk add --no-cache openssl
+RUN printf '%s\n' 'https://nginx.org/packages/alpine/v3.24/main' >> /etc/apk/repositories && \
+    sed -i 's/^nginx=.*/nginx/; s/^nginx-module-geoip=.*/nginx-module-geoip/; s/^nginx-module-image-filter=.*/nginx-module-image-filter/; s/^nginx-module-njs=.*/nginx-module-njs/; s/^nginx-module-xslt=.*/nginx-module-xslt/' /etc/apk/world && \
+    apk --no-cache upgrade && \
+    apk add --no-cache openssl && \
+    sed -i '/nginx\.org/d' /etc/apk/repositories && \
+    rm -f /etc/nginx/*.apk-new /etc/nginx/conf.d/*.apk-new && \
+    ln -sf /dev/stdout /var/log/nginx/access.log && \
+    ln -sf /dev/stderr /var/log/nginx/error.log && \
+    chown -R nginx:nginx /var/cache/nginx /etc/nginx/conf.d
 
 # Remove default nginx config
 RUN rm -f /etc/nginx/conf.d/default.conf

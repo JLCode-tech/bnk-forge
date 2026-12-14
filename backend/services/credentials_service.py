@@ -117,7 +117,12 @@ def _resolve_aws_profile_credentials(
     try:
         import boto3
 
+        from core.aws_config import adaptive_retry_config
+
         session = boto3.Session(profile_name=profile, region_name=region or None)
+        botocore_sess = getattr(session, "_session", None)
+        if hasattr(botocore_sess, "set_default_client_config"):
+            botocore_sess.set_default_client_config(adaptive_retry_config())
         attach_aws_cli_credential_cache(session)
         creds = session.get_credentials()
         if creds is None:

@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from core.errors import NotFoundError, handle_route_errors
 from database import get_db
 from models import KubernetesCluster, UseCaseArtifactVersion, User
-from routes.auth import require_cluster_owner, require_operator
+from routes.auth import require_cluster_explore, require_cluster_owner
 from schemas.usecase_artifact import (
     UseCaseApplyRequest,
     UseCaseApplyResponse,
@@ -56,7 +56,7 @@ def _get_version(version_id: int, db: Session) -> UseCaseArtifactVersion:
 def capture_artifact(
     cluster_id: int,
     body: UseCaseCaptureRequest,
-    user: User = Depends(require_operator),
+    user: User = Depends(require_cluster_owner),
     db: Session = Depends(get_db),
 ):
     """Capture F5SPKVlan CRs from a cluster into a versioned use-case artifact."""
@@ -106,7 +106,7 @@ def apply_artifact(
 @router.post(
     "/clusters/{cluster_id}/usecase-artifact-versions/{version_id}/drift",
     response_model=UseCaseDriftResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_explore)],
 )
 @handle_route_errors("check use-case artifact drift")
 def drift_artifact(

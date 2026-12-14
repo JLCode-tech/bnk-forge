@@ -92,7 +92,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { queryKeys } from "@/lib/queryKeys";
 import { notify } from "@/lib/notify";
-import { useAuthStore } from "@/stores/authStore";
+import { useRole } from "@/hooks/useRole";
 import { useProject, useDeleteProject } from "@/hooks/useProjects";
 import {
   useProjectModules,
@@ -212,7 +212,7 @@ export default function ProjectDetailV2() {
     }
   }, [queryClient, projectId]);
 
-  const currentUser = useAuthStore((s) => s.user);
+  const { canMutateProject } = useRole();
   const { data: project, isLoading: projectLoading } = useProject(projectId);
   // K8S-UX-001: clusters hook must be above projectMode which depends on it
   const { data: clusters } = useProjectClusters(projectId, {
@@ -237,11 +237,8 @@ export default function ProjectDetailV2() {
   const mismatchedClusters = (clusters || []).filter((cluster) =>
     getProjectClusterPlatformMismatch(project, cluster),
   );
-  // MU-008: Ownership check — admin or project owner can mutate
-  const isOwner =
-    currentUser?.role === "admin" ||
-    !project?.user_id ||
-    project?.user_id === currentUser?.id;
+  // Estate protection + ownership check — admin or owner on non-protected workspace
+  const isOwner = canMutateProject(project);
   const { data: modulesData, isLoading: modulesLoading } = useProjectModules(
     projectId,
     { pollingEnabled: true },
@@ -366,7 +363,9 @@ export default function ProjectDetailV2() {
       searchParams.get("tab") === "settings" ||
       searchParams.get("action") === "edit"
     ) {
-      setShowEditDialog(true);
+      if (isOwner) {
+        setShowEditDialog(true);
+      }
       setSearchParams(
         (prev) => {
           prev.delete("action");
@@ -376,7 +375,7 @@ export default function ProjectDetailV2() {
         { replace: true },
       );
     }
-  }, [searchParams, setSearchParams]);
+  }, [searchParams, setSearchParams, isOwner]);
   const [pipelineCollapsed, setPipelineCollapsed] = useState(() => {
     const stored = localStorage.getItem(
       `bnk-forge:project-${projectId}:pipeline-collapsed`,
@@ -955,6 +954,16 @@ export default function ProjectDetailV2() {
                 >
                   Target Platform: {targetPlatformLabel}
                 </Badge>
+                {project.is_protected && (
+                  <Badge
+                    variant="outline"
+                    data-testid="protected-badge"
+                    className="text-xs font-medium whitespace-nowrap border-warning/40 text-warning bg-warning/10"
+                    title="Protected shared workspace — Platform Admin required to modify"
+                  >
+                    Protected
+                  </Badge>
+                )}
                 {managementBoundaryLabel && (
                   <Badge
                     variant="outline"

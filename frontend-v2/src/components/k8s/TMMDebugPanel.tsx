@@ -12,6 +12,10 @@
 
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { cn } from '@/lib/utils';
+import { useAuthStore } from '@/stores/authStore';
+import { useRole } from '@/hooks/useRole';
+import { useAllClusters } from '@/hooks/useK8sClusters';
+import { useProjects } from '@/hooks/useProjects';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -530,6 +534,19 @@ function RawOutput({
 // ---------------------------------------------------------------------------
 
 export function TMMDebugPanel({ clusterId }: { clusterId: number }) {
+  const currentUser = useAuthStore((s) => s.user);
+  const { canExploreCluster, canMutateCluster } = useRole();
+  const { data: allClustersData } = useAllClusters();
+  const { data: projectsData } = useProjects();
+  const clusterObj =
+    allClustersData?.clusters?.find((c) => c.id === clusterId) ?? null;
+  const projectObj =
+    projectsData?.find((p) => p.id === clusterObj?.project_id) ?? null;
+  const allowExplore = Boolean(currentUser) && canExploreCluster;
+  const allowRawExec =
+    Boolean(currentUser) &&
+    (clusterObj ? canMutateCluster(clusterObj, projectObj) : currentUser?.role === 'admin');
+
   // State
   const [selectedPod, setSelectedPod] = useState<TMMDebugPod | null>(null);
   const [output, setOutput] = useState<OutputResult>(null);
@@ -788,7 +805,12 @@ export function TMMDebugPanel({ clusterId }: { clusterId: number }) {
       )}
 
       {/* Compact action bar — pick a category + command, run, output appears right below */}
-      {selectedPod?.has_debug && (
+      {selectedPod?.has_debug && !allowExplore && (
+        <Card className="p-4 bg-card border-border text-xs text-muted-foreground">
+          Read-only access: SA-SE or Platform Admin role is required to run TMM debug sidecar diagnostics.
+        </Card>
+      )}
+      {selectedPod?.has_debug && allowExplore && (
         <Card className="p-4 bg-card border-border space-y-3">
           <div className="flex flex-wrap items-end gap-3">
             {/* Category selector */}
@@ -799,11 +821,13 @@ export function TMMDebugPanel({ clusterId }: { clusterId: number }) {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {(Object.keys(CATEGORY_LABELS) as CommandCategory[]).map((cat) => (
-                    <SelectItem key={cat} value={cat}>
-                      {CATEGORY_LABELS[cat]}
-                    </SelectItem>
-                  ))}
+                  {(Object.keys(CATEGORY_LABELS) as CommandCategory[])
+                    .filter((cat) => cat !== 'raw' || allowRawExec)
+                    .map((cat) => (
+                      <SelectItem key={cat} value={cat}>
+                        {CATEGORY_LABELS[cat]}
+                      </SelectItem>
+                    ))}
                 </SelectContent>
               </Select>
             </div>

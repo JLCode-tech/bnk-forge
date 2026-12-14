@@ -104,8 +104,8 @@ class TestCreateModuleSource:
     """POST /api/module-sources."""
 
     @patch("routes.module_sources.ModuleSourceService")
-    def test_create_source(self, mock_svc_cls, client, operator_headers, all_test_users):
-        """Operator can create a new module source."""
+    def test_create_source(self, mock_svc_cls, client, admin_headers, all_test_users):
+        """Admin can create a new module source."""
         mock_svc = MagicMock()
         mock_svc.create_source.return_value = _make_source_response(
             id=10, name="new-source", url="https://git.example.com/repo.git",
@@ -119,7 +119,7 @@ class TestCreateModuleSource:
                 "source_type": "git",
                 "url": "https://git.example.com/repo.git",
             },
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 200
 
@@ -132,13 +132,13 @@ class TestDeleteModuleSource:
     """DELETE /api/module-sources/{source_id}."""
 
     @patch("routes.module_sources.ModuleSourceService")
-    def test_delete_source(self, mock_svc_cls, client, operator_headers, all_test_users):
-        """Operator can delete a module source."""
+    def test_delete_source(self, mock_svc_cls, client, admin_headers, all_test_users):
+        """Admin can delete a module source."""
         mock_svc = MagicMock()
         mock_svc.delete_source.return_value = {"success": True, "message": "Deleted"}
         mock_svc_cls.return_value = mock_svc
 
-        response = client.delete("/api/module-sources/5", headers=operator_headers)
+        response = client.delete("/api/module-sources/5", headers=admin_headers)
         assert response.status_code == 200
 
         data = response.json()
@@ -150,7 +150,7 @@ class TestSyncModuleSource:
     """POST /api/module-sources/{source_id}/sync."""
 
     @patch("routes.module_sources.ModuleSourceService")
-    def test_sync_source_returns_richer_manifest_results(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_sync_source_returns_richer_manifest_results(self, mock_svc_cls, client, admin_headers, all_test_users):
         mock_svc = MagicMock()
         mock_svc.sync_source.return_value = {
             "success": True,
@@ -186,7 +186,7 @@ class TestSyncModuleSource:
         }
         mock_svc_cls.return_value = mock_svc
 
-        response = client.post("/api/module-sources/7/sync", headers=operator_headers)
+        response = client.post("/api/module-sources/7/sync", headers=admin_headers)
         assert response.status_code == 200
 
         data = response.json()
@@ -202,7 +202,7 @@ class TestSyncModuleSource:
 
 class TestValidateModuleSourceCredentials:
     @patch("routes.module_sources.ModuleSourceService")
-    def test_validate_credentials(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_validate_credentials(self, mock_svc_cls, client, admin_headers, all_test_users):
         mock_svc = MagicMock()
         mock_svc.validate_source_credentials.return_value = {
             "success": True,
@@ -222,7 +222,7 @@ class TestValidateModuleSourceCredentials:
         }
         mock_svc_cls.return_value = mock_svc
 
-        response = client.post("/api/module-sources/7/validate-credentials", headers=operator_headers)
+        response = client.post("/api/module-sources/7/validate-credentials", headers=admin_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["success"] is True
@@ -231,7 +231,7 @@ class TestValidateModuleSourceCredentials:
         mock_svc.validate_source_credentials.assert_called_once()
 
     @patch("routes.module_sources.ModuleSourceService")
-    def test_validate_gitlab_credentials_success_shape(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_validate_gitlab_credentials_success_shape(self, mock_svc_cls, client, admin_headers, all_test_users):
         mock_svc = MagicMock()
         mock_svc.validate_source_credentials.return_value = {
             "success": True,
@@ -255,7 +255,7 @@ class TestValidateModuleSourceCredentials:
         }
         mock_svc_cls.return_value = mock_svc
 
-        response = client.post("/api/module-sources/11/validate-credentials", headers=operator_headers)
+        response = client.post("/api/module-sources/11/validate-credentials", headers=admin_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["provider"] == "gitlab"
@@ -263,7 +263,7 @@ class TestValidateModuleSourceCredentials:
         assert data["validation"]["token_class"] == "project_access_token"
 
     @patch("routes.module_sources.ModuleSourceService")
-    def test_validate_gitlab_credentials_failure_shape(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_validate_gitlab_credentials_failure_shape(self, mock_svc_cls, client, admin_headers, all_test_users):
         from core.errors import BadRequestError
 
         mock_svc = MagicMock()
@@ -273,14 +273,14 @@ class TestValidateModuleSourceCredentials:
         )
         mock_svc_cls.return_value = mock_svc
 
-        response = client.post("/api/module-sources/11/validate-credentials", headers=operator_headers)
+        response = client.post("/api/module-sources/11/validate-credentials", headers=admin_headers)
         assert response.status_code == 400
         payload = response.json()
         assert payload["error"]["code"] == "GITLAB_VALIDATION_FAILED"
         assert "GitLab credential validation failed" in payload["error"]["message"]
 
     @patch("routes.module_sources.ModuleSourceService")
-    def test_validate_ssh_credentials_success_shape(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_validate_ssh_credentials_success_shape(self, mock_svc_cls, client, admin_headers, all_test_users):
         mock_svc = MagicMock()
         mock_svc.validate_source_credentials.return_value = {
             "success": True,
@@ -302,7 +302,7 @@ class TestValidateModuleSourceCredentials:
         }
         mock_svc_cls.return_value = mock_svc
 
-        response = client.post("/api/module-sources/12/validate-credentials", headers=operator_headers)
+        response = client.post("/api/module-sources/12/validate-credentials", headers=admin_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["provider"] == "ssh"
@@ -310,7 +310,7 @@ class TestValidateModuleSourceCredentials:
         assert data["validation"]["host_key_trust"] == "trusted"
 
     @patch("routes.module_sources.ModuleSourceService")
-    def test_validate_oauth_credentials_success_shape(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_validate_oauth_credentials_success_shape(self, mock_svc_cls, client, admin_headers, all_test_users):
         mock_svc = MagicMock()
         mock_svc.validate_source_credentials.return_value = {
             "success": True,
@@ -329,7 +329,7 @@ class TestValidateModuleSourceCredentials:
         }
         mock_svc_cls.return_value = mock_svc
 
-        response = client.post("/api/module-sources/13/validate-credentials", headers=operator_headers)
+        response = client.post("/api/module-sources/13/validate-credentials", headers=admin_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["provider"] == "github"

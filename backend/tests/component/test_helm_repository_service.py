@@ -58,7 +58,8 @@ class TestAddRepository:
         # Check that credentials were passed to subprocess
         call_args = mock_run.call_args[0][0]
         assert "--username" in call_args
-        assert "--password" in call_args
+        assert "--password-stdin" in call_args
+        assert "pass" not in call_args
 
     @patch("subprocess.run")
     def test_add_repo_failure(self, mock_run):

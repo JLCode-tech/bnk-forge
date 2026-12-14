@@ -11,7 +11,7 @@ def request_azure_oauth_token(
     *,
     tenant_id: str,
     data: dict[str, str],
-    timeout: int = 30,
+    timeout: int | tuple[float, float] = (5, 20),
 ) -> dict[str, Any]:
     """Exchange Azure OAuth2 credentials for a token payload.
 
@@ -19,7 +19,12 @@ def request_azure_oauth_token(
     can handle fallback/logging behavior at their boundary.
     """
     token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
-    response = requests.post(token_url, data=data, timeout=timeout)
+    req_timeout: tuple[float, float] = (
+        (min(5.0, float(timeout)), float(timeout))
+        if isinstance(timeout, int | float)
+        else timeout
+    )
+    response = requests.post(token_url, data=data, timeout=req_timeout)
     response.raise_for_status()
 
     token_data = response.json()

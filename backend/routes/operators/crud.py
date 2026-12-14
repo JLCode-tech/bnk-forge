@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import NotFoundError
 from database import get_db
-from routes.auth import require_admin, require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from services.operator_registry import (
     delete_operator,
     get_operator,
@@ -73,7 +73,7 @@ def get_operator_detail(
     return resp
 
 
-@router.delete("/{operator_id}", dependencies=[Depends(require_operator)])
+@router.delete("/{operator_id}", dependencies=[Depends(require_admin)])
 def remove_operator(
     operator_id: str,
     db: Session = Depends(get_db),

@@ -104,16 +104,17 @@ class TestDeleteOperator:
     @patch("routes.operators.crud.operator_connections")
     @patch("routes.operators.crud.delete_operator")
     def test_delete_operator(
-        self, mock_delete, mock_conns, client, operator_headers, sample_user, sample_operator_user, db
+        self, mock_delete, mock_conns, client, admin_headers, operator_headers, sample_user, sample_operator_user, db
     ):
-        """DELETE returns success when operator exists."""
+        """DELETE returns success for admin; operator gets 403."""
         op = _make_operator(db, operator_id="op-to-delete", cluster_name="doomed-cluster")
 
         mock_conns.is_connected.return_value = False
         mock_delete.return_value = True
 
+        assert client.delete(f"/api/operators/{op.operator_id}", headers=operator_headers).status_code == 403
         response = client.delete(
-            f"/api/operators/{op.operator_id}", headers=operator_headers
+            f"/api/operators/{op.operator_id}", headers=admin_headers
         )
         assert response.status_code == 200
 
@@ -124,14 +125,14 @@ class TestDeleteOperator:
     @patch("routes.operators.crud.operator_connections")
     @patch("routes.operators.crud.delete_operator")
     def test_delete_operator_not_found(
-        self, mock_delete, mock_conns, client, operator_headers, sample_user, sample_operator_user
+        self, mock_delete, mock_conns, client, admin_headers, sample_user
     ):
         """DELETE on nonexistent operator returns 404."""
         mock_conns.is_connected.return_value = False
         mock_delete.return_value = False
 
         response = client.delete(
-            "/api/operators/nonexistent-op", headers=operator_headers
+            "/api/operators/nonexistent-op", headers=admin_headers
         )
         assert response.status_code == 404
 

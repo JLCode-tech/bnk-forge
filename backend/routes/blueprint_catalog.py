@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from core.errors import BadRequestError, handle_route_errors
 from database import get_db
 from models import BlueprintSource, ModuleSource
-from routes.auth import require_admin, require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from schemas.catalog_prune import PruneRequest, PruneResponse
 from services.blueprint_catalog_service import BlueprintCatalogService
 from services.blueprint_default_source_service import (
@@ -162,7 +162,7 @@ def get_blueprint_source(source_id: int, db: Session = Depends(get_db)):
     return BlueprintCatalogService(db).get_source(source_id)
 
 
-@router.post("/sources", response_model=BlueprintSourceResponse, dependencies=[Depends(require_operator)])
+@router.post("/sources", response_model=BlueprintSourceResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("create blueprint source")
 def create_blueprint_source(source_data: BlueprintSourceCreate = Body(...), db: Session = Depends(get_db)):
     result = BlueprintCatalogService(db).create_source(source_data)
@@ -170,7 +170,7 @@ def create_blueprint_source(source_data: BlueprintSourceCreate = Body(...), db: 
     return result
 
 
-@router.delete("/sources/{source_id}", dependencies=[Depends(require_operator)])
+@router.delete("/sources/{source_id}", dependencies=[Depends(require_admin)])
 @handle_route_errors("delete blueprint source")
 def delete_blueprint_source(source_id: int, db: Session = Depends(get_db)):
     result = BlueprintCatalogService(db).delete_source(source_id)
@@ -178,7 +178,7 @@ def delete_blueprint_source(source_id: int, db: Session = Depends(get_db)):
     return result
 
 
-@router.put("/sources/{source_id}", response_model=BlueprintSourceResponse, dependencies=[Depends(require_operator)])
+@router.put("/sources/{source_id}", response_model=BlueprintSourceResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("update blueprint source")
 def update_blueprint_source(source_id: int, source_data: BlueprintSourceUpdate, db: Session = Depends(get_db)):
     result = BlueprintCatalogService(db).update_source(source_id, source_data)
@@ -189,7 +189,7 @@ def update_blueprint_source(source_id: int, source_data: BlueprintSourceUpdate, 
 @router.post(
     "/sources/{source_id}/sync",
     response_model=BlueprintSourceSyncResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("sync blueprint source")
 def sync_blueprint_source(source_id: int, db: Session = Depends(get_db)):
@@ -251,7 +251,7 @@ def get_blueprint_release(release_id: int, db: Session = Depends(get_db)):
     return BlueprintCatalogService(db).get_release(release_id)
 
 
-@router.delete("/releases/{release_id}", dependencies=[Depends(require_operator)])
+@router.delete("/releases/{release_id}", dependencies=[Depends(require_admin)])
 @handle_route_errors("delete blueprint release")
 def delete_blueprint_release(release_id: int, db: Session = Depends(get_db)):
     result = BlueprintCatalogService(db).delete_release(release_id)
@@ -262,7 +262,7 @@ def delete_blueprint_release(release_id: int, db: Session = Depends(get_db)):
 @router.post(
     "/releases/{release_id}/unimport",
     response_model=BlueprintReleaseResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("unimport blueprint release")
 def unimport_blueprint_release(release_id: int, db: Session = Depends(get_db)):
@@ -275,7 +275,7 @@ def unimport_blueprint_release(release_id: int, db: Session = Depends(get_db)):
     return result
 
 
-@router.post("/releases", response_model=BlueprintReleaseResponse, dependencies=[Depends(require_operator)])
+@router.post("/releases", response_model=BlueprintReleaseResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("create blueprint release")
 def create_blueprint_release(release_data: BlueprintReleaseCreate = Body(...), db: Session = Depends(get_db)):
     result = BlueprintCatalogService(db).create_release(release_data)
@@ -284,7 +284,7 @@ def create_blueprint_release(release_data: BlueprintReleaseCreate = Body(...), d
 
 
 @router.patch(
-    "/releases/{release_id}/state", response_model=BlueprintReleaseResponse, dependencies=[Depends(require_operator)]
+    "/releases/{release_id}/state", response_model=BlueprintReleaseResponse, dependencies=[Depends(require_admin)]
 )
 @handle_route_errors("update blueprint release state")
 def update_blueprint_release_state(
@@ -300,7 +300,7 @@ def update_blueprint_release_state(
 @router.post(
     "/releases/{release_id}/import",
     response_model=BlueprintReleaseResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("import blueprint release")
 def import_blueprint_release(
@@ -327,7 +327,7 @@ class BlueprintReleaseVisibilityUpdate(BaseModel):
 @router.patch(
     "/releases/{release_id}/visibility",
     response_model=BlueprintReleaseResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("update blueprint release visibility")
 def update_blueprint_release_visibility(
@@ -350,7 +350,7 @@ def update_blueprint_release_visibility(
 @router.post(
     "/sources/{source_id}/prune",
     response_model=PruneResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("prune blueprint source")
 def prune_blueprint_source_releases(source_id: int, request: PruneRequest, db: Session = Depends(get_db)):

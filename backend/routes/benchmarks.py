@@ -28,9 +28,10 @@ from core.errors import BadRequestError, ConflictError, ForbiddenError, NotFound
 from database import get_db
 from models.benchmark import BenchmarkAgent
 from models.enums import BenchmarkAgentStatus, BenchmarkRunStatus, ProxyDeploymentStatus
+from models.kubernetes import KubernetesCluster
 from models.project import Project
 from models.system import User
-from routes.auth import get_current_user, require_operator, require_viewer
+from routes.auth import check_cluster_mutable, check_project_mutable, get_current_user, require_operator, require_viewer
 from schemas.benchmarks import (
     AgentHostCandidatesResponse,
     AgentHostProvisionResponse,
@@ -690,24 +691,12 @@ def mint_benchmark_agent_token(
     )
     response.headers["Cache-Control"] = "no-store"
 
-    cloud_creds = None
-    if agent.project_id:
-        try:
-            from models import Project
-            from services.credentials_service import get_cloud_credentials_only
-
-            project = db.query(Project).filter(Project.id == agent.project_id).first()
-            if project:
-                cloud_creds = get_cloud_credentials_only(project, db)
-        except Exception as e:
-            logger.warning("Could not resolve cloud credentials for agent %s: %s", agent.id, e)
-
     return BenchmarkAgentTokenResponse(
         agent_id=agent.id,
         agent_name=agent.name,
         token=token,
         expires_at=expires_at,
-        cloud_credentials=cloud_creds,
+        cloud_credentials=None,
     )
 
 
@@ -1099,15 +1088,27 @@ def delete_benchmark_agent(
 
 
 def _check_project_access(project_id: int, user: User, db: Session) -> Project:
-    """Raise NotFoundError/ForbiddenError if the user cannot access the project."""
+    """Raise NotFoundError/ForbiddenError if the user cannot mutate the project."""
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise NotFoundError("project", project_id)
     if effective_role(user) == "admin":
         return project
+    if getattr(project, "is_protected", False):
+        raise ForbiddenError("Protected flagship workspace — Platform Admin required")
     if project.user_id is not None and project.user_id != user.id:
         raise ForbiddenError("You don't have permission to access this project")
+    if project.user_id is not None:
+        check_project_mutable(user, project)
     return project
+
+
+def _check_benchmark_cluster_mutable(cluster_id: int, user: User, db: Session) -> None:
+    """Enforce cluster mutability for benchmark target & proxy deployments."""
+    cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+    if not cluster:
+        raise NotFoundError("cluster", cluster_id)
+    check_cluster_mutable(user, cluster, db)
 
 
 @router.post("/api/benchmarks/agent-hosts", response_model=BenchmarkAgentHostResponse, status_code=201)
@@ -1527,11 +1528,15 @@ def get_benchmark_target(target_id: int, db: Session = Depends(get_db)):
     "/api/benchmarks/targets",
     response_model=BenchmarkTargetResponse,
     status_code=201,
-    dependencies=[Depends(require_operator)],
 )
 @handle_route_errors("create benchmark target")
-def create_benchmark_target(data: BenchmarkTargetCreate, db: Session = Depends(get_db)):
+def create_benchmark_target(
+    data: BenchmarkTargetCreate,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """Create a new benchmark target."""
+    _check_benchmark_cluster_mutable(data.cluster_id, user, db)
     svc = BenchmarkTargetService(db)
     result = svc.create_target(data.model_dump())
     db.commit()
@@ -1541,22 +1546,37 @@ def create_benchmark_target(data: BenchmarkTargetCreate, db: Session = Depends(g
 @router.put(
     "/api/benchmarks/targets/{target_id}",
     response_model=BenchmarkTargetResponse,
-    dependencies=[Depends(require_operator)],
 )
 @handle_route_errors("update benchmark target")
-def update_benchmark_target(target_id: int, data: BenchmarkTargetUpdate, db: Session = Depends(get_db)):
+def update_benchmark_target(
+    target_id: int,
+    data: BenchmarkTargetUpdate,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """Update a benchmark target."""
     svc = BenchmarkTargetService(db)
-    result = svc.update_target(target_id, data.model_dump(exclude_unset=True))
+    existing = svc.get_target(target_id)
+    _check_benchmark_cluster_mutable(existing.cluster_id, user, db)
+    updates = data.model_dump(exclude_unset=True)
+    if "cluster_id" in updates and updates["cluster_id"] is not None and updates["cluster_id"] != existing.cluster_id:
+        _check_benchmark_cluster_mutable(updates["cluster_id"], user, db)
+    result = svc.update_target(target_id, updates)
     db.commit()
     return result
 
 
-@router.delete("/api/benchmarks/targets/{target_id}", status_code=204, dependencies=[Depends(require_operator)])
+@router.delete("/api/benchmarks/targets/{target_id}", status_code=204)
 @handle_route_errors("delete benchmark target")
-def delete_benchmark_target(target_id: int, db: Session = Depends(get_db)):
+def delete_benchmark_target(
+    target_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """Delete a benchmark target (cascades to proxy deployments)."""
     svc = BenchmarkTargetService(db)
+    existing = svc.get_target(target_id)
+    _check_benchmark_cluster_mutable(existing.cluster_id, user, db)
     svc.delete_target(target_id)
     db.commit()
 
@@ -1685,17 +1705,18 @@ def get_proxy_deployment(target_id: int, proxy_id: int, db: Session = Depends(ge
     "/api/benchmarks/targets/{target_id}/proxies",
     response_model=ProxyDeploymentResponse,
     status_code=201,
-    dependencies=[Depends(require_operator)],
 )
 @handle_route_errors("deploy proxy to target")
-def deploy_proxy(target_id: int, data: ProxyDeployRequest, db: Session = Depends(get_db)):
-    """Deploy a proxy to a target cluster.
-
-    Creates the ProxyDeployment record, then dispatches a Celery task
-    for async Helm install. Returns the record immediately with status='pending'.
-    The frontend polls or subscribes to WebSocket for deploy progress.
-    """
+def deploy_proxy(
+    target_id: int,
+    data: ProxyDeployRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
+    """Deploy a proxy to a target cluster."""
     svc = BenchmarkTargetService(db)
+    target = svc.get_target(target_id)
+    _check_benchmark_cluster_mutable(target.cluster_id, user, db)
     result = svc.deploy_proxy(target_id, data.model_dump())
     db.commit()
 
@@ -1714,28 +1735,39 @@ def deploy_proxy(target_id: int, data: ProxyDeployRequest, db: Session = Depends
 @router.put(
     "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}",
     response_model=ProxyDeploymentResponse,
-    dependencies=[Depends(require_operator)],
 )
 @handle_route_errors("update proxy deployment")
-def update_proxy_deployment(target_id: int, proxy_id: int, data: ProxyDeploymentUpdate, db: Session = Depends(get_db)):
+def update_proxy_deployment(
+    target_id: int,
+    proxy_id: int,
+    data: ProxyDeploymentUpdate,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
     """Update a proxy deployment."""
     svc = BenchmarkTargetService(db)
+    target = svc.get_target(target_id)
+    _check_benchmark_cluster_mutable(target.cluster_id, user, db)
     result = svc.update_proxy_deployment(target_id, proxy_id, data.model_dump(exclude_unset=True))
     db.commit()
     return result
 
 
 @router.delete(
-    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}", status_code=202, dependencies=[Depends(require_operator)]
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}",
+    status_code=202,
 )
 @handle_route_errors("undeploy proxy")
-def delete_proxy_deployment(target_id: int, proxy_id: int, db: Session = Depends(get_db)):
-    """Undeploy (Helm uninstall) a proxy, then delete the record.
-
-    Dispatches a Celery task for async Helm uninstall. Returns 202 Accepted.
-    The record is kept until uninstall completes (frontend can poll status).
-    """
+def delete_proxy_deployment(
+    target_id: int,
+    proxy_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
+    """Undeploy (Helm uninstall) a proxy, then delete the record."""
     svc = BenchmarkTargetService(db)
+    target = svc.get_target(target_id)
+    _check_benchmark_cluster_mutable(target.cluster_id, user, db)
     deploy = svc.get_proxy_deployment(target_id, proxy_id)
 
     # If the proxy was never actually deployed, just delete the record
@@ -1755,15 +1787,18 @@ def delete_proxy_deployment(target_id: int, proxy_id: int, db: Session = Depends
 @router.post(
     "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/redeploy",
     response_model=ProxyDeploymentResponse,
-    dependencies=[Depends(require_operator)],
 )
 @handle_route_errors("redeploy proxy")
-def redeploy_proxy(target_id: int, proxy_id: int, db: Session = Depends(get_db)):
-    """Redeploy a proxy after config change.
-
-    Resets status to 'pending' and dispatches a fresh Celery deploy task.
-    """
+def redeploy_proxy(
+    target_id: int,
+    proxy_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
+    """Redeploy a proxy after config change."""
     svc = BenchmarkTargetService(db)
+    target = svc.get_target(target_id)
+    _check_benchmark_cluster_mutable(target.cluster_id, user, db)
     result = svc.redeploy_proxy(target_id, proxy_id)
     db.commit()
 

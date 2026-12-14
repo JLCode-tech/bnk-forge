@@ -10,7 +10,9 @@ re-fetch from the cluster.
 """
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends
@@ -18,10 +20,11 @@ from kubernetes import client as k8s_client
 from kubernetes.client.rest import ApiException
 from sqlalchemy.orm import Session
 
+from core.cache import cache
 from core.errors import handle_route_errors
-from database import get_db
+from database import get_db, release_db_session
 from models import ConnectedOperator, KubernetesCluster
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_cluster_owner, require_cluster_read_access
 from schemas.bnk import BnkCanvasResponse, BnkDataResponse, BnkHealthEndpointResponse
 from schemas.f5bnk import F5PolicyGatewayAssociationsResponse, GatewayTopologyResponse
 from schemas.k8s import (
@@ -66,6 +69,32 @@ from services.proxy_translate_service import translate_to_bnk
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["k8s-f5bnk"])
+
+_tmm_stats_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bnk-tmm-bg-")
+_tmm_stats_inflight: set[int] = set()
+_tmm_stats_lock = Lock()
+
+
+def _schedule_tmm_stats_refresh(
+    api_client: k8s_client.ApiClient,
+    classified_pods: dict[str, list[dict]],
+    cluster_id: int,
+) -> None:
+    with _tmm_stats_lock:
+        if cluster_id in _tmm_stats_inflight:
+            return
+        _tmm_stats_inflight.add(cluster_id)
+
+    def _bg() -> None:
+        try:
+            fetch_tmm_traffic_stats(api_client, classified_pods, cluster_id=cluster_id, force=False)
+        except Exception:
+            logger.debug("Background TMM traffic stats refresh failed for cluster %d", cluster_id)
+        finally:
+            with _tmm_stats_lock:
+                _tmm_stats_inflight.discard(cluster_id)
+
+    _tmm_stats_executor.submit(_bg)
 
 
 # ============================================================================
@@ -163,7 +192,7 @@ def _build_bnk_context(cluster: KubernetesCluster, db: Session) -> dict[str, Any
 @router.get(
     "/k8s/clusters/{cluster_id}/f5bnk/data",
     response_model=BnkDataResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("fetch BNK data")
 def get_bnk_data(
@@ -198,15 +227,25 @@ def get_bnk_data(
     # Traffic stats map onto the analysed gateway listeners and egresses.
     analysed = {**data, "topology": topo["topology"], "dataPlane": topo["dataPlane"]}
 
-    # Traffic stats require the TMM debug sidecar.  Fetching them here keeps
-    # the unified response shape so all insight tabs share the same cache key.
-    # Errors are captured inside the trafficStats envelope; they never fail
-    # the whole /f5bnk/data request.
+    # Traffic stats require the TMM debug sidecar. Read cached bnk:tmm_stats:{id}
+    # non-blocking on cold miss (scheduling background refresh) so /f5bnk/data never
+    # blocks on cold kubectl exec probes unless force=True.
     try:
-        api_client = k8s_service.load_kubeconfig(cluster)
-        raw_stats = fetch_tmm_traffic_stats(
-            api_client, data.get("classified_pods", {}), cluster_id=cluster_id, force=force
-        )
+        cached_stats = None if force else cache.get(f"bnk:tmm_stats:{cluster_id}")
+        if cached_stats is not None:
+            release_db_session(db)
+            raw_stats = cached_stats
+        elif force:
+            api_client = k8s_service.load_kubeconfig(cluster)
+            release_db_session(db)
+            raw_stats = fetch_tmm_traffic_stats(
+                api_client, data.get("classified_pods", {}), cluster_id=cluster_id, force=force
+            )
+        else:
+            api_client = k8s_service.load_kubeconfig(cluster)
+            release_db_session(db)
+            _schedule_tmm_stats_refresh(api_client, data.get("classified_pods", {}), cluster_id)
+            raw_stats = None
         traffic_stats = analyze_traffic_stats(analysed, raw_stats)
     except Exception:
         logger.exception("Failed to collect TMM traffic stats for cluster %d", cluster_id)
@@ -236,7 +275,7 @@ def get_bnk_data(
 @router.get(
     "/k8s/clusters/{cluster_id}/f5bnk/health",
     response_model=BnkHealthEndpointResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get BNK health")
 def get_bnk_health(
@@ -257,7 +296,7 @@ def get_bnk_health(
 @router.get(
     "/k8s/clusters/{cluster_id}/f5bnk/gateway-topology",
     response_model=GatewayTopologyResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get gateway topology")
 def get_gateway_topology(
@@ -279,7 +318,7 @@ def get_gateway_topology(
 @router.get(
     "/k8s/clusters/{cluster_id}/f5bnk/canvas",
     response_model=BnkCanvasResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get topology canvas")
 def get_topology_canvas(
@@ -315,7 +354,7 @@ def get_topology_canvas(
 @router.get(
     "/k8s/clusters/{cluster_id}/f5bnk/policy-gateway-associations",
     response_model=F5PolicyGatewayAssociationsResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get policy-gateway associations")
 def get_policy_gateway_associations(
@@ -340,7 +379,7 @@ def get_policy_gateway_associations(
 
 @router.get(
     "/k8s/clusters/{cluster_id}/analyzers/{namespace}/{name}/runtime-metrics",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("fetch analyzer runtime metrics")
 def get_analyzer_metrics(
@@ -363,7 +402,7 @@ def get_analyzer_metrics(
 
 @router.get(
     "/k8s/clusters/{cluster_id}/analyzers/{namespace}/{name}/backend-health",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("fetch analyzer backend health")
 def get_backend_health_route(
@@ -388,7 +427,7 @@ def get_backend_health_route(
 # A2A Protocol
 # ============================================================================
 
-@router.get("/k8s/clusters/{cluster_id}/f5bnk/a2a/agents", dependencies=[Depends(require_viewer)])
+@router.get("/k8s/clusters/{cluster_id}/f5bnk/a2a/agents", dependencies=[Depends(require_cluster_read_access)])
 @handle_route_errors("discover A2A agents")
 def get_a2a_agents(
     cluster_id: int,
@@ -406,27 +445,40 @@ def get_a2a_agents(
     Reuses the shared BNK data fetch + topology analysis — no extra
     K8s API calls for the candidate list (probe adds one call per service).
     """
+    cache_key = (
+        f"a2a:agents:{cluster_id}:{probe}"
+        if not namespace
+        else f"a2a:agents:{cluster_id}:{probe}:{namespace}"
+    )
+    cached = cache.get(cache_key)
+    if isinstance(cached, dict):
+        release_db_session(db)
+        return cached
+
     k8s_service = KubernetesService(db)
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
 
     # include_nodes=True aligns the cache key with the other BNK insight endpoints.
     data = fetch_all_bnk_data(k8s_service, cluster_id, namespace, include_nodes=True)
+    release_db_session(db)
     topo = analyze_topology(data)
 
     agents = discover_a2a_agents(
         data, topo["topology"],
         api_client=api_client,
-        probe=True,
+        probe=probe,
     )
 
-    return {
+    response = {
         "agents": agents,
         "count": len(agents),
         "probed": probe,
         "cluster_id": cluster_id,
         "namespace": namespace,
     }
+    cache.set(cache_key, response, ttl_seconds=60)
+    return response
 
 
 # ============================================================================
@@ -436,7 +488,7 @@ def get_a2a_agents(
 @router.post(
     "/k8s/clusters/{cluster_id}/proxies/translate",
     response_model=ProxyTranslateResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("translate proxy to BNK")
 def translate_proxy_to_bnk(
@@ -602,7 +654,7 @@ def translate_proxy_to_bnk(
 @router.post(
     "/k8s/clusters/{cluster_id}/proxies/cis/translate",
     response_model=ProxyTranslateResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("translate CIS proxy to BNK")
 def translate_cis_to_bnk_route(
@@ -899,7 +951,7 @@ def _migration_to_response(m) -> ProxyMigrationResponse:  # type: ignore[return]
 @router.get(
     "/k8s/clusters/{cluster_id}/proxies/migrations",
     response_model=ProxyMigrationListResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("list proxy migrations")
 def list_proxy_migrations(
@@ -922,7 +974,7 @@ def list_proxy_migrations(
 @router.post(
     "/k8s/clusters/{cluster_id}/proxies/migrations",
     response_model=ProxyMigrationResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 @handle_route_errors("create proxy migration")
 def create_proxy_migration(
@@ -957,7 +1009,7 @@ def create_proxy_migration(
 @router.get(
     "/k8s/clusters/{cluster_id}/proxies/migrations/{migration_id}",
     response_model=ProxyMigrationResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get proxy migration")
 def get_proxy_migration(
@@ -979,7 +1031,7 @@ def get_proxy_migration(
 @router.post(
     "/k8s/clusters/{cluster_id}/proxies/migrations/{migration_id}/confirm-cutover",
     response_model=MigrationActionResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 @handle_route_errors("confirm proxy migration cutover")
 def confirm_proxy_migration_cutover(
@@ -1018,7 +1070,7 @@ def confirm_proxy_migration_cutover(
 @router.post(
     "/k8s/clusters/{cluster_id}/proxies/migrations/{migration_id}/confirm-teardown",
     response_model=MigrationActionResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 @handle_route_errors("confirm proxy migration teardown")
 def confirm_proxy_migration_teardown(
@@ -1056,7 +1108,7 @@ def confirm_proxy_migration_teardown(
 @router.post(
     "/k8s/clusters/{cluster_id}/proxies/migrations/{migration_id}/abort",
     response_model=MigrationActionResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 @handle_route_errors("abort proxy migration")
 def abort_proxy_migration(

@@ -154,7 +154,7 @@ class IBMCloudService:
                 "Content-Type": "application/json",
             },
             json={"query": f'type:resource-instance AND service_name:cloud-object-storage AND name:{instance_name}'},
-            timeout=15,
+            timeout=(5, 15),
         )
         if response.status_code in {401, 403}:
             raise BadRequestError("IBM Cloud API key is not authorized to search for COS instances")
@@ -195,7 +195,7 @@ class IBMCloudService:
                 "role": "Writer",
                 "parameters": {"HMAC": True},
             },
-            timeout=20,
+            timeout=(5, 20),
         )
         if response.status_code == 409:
             logger.info("IBM COS HMAC resource key already exists credential_name=%s; attempting reuse", credential_name)
@@ -241,7 +241,7 @@ class IBMCloudService:
                 "Authorization": f"Bearer {access_token}",
                 "Accept": "application/json",
             },
-            timeout=15,
+            timeout=(5, 15),
         )
         if not response.ok:
             logger.warning(
@@ -282,7 +282,7 @@ class IBMCloudService:
                 "Content-Type": "application/json",
             },
             json={"query": "type:resource-instance AND service_name:cloud-object-storage"},
-            timeout=15,
+            timeout=(5, 15),
         )
         if response.status_code in {401, 403}:
             raise BadRequestError("IBM Cloud API key is not authorized to search for COS instances")
@@ -338,7 +338,7 @@ class IBMCloudService:
                     "grant_type": "urn:ibm:params:oauth:grant-type:apikey",
                     "apikey": api_key,
                 },
-                timeout=10,
+                timeout=(5, 15),
             )
         except requests.Timeout as e:
             raise ServiceError("ibm_cloud", "IBM Cloud IAM token request timed out") from e
@@ -395,7 +395,7 @@ def list_roks_clusters_from_template(template: CloudCredentialTemplate) -> list[
     response = requests.get(
         IBM_CONTAINERS_V1_URL,
         headers=headers,
-        timeout=30,
+        timeout=(5, 20),
     )
     if response.status_code in {401, 403}:
         raise RuntimeError("IBM Cloud API key is not authorized to list clusters")
@@ -431,7 +431,7 @@ def describe_roks_cluster(name: str, access_token: str) -> dict[str, Any]:
             "Authorization": f"Bearer {access_token}",
             "Accept": "application/json",
         },
-        timeout=30,
+        timeout=(5, 20),
     )
     if not response.ok:
         raise RuntimeError(f"IBM Cloud cluster config fetch failed: {response.status_code}")

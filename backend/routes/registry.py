@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import BadRequestError, NotFoundError, handle_route_errors
 from database import get_db
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from services.registry_service import RegistryService
 
 logger = logging.getLogger(__name__)
@@ -125,7 +125,7 @@ def get_registry_module_versions(
     return {"namespace": namespace, "name": name, "provider": provider, "versions": versions}
 
 
-@router.post("/import", dependencies=[Depends(require_operator)])
+@router.post("/import", dependencies=[Depends(require_admin)])
 @handle_route_errors("import registry module")
 def import_registry_module(
     import_data: RegistryModuleImport,
@@ -148,7 +148,7 @@ def import_registry_module(
     return {"success": True, "message": "Module imported", "module": _module_payload(module)}
 
 
-@router.post("/import-git", dependencies=[Depends(require_operator)])
+@router.post("/import-git", dependencies=[Depends(require_admin)])
 @handle_route_errors("import public git module")
 def import_public_git_module(import_data: RegistryGitImport, db: Session = Depends(get_db)):
     """Import a module from a public git URL pinned to a ref."""
@@ -164,7 +164,7 @@ def import_public_git_module(import_data: RegistryGitImport, db: Session = Depen
     return {"success": True, "message": "Module imported from git", "module": _module_payload(module)}
 
 
-@router.post("/import-tfc", dependencies=[Depends(require_operator)])
+@router.post("/import-tfc", dependencies=[Depends(require_admin)])
 @handle_route_errors("import TFC private module")
 def import_tfc_private_module(import_data: RegistryTFCImport, db: Session = Depends(get_db)):
     """Import a Terraform Cloud private module using a credential template's TFC token."""
@@ -196,7 +196,7 @@ def check_module_updates(module_id: int, db: Session = Depends(get_db)):
         raise NotFoundError("module", module_id)
 
 
-@router.post("/modules/{module_id}/upgrade", dependencies=[Depends(require_operator)])
+@router.post("/modules/{module_id}/upgrade", dependencies=[Depends(require_admin)])
 @handle_route_errors("upgrade registry module")
 def upgrade_registry_module(
     module_id: int,

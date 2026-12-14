@@ -206,14 +206,24 @@ def exec_debug_command(
         # Read output (resp is a WSClient when _preload_content=False)
         stdout_data = ""
         stderr_data = ""
+        max_output_bytes = 2 * 1024 * 1024
+        deadline = time.monotonic() + max(1.0, float(timeout))
 
-        # Collect output until the channel closes
+        # Collect output until the channel closes or monotonic deadline expires
         while resp.is_open():
-            resp.update(timeout=timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                resp.close()
+                raise TimeoutError(f"Pod exec timed out after {timeout}s")
+            resp.update(timeout=min(1.0, remaining))
             if resp.peek_stdout():
-                stdout_data += resp.read_stdout()
+                chunk = resp.read_stdout()
+                if len(stdout_data) < max_output_bytes:
+                    stdout_data += chunk[: max_output_bytes - len(stdout_data)]
             if resp.peek_stderr():
-                stderr_data += resp.read_stderr()
+                chunk = resp.read_stderr()
+                if len(stderr_data) < max_output_bytes:
+                    stderr_data += chunk[: max_output_bytes - len(stderr_data)]
 
         # Get exit code — may raise ValueError for distroless containers
         # (see LESSONS.md gotcha about WSClient.returncode)

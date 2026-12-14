@@ -16,7 +16,7 @@ from core.encryption import decrypt_value_or_none
 from core.errors import BadRequestError, ForbiddenError, NotFoundError, handle_route_errors
 from database import get_db
 from models import ApplicationSetting, CloudCredentialTemplate, ModuleLibrary, Project
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from schemas.catalog_lifecycle import ModuleActivationRequest, ModuleActivationResponse
 from services.defaults_service import get_default
 from services.git_auth_service import GitAuthService
@@ -263,7 +263,7 @@ def get_providers(db: Session = Depends(get_db)):
     return result
 
 
-@router.post("/sync", dependencies=[Depends(require_operator)])
+@router.post("/sync", dependencies=[Depends(require_admin)])
 @handle_route_errors("sync module catalog")
 def sync_catalog(force: bool = False, db: Session = Depends(get_db)):
     """
@@ -404,7 +404,7 @@ def get_module_library_version(db: Session = Depends(get_db)):
     return result
 
 
-@router.post("/user-modules/validate", dependencies=[Depends(require_operator)])
+@router.post("/user-modules/validate", dependencies=[Depends(require_admin)])
 def validate_git_source(request: GitSourceValidation, db: Session = Depends(get_db)):
     """
     Validate a git source before adding it as a module
@@ -428,7 +428,7 @@ def validate_git_source(request: GitSourceValidation, db: Session = Depends(get_
     }
 
 
-@router.post("/user-modules/extract-metadata", dependencies=[Depends(require_operator)])
+@router.post("/user-modules/extract-metadata", dependencies=[Depends(require_admin)])
 def extract_module_metadata(request: MetadataExtraction, db: Session = Depends(get_db)):
     """
     Extract metadata from a Terraform module without adding it to the catalog
@@ -458,7 +458,7 @@ def extract_module_metadata(request: MetadataExtraction, db: Session = Depends(g
     }
 
 
-@router.post("/user-modules", dependencies=[Depends(require_operator)])
+@router.post("/user-modules", dependencies=[Depends(require_admin)])
 @handle_route_errors("save user module")
 def create_user_module(module: UserModuleCreate, db: Session = Depends(get_db)):
     """
@@ -531,7 +531,7 @@ def list_module_versions(module_id: int, db: Session = Depends(get_db)):
     return {"success": True, "current_version": module.version, "branches": result["branches"], "tags": result["tags"]}
 
 
-@router.put("/user-modules/{module_id}/version", dependencies=[Depends(require_operator)])
+@router.put("/user-modules/{module_id}/version", dependencies=[Depends(require_admin)])
 @handle_route_errors("save module version update")
 def update_module_version(module_id: int, request: VersionUpdate, db: Session = Depends(get_db)):
     """
@@ -550,7 +550,7 @@ def update_module_version(module_id: int, request: VersionUpdate, db: Session = 
     return {"success": True, "message": f"Module updated to version {request.new_version}"}
 
 
-@router.delete("/user-modules/{module_id}", dependencies=[Depends(require_operator)])
+@router.delete("/user-modules/{module_id}", dependencies=[Depends(require_admin)])
 @handle_route_errors("delete user module")
 def delete_user_module(module_id: int, db: Session = Depends(get_db)):
     """
@@ -590,7 +590,7 @@ def delete_user_module(module_id: int, db: Session = Depends(get_db)):
     return {"success": True, "message": f'Module "{deleted_name}" deleted successfully'}
 
 
-@router.post("/{module_id}/activate", response_model=ModuleActivationResponse, dependencies=[Depends(require_operator)])
+@router.post("/{module_id}/activate", response_model=ModuleActivationResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("activate catalog module")
 def activate_catalog_module(module_id: int, body: ModuleActivationRequest, db: Session = Depends(get_db)):
     from services.catalog_lifecycle_service import activate_module

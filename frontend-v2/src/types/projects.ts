@@ -197,9 +197,11 @@ export interface Project {
   credential_template?: CloudCredentialTemplate;
   ssh_credential_id?: number;
   ssh_credential?: SSHCredential;
-  // MU-001: Ownership
+  // MU-001: Ownership & Estate Protection
   user_id?: number;
   owner_username?: string;
+  visibility?: 'private' | 'team' | 'public';
+  is_protected?: boolean;
   // Backend configuration
   backend_type?: string; // "local" or "s3"
   state_storage_provider?: string;
@@ -230,6 +232,7 @@ export interface ProjectCreateData {
   credential_template_id?: number;
   ssh_credential_id?: number;
   target_platform_profile?: string;
+  visibility?: 'private' | 'team' | 'public';
 }
 
 /**
@@ -250,4 +253,5 @@ export interface ProjectUpdateData {
   ssh_credential_id?: number;
   color?: string;
   icon?: string;
+  visibility?: 'private' | 'team' | 'public';
 }

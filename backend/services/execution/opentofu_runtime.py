@@ -23,11 +23,13 @@ import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -135,10 +137,24 @@ def _stream_subprocess(
             _deliver(pending)
             pending = ""
 
+    def _kill_proc_tree(p: Any) -> None:
+        pid = getattr(p, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            p.kill()
+        except Exception:  # noqa: BLE001 — process may have already exited
+            pass
+
     # ``with Popen(...)`` guarantees the pipes are closed on every exit path,
     # exactly like the ``with Popen`` inside ``subprocess.run``. bufsize=0 keeps
     # the parent side unbuffered so our ``os.read`` on the fd sees bytes as soon
     # as the child writes them (line streaming, issue #195).
+    # ``start_new_session=True`` places tofu + terraform-provider-* children in
+    # their own process group so _kill_proc_tree reaps the entire tree on abort.
     with subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -146,6 +162,7 @@ def _stream_subprocess(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         bufsize=0,
+        start_new_session=True,
     ) as proc:
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
@@ -176,7 +193,7 @@ def _stream_subprocess(
             # callers' graceful ``except subprocess.TimeoutExpired`` branch. Raise
             # TimeoutExpired first, with the partial output accumulated so far.
             if timed_out:
-                proc.kill()
+                _kill_proc_tree(proc)
                 raise subprocess.TimeoutExpired(cmd, timeout, output="".join(chunks))
 
             # Genuine EOF on all pipe write ends. Flush any bytes buffered inside
@@ -192,16 +209,13 @@ def _stream_subprocess(
             try:
                 proc.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _kill_proc_tree(proc)
                 raise subprocess.TimeoutExpired(cmd, timeout, output="".join(chunks))
         except BaseException:
             # Any abrupt exit — SoftTimeLimitExceeded, KeyboardInterrupt,
             # UnicodeDecodeError, OSError, … — must not orphan a live child.
             # Mirror CPython's ``subprocess.run``: kill, then re-raise.
-            try:
-                proc.kill()
-            except Exception:  # noqa: BLE001 — process may have already exited
-                pass
+            _kill_proc_tree(proc)
             raise
 
     return proc.returncode, "".join(chunks)
@@ -1383,7 +1397,7 @@ class OpenTofuRuntime:
             name = base
             if name in used_names:
                 rel = os.path.relpath(target_clone_abs, clone_root_abs)
-                digest = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:8]
+                digest = hashlib.sha1(rel.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
                 name = f"{base}-{digest}"
             used_names.add(name)
             copied[target_clone_abs] = name

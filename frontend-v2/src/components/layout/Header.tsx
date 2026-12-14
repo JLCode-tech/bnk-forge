@@ -42,6 +42,29 @@ import { formatTimeAgo } from "@/lib/time-utils";
 import { navigationSections } from "./nav-sections";
 import { getRouteHandle, type RouteHandle } from "@/router";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
+import { useAuthStore } from "@/stores/authStore";
+import { useRole } from "@/hooks/useRole";
+
+const ROLE_PILL_CONFIG = {
+  admin: { label: "Admin", className: "border-primary/40 bg-primary/10 text-primary" },
+  operator: { label: "SA-SE", className: "border-info/40 bg-info/10 text-info" },
+  viewer: { label: "Viewer · Read-Only", className: "border-border bg-muted/60 text-muted-foreground" },
+} as const;
+
+export function RolePill() {
+  const user = useAuthStore((s) => s.user);
+  if (!user) return null;
+  const cfg = ROLE_PILL_CONFIG[user.role] ?? ROLE_PILL_CONFIG.viewer;
+  return (
+    <span
+      data-testid="role-pill"
+      title={`Signed in as ${user.username} (${cfg.label})`}
+      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${cfg.className}`}
+    >
+      {cfg.label}
+    </span>
+  );
+}
 
 function MaintenanceBanner() {
   const { data: maintenance, isLoading } = useMaintenanceStatus();
@@ -482,6 +505,8 @@ export function Header() {
       ? lastBreadcrumb.href
       : undefined;
 
+  const { isAdmin } = useRole();
+
   return (
     <header className="border-b bg-card">
       {/* Maintenance mode banner */}
@@ -501,7 +526,7 @@ export function Header() {
             <ShieldAlert className="h-3 w-3 mr-1" />
             Deployments locked
           </Badge>
-          {location.pathname !== "/system" && (
+          {isAdmin && location.pathname !== "/system" && (
             <Link
               to="/system?tab=monitor"
               className="ml-2 text-xs underline underline-offset-2 opacity-80 hover:opacity-100"
@@ -548,8 +573,11 @@ export function Header() {
 
         {/* Right side: Actions */}
         <div className="flex items-center gap-2">
-          {/* Backend process metrics strip */}
-          <ProcessMetricsBar />
+          {/* Admin-only backend process metrics strip */}
+          {isAdmin && <ProcessMetricsBar />}
+
+          {/* Current user role indicator */}
+          <RolePill />
 
           {/* Global Search / Command Palette Trigger */}
           <Button

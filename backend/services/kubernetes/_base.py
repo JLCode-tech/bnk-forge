@@ -596,34 +596,33 @@ class KubernetesServiceBase:
                 return cached[0]
             try:
                 from core.cache import cache
+                from core.encryption import decrypt_value
 
                 redis_cached = cache.get(f"k8s:gcp_token:{client_email}")
-                if redis_cached:
-                    cls._gcp_token_cache[client_email] = (redis_cached, now + 300)
-                    return redis_cached
+                if redis_cached and isinstance(redis_cached, str):
+                    decrypted = decrypt_value(redis_cached)
+                    if decrypted:
+                        cls._gcp_token_cache[client_email] = (decrypted, now + 300)
+                        return decrypted
             except Exception:
                 pass
 
         try:
-            from google.auth.transport.requests import Request
+            from google.auth.transport.requests import Request  # noqa: F401
             from google.oauth2 import service_account
         except ImportError:
             logger.warning("google-auth not available — cannot generate GCP token natively")
             return None
 
         try:
-            import requests
+            from services.gcp_service import gcp_auth_request
 
             credentials = service_account.Credentials.from_service_account_info(
                 sa_info,
                 scopes=["https://www.googleapis.com/auth/cloud-platform"],
             )
-            session = requests.Session()
-            try:
-                credentials.refresh(Request(session=session))
-            except Exception:
-                session.verify = False
-                credentials.refresh(Request(session=session))
+            with gcp_auth_request() as auth_req:
+                credentials.refresh(auth_req)
 
             token = credentials.token
             if token and client_email:
@@ -640,8 +639,13 @@ class KubernetesServiceBase:
                 cls._gcp_token_cache[client_email] = (token, now + ttl)
                 try:
                     from core.cache import cache
+                    from core.encryption import encrypt_value
 
-                    cache.set(f"k8s:gcp_token:{client_email}", token, ttl_seconds=int(ttl))
+                    cache.set(
+                        f"k8s:gcp_token:{client_email}",
+                        encrypt_value(token),
+                        ttl_seconds=int(ttl),
+                    )
                 except Exception:
                     pass
             logger.info(
@@ -659,13 +663,28 @@ class KubernetesServiceBase:
     def _generate_azure_token(cls, tenant_id: str, client_id: str, client_secret: str) -> str | None:
         """
         Generate an AKS bearer token using Azure OAuth2 client_credentials flow.
-        Cached in-memory for 45 minutes (Azure tokens are valid for 60-90 minutes).
+        Cached in-memory and encrypted in Redis across workers.
         """
-        cache_key = f"{tenant_id}:{client_id}"
+        import hashlib
+
+        secret_tag = hashlib.sha256(client_secret.encode("utf-8")).hexdigest()[:12]
+        cache_key = f"{tenant_id}:{client_id}:{secret_tag}"
         now = time.time()
         cached = cls._azure_token_cache.get(cache_key)
         if cached and cached[1] > now:
             return cached[0]
+        try:
+            from core.cache import cache
+            from core.encryption import decrypt_value
+
+            redis_cached = cache.get(f"k8s:azure_token:{cache_key}")
+            if redis_cached and isinstance(redis_cached, str):
+                decrypted = decrypt_value(redis_cached)
+                if decrypted:
+                    cls._azure_token_cache[cache_key] = (decrypted, now + 300)
+                    return decrypted
+        except Exception:
+            pass
 
         from services.azure_oauth_service import request_azure_oauth_token
 
@@ -688,6 +707,17 @@ class KubernetesServiceBase:
                 expires_in = token_data.get("expires_in", 3600)
                 ttl = max(60, expires_in - 300)
                 cls._azure_token_cache[cache_key] = (token, now + ttl)
+                try:
+                    from core.cache import cache
+                    from core.encryption import encrypt_value
+
+                    cache.set(
+                        f"k8s:azure_token:{cache_key}",
+                        encrypt_value(token),
+                        ttl_seconds=int(ttl),
+                    )
+                except Exception:
+                    pass
                 return token
         except Exception as e:
             logger.error("Failed to fetch AKS OAuth bearer token from Azure: %s", e)

@@ -72,6 +72,9 @@ def helm_release_lock(db, cluster_id: int, release_name: str):
         release_name,
     )
     db.execute(sa.text("SELECT pg_advisory_lock(:key)"), {"key": key})
+    # End the open transaction immediately so Postgres does not sit idle in transaction
+    # across long-running Helm CLI subprocesses; session-level pg_advisory_lock remains held.
+    db.commit()
     logger.debug(
         "helm_release_lock: acquired advisory lock key=%d cluster=%d release=%s",
         key,
@@ -126,7 +129,7 @@ def _release_helm_lock(db, key: int, cluster_id: int, release_name: str) -> None
 # ── Read tasks (fast ops, short-poll from route) ────────────────────────────
 
 
-@celery_app.task(name="tasks.helm.list_releases")
+@celery_app.task(name="tasks.helm.list_releases", soft_time_limit=900, time_limit=960)
 def list_releases(cluster_id: int, namespace: str | None, all_namespaces: bool) -> dict:
     with get_db_context() as db:
         try:
@@ -145,7 +148,7 @@ def list_releases(cluster_id: int, namespace: str | None, all_namespaces: bool) 
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.get_release")
+@celery_app.task(name="tasks.helm.get_release", soft_time_limit=900, time_limit=960)
 def get_release(cluster_id: int, release_name: str, namespace: str) -> dict:
     with get_db_context() as db:
         try:
@@ -164,7 +167,7 @@ def get_release(cluster_id: int, release_name: str, namespace: str) -> dict:
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.release_history")
+@celery_app.task(name="tasks.helm.release_history", soft_time_limit=900, time_limit=960)
 def release_history(cluster_id: int, release_name: str, namespace: str, max_revisions: int) -> dict:
     with get_db_context() as db:
         try:
@@ -184,7 +187,7 @@ def release_history(cluster_id: int, release_name: str, namespace: str, max_revi
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.release_values")
+@celery_app.task(name="tasks.helm.release_values", soft_time_limit=900, time_limit=960)
 def release_values(cluster_id: int, release_name: str, namespace: str, all_values: bool) -> dict:
     with get_db_context() as db:
         try:
@@ -204,7 +207,7 @@ def release_values(cluster_id: int, release_name: str, namespace: str, all_value
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.release_manifest")
+@celery_app.task(name="tasks.helm.release_manifest", soft_time_limit=900, time_limit=960)
 def release_manifest(cluster_id: int, release_name: str, namespace: str, revision: int | None) -> dict:
     with get_db_context() as db:
         try:
@@ -224,7 +227,7 @@ def release_manifest(cluster_id: int, release_name: str, namespace: str, revisio
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.release_compare")
+@celery_app.task(name="tasks.helm.release_compare", soft_time_limit=900, time_limit=960)
 def release_compare(
     cluster_id: int,
     release_name: str,
@@ -254,7 +257,7 @@ def release_compare(
 # ── Write tasks (long-running, immediate enqueue) ───────────────────────────
 
 
-@celery_app.task(name="tasks.helm.install_release")
+@celery_app.task(name="tasks.helm.install_release", soft_time_limit=900, time_limit=960)
 def install_release(
     cluster_id: int,
     release_name: str,
@@ -290,7 +293,7 @@ def install_release(
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.upgrade_release")
+@celery_app.task(name="tasks.helm.upgrade_release", soft_time_limit=900, time_limit=960)
 def upgrade_release(
     cluster_id: int,
     release_name: str,
@@ -326,7 +329,7 @@ def upgrade_release(
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.rollback_release")
+@celery_app.task(name="tasks.helm.rollback_release", soft_time_limit=900, time_limit=960)
 def rollback_release(
     cluster_id: int,
     release_name: str,
@@ -356,7 +359,7 @@ def rollback_release(
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.uninstall_release")
+@celery_app.task(name="tasks.helm.uninstall_release", soft_time_limit=900, time_limit=960)
 def uninstall_release(
     cluster_id: int,
     release_name: str,
@@ -386,7 +389,7 @@ def uninstall_release(
             return {"success": False, "error": str(e)}
 
 
-@celery_app.task(name="tasks.helm.test_release")
+@celery_app.task(name="tasks.helm.test_release", soft_time_limit=900, time_limit=960)
 def test_release(cluster_id: int, release_name: str, namespace: str, timeout: str) -> dict:
     with get_db_context() as db:
         try:

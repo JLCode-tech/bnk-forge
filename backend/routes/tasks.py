@@ -400,15 +400,15 @@ def cancel_task(
     # Revoke the Celery task
     celery_app.control.revoke(task.celery_task_id, terminate=True, signal="SIGTERM")
 
-    # CP-006: Release workspace lock held by the cancelled task
-    if task.module_id and task.project_id:
+    # CP-006: Release module entity lock held by the cancelled task
+    if task.module_id:
         try:
-            from services.workspace_lock_service import get_lock_service
-            lock_service = get_lock_service()
-            lock_service.force_release(task.project_id, task.module_id)
-            logger.info(f"Released workspace lock for project={task.project_id}, module={task.module_id}")
+            from services.entity_lock import EntityLockService
+
+            EntityLockService(db, "project_modules").force_release(task.module_id)
+            logger.info(f"Released module lock for project={task.project_id}, module={task.module_id}")
         except Exception as lock_err:
-            logger.warning(f"Failed to release workspace lock on cancel: {lock_err}")
+            logger.warning(f"Failed to release module lock on cancel: {lock_err}")
 
     # Update task status
     task.status = "cancelled"

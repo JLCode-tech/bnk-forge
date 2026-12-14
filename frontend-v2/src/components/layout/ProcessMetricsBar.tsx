@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Cpu, MemoryStick, ArrowDownUp } from 'lucide-react';
 import { systemApi } from '@/lib/api/system';
 import { queryKeys } from '@/lib/queryKeys';
+import { useRole } from '@/hooks/useRole';
 import type { ProcessMetrics } from '@/types/system';
 
 // Visibility gate — mirrors the local helper in useSystem.ts / useFleet.ts.
@@ -33,12 +34,14 @@ function formatRate(bytesPerSec: number): string {
 }
 
 export function ProcessMetricsBar() {
+  const { isAdmin } = useRole();
   const isVisible = useDocumentVisibility();
 
   const { data } = useQuery<ProcessMetrics>({
     queryKey: queryKeys.system.processMetrics(),
     queryFn: systemApi.getProcessMetrics,
-    refetchInterval: isVisible ? 20_000 : false,
+    enabled: isAdmin,
+    refetchInterval: isAdmin && isVisible ? 20_000 : false,
     refetchIntervalInBackground: false,
     staleTime: 10_000,
   });
@@ -62,7 +65,7 @@ export function ProcessMetricsBar() {
     prevSampleRef.current = data;
   }, [data]);
 
-  if (!data) {
+  if (!isAdmin || !data) {
     return null;
   }
 

@@ -66,6 +66,7 @@ const editProjectSchema = z.object({
     .optional(),
   region: z.string().optional(),
   backend_type: z.string().optional(),
+  visibility: z.enum(['private', 'team', 'public']).default('private'),
 });
 
 type EditProjectFormData = z.infer<typeof editProjectSchema>;
@@ -84,6 +85,7 @@ export function EditProjectDialog({ open, onOpenChange, project }: EditProjectDi
       project_type: undefined,
       region: undefined,
       backend_type: undefined,
+      visibility: 'private',
     },
   });
 
@@ -115,6 +117,7 @@ export function EditProjectDialog({ open, onOpenChange, project }: EditProjectDi
         project_type: project.project_type as ProjectType | undefined,
         region: project.region,
         backend_type: project.backend_type,
+        visibility: (project.visibility as 'private' | 'team' | 'public') || 'private',
       });
     }
   }, [project, form]);
@@ -154,6 +157,7 @@ export function EditProjectDialog({ open, onOpenChange, project }: EditProjectDi
       region: values.region,
       backend_type: values.backend_type,
       state_config: stateConfig,
+      visibility: values.visibility,
     };
 
     try {
@@ -250,6 +254,31 @@ export function EditProjectDialog({ open, onOpenChange, project }: EditProjectDi
                         {...field}
                       />
                     </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name="visibility"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Visibility</FormLabel>
+                    <Select
+                      value={field.value === 'team' ? 'public' : (field.value || 'private')}
+                      onValueChange={(value) => field.onChange(value as 'private' | 'public')}
+                    >
+                      <FormControl>
+                        <SelectTrigger aria-label="Visibility">
+                          <SelectValue placeholder="Select visibility" />
+                        </SelectTrigger>
+                      </FormControl>
+                      <SelectContent>
+                        <SelectItem value="private">Private (Owner &amp; Platform Admins)</SelectItem>
+                        <SelectItem value="public">Shared (Readable by SA-SEs &amp; Viewers)</SelectItem>
+                      </SelectContent>
+                    </Select>
                     <FormMessage />
                   </FormItem>
                 )}

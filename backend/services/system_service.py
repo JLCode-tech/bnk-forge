@@ -157,20 +157,22 @@ class SystemService:
 
     _BNK_CONSUMPTION_CACHE_KEY = "system:bnk_consumption"
     _BNK_CONSUMPTION_TTL_SECONDS = 60
+    _BNK_CONSUMPTION_SWR_HARD_TTL_SECONDS = 300
     _BNK_CONSUMPTION_DEADLINE_SECONDS = 12
     _BNK_CONSUMPTION_LAST_GOOD_TTL = 300
 
-    def get_bnk_consumption(self) -> dict[str, Any]:
+    def get_bnk_consumption(self, *, force_refresh: bool = False) -> dict[str, Any]:
         """
         Aggregate BNK resource consumption across all clusters.
 
         Combines ``fetch_all_bnk_data`` with pod metrics to produce a
         fleet-wide summary plus a per-cluster breakdown split by control
-        plane vs data plane. Results are cached in-memory for 20 seconds.
+        plane vs data plane. Results are SWR-cached (60s soft / 300s hard).
         """
-        cached = cache.get(self._BNK_CONSUMPTION_CACHE_KEY)
-        if cached is not None:
-            return cached
+        if not force_refresh:
+            cached = cache.get(self._BNK_CONSUMPTION_CACHE_KEY)
+            if cached is not None:
+                return cached
 
         from models.kubernetes import KubernetesCluster
 
@@ -321,7 +323,15 @@ class SystemService:
             "fleet_summary": aggregate_fleet_summary(cluster_results),
             "clusters": cluster_results,
         }
-        cache.set(self._BNK_CONSUMPTION_CACHE_KEY, result, ttl_seconds=self._BNK_CONSUMPTION_TTL_SECONDS)
+        if hasattr(cache, "set_swr") and isinstance(getattr(cache, "set_swr", None), object):
+            cache.set_swr(
+                self._BNK_CONSUMPTION_CACHE_KEY,
+                result,
+                soft_ttl=self._BNK_CONSUMPTION_TTL_SECONDS,
+                hard_ttl=self._BNK_CONSUMPTION_SWR_HARD_TTL_SECONDS,
+            )
+        else:
+            cache.set(self._BNK_CONSUMPTION_CACHE_KEY, result, ttl_seconds=self._BNK_CONSUMPTION_TTL_SECONDS)
         return result
 
     # ================================================================
