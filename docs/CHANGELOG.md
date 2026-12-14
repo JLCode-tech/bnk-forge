@@ -4,6 +4,13 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.6.5 (2026-12-14) — patch bump
+
+- fix(release): promote staging to main for v4.6.5 (#43)
+- fix(ci): grant release e2e-gate actions:read and proxy /mcp on frontend nginx (#42)
+- fix(security): enforce /mcp bearer auth, 3-role estate protection, and zero-403 UI (#41)
+- fix(infra,swr): harden CVE/container hygiene, external I/O resilience, and 45s SWR pre-warming (#40)
+
 ## v4.6.4 (2026-12-11) — patch bump
 
 - Merge pull request #39 from JLCode-tech/staging
