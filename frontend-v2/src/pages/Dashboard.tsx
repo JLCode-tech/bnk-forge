@@ -14,6 +14,7 @@ import { ErrorState } from "@/components/ui/error-state";
 import { SectionCard } from "@/components/ui/section-card";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { PageShell } from "@/components/layout/PageShell";
+import { RoleGuard } from "@/components/layout/RoleGuard";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
 import { useRecentDeployments } from "@/hooks/useDeployments";
 import { useProjects } from "@/hooks/useProjects";
@@ -267,7 +268,7 @@ export default function Dashboard() {
         onRefresh={refresh}
         isRefreshing={isRefreshing}
         actions={
-          <>
+          <RoleGuard require="operator">
             <Button
               variant="outline"
               size="sm"
@@ -285,7 +286,7 @@ export default function Dashboard() {
               <Rocket className="h-3.5 w-3.5" />
               New Project
             </Button>
-          </>
+          </RoleGuard>
         }
       />
 

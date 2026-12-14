@@ -234,3 +234,37 @@ class TestLicensingStatusContracts:
         assert data["success"] is True
         assert data["message"] == "receipt accepted"
         assert "operator_dispatch" not in data or data["operator_dispatch"] is None
+
+    @patch("routes.licensing.legacy_get_license_status")
+    @patch("routes.licensing._try_operator_dispatch", return_value=None)
+    def test_passive_status_falls_back_to_cached_db_verification(
+        self,
+        _mock_dispatch,
+        mock_legacy_status,
+        client,
+        db,
+        viewer_headers,
+    ):
+        from models import KubernetesCluster
+        from services.qkview_service import QKViewError
+
+        cluster = db.get(KubernetesCluster, 10)
+        cluster.meta_data = {
+            "cwc_license_verification": {
+                "verified": True,
+                "license_state": "Verification Complete",
+                "digital_asset_id": "asset-demo-10",
+                "license_expiry_date": "2027-01-13T00:59:19Z",
+                "license_expiry_days": 29,
+            }
+        }
+        db.commit()
+        mock_legacy_status.side_effect = QKViewError("CWC client pod not running", 503)
+
+        resp = client.get("/api/licensing/10/status?create_client_pod=false", headers=viewer_headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is True
+        assert body["passive_source"] == "cached_db"
+        assert body["license_state"] == "Verification Complete"
+        assert body["digital_asset_id"] == "asset-demo-10"

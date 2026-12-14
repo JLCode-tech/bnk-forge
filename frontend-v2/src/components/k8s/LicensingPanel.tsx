@@ -26,6 +26,7 @@ import {
 import { useCWCAPISetup, useCWCAPISetupStatus } from "@/hooks/useQKView";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { RoleGuard } from "@/components/layout/RoleGuard";
 import {
   Card,
   CardContent,
@@ -462,7 +463,7 @@ export function LicensingPanel({ clusterId }: LicensingPanelProps) {
   return (
     <div className="space-y-6">
       {/* CWC Connectivity Status */}
-      {cwcStatus && (
+      {cwcStatus && cwcStatus.cwc_service_found && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="flex items-center gap-2">
@@ -528,21 +529,23 @@ export function LicensingPanel({ clusterId }: LicensingPanelProps) {
                       />
                     </div>
                   </div>
-                  <Button
-                    size="sm"
-                    onClick={handleSetupCwcCerts}
-                    disabled={
-                      cwcApiSetupMutation.isPending ||
-                      !cwcApiSetupStatus.cert_manager_available
-                    }
-                  >
-                    {cwcApiSetupMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                    ) : (
-                      <Wrench className="h-3.5 w-3.5 mr-1.5" />
-                    )}
-                    Setup CWC mTLS
-                  </Button>
+                  <RoleGuard require="operator">
+                    <Button
+                      size="sm"
+                      onClick={handleSetupCwcCerts}
+                      disabled={
+                        cwcApiSetupMutation.isPending ||
+                        !cwcApiSetupStatus.cert_manager_available
+                      }
+                    >
+                      {cwcApiSetupMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                      ) : (
+                        <Wrench className="h-3.5 w-3.5 mr-1.5" />
+                      )}
+                      Setup CWC mTLS
+                    </Button>
+                  </RoleGuard>
                 </div>
               </div>
             )}
@@ -554,16 +557,24 @@ export function LicensingPanel({ clusterId }: LicensingPanelProps) {
       <Card>
         <CardHeader className="pb-3">
           <div className="flex items-center justify-between">
-            <CardTitle className="flex items-center gap-2">
+            <CardTitle className="flex items-center gap-2 flex-wrap">
               <StateIcon className={cn("h-5 w-5", config.iconColor)} />
               License Status
               <Badge variant={config.badgeVariant} className="text-xs">
                 {config.label}
               </Badge>
+              {licenseInfo.passiveSource && (
+                <Badge variant="outline" className="text-xs font-normal text-muted-foreground">
+                  {licenseInfo.passiveSource === "license_cr"
+                    ? "License CR · Passive"
+                    : "Cached · Last Verified"}
+                </Badge>
+              )}
             </CardTitle>
             <Button
               variant="ghost"
               size="sm"
+              title="Refresh license status (runs live CWC mTLS verification for operators/admins)"
               onClick={() => void refreshLicensing(queryClient, clusterId)}
               disabled={statusFetching}
             >
@@ -681,6 +692,7 @@ export function LicensingPanel({ clusterId }: LicensingPanelProps) {
       </Card>
 
       {/* Licensing Actions */}
+      <RoleGuard require="operator">
       <Card>
         <CardHeader className="pb-3">
           <CardTitle>Licensing Actions</CardTitle>
@@ -1028,6 +1040,7 @@ export function LicensingPanel({ clusterId }: LicensingPanelProps) {
           </div>
         </CardContent>
       </Card>
+      </RoleGuard>
     </div>
   );
 }
