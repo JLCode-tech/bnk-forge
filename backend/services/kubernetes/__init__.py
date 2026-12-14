@@ -19,6 +19,14 @@ from services.kubernetes._operations import OperationsMixin
 from services.kubernetes._pods import PodsMixin
 from services.kubernetes._resources import ResourcesMixin
 from services.kubernetes._rollouts import RolloutsMixin
+from services.kubernetes.auth_lifecycle import (
+    bootstrap_service_account_kubeconfig,
+    has_static_k8s_credentials,
+    introspect_cluster_auth,
+    introspect_kubeconfig_auth,
+    is_service_account_kubeconfig,
+    rotate_service_account_kubeconfig,
+)
 
 
 class KubernetesService(
@@ -39,4 +47,12 @@ class KubernetesService(
     pass
 
 
-__all__ = ["KubernetesService"]
+__all__ = [
+    "KubernetesService",
+    "bootstrap_service_account_kubeconfig",
+    "has_static_k8s_credentials",
+    "introspect_cluster_auth",
+    "introspect_kubeconfig_auth",
+    "is_service_account_kubeconfig",
+    "rotate_service_account_kubeconfig",
+]

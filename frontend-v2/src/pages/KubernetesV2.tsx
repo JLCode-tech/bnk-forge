@@ -64,6 +64,7 @@ import {
 } from "@/hooks/useK8s";
 import { useAllClusters } from "@/hooks/useK8sClusters";
 import { MigrationPanel } from "@/components/k8s/migration";
+import { ClusterAuthModeBadge } from "@/components/k8s/ClusterAuthModeControl";
 import { DetectClustersConfirmDialog } from "@/components/k8s/DetectClustersConfirmDialog";
 import { ClusterScopePickerCard } from "@/components/k8s/ClusterScopePickerCard";
 import { useHelmReleases, useUninstallHelmRelease } from "@/hooks/useHelm";
@@ -915,6 +916,9 @@ export default function KubernetesV2() {
                 {contentCount} {isHelmView ? "releases" : "resources"}
               </span>
             </div>
+            {selectedClusterData && (
+              <ClusterAuthModeBadge cluster={selectedClusterData} showActions />
+            )}
             {selectedClusterData?.is_protected && (
               <Badge
                 variant="outline"
@@ -1536,12 +1540,18 @@ export default function KubernetesV2() {
       <DetectClustersConfirmDialog
         open={showDetectConfirm}
         onOpenChange={setShowDetectConfirm}
-        onConfirm={async () => {
+        onConfirm={async (steadyStateMode) => {
           if (!selectedProject) return;
           try {
-            const data = await api.detectClusters(selectedProject);
+            const data = await api.detectClusters(
+              selectedProject,
+              steadyStateMode,
+            );
             queryClient.invalidateQueries({
               queryKey: queryKeys.k8s.clusters.byProject(selectedProject),
+            });
+            queryClient.invalidateQueries({
+              queryKey: queryKeys.k8s.clusters.all,
             });
             // Module-output detection lists already-registered clusters as registered too.
             const detected = countDetectedClusters(data);

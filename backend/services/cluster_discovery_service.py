@@ -13,8 +13,10 @@ import logging
 from typing import Any
 
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
-from core.encryption import encrypt_value
+from core.encryption import EncryptionService
+from core.errors import scrub_secrets
 from models import CloudCredentialTemplate, KubernetesCluster
 from services.azure_service import (
     fetch_aks_bearer_token,
@@ -39,6 +41,10 @@ from services.kubeconfig_normalizer import (
     NormalizationSource,
     normalize_api_server_url,
     normalize_kubeconfig,
+)
+from services.kubernetes.auth_lifecycle import (
+    bootstrap_service_account_kubeconfig,
+    introspect_cluster_auth,
 )
 from services.platform_context_service import PlatformContextService
 
@@ -81,6 +87,7 @@ def register_discovered_cluster(
     account_id: str | None = None,
     access_method: str = "kubeconfig",
     meta_data: dict[str, Any] | None = None,
+    steady_state_mode: str | None = None,
 ) -> KubernetesCluster:
     """Register a cloud-discovered cluster, reusing existing normalization.
 
@@ -102,7 +109,16 @@ def register_discovered_cluster(
     kubeconfig_yaml = normalize_kubeconfig(
         kubeconfig_yaml, source=NormalizationSource.CLOUD_API_GENERATED
     )
-    kubeconfig_encrypted = encrypt_value(kubeconfig_yaml)
+    is_outbound_agent = steady_state_mode == "outbound_agent"
+    kubeconfig_encrypted = None if is_outbound_agent else EncryptionService.encrypt(kubeconfig_yaml)
+
+    merged_meta: dict[str, Any] = {
+        "auto_registered": True,
+        "discovery_source": "credential_template",
+        **(meta_data or {}),
+    }
+    if is_outbound_agent:
+        merged_meta["steady_state_mode"] = "outbound_agent"
 
     cluster = KubernetesCluster(
         name=name,
@@ -116,18 +132,34 @@ def register_discovered_cluster(
         region=region,
         account_id=account_id,
         discovery_status="completed",
-        access_method=access_method,
+        access_method="outbound_agent" if is_outbound_agent else access_method,
+        integration_status="agent_disconnected" if is_outbound_agent else None,
         default_namespace="default",
-        meta_data={
-            "auto_registered": True,
-            "discovery_source": "credential_template",
-            **(meta_data or {}),
-        },
+        meta_data=merged_meta,
     )
     PlatformContextService.apply_cluster_context(cluster)
     db.add(cluster)
     db.flush()
     db.refresh(cluster)
+
+    if steady_state_mode == "service_account":
+        try:
+            bootstrap_service_account_kubeconfig(
+                db,
+                cluster,
+                bootstrap_kubeconfig_yaml=kubeconfig_yaml,
+            )
+        except Exception as exc:
+            safe_reason = scrub_secrets(str(exc))
+            fallback_meta = dict(cluster.meta_data or {}) if isinstance(cluster.meta_data, dict) else {}
+            fallback_meta["steady_state_mode"] = "keep_kubeconfig"
+            fallback_meta["auth_handoff_warning"] = (
+                f"Automatic 24/7 ServiceAccount bootstrap could not complete ({safe_reason}); "
+                "kept discovered kubeconfig as-is."
+            )
+            cluster.meta_data = fallback_meta
+            flag_modified(cluster, "meta_data")
+            db.flush()
 
     # D-022: upsert fleet membership for the newly discovered cluster.
     try:
@@ -155,8 +187,13 @@ class ClusterDiscoveryService(BaseService):
             return [project.credential_template]
         return []
 
-    def detect_clusters_from_credentials(self, project_id: int) -> dict[str, Any]:
+    def detect_clusters_from_credentials(
+        self,
+        project_id: int,
+        steady_state_mode: str | None = "service_account",
+    ) -> dict[str, Any]:
         """Query cloud APIs from credential templates and register clusters."""
+        self._steady_state_mode = steady_state_mode
         self._get_project(project_id)
         templates = self._project_templates(project_id)
 
@@ -314,13 +351,9 @@ class ClusterDiscoveryService(BaseService):
                         "cluster_arn": cluster["arn"],
                         "account_id": cluster.get("account_id"),
                     },
+                    steady_state_mode=getattr(self, "_steady_state_mode", None),
                 )
-                registered.append({
-                    "id": registered_cluster.id,
-                    "name": registered_cluster.name,
-                    "provider": "aws",
-                    "status": "registered",
-                })
+                registered.append(self._build_registered_item(registered_cluster, "aws"))
             except Exception as e:
                 logger.warning(f"Failed to register discovered AWS cluster {name}: {e}")
                 errors.append({"provider": "aws", "name": name, "error": str(e)})
@@ -400,13 +433,9 @@ class ClusterDiscoveryService(BaseService):
                         "cluster_id": cluster.get("id"),
                         "resource_group": cluster.get("resource_group"),
                     },
+                    steady_state_mode=getattr(self, "_steady_state_mode", None),
                 )
-                registered.append({
-                    "id": registered_cluster.id,
-                    "name": registered_cluster.name,
-                    "provider": "ibm",
-                    "status": "registered",
-                })
+                registered.append(self._build_registered_item(registered_cluster, "ibm"))
             except Exception as e:
                 logger.warning(f"Failed to register discovered IBM cluster {name}: {e}")
                 errors.append({"provider": "ibm", "name": name, "error": str(e)})
@@ -472,13 +501,9 @@ class ClusterDiscoveryService(BaseService):
                         "subscription_id": cluster.get("subscription_id"),
                         "tenant_id": cluster.get("tenant_id"),
                     },
+                    steady_state_mode=getattr(self, "_steady_state_mode", None),
                 )
-                registered.append({
-                    "id": registered_cluster.id,
-                    "name": registered_cluster.name,
-                    "provider": "azure",
-                    "status": "registered",
-                })
+                registered.append(self._build_registered_item(registered_cluster, "azure"))
             except Exception as e:
                 logger.warning(f"Failed to register discovered Azure cluster {name}: {e}")
                 errors.append({"provider": "azure", "name": name, "error": str(e)})
@@ -543,15 +568,25 @@ class ClusterDiscoveryService(BaseService):
                         "project_id": cluster.get("project_id"),
                         "full_name": cluster.get("full_name"),
                     },
+                    steady_state_mode=getattr(self, "_steady_state_mode", None),
                 )
-                registered.append({
-                    "id": registered_cluster.id,
-                    "name": registered_cluster.name,
-                    "provider": "gcp",
-                    "status": "registered",
-                })
+                registered.append(self._build_registered_item(registered_cluster, "gcp"))
             except Exception as e:
                 logger.warning(f"Failed to register discovered GCP cluster {name}: {e}")
                 errors.append({"provider": "gcp", "name": name, "error": str(e)})
 
         return registered, skipped, errors
+
+    @staticmethod
+    def _build_registered_item(cluster: KubernetesCluster, provider: str) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "id": cluster.id,
+            "name": cluster.name,
+            "provider": provider,
+            "status": "registered",
+            "steady_state_auth_mode": introspect_cluster_auth(cluster)[0],
+        }
+        meta = getattr(cluster, "meta_data", None)
+        if isinstance(meta, dict) and isinstance(meta.get("auth_handoff_warning"), str):
+            item["warning"] = meta["auth_handoff_warning"]
+        return item

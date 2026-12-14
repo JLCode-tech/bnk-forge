@@ -148,6 +148,14 @@ def decrypt_value_or_none(encrypted_value: str) -> str | None:
         return None
 
 
+class EncryptionService:
+    """Stateless facade over the application Fernet cipher for credential storage."""
+
+    encrypt = staticmethod(encrypt_value)
+    decrypt = staticmethod(decrypt_value)
+    decrypt_or_none = staticmethod(decrypt_value_or_none)
+
+
 def wrap_fernet_key(key: bytes, passphrase: str) -> dict[str, str]:
     """
     Wrap a Fernet key with a passphrase for secure storage.

@@ -19,9 +19,16 @@ from urllib.parse import urlparse
 
 import yaml
 from sqlalchemy import func
+from sqlalchemy.orm.attributes import flag_modified
 
-from core.encryption import decrypt_value, encrypt_value
-from core.errors import BadRequestError, ConflictError, InternalError, classify_aws_subprocess_stderr
+from core.encryption import EncryptionService, decrypt_value, encrypt_value
+from core.errors import (
+    BadRequestError,
+    ConflictError,
+    InternalError,
+    classify_aws_subprocess_stderr,
+    scrub_secrets,
+)
 from models import KubernetesCluster
 from services.base_service import BaseService
 from services.kubeconfig_normalizer import (
@@ -29,6 +36,11 @@ from services.kubeconfig_normalizer import (
     extract_eks_kubeconfig_metadata,
     normalize_api_server_url,
     normalize_kubeconfig,
+)
+from services.kubernetes.auth_lifecycle import (
+    bootstrap_service_account_kubeconfig,
+    introspect_cluster_auth,
+    rotate_service_account_kubeconfig,
 )
 from services.platform_context_service import PlatformContextService
 
@@ -89,7 +101,11 @@ class ClusterManagementService(BaseService):
     # Managed Cluster Auto-Detection
     # ================================================================
 
-    def detect_managed_clusters(self, project_id: int) -> dict[str, Any]:
+    def detect_managed_clusters(
+        self,
+        project_id: int,
+        steady_state_mode: str | None = "service_account",
+    ) -> dict[str, Any]:
         """Detect deployed managed-cluster modules in the project and register them."""
         from models import ModuleLibrary, ProjectModule
         from services.eks_service import matches_eks_output_contract, register_eks_cluster
@@ -137,10 +153,15 @@ class ClusterManagementService(BaseService):
                     cluster = self._register_roks_cluster(module)
                 else:
                     cluster = register_eks_cluster(self.db, module)
-                registered_clusters.append({
+                warning = self._apply_steady_state_handoff(cluster, steady_state_mode)
+                entry: dict[str, Any] = {
                     "id": cluster.id, "name": cluster.name,
-                    "module_id": module.id, "status": "registered"
-                })
+                    "module_id": module.id, "status": "registered",
+                    "steady_state_auth_mode": introspect_cluster_auth(cluster)[0],
+                }
+                if warning:
+                    entry["warning"] = warning
+                registered_clusters.append(entry)
             except ValueError as e:
                 errors.append({"module_id": module.id, "error": str(e)})
             except Exception as e:
@@ -242,51 +263,117 @@ class ClusterManagementService(BaseService):
         except Exception:
             return None, None
 
+    def _apply_steady_state_handoff(
+        self,
+        cluster: KubernetesCluster,
+        steady_state_mode: str | None,
+        *,
+        bootstrap_kubeconfig_yaml: str | None = None,
+    ) -> str | None:
+        """Apply requested Day-0 steady-state mode with non-fatal fallback to ``keep_kubeconfig``."""
+        if not steady_state_mode or steady_state_mode == "keep_kubeconfig":
+            return None
+
+        meta = dict(cluster.meta_data or {}) if isinstance(cluster.meta_data, dict) else {}
+        if steady_state_mode == "outbound_agent":
+            cluster.access_method = "outbound_agent"
+            cluster.integration_status = cluster.integration_status or "agent_disconnected"
+            cluster.kubeconfig_encrypted = None
+            meta["steady_state_mode"] = "outbound_agent"
+            meta.pop("sa_bootstrapped", None)
+            meta.pop("auth_handoff_warning", None)
+            cluster.meta_data = meta
+            flag_modified(cluster, "meta_data")
+            self.db.flush()
+            return None
+
+        if steady_state_mode == "service_account":
+            try:
+                bootstrap_service_account_kubeconfig(
+                    self.db,
+                    cluster,
+                    bootstrap_kubeconfig_yaml=bootstrap_kubeconfig_yaml,
+                )
+                return None
+            except Exception as exc:
+                safe_reason = scrub_secrets(str(exc))
+                warning = (
+                    f"Automatic 24/7 ServiceAccount bootstrap could not complete ({safe_reason}); "
+                    "stored supplied kubeconfig as-is. You can upgrade later once the API server is reachable."
+                )
+                logger.warning(
+                    "Fallback to keep_kubeconfig for cluster '%s' (id=%s): %s",
+                    cluster.name,
+                    cluster.id,
+                    safe_reason,
+                )
+                meta = dict(cluster.meta_data or {}) if isinstance(cluster.meta_data, dict) else {}
+                meta["steady_state_mode"] = "keep_kubeconfig"
+                meta["auth_handoff_warning"] = warning
+                cluster.meta_data = meta
+                flag_modified(cluster, "meta_data")
+                self.db.flush()
+                return warning
+
+        return None
+
     def create_cluster(self, project_id: int, cluster_data) -> dict[str, Any]:
         """Add a Kubernetes cluster configuration to a project."""
         self._get_project(project_id)
 
-        # Decode kubeconfig
-        try:
-            kubeconfig_yaml = base64.b64decode(cluster_data.kubeconfig).decode('utf-8')
-        except Exception as e:
-            raise BadRequestError(f"Invalid base64 kubeconfig: {e}")
+        requested_mode = getattr(cluster_data, "steady_state_mode", None)
+        raw_kubeconfig_b64 = getattr(cluster_data, "kubeconfig", None)
+        kubeconfig_yaml: str | None = None
+        kubeconfig_dict: dict[str, Any] = {}
+        context = getattr(cluster_data, "context", None)
+        api_server: str | None = None
+        kubeconfig_encrypted: str | None = None
+        eks_meta: dict[str, Any] = {"is_eks": False}
 
-        # Parse kubeconfig
-        try:
-            kubeconfig_dict = yaml.safe_load(kubeconfig_yaml)
-            context = cluster_data.context
-            if not context:
-                context = kubeconfig_dict.get("current-context")
-                if not context and kubeconfig_dict.get("contexts"):
-                    context = kubeconfig_dict["contexts"][0]["name"]
+        if raw_kubeconfig_b64:
+            # Decode kubeconfig
+            try:
+                kubeconfig_yaml = base64.b64decode(raw_kubeconfig_b64).decode('utf-8')
+            except Exception as e:
+                raise BadRequestError(f"Invalid base64 kubeconfig: {e}")
 
-            # Find API server — match the selected context's cluster if possible
-            api_server = None
-            ctx_cluster_name = None
-            for ctx_entry in kubeconfig_dict.get("contexts", []):
-                if ctx_entry.get("name") == context:
-                    ctx_cluster_name = ctx_entry.get("context", {}).get("cluster")
-                    break
-            for cl_entry in kubeconfig_dict.get("clusters", []):
-                if ctx_cluster_name and cl_entry.get("name") == ctx_cluster_name:
-                    api_server = cl_entry.get("cluster", {}).get("server")
-                    break
-            # Fallback to first cluster if context match failed
-            if not api_server and kubeconfig_dict.get("clusters"):
-                api_server = kubeconfig_dict["clusters"][0].get("cluster", {}).get("server")
-        except Exception as e:
-            raise BadRequestError(f"Invalid kubeconfig YAML: {e}")
+            # Parse kubeconfig
+            try:
+                kubeconfig_dict = yaml.safe_load(kubeconfig_yaml)
+                if not context:
+                    context = kubeconfig_dict.get("current-context")
+                    if not context and kubeconfig_dict.get("contexts"):
+                        context = kubeconfig_dict["contexts"][0]["name"]
 
-        # Validate and normalize portability (raises KubeconfigUnportableError → 422)
-        kubeconfig_yaml = normalize_kubeconfig(
-            kubeconfig_yaml, source=NormalizationSource.MANUAL_UPLOAD
-        )
+                # Find API server — match the selected context's cluster if possible
+                ctx_cluster_name = None
+                for ctx_entry in kubeconfig_dict.get("contexts", []):
+                    if ctx_entry.get("name") == context:
+                        ctx_cluster_name = ctx_entry.get("context", {}).get("cluster")
+                        break
+                for cl_entry in kubeconfig_dict.get("clusters", []):
+                    if ctx_cluster_name and cl_entry.get("name") == ctx_cluster_name:
+                        api_server = cl_entry.get("cluster", {}).get("server")
+                        break
+                # Fallback to first cluster if context match failed
+                if not api_server and kubeconfig_dict.get("clusters"):
+                    api_server = kubeconfig_dict["clusters"][0].get("cluster", {}).get("server")
+            except Exception as e:
+                raise BadRequestError(f"Invalid kubeconfig YAML: {e}")
 
-        kubeconfig_encrypted = encrypt_value(kubeconfig_yaml)
+            # Validate and normalize portability (raises KubeconfigUnportableError → 422)
+            kubeconfig_yaml = normalize_kubeconfig(
+                kubeconfig_yaml, source=NormalizationSource.MANUAL_UPLOAD
+            )
+            if requested_mode != "outbound_agent":
+                kubeconfig_encrypted = EncryptionService.encrypt(kubeconfig_yaml)
 
-        # Extract EKS endpoint / exec metadata (region, real --cluster-name, --role-arn, --profile)
-        eks_meta = extract_eks_kubeconfig_metadata(kubeconfig_dict, context)
+            # Extract EKS endpoint / exec metadata (region, real --cluster-name, --role-arn, --profile)
+            eks_meta = extract_eks_kubeconfig_metadata(kubeconfig_dict, context)
+        elif requested_mode == "outbound_agent":
+            context = context or cluster_data.name
+        else:
+            raise BadRequestError("Kubeconfig is required unless steady_state_mode is 'outbound_agent'")
 
         # Duplicate name check -- scoped to THIS project (#113).
         existing = self.db.query(KubernetesCluster).filter(
@@ -350,12 +437,18 @@ class ClusterManagementService(BaseService):
         cluster = KubernetesCluster(
             project_id=project_id,
             name=cluster_data.name,
-            context=context,
+            context=context or cluster_data.name,
             api_server=api_server,
             kubeconfig_encrypted=kubeconfig_encrypted,
             cloud_provider=cloud_provider_value,
             region=region_value,
-            default_namespace=cluster_data.default_namespace,
+            default_namespace=cluster_data.default_namespace or "default",
+            access_method=(
+                "outbound_agent"
+                if requested_mode == "outbound_agent"
+                else ("ssh_tunnel" if cluster_data.ssh_tunnel_enabled else "kubeconfig")
+            ),
+            integration_status="agent_disconnected" if requested_mode == "outbound_agent" else None,
             ssh_tunnel_enabled=cluster_data.ssh_tunnel_enabled or False,
             ssh_remote_k8s_host=ssh_remote_host,
             ssh_remote_k8s_port=ssh_remote_port,
@@ -371,6 +464,12 @@ class ClusterManagementService(BaseService):
         self.db.flush()
         self.db.refresh(cluster)
 
+        auth_handoff_warning = self._apply_steady_state_handoff(
+            cluster,
+            requested_mode,
+            bootstrap_kubeconfig_yaml=kubeconfig_yaml,
+        )
+
         # D-022: upsert fleet membership for the newly created cluster.
         try:
             from services.fleet_reconcile_service import reconcile_fleet_member
@@ -378,16 +477,22 @@ class ClusterManagementService(BaseService):
         except Exception:
             logger.exception("Fleet reconcile failed for new cluster id=%s", cluster.id)
 
-        context = PlatformContextService.serialize_cluster_context(cluster)
+        platform_ctx = PlatformContextService.serialize_cluster_context(cluster)
+        steady_state_auth_mode, ephemeral_exec_command = introspect_cluster_auth(cluster)
         return {
             "id": cluster.id, "name": cluster.name, "context": cluster.context,
             "api_server": cluster.api_server, "cloud_provider": cluster.cloud_provider,
-            "detected_platform_profile": context.detected_platform_profile,
-            "detected_platform_provider": context.detected_platform_provider,
-            "platform_capabilities": context.platform_capabilities,
-            "platform_constraints": context.platform_constraints,
+            "detected_platform_profile": platform_ctx.detected_platform_profile,
+            "detected_platform_provider": platform_ctx.detected_platform_provider,
+            "platform_capabilities": platform_ctx.platform_capabilities,
+            "platform_constraints": platform_ctx.platform_constraints,
             "region": cluster.region, "default_namespace": cluster.default_namespace,
-            "status": cluster.status, "project_id": cluster.project_id
+            "status": cluster.status, "project_id": cluster.project_id,
+            "access_method": cluster.access_method,
+            "integration_status": cluster.integration_status,
+            "steady_state_auth_mode": steady_state_auth_mode,
+            "ephemeral_exec_command": ephemeral_exec_command,
+            "auth_handoff_warning": auth_handoff_warning,
         }
 
     def list_all_clusters(self) -> dict[str, Any]:
@@ -462,6 +567,13 @@ class ClusterManagementService(BaseService):
         """
         cluster = self._get_cluster(cluster_id)
         context = PlatformContextService.serialize_cluster_context(cluster)
+        steady_state_auth_mode, ephemeral_exec_command = introspect_cluster_auth(cluster)
+        meta = getattr(cluster, "meta_data", None)
+        auth_handoff_warning = (
+            meta.get("auth_handoff_warning")
+            if isinstance(meta, dict) and isinstance(meta.get("auth_handoff_warning"), str)
+            else None
+        )
         return {
             "id": cluster.id, "name": cluster.name, "context": cluster.context,
             "api_server": cluster.api_server, "cloud_provider": cluster.cloud_provider,
@@ -478,6 +590,9 @@ class ClusterManagementService(BaseService):
             "integration_status": cluster.integration_status,
             "zones": list(cluster.zones or []),
             "access_method": cluster.access_method,
+            "steady_state_auth_mode": steady_state_auth_mode,
+            "ephemeral_exec_command": ephemeral_exec_command,
+            "auth_handoff_warning": auth_handoff_warning,
             "project_id": cluster.project_id,
             # ADR-478/494: release FK ids — deployable = intent; running = observed by scan.
             "deployable_release_id": cluster.deployable_release_id,
@@ -596,6 +711,26 @@ class ClusterManagementService(BaseService):
 
         PlatformContextService.apply_cluster_context(cluster)
 
+        requested_mode = getattr(cluster_data, "steady_state_mode", None)
+        if requested_mode == "keep_kubeconfig":
+            if cluster.access_method == "outbound_agent":
+                cluster.access_method = "ssh_tunnel" if cluster.ssh_tunnel_enabled else "kubeconfig"
+            if cluster_data.kubeconfig is not None and isinstance(cluster.meta_data, dict):
+                updated_meta = dict(cluster.meta_data)
+                updated_meta.pop("sa_bootstrapped", None)
+                updated_meta.pop("auth_handoff_warning", None)
+                updated_meta["steady_state_mode"] = "keep_kubeconfig"
+                cluster.meta_data = updated_meta
+                flag_modified(cluster, "meta_data")
+        elif requested_mode in ("outbound_agent", "service_account"):
+            self._apply_steady_state_handoff(cluster, requested_mode)
+        elif cluster_data.kubeconfig is not None and isinstance(cluster.meta_data, dict):
+            updated_meta = dict(cluster.meta_data)
+            updated_meta.pop("sa_bootstrapped", None)
+            updated_meta.pop("auth_handoff_warning", None)
+            cluster.meta_data = updated_meta
+            flag_modified(cluster, "meta_data")
+
         self.db.flush()
         self.db.refresh(cluster)
         from services.kubernetes._base import KubernetesServiceBase
@@ -609,6 +744,16 @@ class ClusterManagementService(BaseService):
             logger.exception("Fleet reconcile failed on cluster update id=%s", cluster.id)
 
         return serialize_cluster(cluster)
+
+    def bootstrap_service_account(self, cluster_id: int) -> dict[str, Any]:
+        """1-click upgrade of an existing cluster credential to a 24/7 K8s ServiceAccount token."""
+        cluster = self._get_cluster(cluster_id)
+        return bootstrap_service_account_kubeconfig(self.db, cluster, rotate=False)
+
+    def rotate_service_account(self, cluster_id: int) -> dict[str, Any]:
+        """Zero-downtime rotation of a cluster's 24/7 K8s ServiceAccount token."""
+        cluster = self._get_cluster(cluster_id)
+        return rotate_service_account_kubeconfig(self.db, cluster)
 
     def delete_cluster(self, cluster_id: int) -> dict[str, Any]:
         """Delete cluster configuration."""

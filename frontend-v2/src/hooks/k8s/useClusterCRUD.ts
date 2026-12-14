@@ -2,7 +2,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { countDetectedClusters } from "@/lib/api/kubernetes";
-import type { K8sClusterCreateRequest, K8sClusterUpdateRequest } from "@/types";
+import type {
+  K8sClusterCreateRequest,
+  K8sClusterUpdateRequest,
+  SteadyStateMode,
+} from "@/types";
 import { QUERY_STALE_TIME, POLL_INTERVALS } from "@/lib/constants";
 import { notify } from "@/lib/notify";
 import { queryKeys } from "@/lib/queryKeys";
@@ -145,10 +149,21 @@ export function useDetectClusters() {
   const queryClient = useQueryClient();
 
   return useAppMutation({
-    mutationFn: (projectId: number) => api.detectClusters(projectId),
-    onSuccess: (data, projectId) => {
+    mutationFn: (
+      input: number | { projectId: number; steadyStateMode?: SteadyStateMode },
+    ) => {
+      const projectId = typeof input === "number" ? input : input.projectId;
+      const steadyStateMode =
+        typeof input === "number" ? undefined : input.steadyStateMode;
+      return api.detectClusters(projectId, steadyStateMode);
+    },
+    onSuccess: (data, input) => {
+      const projectId = typeof input === "number" ? input : input.projectId;
       queryClient.invalidateQueries({
         queryKey: queryKeys.k8s.clusters.byProject(projectId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.k8s.clusters.all,
       });
       queryClient.invalidateQueries({
         queryKey: queryKeys.k8s.clusters.batchConnectivity(),
@@ -165,6 +180,12 @@ export function useDetectClusters() {
           "New clusters were registered; existing ones were left unchanged",
           { category: "cluster" },
         );
+        const firstWarning = data.registered.find((item) => item.warning)?.warning;
+        if (firstWarning) {
+          notify.warning("Steady-state SA handoff fallback", firstWarning, {
+            category: "cluster",
+          });
+        }
       } else {
         notify.info("No clusters detected", data.message, {
           category: "cluster",
@@ -186,6 +207,48 @@ export function useDetectClusters() {
 /** @deprecated Use useDetectClusters(). */
 export const useDetectEKSClusters = useDetectClusters;
 export const useAddDetectedClusters = useDetectClusters;
+
+export function useBootstrapServiceAccount() {
+  const queryClient = useQueryClient();
+
+  return useAppMutation({
+    mutationFn: (clusterId: number) =>
+      api.bootstrapClusterServiceAccount(clusterId),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.k8s.clusters.all });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.k8s.clusters.detail(data.cluster_id),
+      });
+      queryClient.invalidateQueries({ queryKey: ["operators", "fleet-health"] });
+      notify.success(
+        "Upgraded to 24/7 ServiceAccount token",
+        data.message,
+        { category: "cluster" },
+      );
+    },
+  });
+}
+
+export function useRotateServiceAccount() {
+  const queryClient = useQueryClient();
+
+  return useAppMutation({
+    mutationFn: (clusterId: number) =>
+      api.rotateClusterServiceAccount(clusterId),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.k8s.clusters.all });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.k8s.clusters.detail(data.cluster_id),
+      });
+      queryClient.invalidateQueries({ queryKey: ["operators", "fleet-health"] });
+      notify.success(
+        "Rotated 24/7 ServiceAccount token",
+        data.message,
+        { category: "cluster" },
+      );
+    },
+  });
+}
 
 export function useRefreshClusterKubeconfig() {
   const queryClient = useQueryClient();

@@ -438,7 +438,8 @@ class ClusterScanner:
             cluster.connectivity_status = "connected"
         else:
             cluster.connectivity_status = "unreachable"
-        cluster.access_method = "ssh_tunnel" if getattr(cluster, "ssh_tunnel_enabled", False) else "kubeconfig"
+        if getattr(cluster, "access_method", None) not in ("outbound_agent", "operator"):
+            cluster.access_method = "ssh_tunnel" if getattr(cluster, "ssh_tunnel_enabled", False) else "kubeconfig"
 
         try:
             from models import ConnectedOperator

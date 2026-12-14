@@ -562,12 +562,21 @@ class EngineRouter:
             os.makedirs(kubeconfig_dir, exist_ok=True)
             kubeconfig_path = os.path.join(kubeconfig_dir, f"project-{project.id}.yaml")
 
+            from services.kubernetes.auth_lifecycle import (
+                has_static_k8s_credentials,
+                is_service_account_kubeconfig,
+            )
+
+            ctx_name = getattr(cluster, "context", None)
+            has_static_creds = has_static_k8s_credentials(kubeconfig_content, ctx_name)
+            uses_sa_token = is_service_account_kubeconfig(kubeconfig_content, ctx_name)
+
             # For EKS/AWS clusters, replace exec-plugin auth with a boto3-
             # generated bearer token.  The stored kubeconfig typically contains
             # an exec section that calls ``aws eks get-token`` which requires
             # the AWS CLI binary.  The kr8s library (and Celery workers)
             # may not have it, so we generate the token via boto3 directly.
-            if cluster.cloud_provider in ("eks", "aws"):
+            if not has_static_creds and cluster.cloud_provider in ("eks", "aws"):
                 kubeconfig_content = _inject_eks_bearer_token(
                     kubeconfig_content,
                     cluster,
@@ -579,7 +588,7 @@ class EngineRouter:
             # a static IAM token that expires within ~1h, so without refresh
             # any module that runs more than an hour after cluster registration
             # will fail with 401 Unauthorized against the cluster API.
-            elif cluster.cloud_provider in ("ibm", "ibmcloud", "roks"):
+            elif not uses_sa_token and cluster.cloud_provider in ("ibm", "ibmcloud", "roks"):
                 kubeconfig_content = _inject_ibm_bearer_token(
                     kubeconfig_content,
                     cluster,
@@ -590,7 +599,7 @@ class EngineRouter:
             # service-account JSON so the stored kubeconfig's exec-based
             # ``gke-gcloud-auth-plugin`` auth (which needs the gcloud binary)
             # is replaced with a static bearer token.
-            elif cluster.cloud_provider in ("gke", "gcp"):
+            elif not has_static_creds and cluster.cloud_provider in ("gke", "gcp"):
                 kubeconfig_content = _inject_gke_bearer_token(
                     kubeconfig_content,
                     cluster,
@@ -600,7 +609,7 @@ class EngineRouter:
             # For AKS clusters, mint an AAD access token via the OAuth2
             # client-credentials flow so the stored kubeconfig's exec-based
             # ``kubelogin`` auth is replaced with a static bearer token.
-            elif cluster.cloud_provider in ("aks", "azure"):
+            elif not has_static_creds and cluster.cloud_provider in ("aks", "azure"):
                 kubeconfig_content = _inject_aks_bearer_token(
                     kubeconfig_content,
                     cluster,

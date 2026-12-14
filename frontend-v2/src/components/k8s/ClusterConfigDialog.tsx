@@ -18,7 +18,17 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useCreateCluster, useUpdateCluster } from '@/hooks/useK8s';
-import type { K8sCluster, K8sClusterCreateRequest, K8sClusterUpdateRequest, SSHCredential } from '@/types';
+import type {
+  K8sCluster,
+  K8sClusterCreateRequest,
+  K8sClusterUpdateRequest,
+  SSHCredential,
+  SteadyStateMode,
+} from '@/types';
+import {
+  SteadyStateAuthSelector,
+  detectEphemeralKubeconfigExec,
+} from './ClusterAuthModeControl';
 import { Switch } from '@/components/ui/switch';
 import { Loader2, Upload, FileText, Plus, Server, Search, CheckCircle2 } from 'lucide-react';
 import { SectionCard } from '@/components/ui/section-card';
@@ -79,6 +89,7 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
     region: '',
     context: '',
     default_namespace: 'default',
+    steady_state_mode: 'service_account' as SteadyStateMode,
     ssh_tunnel_enabled: false,
     ssh_remote_k8s_host: 'localhost',
     ssh_remote_k8s_port: 6443,
@@ -105,6 +116,12 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
   // Load cluster data when editing
   useEffect(() => {
     if (cluster) {
+      const existingMode: SteadyStateMode =
+        cluster.steady_state_auth_mode === 'outbound_agent'
+          ? 'outbound_agent'
+          : cluster.steady_state_auth_mode === 'service_account'
+            ? 'service_account'
+            : 'keep_kubeconfig';
       setFormData({
         name: cluster.name,
         kubeconfig: '', // Don't show existing kubeconfig for security
@@ -112,6 +129,7 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
         region: cluster.region || '',
         context: cluster.context || '',
         default_namespace: cluster.default_namespace || 'default',
+        steady_state_mode: existingMode,
         ssh_tunnel_enabled: cluster.ssh_tunnel_enabled || false,
         ssh_remote_k8s_host: cluster.ssh_remote_k8s_host || 'localhost',
         ssh_remote_k8s_port: cluster.ssh_remote_k8s_port || 6443,
@@ -129,6 +147,7 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
         region: '',
         context: '',
         default_namespace: 'default',
+        steady_state_mode: 'service_account',
         ssh_tunnel_enabled: autoSsh,
         ssh_remote_k8s_host: 'localhost',
         ssh_remote_k8s_port: 6443,
@@ -272,7 +291,11 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!isEditing && !formData.kubeconfig) {
+    if (
+      !isEditing &&
+      !formData.kubeconfig &&
+      formData.steady_state_mode !== 'outbound_agent'
+    ) {
       notify.error('Please upload a kubeconfig file', undefined, { category: 'credentials' });
       return;
     }
@@ -322,6 +345,14 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
         // Only include kubeconfig if a new one was uploaded
         if (formData.kubeconfig) {
           updateData.kubeconfig = formData.kubeconfig;
+          updateData.steady_state_mode = formData.steady_state_mode;
+        } else if (
+          (formData.steady_state_mode === 'outbound_agent' &&
+            cluster.steady_state_auth_mode !== 'outbound_agent') ||
+          (formData.steady_state_mode === 'service_account' &&
+            cluster.steady_state_auth_mode !== 'service_account')
+        ) {
+          updateData.steady_state_mode = formData.steady_state_mode;
         }
 
         // SSH tunnel endpoint fields (only when tunnel is enabled)
@@ -339,11 +370,12 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
         // Create new cluster
         const createData: K8sClusterCreateRequest = {
           name: formData.name,
-          kubeconfig: formData.kubeconfig,
+          kubeconfig: formData.kubeconfig || undefined,
           cloud_provider: formData.cloud_provider || undefined,
           region: formData.region || undefined,
           context: formData.context || undefined,
           default_namespace: formData.default_namespace || undefined,
+          steady_state_mode: formData.steady_state_mode,
           ssh_tunnel_enabled: formData.ssh_tunnel_enabled,
           ssh_credential_id: formData.ssh_tunnel_enabled
             ? formData.ssh_credential_id
@@ -357,10 +389,17 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
           createData.ssh_host_override = formData.ssh_host_override || null;
         }
 
-        await createMutation.mutateAsync(
+        const created = await createMutation.mutateAsync(
           { projectId, data: createData },
           { onError: handleMutationError }
         );
+        if (created?.auth_handoff_warning) {
+          notify.warning(
+            'Steady-state SA handoff fallback',
+            created.auth_handoff_warning,
+            { category: 'cluster' },
+          );
+        }
       }
 
       onOpenChange(false);
@@ -476,7 +515,10 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
             {/* Kubeconfig — Probe via SSH or Manual Upload */}
             <div className="grid gap-2">
               <Label htmlFor="kubeconfig">
-                Kubeconfig {isEditing ? '(optional)' : '*'}
+                Kubeconfig{' '}
+                {isEditing || formData.steady_state_mode === 'outbound_agent'
+                  ? '(optional)'
+                  : '*'}
               </Label>
 
               {/* Probe via SSH — available when SSH tunnel is enabled and credential is selected */}
@@ -647,6 +689,18 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
               </p>
             </div>
               </div>
+            </SectionCard>
+
+            <SectionCard title="Steady-State 24/7 Connection Mode" compact>
+              <SteadyStateAuthSelector
+                value={formData.steady_state_mode}
+                onChange={(mode) =>
+                  setFormData((prev) => ({ ...prev, steady_state_mode: mode }))
+                }
+                detectedEphemeralCommand={detectEphemeralKubeconfigExec(
+                  formData.kubeconfig,
+                )}
+              />
             </SectionCard>
 
             <SectionCard title="SSH Tunnel" compact>
