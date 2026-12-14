@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.6.6 (2026-12-14) — patch bump
+
+- promote(staging): v4.6.6 guided SA/SE walkthrough, 4-stage readiness, Multus/Infra recovery & dead-code cleanup (#45)
+- fix(ux,recovery): guided SA/SE walkthrough, 4-stage readiness, Multus/Infra recovery & dead-code cleanup (#44)
+
 ## v4.6.5 (2026-12-14) — patch bump
 
 - fix(release): promote staging to main for v4.6.5 (#43)
