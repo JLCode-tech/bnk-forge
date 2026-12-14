@@ -83,8 +83,12 @@ def detect_and_register_eks_clusters(
     db: Session = Depends(get_db),
 ):
     """Detect deployed managed-cluster modules in the project and register them (owner or admin only)."""
-    mode = request.steady_state_mode if request else "service_account"
-    result = ClusterManagementService(db).detect_managed_clusters(project_id, steady_state_mode=mode)
+    svc = ClusterManagementService(db)
+    result = (
+        svc.detect_managed_clusters(project_id, steady_state_mode=request.steady_state_mode)
+        if request is not None
+        else svc.detect_managed_clusters(project_id)
+    )
     db.commit()
     return result
 
@@ -98,8 +102,12 @@ def detect_and_register_clusters_from_credentials(
     db: Session = Depends(get_db),
 ):
     """Discover Kubernetes clusters via the project's bound cloud credential template."""
-    mode = request.steady_state_mode if request else "service_account"
-    result = ClusterDiscoveryService(db).detect_clusters_from_credentials(project_id, steady_state_mode=mode)
+    svc = ClusterDiscoveryService(db)
+    result = (
+        svc.detect_clusters_from_credentials(project_id, steady_state_mode=request.steady_state_mode)
+        if request is not None
+        else svc.detect_clusters_from_credentials(project_id)
+    )
     db.commit()
     for cluster in result["registered"]:
         enqueue_cluster_scan(cluster["id"])

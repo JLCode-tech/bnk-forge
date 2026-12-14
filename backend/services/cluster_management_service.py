@@ -104,7 +104,7 @@ class ClusterManagementService(BaseService):
     def detect_managed_clusters(
         self,
         project_id: int,
-        steady_state_mode: str | None = None,
+        steady_state_mode: str | None = "service_account",
     ) -> dict[str, Any]:
         """Detect deployed managed-cluster modules in the project and register them."""
         from models import ModuleLibrary, ProjectModule

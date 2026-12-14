@@ -190,7 +190,7 @@ class ClusterDiscoveryService(BaseService):
     def detect_clusters_from_credentials(
         self,
         project_id: int,
-        steady_state_mode: str | None = None,
+        steady_state_mode: str | None = "service_account",
     ) -> dict[str, Any]:
         """Query cloud APIs from credential templates and register clusters."""
         self._steady_state_mode = steady_state_mode
