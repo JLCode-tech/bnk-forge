@@ -354,6 +354,11 @@ export const kubernetesApi = {
       .then((res) => res.data),
 
   // Cluster Scanner
+  getClusterScan: (clusterId: number) =>
+    apiClient
+      .get<ClusterScanResponse | null>(`/api/k8s/clusters/${clusterId}/scan`)
+      .then((res) => res.data),
+
   scanCluster: (clusterId: number, force = false) =>
     apiClient
       .post<ClusterScanResponse>(

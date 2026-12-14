@@ -252,11 +252,16 @@ export function parseApiError(error: unknown, context?: ParseApiErrorContext): P
   }
 
   if (statusCode === 403) {
+    const hasSpecificDetail =
+      !!errorMessage &&
+      errorMessage !== 'Unknown error' &&
+      !errorMessage.toLowerCase().startsWith('request failed with status code');
     return {
       title: 'Permission Denied',
-      message: 'You do not have permission to perform this action.',
-      suggestion: 'Contact your administrator for access',
-      action: { label: 'View Users', route: '/system' },
+      message: hasSpecificDetail
+        ? errorMessage
+        : 'You do not have permission to perform this action.',
+      suggestion: 'Contact your administrator if you require elevated access.',
       severity: 'error',
     };
   }
@@ -303,7 +308,6 @@ export function parseApiError(error: unknown, context?: ParseApiErrorContext): P
       title: 'Service Unavailable',
       message: 'The service is temporarily unavailable.',
       suggestion: 'Please wait a moment and try again',
-      action: { label: 'System Health', route: '/system' },
       severity: 'warning',
     };
   }

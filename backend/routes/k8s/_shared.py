@@ -64,6 +64,7 @@ def serialize_cluster(
         "account_id": cluster.account_id,
         "discovery_status": cluster.discovery_status,
         "default_namespace": cluster.default_namespace,
+        "is_protected": bool(getattr(cluster, "is_protected", False)),
         "status": cluster.status,
         "version": cluster.version,
         "node_count": cluster.node_count,

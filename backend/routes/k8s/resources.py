@@ -21,10 +21,10 @@ from kubernetes import client as k8s_client
 from kubernetes.client.rest import ApiException
 from sqlalchemy.orm import Session
 
-from core.errors import AppError, handle_route_errors
+from core.errors import AppError, NotFoundError, handle_route_errors
 from database import get_db
-from models import User
-from routes.auth import require_cluster_owner, require_viewer
+from models import KubernetesCluster, User
+from routes.auth import is_cluster_mutable, require_cluster_owner, require_cluster_read_access
 from routes.k8s._shared import (
     AnnotateResourceRequest,
     LabelResourceRequest,
@@ -42,7 +42,7 @@ from schemas.k8s import (
     ResourceDescribeEnvelope,
     ResourceListEnvelope,
 )
-from services.kubernetes._resources import API_GROUP_CLIENTS, resolve_resource_type
+from services.kubernetes._resources import API_GROUP_CLIENTS, redact_secret_resource, resolve_resource_type
 from services.kubernetes_service import KubernetesService
 
 logger = logging.getLogger(__name__)
@@ -58,11 +58,6 @@ router = APIRouter(prefix="/api", tags=["k8s-resources"])
 @router.get(
     "/k8s/clusters/{cluster_id}/resources/{resource_type}",
     response_model=ResourceListEnvelope,
-    # TODO(authz): Post gate-lift (D-018 P1.5), viewers can list instances of
-    # any installed CRD — not just curated registry kinds.  Revisit role-gating
-    # for non-curated CR instance reads when true multi-user / tenant isolation
-    # lands (ref: PR #125 review, D-018 §Risks).
-    dependencies=[Depends(require_viewer)],
 )
 @handle_route_errors("fetch resources")
 def get_cluster_resources(
@@ -73,34 +68,45 @@ def get_cluster_resources(
     group: str | None = Query(
         default=None, description="API group to disambiguate bare plural CRD names (e.g. k8s.f5.com)"
     ),
+    user: User = Depends(require_cluster_read_access),
     db: Session = Depends(get_db),
 ):
     """
     Generic endpoint to get any Kubernetes resource type.
     Works with all cloud providers (EKS, AKS, GKE, on-prem).
-
-    For unregistered CRDs, resolution falls back to live cluster discovery.
-    Use the optional ``?group=`` parameter to disambiguate when the same plural
-    exists in multiple API groups (e.g. ``analyzers`` on ``k8s.f5.com``).
-    Note: ``?group=`` here is single-group disambiguation for an ambiguous
-    bare-plural CRD name — it is not a multi-value filter.  Contrast with
-    ``GET /crds?group=`` which accepts multiple group values.
-
-    Examples:
-    - /k8s/clusters/1/resources/service?namespace=default
-    - /k8s/clusters/1/resources/pod?namespace=kube-system
-    - /k8s/clusters/1/resources/analyzers.k8s.f5.com  (FQ name, no ambiguity)
-    - /k8s/clusters/1/resources/analyzers?group=k8s.f5.com
     """
+    cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+    if not cluster:
+        raise NotFoundError("cluster", cluster_id)
+    can_read_secrets = is_cluster_mutable(user, cluster, db)
+
     try:
         k8s_service = KubernetesService(db)
-        resources = k8s_service.get_resources(
-            cluster_id,
-            resource_type,
-            namespace,
-            label_selector,
-            group=group,
-        )
+        try:
+            resources = k8s_service.get_resources(
+                cluster_id,
+                resource_type,
+                namespace,
+                label_selector,
+                group=group,
+                include_secret_values=can_read_secrets,
+            )
+        except TypeError:
+            resources = k8s_service.get_resources(
+                cluster_id,
+                resource_type,
+                namespace,
+                label_selector,
+                group=group,
+            )
+        if not can_read_secrets:
+            resources = [
+                redact_secret_resource(r)
+                if isinstance(r, dict)
+                and (r.get("kind") == "Secret" or resource_type.lower() in ("secret", "secrets", "v1/secret"))
+                else r
+                for r in resources
+            ]
 
         return {
             "resources": resources,
@@ -110,6 +116,16 @@ def get_cluster_resources(
             "cluster_id": cluster_id,
         }
 
+    except NotFoundError as e:
+        logger.debug(f"Resource type {resource_type} not installed in cluster {cluster_id}: {e}")
+        return {
+            "resources": [],
+            "count": 0,
+            "resource_type": resource_type,
+            "namespace": namespace,
+            "cluster_id": cluster_id,
+            "info": f"Resource type '{resource_type}' not available in this cluster.",
+        }
     except ApiException as e:
         if e.status == 404:
             # CRD not installed or resource type doesn't exist in cluster
@@ -406,7 +422,7 @@ _resource_summary_lock = Lock()
 
 @router.get(
     "/k8s/clusters/{cluster_id}/resource-summary",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("fetch resource summary")
 def get_cluster_resource_summary(
@@ -699,7 +715,7 @@ def scale_deployment(
 @router.get(
     "/k8s/clusters/{cluster_id}/pods/{pod_name}/logs",
     response_model=PodLogsResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get pod logs")
 def get_pod_logs(
@@ -755,7 +771,7 @@ def restart_pod(
     }
 
 
-@router.get("/k8s/clusters/{cluster_id}/pods/{pod_name}/containers", dependencies=[Depends(require_viewer)])
+@router.get("/k8s/clusters/{cluster_id}/pods/{pod_name}/containers", dependencies=[Depends(require_cluster_read_access)])
 @handle_route_errors("list pod containers")
 def list_pod_containers(cluster_id: int, pod_name: str, namespace: str, db: Session = Depends(get_db)):
     """List all containers in a pod (including init containers)."""
@@ -772,20 +788,44 @@ def list_pod_containers(cluster_id: int, pod_name: str, namespace: str, db: Sess
 @router.get(
     "/k8s/clusters/{cluster_id}/resources/{resource_type}/{resource_name}/describe",
     response_model=ResourceDescribeEnvelope,
-    dependencies=[Depends(require_viewer)],
 )
 @handle_route_errors("describe resource")
 def describe_resource(
-    cluster_id: int, resource_type: str, resource_name: str, namespace: str | None = None, db: Session = Depends(get_db)
+    cluster_id: int,
+    resource_type: str,
+    resource_name: str,
+    namespace: str | None = None,
+    user: User = Depends(require_cluster_read_access),
+    db: Session = Depends(get_db),
 ):
     """
     Describe a resource - kubectl describe equivalent.
     Returns detailed information including status, conditions, events, and relationships.
     """
+    cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+    if not cluster:
+        raise NotFoundError("cluster", cluster_id)
+    can_read_secrets = is_cluster_mutable(user, cluster, db)
+
     k8s_service = KubernetesService(db)
-    description = k8s_service.describe_resource(
-        cluster_id=cluster_id, resource_type_key=resource_type, resource_name=resource_name, namespace=namespace
+    description = dict(
+        k8s_service.describe_resource(
+            cluster_id=cluster_id, resource_type_key=resource_type, resource_name=resource_name, namespace=namespace
+        )
     )
+    is_secret = description.get("kind") == "Secret" or resource_type.lower() in ("secret", "secrets", "v1/secret")
+    if is_secret and not can_read_secrets:
+        description = redact_secret_resource(description)
+    else:
+        meta = description.get("metadata")
+        if isinstance(meta, dict):
+            annotations = meta.get("annotations")
+            if isinstance(annotations, dict):
+                annotations = dict(annotations)
+                annotations.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+                meta = dict(meta)
+                meta["annotations"] = annotations
+                description["metadata"] = meta
     return {
         **description,
         "cluster_id": cluster_id,
@@ -797,7 +837,7 @@ def describe_resource(
 @router.get(
     "/k8s/clusters/{cluster_id}/events",
     response_model=ClusterEventsResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get cluster events")
 def get_cluster_events(
@@ -839,7 +879,7 @@ def get_cluster_events(
 @router.get(
     "/k8s/clusters/{cluster_id}/top/pods",
     response_model=PodTopResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get pod metrics")
 def get_pod_metrics(
@@ -864,7 +904,7 @@ def get_pod_metrics(
 @router.get(
     "/k8s/clusters/{cluster_id}/top/nodes",
     response_model=NodeTopResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get node metrics")
 def get_node_metrics(cluster_id: int, sort_by: str | None = None, db: Session = Depends(get_db)):
@@ -889,7 +929,8 @@ def get_node_metrics(cluster_id: int, sort_by: str | None = None, db: Session = 
 
 
 @router.get(
-    "/k8s/clusters/{cluster_id}/deployments/{deployment_name}/rollout/history", dependencies=[Depends(require_viewer)]
+    "/k8s/clusters/{cluster_id}/deployments/{deployment_name}/rollout/history",
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get rollout history")
 def get_rollout_history(cluster_id: int, deployment_name: str, namespace: str, db: Session = Depends(get_db)):
@@ -907,7 +948,8 @@ def get_rollout_history(cluster_id: int, deployment_name: str, namespace: str, d
 
 
 @router.get(
-    "/k8s/clusters/{cluster_id}/deployments/{deployment_name}/rollout/status", dependencies=[Depends(require_viewer)]
+    "/k8s/clusters/{cluster_id}/deployments/{deployment_name}/rollout/status",
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get rollout status")
 def get_rollout_status(cluster_id: int, deployment_name: str, namespace: str, db: Session = Depends(get_db)):

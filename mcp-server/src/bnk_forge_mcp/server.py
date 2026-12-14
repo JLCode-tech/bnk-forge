@@ -13,14 +13,16 @@ Auth: Reuses BNK-Forge JWT tokens — auto-login with env credentials.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .client import BNKForgeClient
+from .client import BNKForgeClient, bind_request_bearer_token
 from .config import MCPConfig, load_config
 from .observability import ObservabilityMCPProxy
 from .tools import (
@@ -111,6 +113,65 @@ def create_server(config: MCPConfig | None = None) -> FastMCP:
     register_benchmarks(ObservabilityMCPProxy(mcp, "benchmarks"), api_client)
 
     logger.info("All tool modules registered.")
+
+    orig_streamable_http_app = mcp.streamable_http_app
+
+    class _BearerProtectedMCPApp:
+        """ASGI gate requiring a valid per-request ``Authorization: Bearer`` token on ``/mcp``."""
+
+        def __init__(self, inner_app: Any) -> None:
+            self._inner = inner_app
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        @staticmethod
+        async def _send_401(send: Any, detail: str) -> None:
+            body = json.dumps({"error": "Unauthorized", "detail": detail}).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") != "http":
+                await self._inner(scope, receive, send)
+                return
+
+            if scope.get("path") == "/mcp/":
+                scope = {**scope, "path": "/mcp"}
+
+            raw_auth = ""
+            for k, v in scope.get("headers") or ():
+                if k.lower() == b"authorization":
+                    raw_auth = v.decode("latin-1")
+                    break
+
+            parts = raw_auth.strip().split(" ", 1)
+            if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+                await self._send_401(send, "Missing or invalid Authorization: Bearer token")
+                return
+
+            bearer_token = parts[1].strip()
+            if not await api_client.verify_request_token(bearer_token):
+                await self._send_401(send, "Invalid or expired Authorization: Bearer token")
+                return
+
+            with bind_request_bearer_token(bearer_token):
+                await self._inner(scope, receive, send)
+
+    def _protected_streamable_http_app() -> Any:
+        return _BearerProtectedMCPApp(orig_streamable_http_app())
+
+    mcp.streamable_http_app = _protected_streamable_http_app  # type: ignore[method-assign]
 
     return mcp
 

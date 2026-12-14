@@ -328,19 +328,26 @@ class TestGetQkviewStatusEndpoint:
 class TestDownloadQkviewEndpoint:
     """GET /api/qkview/{qkview_id}/download?cluster_id=N."""
 
-    @patch("routes.qkview.download_qkview", return_value=b"\x1f\x8b\x08\x00")
     @patch("routes.qkview.KubernetesService")
-    def test_viewer_can_download(
-        self, mock_k8s_cls, mock_download,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+    def test_operator_can_download_and_viewer_denied(
+        self, mock_k8s_cls,
+        tmp_path, client, operator_headers, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
-        """Viewer should be able to download qkview tarball."""
+        """Operator can download qkview tarball; viewer is blocked with 403."""
         cluster = make_k8s_cluster(project=sample_project, name="qk-download")
+        gz_file = tmp_path / "qkview.tar.gz"
+        gz_file.write_bytes(b"\x1f\x8b\x08\x00")
 
-        resp = client.get(
+        assert client.get(
             f"/api/qkview/qk-abc123/download?cluster_id={cluster.id}",
             headers=viewer_headers,
-        )
+        ).status_code == 403
+
+        with patch("routes.qkview.download_qkview_to_tempfile", return_value=str(gz_file)):
+            resp = client.get(
+                f"/api/qkview/qk-abc123/download?cluster_id={cluster.id}",
+                headers=operator_headers,
+            )
         assert resp.status_code == 200
         assert resp.headers["content-type"] == "application/gzip"
         assert "attachment" in resp.headers["content-disposition"]

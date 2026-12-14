@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from schemas.dpu import (
     BfConfTemplateCreate,
     BfConfTemplateListResponse,
@@ -70,7 +70,7 @@ def get_bf_conf_template(template_id: int, db: Session = Depends(get_db)) -> BfC
     "",
     response_model=BfConfTemplateResponse,
     status_code=201,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("create bf.conf template")
 def create_bf_conf_template(
@@ -85,7 +85,7 @@ def create_bf_conf_template(
 @router.patch(
     "/{template_id}",
     response_model=BfConfTemplateResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("update bf.conf template")
 def update_bf_conf_template(
@@ -101,7 +101,7 @@ def update_bf_conf_template(
 @router.delete(
     "/{template_id}",
     status_code=204,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_admin)],
 )
 @handle_route_errors("delete bf.conf template")
 def delete_bf_conf_template(template_id: int, db: Session = Depends(get_db)) -> None:

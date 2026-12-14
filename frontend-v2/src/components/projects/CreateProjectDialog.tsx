@@ -78,6 +78,7 @@ const projectSchema = z.object({
   credential_template_id: z.number().optional(),
   ssh_credential_id: z.number().optional(),
   target_platform_profile: z.string().optional(),
+  visibility: z.enum(['private', 'public']).default('private'),
 }).superRefine((data, ctx) => {
   // Cloud projects need a region
   if (data.project_type?.startsWith('cloud-') && !data.region) {
@@ -153,6 +154,7 @@ const DEFAULT_VALUES: ProjectFormData = {
   credential_template_id: undefined,
   ssh_credential_id: undefined,
   target_platform_profile: undefined,
+  visibility: 'private',
 };
 
 // ---------------------------------------------------------------------------
@@ -206,18 +208,21 @@ export function CreateProjectDialog({ open, onOpenChange }: CreateProjectDialogP
   const { data: defaults } = useQuery({
     queryKey: ['system-defaults'],
     queryFn: () => settingsApi.getSystemDefaults(),
+    enabled: open,
   });
 
   // Fetch credential templates (for cloud projects)
   const { data: templates, isLoading: templatesLoading } = useQuery({
     queryKey: ['credential-templates'],
     queryFn: () => api.listCredentialTemplates(),
+    enabled: open,
   });
 
   // Fetch first-class SSH credentials (for K8s projects)
   const { data: sshCredentials, isLoading: sshCredsLoading } = useQuery({
     queryKey: queryKeys.sshCredentials.list(),
     queryFn: () => api.listSSHCredentials(),
+    enabled: open,
   });
 
   // Handle project type change — must be defined before useEffect that references it
@@ -466,6 +471,40 @@ export function CreateProjectDialog({ open, onOpenChange }: CreateProjectDialogP
                     {...register('description')}
                     placeholder="Brief description of this project"
                     rows={2}
+                  />
+                </div>
+
+                {/* Visibility */}
+                <div className="grid gap-2">
+                  <Label>Visibility</Label>
+                  <Controller
+                    control={control}
+                    name="visibility"
+                    render={({ field }) => (
+                      <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Workspace visibility">
+                        {[
+                          { value: 'private' as const, label: 'Private', desc: 'Visible only to you and Platform Admins' },
+                          { value: 'public' as const, label: 'Shared', desc: 'Readable by all SA-SEs and Viewers' },
+                        ].map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={field.value === opt.value}
+                            onClick={() => field.onChange(opt.value)}
+                            className={cn(
+                              'flex flex-col items-start rounded-lg border p-2.5 text-left transition-colors',
+                              field.value === opt.value
+                                ? 'border-primary bg-primary/5 ring-1 ring-primary'
+                                : 'border-border hover:border-primary/50 hover:bg-muted/50'
+                            )}
+                          >
+                            <span className="text-xs font-medium text-foreground">{opt.label}</span>
+                            <span className="text-[11px] text-muted-foreground mt-0.5">{opt.desc}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   />
                 </div>
 

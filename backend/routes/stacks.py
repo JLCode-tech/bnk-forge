@@ -15,6 +15,7 @@ from database import get_db
 from models import Project, User
 from routes.auth import (
     check_project_read_access,
+    require_admin,
     require_operator,
     require_project_owner,
     require_project_read_access,
@@ -320,7 +321,7 @@ def save_project_as_template(project_id: int, template_data: SaveAsTemplateReque
     return result
 
 
-@router.post("/templates/{template_id}/duplicate", response_model=StackTemplateResponse, dependencies=[Depends(require_operator)])
+@router.post("/templates/{template_id}/duplicate", response_model=StackTemplateResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("duplicate template")
 def duplicate_template(template_id: int, duplicate_data: DuplicateTemplateRequest, db: Session = Depends(get_db)):
     """Duplicate an existing stack template."""
@@ -337,7 +338,7 @@ def export_template(template_id: int, db: Session = Depends(get_db)):
     return svc.export_template(template_id)
 
 
-@router.post("/templates/import", response_model=StackTemplateResponse, dependencies=[Depends(require_operator)])
+@router.post("/templates/import", response_model=StackTemplateResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("import template")
 def import_template(import_data: ImportTemplateRequest, db: Session = Depends(get_db)):
     """Import a stack template from JSON."""
@@ -347,7 +348,7 @@ def import_template(import_data: ImportTemplateRequest, db: Session = Depends(ge
     return result
 
 
-@router.patch("/templates/{template_id}/publish", response_model=StackTemplateResponse, dependencies=[Depends(require_operator)])
+@router.patch("/templates/{template_id}/publish", response_model=StackTemplateResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("publish template")
 def publish_template(template_id: int, publish_data: PublishTemplateRequest, db: Session = Depends(get_db)):
     """Publish or unpublish a stack template."""

@@ -122,14 +122,18 @@ class TestOwnershipEnforcement:
         # Viewer should be blocked by role check (403 or similar)
         assert response.status_code in (401, 403), f"Expected 401/403, got {response.status_code}: {response.text}"
 
-    def test_legacy_project_accessible(self, client, bob_headers, operator_b, legacy_project):
-        """Projects with no owner (user_id=None) are accessible to any operator."""
-        response = client.put(
+    def test_legacy_project_accessible(self, client, bob_headers, admin_headers, admin_user, operator_b, legacy_project):
+        """Unowned projects (user_id=None) are fail-closed to non-admins under v2_166."""
+        assert client.put(
             f"/api/projects/{legacy_project.id}",
             json={"description": "Updated by bob"},
             headers=bob_headers,
-        )
-        assert response.status_code == 200, response.text
+        ).status_code == 403
+        assert client.put(
+            f"/api/projects/{legacy_project.id}",
+            json={"description": "Updated by admin"},
+            headers=admin_headers,
+        ).status_code == 200
 
     def test_owner_can_delete_project(self, client, alice_headers, operator_a, alice_project):
         """Owner can DELETE their own project (force=true since it's their only project).
@@ -154,16 +158,17 @@ class TestOwnershipEnforcement:
 
     def test_all_users_can_view_projects(
         self, client, alice_headers, bob_headers, admin_headers, admin_user, operator_a, operator_b,
-        alice_project, legacy_project,
+        alice_project, legacy_project, make_project,
     ):
-        """Package A read boundary: owners/admins see private projects; others see only unowned ones."""
+        """v2_166 read boundary: private/unowned hidden from non-owners; public/protected visible."""
+        shared_project = make_project(name="Shared Lab", visibility="public", user_id=operator_a.id)
         def names(headers):
             response = client.get("/api/projects", headers=headers)
             assert response.status_code == 200
             return {p["name"] for p in response.json()["projects"]}
         assert alice_project.name in names(alice_headers) & names(admin_headers)
         bob_sees = names(bob_headers)
-        assert legacy_project.name in bob_sees and alice_project.name not in bob_sees
+        assert shared_project.name in bob_sees and legacy_project.name in bob_sees and alice_project.name not in bob_sees
 
     def test_project_creation_sets_owner(self, client, alice_headers, operator_a):
         """POST /api/projects sets user_id to the creating user."""

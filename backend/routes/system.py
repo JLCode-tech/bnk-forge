@@ -8,24 +8,29 @@ ModuleLockService, and defaults_service.
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
+from datetime import timedelta
 
 import httpx
 import psutil
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from starlette.background import BackgroundTask
 
+from core.cache import cache
 from core.errors import BadRequestError, InternalError, handle_route_errors
 from core.maintenance import get_maintenance_status
-from database import get_db
-from routes.auth import ROLE_ADMIN, effective_role, require_admin, require_viewer
+from database import get_db, release_db_session
+from models import ModuleLibrary, Project, ProjectModule, Task, TaskStatus, User
+from routes.auth import ROLE_ADMIN, effective_role, is_project_readable, require_admin, require_viewer
 from schemas.backup import BackupCreateRequest, BackupStatusResponse, MaintenanceStatusResponse, RestoreResponse
 from schemas.system import BnkConsumptionResponse, SystemHealthResponse
+from services.auth_service import create_access_token
 from services.backup_service import BackupService
 from services.system_service import SystemService
 
@@ -166,7 +171,7 @@ def get_bnk_consumption(db: Session = Depends(get_db)):
     return SystemService(db, release_session=True).get_bnk_consumption()
 
 
-@router.get("/queue-metrics")
+@public_router.get("/queue-metrics", dependencies=[Depends(require_viewer)])
 @handle_route_errors("queue metrics")
 def get_queue_metrics(db: Session = Depends(get_db)):
     """Get task queue depth and worker metrics."""
@@ -178,7 +183,7 @@ def get_queue_metrics(db: Session = Depends(get_db)):
 # ============================================================
 
 
-@router.get("/performance")
+@public_router.get("/performance", dependencies=[Depends(require_viewer)])
 @handle_route_errors("performance metrics")
 def get_performance_metrics(db: Session = Depends(get_db)):
     """Get system performance metrics."""
@@ -190,11 +195,70 @@ def get_performance_metrics(db: Session = Depends(get_db)):
 # ============================================================
 
 
-@router.get("/errors")
+@public_router.get("/errors")
 @handle_route_errors("get recent errors")
-def get_recent_errors(limit: int = 10, db: Session = Depends(get_db)):
-    """Get recent failed tasks and errors."""
-    return SystemService(db).get_recent_errors(limit=limit)
+def get_recent_errors(
+    limit: int = 10,
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+):
+    """Get recent failed tasks and errors, scoped by project readability and role."""
+    scoped_ids = getattr(user, "request_project_ids", None)
+    if effective_role(user) == ROLE_ADMIN and scoped_ids is None:
+        return SystemService(db).get_recent_errors(limit=limit)
+
+    capped_limit = min(max(limit, 1), 50)
+    if scoped_ids is not None and not scoped_ids:
+        release_db_session(db)
+        return {"errors": [], "total": 0}
+
+    query = (
+        db.query(Task)
+        .options(
+            joinedload(Task.project).load_only(
+                Project.id,
+                Project.name,
+                Project.user_id,
+                Project.visibility,
+                Project.is_protected,
+            ),
+            joinedload(Task.module)
+            .joinedload(ProjectModule.library_module)
+            .load_only(ModuleLibrary.id, ModuleLibrary.name),
+        )
+        .filter(Task.status == TaskStatus.FAILED)
+    )
+    if scoped_ids is not None:
+        query = query.filter(Task.project_id.in_(scoped_ids))
+
+    failed_tasks = query.order_by(Task.created_at.desc()).all()
+    visible_tasks = [
+        task
+        for task in failed_tasks
+        if task.project is not None
+        and (scoped_ids is None or task.project_id in scoped_ids)
+        and is_project_readable(user, task.project)
+    ]
+    errors_list = [
+        {
+            "task_id": task.id,
+            "type": task.task_type,
+            "error": "Redacted — Platform Admin required",
+            "timestamp": task.created_at.isoformat(),
+            "project": task.project.name,
+            "module": (
+                task.module.library_module.name
+                if task.module and task.module.library_module
+                else task.module.path_in_project
+                if task.module
+                else None
+            ),
+            "exit_code": task.exit_code,
+        }
+        for task in visible_tasks[:capped_limit]
+    ]
+    release_db_session(db)
+    return {"errors": errors_list, "total": len(visible_tasks)}
 
 
 # ============================================================
@@ -202,7 +266,7 @@ def get_recent_errors(limit: int = 10, db: Session = Depends(get_db)):
 # ============================================================
 
 
-@router.get("/database/stats")
+@public_router.get("/database/stats", dependencies=[Depends(require_viewer)])
 @handle_route_errors("database stats")
 def get_database_stats(db: Session = Depends(get_db)):
     """Get detailed database statistics."""
@@ -430,13 +494,15 @@ def restart_containers(request: RestartContainersRequest, db: Session = Depends(
     }
 
 
-@router.get("/containers/status")
+@public_router.get("/containers/status", dependencies=[Depends(require_viewer)])
 @handle_route_errors("container status")
 def get_container_status(db: Session = Depends(get_db)):
     """Get status of all BNK Forge Docker containers."""
     import subprocess
 
     import httpx
+
+    release_db_session(db)
 
     try:
         result = subprocess.run(
@@ -499,7 +565,7 @@ def get_container_status(db: Session = Depends(get_db)):
 # ============================================================
 
 
-@router.get("/defaults")
+@public_router.get("/defaults", dependencies=[Depends(require_viewer)])
 @handle_route_errors("get system defaults")
 def get_system_defaults(db: Session = Depends(get_db)):
     """Get all system defaults organized by category."""
@@ -508,7 +574,7 @@ def get_system_defaults(db: Session = Depends(get_db)):
     return get_all_defaults(db)
 
 
-@router.get("/defaults/status")
+@public_router.get("/defaults/status", dependencies=[Depends(require_viewer)])
 @handle_route_errors("check defaults status")
 def get_defaults_status(db: Session = Depends(get_db)):
     """Check if all required system defaults are configured."""
@@ -569,7 +635,7 @@ def update_single_default(key: str, value: str, db: Session = Depends(get_db)):
 # ============================================================
 
 
-@router.get("/version")
+@public_router.get("/version", dependencies=[Depends(require_viewer)])
 @handle_route_errors("get system version")
 def get_system_version(db: Session = Depends(get_db)):
     """Get current and available system versions, plus upgrade readiness."""
@@ -670,52 +736,41 @@ def trigger_system_upgrade(db: Session = Depends(get_db)):
 # ============================================================
 
 
-@router.get("/mcp/status")
+@public_router.get("/mcp/status")
 @handle_route_errors("MCP server status")
-def get_mcp_status():
+def get_mcp_status(
+    request: Request,
+    user=Depends(require_viewer),
+    db: Session = Depends(get_db),
+):
     """Check MCP server health and return tool catalog.
 
-    Probes the MCP container via JSON-RPC ping and returns connection
-    info, health status, and the full tool catalog grouped by domain.
+    Probes the MCP container via JSON-RPC ping with a per-request Bearer token,
+    reuses a single HTTP client, tears down any stateful MCP session in finally,
+    caches the catalog in Redis (60s TTL), and releases the DB session early.
     """
-    # Try container name first (bridge networking), then localhost (host networking)
-    mcp_urls = ["http://bnk-forge-mcp:8081/mcp", "http://localhost:8081/mcp"]
+    cache_key = "system:mcp_status"
+    cached = cache.get(cache_key)
+    if isinstance(cached, dict):
+        release_db_session(db)
+        return cached
+
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        probe_jwt = create_access_token(
+            data={"sub": getattr(user, "username", "system"), "role": effective_role(user)},
+            expires_delta=timedelta(minutes=2),
+        )
+        auth_header = f"Bearer {probe_jwt}"
+
+    release_db_session(db)
+
+    mcp_urls = ["http://127.0.0.1:8081/mcp", "http://bnk-forge-mcp:8081/mcp"]
     status = "offline"
     latency_ms: float | None = None
     error_message: str | None = None
     reachable_url: str | None = None
 
-    # Probe MCP health via JSON-RPC ping (must be POST per MCP protocol)
-    for mcp_url in mcp_urls:
-        try:
-            start = time.monotonic()
-            resp = httpx.post(
-                mcp_url,
-                json={"jsonrpc": "2.0", "method": "ping", "id": 1},
-                headers={"Accept": "application/json,text/event-stream", "Content-Type": "application/json"},
-                timeout=5.0,
-            )
-            latency_ms = round((time.monotonic() - start) * 1000, 1)
-            if resp.status_code < 500:
-                status = "healthy"
-                reachable_url = mcp_url
-            else:
-                status = "degraded"
-                error_message = f"HTTP {resp.status_code}"
-                reachable_url = mcp_url
-            break  # Success — stop trying other URLs
-        except (httpx.ConnectError, httpx.TimeoutException):
-            continue  # Try next URL
-        except Exception as e:
-            error_message = str(e)
-            break
-
-    if status == "offline" and not error_message:
-        error_message = "Cannot connect to MCP container"
-
-    # Presentation-only map: module key → (display label, icon).
-    # This is the ONLY static data — labels and icons cannot come from the server.
-    # Any tool whose module is not in this map falls into the "Other" bucket.
     _MODULE_DISPLAY: dict[str, tuple[str, str]] = {
         "system": ("System", "Server"),
         "cluster_management": ("Cluster Management", "Box"),
@@ -730,113 +785,137 @@ def get_mcp_status():
     tool_catalog: list[dict] = []
     total_tools = 0
 
-    if reachable_url is not None:
-        # Perform MCP Streamable-HTTP handshake then fetch tools/list.
-        # The MCP server may reply as SSE (data: {...} lines) or plain JSON — handle both.
+    def _parse_mcp_response(resp: httpx.Response) -> dict:
+        """Parse either plain JSON or SSE-wrapped JSON from an MCP response."""
+        ct = resp.headers.get("content-type", "")
+        if "text/event-stream" in ct:
+            for line in resp.text.splitlines():
+                line = line.strip()
+                if line.startswith("data:"):
+                    payload = line[len("data:") :].strip()
+                    if payload and payload != "[DONE]":
+                        return dict(json.loads(payload))
+            return {}
+        return dict(resp.json())
 
-        def _parse_mcp_response(resp: httpx.Response) -> dict:
-            """Parse either plain JSON or SSE-wrapped JSON from an MCP response."""
-            ct = resp.headers.get("content-type", "")
-            if "text/event-stream" in ct:
-                for line in resp.text.splitlines():
-                    line = line.strip()
-                    if line.startswith("data:"):
-                        payload = line[len("data:") :].strip()
-                        if payload and payload != "[DONE]":
-                            return dict(json.loads(payload))
-                return {}
-            return dict(resp.json())
+    common_headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "Authorization": auth_header,
+    }
 
-        try:
-            common_headers = {
-                "Accept": "application/json, text/event-stream",
-                "Content-Type": "application/json",
-            }
+    with httpx.Client(timeout=(2.0, 3.0), follow_redirects=True) as http_client:
+        for mcp_url in mcp_urls:
+            try:
+                start = time.monotonic()
+                resp = http_client.post(
+                    mcp_url,
+                    json={"jsonrpc": "2.0", "method": "ping", "id": 1},
+                    headers=common_headers,
+                )
+                latency_ms = round((time.monotonic() - start) * 1000, 1)
+                if resp.status_code < 500:
+                    status = "healthy" if resp.status_code < 400 else "degraded"
+                    if resp.status_code >= 400:
+                        error_message = f"HTTP {resp.status_code}"
+                    reachable_url = mcp_url
+                else:
+                    status = "degraded"
+                    error_message = f"HTTP {resp.status_code}"
+                    reachable_url = mcp_url
+                break
+            except (httpx.ConnectError, httpx.TimeoutException):
+                continue
+            except Exception as e:
+                error_message = str(e)
+                break
+
+        if status == "offline" and not error_message:
+            error_message = "Cannot connect to MCP container"
+
+        if reachable_url is not None and status == "healthy":
             session_id: str | None = None
-
-            init_resp = httpx.post(
-                reachable_url,
-                json={
-                    "jsonrpc": "2.0",
-                    "method": "initialize",
-                    "id": 1,
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "bnk-forge-backend", "version": "1"},
-                    },
-                },
-                headers=common_headers,
-                follow_redirects=True,
-                timeout=10.0,
-            )
-            session_id = init_resp.headers.get("mcp-session-id")
-
             notify_headers = dict(common_headers)
-            if session_id:
-                notify_headers["mcp-session-id"] = session_id
+            try:
+                init_resp = http_client.post(
+                    reachable_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "method": "initialize",
+                        "id": 1,
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "bnk-forge-backend", "version": "1"},
+                        },
+                    },
+                    headers=common_headers,
+                )
+                session_id = init_resp.headers.get("mcp-session-id")
+                if session_id:
+                    notify_headers["mcp-session-id"] = session_id
 
-            httpx.post(
-                reachable_url,
-                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-                headers=notify_headers,
-                follow_redirects=True,
-                timeout=5.0,
-            )
-
-            list_resp = httpx.post(
-                reachable_url,
-                json={"jsonrpc": "2.0", "method": "tools/list", "id": 2, "params": {}},
-                headers=notify_headers,
-                follow_redirects=True,
-                timeout=10.0,
-            )
-            list_data = _parse_mcp_response(list_resp)
-            raw_tools: list[dict] = list_data.get("result", {}).get("tools") or []
-
-            # Group by module; unknown/missing module → "Other"
-            buckets: dict[str, list[dict]] = {}
-            for t in raw_tools:
-                tool_meta = t.get("_meta") or t.get("meta") or {}
-                module = tool_meta.get("module") or ""
-                buckets.setdefault(module, []).append(
-                    {"name": t.get("name", ""), "description": t.get("description", "")}
+                http_client.post(
+                    reachable_url,
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    headers=notify_headers,
                 )
 
-            # Emit categories in MODULE_DISPLAY order, then "Other"
-            for mod_key, (label, icon) in _MODULE_DISPLAY.items():
-                tools_in_cat = sorted(buckets.pop(mod_key, []), key=lambda x: x["name"])
-                if tools_in_cat:
-                    tool_catalog.append({"category": label, "icon": icon, "tools": tools_in_cat})
+                list_resp = http_client.post(
+                    reachable_url,
+                    json={"jsonrpc": "2.0", "method": "tools/list", "id": 2, "params": {}},
+                    headers=notify_headers,
+                )
+                list_data = _parse_mcp_response(list_resp)
+                raw_tools: list[dict] = list_data.get("result", {}).get("tools") or []
 
-            # Remaining buckets (unknown modules) → "Other"
-            other_tools: list[dict] = []
-            for leftover in buckets.values():
-                other_tools.extend(leftover)
-            other_tools.sort(key=lambda x: x["name"])
-            if other_tools:
-                tool_catalog.append({"category": "Other", "icon": "Wrench", "tools": other_tools})
+                buckets: dict[str, list[dict]] = {}
+                for t in raw_tools:
+                    tool_meta = t.get("_meta") or t.get("meta") or {}
+                    module = tool_meta.get("module") or ""
+                    buckets.setdefault(module, []).append(
+                        {"name": t.get("name", ""), "description": t.get("description", "")}
+                    )
 
-            total_tools = sum(len(cat["tools"]) for cat in tool_catalog)
+                for mod_key, (label, icon) in _MODULE_DISPLAY.items():
+                    tools_in_cat = sorted(buckets.pop(mod_key, []), key=lambda x: x["name"])
+                    if tools_in_cat:
+                        tool_catalog.append({"category": label, "icon": icon, "tools": tools_in_cat})
 
-        except Exception as e:
-            logger.warning("MCP tools/list handshake failed: %s", e)
-            if status == "healthy":
-                status = "degraded"
-            error_message = f"Tool catalog unavailable: {e}"
-            tool_catalog = []
-            total_tools = 0
+                other_tools: list[dict] = []
+                for leftover in buckets.values():
+                    other_tools.extend(leftover)
+                other_tools.sort(key=lambda x: x["name"])
+                if other_tools:
+                    tool_catalog.append({"category": "Other", "icon": "Wrench", "tools": other_tools})
 
-    return {
+                total_tools = sum(len(cat["tools"]) for cat in tool_catalog)
+            except Exception as e:
+                logger.warning("MCP tools/list handshake failed: %s", e)
+                if status == "healthy":
+                    status = "degraded"
+                error_message = f"Tool catalog unavailable: {e}"
+                tool_catalog = []
+                total_tools = 0
+            finally:
+                if session_id:
+                    try:
+                        http_client.delete(reachable_url, headers=notify_headers)
+                    except Exception:
+                        pass
+
+    payload_out = {
         "status": status,
         "latency_ms": latency_ms,
         "error": error_message,
-        "endpoint": "/mcp/",
+        "endpoint": "/mcp",
         "port": 8081,
         "transport": "Streamable HTTP",
         "total_tools": total_tools,
         "tool_catalog": tool_catalog,
     }
+    cache.set(cache_key, payload_out, ttl_seconds=60)
+    return payload_out
 
 
 # ============================================================
@@ -859,12 +938,16 @@ def create_backup(request: BackupCreateRequest, db: Session = Depends(get_db)):
     )
 
 
-@router.get("/backup/status", response_model=BackupStatusResponse)
+@public_router.get("/backup/status", response_model=BackupStatusResponse)
 @handle_route_errors("get backup status")
-def get_backup_status(db: Session = Depends(get_db)):
+def get_backup_status(user=Depends(require_viewer), db: Session = Depends(get_db)):
     """Check whether a backup/restore operation is currently in progress."""
     service = BackupService(db)
-    return service.get_backup_status()
+    status = dict(service.get_backup_status())
+    is_admin = hasattr(user, "role") and effective_role(user) == ROLE_ADMIN
+    if not is_admin and isinstance(status.get("message"), str):
+        status["message"] = re.sub(r"/(?:[\w.-]+/)+[\w.-]+", "<redacted-path>", str(status["message"]))
+    return status
 
 
 @router.post("/restore", response_model=RestoreResponse)

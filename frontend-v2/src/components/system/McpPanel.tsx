@@ -197,7 +197,8 @@ function StatusStrip({
 
 function SetupGuides({ baseUrl }: { baseUrl: string }) {
   const [expanded, setExpanded] = useState<string | null>(null);
-  const mcpUrl = `${baseUrl}/mcp/`;
+  const mcpUrl = `${baseUrl}/mcp`;
+  const authHeaders = { Authorization: 'Bearer <YOUR_API_TOKEN>' };
 
   const guides = [
     {
@@ -205,7 +206,11 @@ function SetupGuides({ baseUrl }: { baseUrl: string }) {
       name: 'Claude Desktop',
       icon: Bot,
       description: 'Add to your Claude Desktop configuration',
-      config: JSON.stringify({ mcpServers: { 'bnk-forge': { url: mcpUrl } } }, null, 2),
+      config: JSON.stringify(
+        { mcpServers: { 'bnk-forge': { url: mcpUrl, headers: authHeaders } } },
+        null,
+        2,
+      ),
       instructions:
         'Add to ~/Library/Application Support/Claude/claude_desktop_config.json (macOS) or %APPDATA%\\Claude\\claude_desktop_config.json (Windows)',
     },
@@ -215,7 +220,7 @@ function SetupGuides({ baseUrl }: { baseUrl: string }) {
       icon: Terminal,
       description: 'Add to your OpenCode configuration',
       config: JSON.stringify(
-        { mcp: { 'bnk-forge': { type: 'remote', url: mcpUrl } } },
+        { mcp: { 'bnk-forge': { type: 'remote', url: mcpUrl, headers: authHeaders } } },
         null,
         2,
       ),
@@ -228,7 +233,7 @@ function SetupGuides({ baseUrl }: { baseUrl: string }) {
       icon: Code2,
       description: 'Add to your VS Code settings',
       config: JSON.stringify(
-        { mcp: { servers: { 'bnk-forge': { type: 'http', url: mcpUrl } } } },
+        { mcp: { servers: { 'bnk-forge': { type: 'http', url: mcpUrl, headers: authHeaders } } } },
         null,
         2,
       ),
@@ -240,7 +245,11 @@ function SetupGuides({ baseUrl }: { baseUrl: string }) {
       name: 'Cursor',
       icon: Zap,
       description: 'Add to your Cursor MCP configuration',
-      config: JSON.stringify({ mcpServers: { 'bnk-forge': { url: mcpUrl } } }, null, 2),
+      config: JSON.stringify(
+        { mcpServers: { 'bnk-forge': { url: mcpUrl, headers: authHeaders } } },
+        null,
+        2,
+      ),
       instructions: "Add to ~/.cursor/mcp.json or your project's .cursor/mcp.json",
     },
   ];

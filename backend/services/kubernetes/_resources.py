@@ -9,6 +9,7 @@ from typing import Any
 from kubernetes import client
 from kubernetes.client.rest import ApiException
 
+from core.cache import cache, invalidate_cache
 from core.k8s_resource_registry import get_resource_type
 from core.k8s_types import K8sResourceType
 from services.reachability import with_breaker
@@ -18,6 +19,42 @@ logger = logging.getLogger(__name__)
 # (connect, read) timeout for resource list calls.
 _LIST_REQUEST_TIMEOUT = (3, 8)
 _CUSTOM_LIST_REQUEST_TIMEOUT = (3, 8)
+_RESOURCE_CACHE_TTL_SEC = 30
+
+
+def _slim_resource_dict(resource_dict: dict[str, Any]) -> dict[str, Any]:
+    """Strip bloated managed_fields and last-applied-configuration annotations."""
+    meta = resource_dict.get("metadata")
+    if isinstance(meta, dict):
+        meta.pop("managed_fields", None)
+        meta.pop("managedFields", None)
+        annotations = meta.get("annotations")
+        if isinstance(annotations, dict):
+            annotations.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+    return resource_dict
+
+
+def redact_secret_resource(resource_dict: dict[str, Any]) -> dict[str, Any]:
+    """Strip Secret payload fields while preserving metadata, type, and key names."""
+    out = dict(resource_dict)
+    keys: set[str] = set()
+    for field in ("data", "stringData", "string_data"):
+        raw_val = out.pop(field, None)
+        if isinstance(raw_val, dict):
+            keys.update(str(k) for k in raw_val)
+    meta = out.get("metadata")
+    if isinstance(meta, dict):
+        meta = dict(meta)
+        meta.pop("managed_fields", None)
+        meta.pop("managedFields", None)
+        annotations = meta.get("annotations")
+        if isinstance(annotations, dict):
+            annotations = dict(annotations)
+            annotations.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+            meta["annotations"] = annotations
+        out["metadata"] = meta
+    out["data_keys"] = sorted(keys)
+    return out
 
 # Single source-of-truth: api_group → typed client class.
 # Anything NOT in this map falls through to CustomObjectsApi.
@@ -135,6 +172,8 @@ class ResourcesMixin:
         namespace: str | None = None,
         label_selector: str | None = None,
         group: str | None = None,
+        *,
+        include_secret_values: bool = False,
     ) -> list[dict]:
         """Generic method to fetch ANY Kubernetes resource.
 
@@ -147,18 +186,41 @@ class ResourcesMixin:
         Raises BreakerOpenError (503) when cluster is unreachable.
         """
         resource_type = resolve_resource_type(self.db, cluster_id, resource_type_key, group)
+        is_secret = resource_type.kind == "Secret"
+        group_key = resource_type.api_group or group or "core"
+        ns_key = namespace or "all"
+        cache_key = f"k8s:res:{cluster_id}:{group_key}:{resource_type.plural}:{ns_key}"
+
+        if not is_secret and not label_selector:
+            cached = cache.get(cache_key)
+            if isinstance(cached, list):
+                return cached
 
         cluster = self.get_cluster(cluster_id)
         api_client = self.load_kubeconfig(cluster)
 
-        return self._fetch_from_k8s(api_client, resource_type, namespace, label_selector)
+        try:
+            items = self._fetch_from_k8s(
+                api_client,
+                resource_type,
+                namespace,
+                label_selector,
+                include_secret_values=include_secret_values,
+            )
+        except TypeError:
+            items = self._fetch_from_k8s(api_client, resource_type, namespace, label_selector)
+        if not is_secret and not label_selector:
+            cache.set(cache_key, items, ttl_seconds=_RESOURCE_CACHE_TTL_SEC)
+        return items
 
     def _fetch_from_k8s(
         self,
         api_client: client.ApiClient,
         resource_type: K8sResourceType,
         namespace: str | None,
-        label_selector: str | None
+        label_selector: str | None,
+        *,
+        include_secret_values: bool = False,
     ) -> list[dict]:
         """Internal method to fetch resources from Kubernetes API."""
         try:
@@ -217,6 +279,9 @@ class ResourcesMixin:
                             resource_dict['apiVersion'] = f"{resource_type.api_group}/{resource_type.api_version}"
                         else:
                             resource_dict['apiVersion'] = resource_type.api_version
+                    _slim_resource_dict(resource_dict)
+                    if resource_type.kind == "Secret" and not include_secret_values:
+                        resource_dict = redact_secret_resource(resource_dict)
                     result.append(resource_dict)
 
             return result
@@ -324,6 +389,8 @@ class ResourcesMixin:
                     body=resource_dict, dry_run=dry_run_param
                 )
 
+            if not dry_run:
+                invalidate_cache(f"k8s:res:{cluster_id}:*")
             return {
                 "success": True,
                 "message": f"{'Dry-run: ' if dry_run else ''}Resource created successfully",
@@ -386,6 +453,8 @@ class ResourcesMixin:
                     name=resource_name, body=resource_dict, dry_run=dry_run_param
                 )
 
+            if not dry_run:
+                invalidate_cache(f"k8s:res:{cluster_id}:*")
             return {
                 "success": True,
                 "message": f"{'Dry-run: ' if dry_run else ''}Resource updated successfully",
@@ -436,6 +505,8 @@ class ResourcesMixin:
                     name=resource_name, dry_run=dry_run_param
                 )
 
+            if not dry_run:
+                invalidate_cache(f"k8s:res:{cluster_id}:*")
             return {
                 "success": True,
                 "message": f"{'Dry-run: ' if dry_run else ''}Resource deleted successfully"

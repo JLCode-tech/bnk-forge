@@ -38,6 +38,7 @@ class KubernetesCluster(Base):
 
     # Project integration (Phase 1)
     project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
+    is_protected = Column(Boolean, default=False, nullable=False, server_default="false")
     kubeconfig_encrypted = Column(Text, nullable=True)  # Base64 encoded encrypted kubeconfig
     cloud_provider = Column(String(50))  # aws, azure, gcp, on-prem
     region = Column(String(100))  # Cloud region

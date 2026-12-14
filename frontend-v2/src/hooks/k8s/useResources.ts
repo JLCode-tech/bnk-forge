@@ -182,6 +182,15 @@ export function useClusterScanResult(clusterId: number | null) {
   });
 }
 
+export function useClusterSavedScan(clusterId: number | null) {
+  return useQuery({
+    queryKey: queryKeys.k8s.clusters.scan(clusterId!),
+    queryFn: () => api.getClusterScan(clusterId!),
+    enabled: !!clusterId && clusterId > 0,
+    staleTime: 5 * 60 * 1000,
+  });
+}
+
 // ========================================================================
 // Adaptive Module Selection
 // ========================================================================

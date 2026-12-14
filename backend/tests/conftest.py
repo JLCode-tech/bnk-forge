@@ -249,6 +249,8 @@ def sample_user(db) -> User:
 @pytest.fixture()
 def sample_operator_user(db) -> User:
     """Create a pre-existing operator user in the test DB."""
+    from models import Project
+
     user = User(
         username="testoperator",
         email="testoperator@bnk-forge.test",
@@ -258,6 +260,9 @@ def sample_operator_user(db) -> User:
         must_change_password=False,
     )
     db.add(user)
+    db.flush()
+    for p in db.query(Project).filter(Project.name == "Test Project", Project.user_id.is_(None)).all():
+        p.user_id = user.id
     db.commit()
     db.refresh(user)
     return user
@@ -285,6 +290,7 @@ def sample_project(db):
     """Create a pre-existing project in the test DB."""
     from models import Project
 
+    operator = db.query(User).filter(User.username == "testoperator").first()
     project = Project(
         name="Test Project",
         description="A test project for integration tests",
@@ -295,6 +301,8 @@ def sample_project(db):
         color="#a8337a",
         icon="cloud",
         is_active=True,
+        visibility="public",
+        user_id=operator.id if operator else None,
     )
     db.add(project)
     db.commit()
@@ -305,6 +313,8 @@ def sample_project(db):
 @pytest.fixture()
 def all_test_users(db):
     """Create admin + operator + viewer users in one fixture."""
+    from models import Project
+
     users = {}
     for username, role in [("testadmin", "admin"), ("testoperator", "operator"), ("testviewer", "viewer")]:
         user = User(
@@ -317,6 +327,9 @@ def all_test_users(db):
         )
         db.add(user)
         users[role] = user
+    db.flush()
+    for p in db.query(Project).filter(Project.name == "Test Project", Project.user_id.is_(None)).all():
+        p.user_id = users["operator"].id
     db.commit()
     for u in users.values():
         db.refresh(u)

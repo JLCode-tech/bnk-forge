@@ -88,6 +88,7 @@ class TestMCPStatus:
 
         with patch("routes.system.httpx") as mock_httpx:
             mock_httpx.post = mock_post
+            mock_httpx.Client.return_value.__enter__.return_value = mock_httpx
             mock_httpx.ConnectError = ConnectionError
             mock_httpx.TimeoutException = TimeoutError
             response = client.get("/api/system/mcp/status", headers=admin_headers)
@@ -126,6 +127,7 @@ class TestMCPStatus:
 
         with patch("routes.system.httpx") as mock_httpx:
             mock_httpx.post = mock_post
+            mock_httpx.Client.return_value.__enter__.return_value = mock_httpx
             mock_httpx.ConnectError = ConnectionError
             mock_httpx.TimeoutException = TimeoutError
             response = client.get("/api/system/mcp/status", headers=admin_headers)
@@ -152,6 +154,7 @@ class TestMCPStatus:
 
         with patch("routes.system.httpx") as mock_httpx:
             mock_httpx.post = mock_post
+            mock_httpx.Client.return_value.__enter__.return_value = mock_httpx
             mock_httpx.ConnectError = ConnectionError
             mock_httpx.TimeoutException = TimeoutError
             response = client.get("/api/system/mcp/status", headers=admin_headers)
@@ -167,6 +170,7 @@ class TestMCPStatus:
         with patch("routes.system.httpx") as mock_httpx:
             mock_httpx.ConnectError = ConnectionError
             mock_httpx.TimeoutException = TimeoutError
+            mock_httpx.Client.return_value.__enter__.return_value = mock_httpx
             mock_httpx.post.side_effect = ConnectionError("refused")
             response = client.get("/api/system/mcp/status", headers=admin_headers)
 
@@ -197,6 +201,7 @@ class TestMCPStatus:
         with patch("routes.system.httpx") as mock_httpx:
             mock_httpx.ConnectError = ConnectionError
             mock_httpx.TimeoutException = TimeoutError
+            mock_httpx.Client.return_value.__enter__.return_value = mock_httpx
             mock_httpx.post.side_effect = _post
             response = client.get("/api/system/mcp/status", headers=admin_headers)
 
@@ -232,6 +237,7 @@ class TestMCPStatus:
         with patch("routes.system.httpx") as mock_httpx:
             mock_httpx.ConnectError = ConnectionError
             mock_httpx.TimeoutException = TimeoutError
+            mock_httpx.Client.return_value.__enter__.return_value = mock_httpx
             mock_httpx.post.side_effect = _post
             response = client.get("/api/system/mcp/status", headers=admin_headers)
 

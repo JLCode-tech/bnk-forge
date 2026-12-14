@@ -85,9 +85,9 @@ class TestTMMDebugExec:
     @patch("routes.k8s.tmm_debug.KubernetesService")
     def test_exec_raw_command(
         self, mock_k8s_cls, mock_exec,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+        client, operator_headers, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
-        """Viewer can exec a raw command in the debug sidecar."""
+        """Cluster owner can exec a raw command; viewer is blocked with 403."""
         cluster = make_k8s_cluster(project=sample_project, name="tmm-exec-cluster")
         mock_k8s_cls.return_value = _mock_k8s_service()
         mock_exec.return_value = {
@@ -95,6 +95,8 @@ class TestTMMDebugExec:
             "stderr": "",
             "exit_code": 0,
         }
+
+        assert client.post(f"/api/k8s/clusters/{cluster.id}/tmm-debug/exec", json={"pod_name": "f5-tmm-abc", "command": "ls /"}, headers=viewer_headers).status_code == 403
 
         response = client.post(
             f"/api/k8s/clusters/{cluster.id}/tmm-debug/exec",
@@ -104,7 +106,7 @@ class TestTMMDebugExec:
                 "command": "ls /",
                 "timeout": 15,
             },
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -123,7 +125,7 @@ class TestTMMDebugExec:
     @patch("routes.k8s.tmm_debug.KubernetesService")
     def test_exec_default_namespace(
         self, mock_k8s_cls, mock_exec,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+        client, operator_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
         """Default namespace is f5-bnk when not specified."""
         cluster = make_k8s_cluster(project=sample_project, name="tmm-exec-ns-cluster")
@@ -133,7 +135,7 @@ class TestTMMDebugExec:
         response = client.post(
             f"/api/k8s/clusters/{cluster.id}/tmm-debug/exec",
             json={"pod_name": "f5-tmm-abc", "command": "whoami"},
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert response.status_code == 200
         call_args = mock_exec.call_args
@@ -143,7 +145,7 @@ class TestTMMDebugExec:
     @patch("routes.k8s.tmm_debug.KubernetesService")
     def test_exec_resolves_cluster_default_namespace(
         self, mock_k8s_cls, mock_exec,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+        client, operator_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
         """Namespace resolves from the cluster's default_namespace (e.g. direct-helm
         installs where the tenant namespace isn't 'f5-bnk')."""
@@ -158,7 +160,7 @@ class TestTMMDebugExec:
         response = client.post(
             f"/api/k8s/clusters/{cluster.id}/tmm-debug/exec",
             json={"pod_name": "f5-tmm-abc", "command": "whoami"},
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert response.status_code == 200
         call_args = mock_exec.call_args
@@ -185,9 +187,9 @@ class TestTMMDebugTmctl:
     @patch("routes.k8s.tmm_debug.KubernetesService")
     def test_tmctl_query(
         self, mock_k8s_cls, mock_tmctl,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+        client, operator_headers, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
-        """Viewer can execute a structured tmctl query."""
+        """Operator can execute a structured tmctl query; viewer gets 403."""
         cluster = make_k8s_cluster(project=sample_project, name="tmm-tmctl-cluster")
         mock_k8s_cls.return_value = _mock_k8s_service()
         mock_tmctl.return_value = {
@@ -198,6 +200,8 @@ class TestTMMDebugTmctl:
             "raw_output": "name  clientside.bits_in  clientside.bits_out\n/Common/vs1  1024  2048",
         }
 
+        assert client.post(f"/api/k8s/clusters/{cluster.id}/tmm-debug/tmctl", json={"pod_name": "f5-tmm-abc", "table": "virtual_server_stat"}, headers=viewer_headers).status_code == 403
+
         response = client.post(
             f"/api/k8s/clusters/{cluster.id}/tmm-debug/tmctl",
             json={
@@ -206,7 +210,7 @@ class TestTMMDebugTmctl:
                 "columns": ["name", "clientside.bits_in", "clientside.bits_out"],
                 "width": 300,
             },
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -239,9 +243,9 @@ class TestTMMDebugConfigview:
     @patch("routes.k8s.tmm_debug.KubernetesService")
     def test_configview_uuid(
         self, mock_k8s_cls, mock_configview,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+        client, operator_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
-        """Viewer can inspect a CR config by UUID."""
+        """Operator can inspect a CR config by UUID."""
         cluster = make_k8s_cluster(project=sample_project, name="tmm-cv-cluster")
         mock_k8s_cls.return_value = _mock_k8s_service()
         mock_configview.return_value = {
@@ -253,7 +257,7 @@ class TestTMMDebugConfigview:
         response = client.post(
             f"/api/k8s/clusters/{cluster.id}/tmm-debug/configview",
             json={"pod_name": "f5-tmm-abc", "uuid": "abc-123"},
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -284,9 +288,9 @@ class TestTMMDebugConfigviewUuids:
     @patch("routes.k8s.tmm_debug.KubernetesService")
     def test_discover_uuids(
         self, mock_k8s_cls, mock_discover,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+        client, operator_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
-        """Viewer can discover available configview UUIDs."""
+        """Operator can discover available configview UUIDs."""
         cluster = make_k8s_cluster(project=sample_project, name="tmm-uuids-cluster")
         mock_k8s_cls.return_value = _mock_k8s_service()
         mock_discover.return_value = {
@@ -297,7 +301,7 @@ class TestTMMDebugConfigviewUuids:
         response = client.post(
             f"/api/k8s/clusters/{cluster.id}/tmm-debug/configview/uuids",
             json={"pod_name": "f5-tmm-abc", "namespace": "f5-bnk"},
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -326,9 +330,9 @@ class TestTMMDebugBdt:
     @patch("routes.k8s.tmm_debug.KubernetesService")
     def test_bdt_arp(
         self, mock_k8s_cls, mock_bdt,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+        client, operator_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
-        """Viewer can execute bdt_cli arp subcommand."""
+        """Operator can execute bdt_cli arp subcommand."""
         cluster = make_k8s_cluster(project=sample_project, name="tmm-bdt-cluster")
         mock_k8s_cls.return_value = _mock_k8s_service()
         mock_bdt.return_value = {
@@ -339,7 +343,7 @@ class TestTMMDebugBdt:
         response = client.post(
             f"/api/k8s/clusters/{cluster.id}/tmm-debug/bdt",
             json={"pod_name": "f5-tmm-abc", "subcommand": "arp"},
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -354,9 +358,9 @@ class TestTMMDebugBdt:
     @patch("routes.k8s.tmm_debug.KubernetesService")
     def test_bdt_connection_list(
         self, mock_k8s_cls, mock_bdt,
-        client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+        client, operator_headers, all_test_users, sample_project, make_k8s_cluster,
     ):
-        """Viewer can execute bdt_cli 'connection list' subcommand."""
+        """Operator can execute bdt_cli 'connection list' subcommand."""
         cluster = make_k8s_cluster(project=sample_project, name="tmm-bdt-conn-cluster")
         mock_k8s_cls.return_value = _mock_k8s_service()
         mock_bdt.return_value = {
@@ -367,7 +371,7 @@ class TestTMMDebugBdt:
         response = client.post(
             f"/api/k8s/clusters/{cluster.id}/tmm-debug/bdt",
             json={"pod_name": "f5-tmm-abc", "subcommand": "connection list"},
-            headers=viewer_headers,
+            headers=operator_headers,
         )
         assert response.status_code == 200
         mock_bdt.assert_called_once()

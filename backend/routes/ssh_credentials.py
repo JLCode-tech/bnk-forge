@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from services.ssh_credential_service import SSHCredentialService
 
 logger = logging.getLogger(__name__)
@@ -95,7 +95,7 @@ class SSHCredentialResponse(BaseModel):
 # ============================================================================
 
 
-@router.post("/setup", response_model=SSHCredentialResponse, status_code=201, dependencies=[Depends(require_operator)])
+@router.post("/setup", response_model=SSHCredentialResponse, status_code=201, dependencies=[Depends(require_admin)])
 @handle_route_errors("setup SSH credential")
 def setup_ssh_credential(data: SSHCredentialSetup, db: Session = Depends(get_db)):
     """Auto-setup SSH credential: generate key, install via password, store key only.
@@ -131,7 +131,7 @@ def get_ssh_credential(credential_id: int, db: Session = Depends(get_db)):
     return SSHCredentialService(db).get_credential(credential_id)
 
 
-@router.post("", response_model=SSHCredentialResponse, status_code=201, dependencies=[Depends(require_operator)])
+@router.post("", response_model=SSHCredentialResponse, status_code=201, dependencies=[Depends(require_admin)])
 @handle_route_errors("create SSH credential")
 def create_ssh_credential(data: SSHCredentialCreate, db: Session = Depends(get_db)):
     """Create a new SSH credential."""
@@ -140,7 +140,7 @@ def create_ssh_credential(data: SSHCredentialCreate, db: Session = Depends(get_d
     return result
 
 
-@router.put("/{credential_id}", response_model=SSHCredentialResponse, dependencies=[Depends(require_operator)])
+@router.put("/{credential_id}", response_model=SSHCredentialResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("update SSH credential")
 def update_ssh_credential(credential_id: int, data: SSHCredentialUpdate, db: Session = Depends(get_db)):
     """Update an SSH credential."""
@@ -149,7 +149,7 @@ def update_ssh_credential(credential_id: int, data: SSHCredentialUpdate, db: Ses
     return result
 
 
-@router.delete("/{credential_id}", status_code=204, dependencies=[Depends(require_operator)])
+@router.delete("/{credential_id}", status_code=204, dependencies=[Depends(require_admin)])
 @handle_route_errors("delete SSH credential")
 def delete_ssh_credential(credential_id: int, db: Session = Depends(get_db)):
     """Delete an SSH credential."""
@@ -163,7 +163,7 @@ def delete_ssh_credential(credential_id: int, db: Session = Depends(get_db)):
 # ============================================================================
 
 
-@router.post("/{credential_id}/test", dependencies=[Depends(require_operator)])
+@router.post("/{credential_id}/test", dependencies=[Depends(require_admin)])
 def test_ssh_credential(credential_id: int, db: Session = Depends(get_db)):
     """Test SSH connectivity using this credential.
 
@@ -173,7 +173,7 @@ def test_ssh_credential(credential_id: int, db: Session = Depends(get_db)):
     return SSHCredentialService(db).test_credential(credential_id)
 
 
-@router.post("/test-all", dependencies=[Depends(require_operator)])
+@router.post("/test-all", dependencies=[Depends(require_admin)])
 def test_all_ssh_credentials(db: Session = Depends(get_db)):
     """Test every SSH credential in parallel. Persists results per row."""
     return SSHCredentialService(db).test_all_credentials()
@@ -184,7 +184,7 @@ def test_all_ssh_credentials(db: Session = Depends(get_db)):
 # ============================================================================
 
 
-@router.post("/{credential_id}/probe-kubeconfig", dependencies=[Depends(require_operator)])
+@router.post("/{credential_id}/probe-kubeconfig", dependencies=[Depends(require_admin)])
 @handle_route_errors("probe kubeconfig via SSH")
 def probe_kubeconfig(credential_id: int, db: Session = Depends(get_db)):
     """SSH into the host and retrieve kubeconfig + available contexts.

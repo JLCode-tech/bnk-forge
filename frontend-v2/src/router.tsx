@@ -2,6 +2,7 @@ import { createBrowserRouter, Navigate } from "react-router-dom";
 import { lazy, Suspense } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { AuthGuard, AdminGuard } from "@/components/layout/AuthGuard";
+import { RoleGuard } from "@/components/layout/RoleGuard";
 import { ErrorBoundary, NotFound } from "@/components/ErrorBoundary";
 import { Loader2 } from "lucide-react";
 
@@ -293,16 +294,28 @@ export const router = createBrowserRouter(
         },
         {
           path: "access-methods",
-          element: <AuthTemplates />,
+          element: (
+            <RoleGuard require="operator" fallback={<Navigate to="/" replace />}>
+              <AuthTemplates />
+            </RoleGuard>
+          ),
           handle: ROUTE_HANDLES["/access-methods"],
         },
         {
           path: "auth-templates",
-          element: <Navigate to="/access-methods" replace />,
+          element: (
+            <RoleGuard require="operator" fallback={<Navigate to="/" replace />}>
+              <Navigate to="/access-methods" replace />
+            </RoleGuard>
+          ),
         },
         {
           path: "system",
-          element: <System />,
+          element: (
+            <AdminGuard>
+              <System />
+            </AdminGuard>
+          ),
           handle: ROUTE_HANDLES["/system"],
         },
         {
@@ -372,7 +385,11 @@ export const router = createBrowserRouter(
         },
         {
           path: "mcp-server",
-          element: <Navigate to="/system?tab=mcp" replace />,
+          element: (
+            <AdminGuard>
+              <Navigate to="/system?tab=mcp" replace />
+            </AdminGuard>
+          ),
         },
         {
           path: "users",

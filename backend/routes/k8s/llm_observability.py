@@ -17,9 +17,20 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy.orm import Session
 
-from core.errors import handle_route_errors
-from routes.auth import require_operator, require_viewer
+from core.errors import ForbiddenError, NotFoundError, handle_route_errors
+from database import get_db, release_db_session
+from models import KubernetesCluster, Project, User
+from routes.auth import (
+    ROLE_ADMIN,
+    check_cluster_mutable,
+    check_cluster_read_access,
+    check_project_read_access,
+    effective_role,
+    require_operator,
+    require_viewer,
+)
 from schemas.llm_observability import (
     AiGovernanceMutationResponse,
     AiGovernanceOverviewResponse,
@@ -66,8 +77,40 @@ def _cache_dump(res):
 
 def _maybe_cache(cache_svc, key: str, res, ttl: int = _LLM_OBS_CACHE_TTL_SEC) -> None:
     payload = _cache_dump(res)
-    if isinstance(payload, dict) and payload.get("available") and not payload.get("errors"):
+    if isinstance(payload, dict) and payload.get("available"):
         cache_svc.set(key, payload, ttl)
+
+
+def _verify_llm_read_access(
+    user: User,
+    cluster_id: int | None,
+    project_id: int | None,
+    db: Session,
+) -> None:
+    if cluster_id is not None:
+        cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+        if not cluster:
+            raise NotFoundError("cluster", cluster_id)
+        check_cluster_read_access(user, cluster, db)
+    if project_id is not None:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        if not project:
+            raise NotFoundError("project", project_id)
+        check_project_read_access(user, project)
+    release_db_session(db)
+
+
+def _require_ai_gov_mutable(user: User, cluster_id: int | None, db: Session) -> None:
+    if effective_role(user) == ROLE_ADMIN and getattr(user, "request_project_ids", None) is None:
+        release_db_session(db)
+        return
+    if cluster_id is None:
+        raise ForbiddenError("Platform Admin required for fleet-wide AI governance mutations")
+    cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+    if not cluster:
+        raise NotFoundError("cluster", cluster_id)
+    check_cluster_mutable(user, cluster, db)
+    release_db_session(db)
 
 
 @router.get(
@@ -87,10 +130,13 @@ async def get_llm_stats(
     model: str | None = None,
     status: str | None = None,
     project_id: int | None = Query(default=None, description="Optional project ID to filter clusters"),
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
 ):
     """Summary tiles: total requests, success rate, avg latency, tokens, cost, models."""
     from core.cache import cache
 
+    _verify_llm_read_access(user, cluster_id, project_id, db)
     cache_key = f"llm_obs:stats:{cluster_id}:{project_id}:{time_range}:{model}:{status}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -125,10 +171,13 @@ async def get_llm_histogram(
     model: str | None = None,
     status: str | None = None,
     project_id: int | None = Query(default=None, description="Optional project ID to filter clusters"),
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
 ):
     """Time-series for one metric (requests|tokens|cost|models|latency)."""
     from core.cache import cache
 
+    _verify_llm_read_access(user, cluster_id, project_id, db)
     cache_key = f"llm_obs:histogram:{cluster_id}:{project_id}:{metric}:{time_range}:{model}:{status}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -162,10 +211,13 @@ async def get_llm_rankings(
     model: str | None = None,
     status: str | None = None,
     project_id: int | None = Query(default=None, description="Optional project ID to filter clusters"),
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
 ):
     """Per-model rows with window-over-window trend deltas."""
     from core.cache import cache
 
+    _verify_llm_read_access(user, cluster_id, project_id, db)
     cache_key = f"llm_obs:rankings:{cluster_id}:{project_id}:{time_range}:{model}:{status}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -200,10 +252,13 @@ async def get_llm_provider_usage(
     model: str | None = None,
     status: str | None = None,
     project_id: int | None = Query(default=None, description="Optional project ID to filter clusters"),
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
 ):
     """Time-series folded to inferred provider (cost|tokens|latency)."""
     from core.cache import cache
 
+    _verify_llm_read_access(user, cluster_id, project_id, db)
     cache_key = f"llm_obs:provider_usage:{cluster_id}:{project_id}:{metric}:{time_range}:{model}:{status}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -240,8 +295,17 @@ async def get_llm_logs(
     content_search: str | None = None,
     end: int | None = Query(default=None, description="nanosecond cursor for load-older"),
     project_id: int | None = Query(default=None, description="Optional project ID to filter clusters"),
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
 ):
     """Per-request log rows, newest first; ``next_end`` is the load-older cursor."""
+    from core.cache import cache
+
+    _verify_llm_read_access(user, cluster_id, project_id, db)
+    cache_key = f"llm_obs:logs:{cluster_id}:{project_id}:{time_range}:{model}:{status}:{limit}:{content_search}:{end}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
 
     def _run():
         svc = LlmObservabilityService()
@@ -249,7 +313,9 @@ async def get_llm_logs(
             return svc.logs(cluster_id, time_range, model, status, limit, content_search, end, project_id=project_id)
         return svc.logs(cluster_id, time_range, model, status, limit, content_search, end)
 
-    return await asyncio.to_thread(_run)
+    res = await asyncio.to_thread(_run)
+    _maybe_cache(cache, cache_key, res)
+    return res
 
 
 @router.get(
@@ -267,10 +333,13 @@ async def get_llm_filterdata(
     cluster_id: int | None = None,
     time_range: str = Query(default="1h", alias="range"),
     project_id: int | None = Query(default=None, description="Optional project ID to filter clusters"),
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
 ):
     """Distinct model + status label values for filter dropdowns."""
     from core.cache import cache
 
+    _verify_llm_read_access(user, cluster_id, project_id, db)
     cache_key = f"llm_obs:filterdata:{cluster_id}:{project_id}:{time_range}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -307,8 +376,11 @@ async def get_ai_governance_overview(
     cluster_id: int | None = None,
     namespace: str | None = Query(default=None, description="Optional Kubernetes namespace filter"),
     project_id: int | None = Query(default=None, description="Optional project ID to filter clusters"),
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
 ):
     """Multi-cluster AI Gateway catalog, routes, DSSM governance entities, readiness checks, and Dependency Fabric topology."""
+    _verify_llm_read_access(user, cluster_id, project_id, db)
     return await asyncio.to_thread(
         lambda: AiGatewayGovernanceService().overview(
             cluster_id=cluster_id,
@@ -332,10 +404,13 @@ async def get_ai_governance_overview(
 async def create_ai_tenant(
     req: CreateAiTenantRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Create or update a cluster-scoped AITenant (inference.k8s.f5.com/v1alpha1)."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().create_tenant(req))
 
 
@@ -353,10 +428,13 @@ async def create_ai_tenant(
 async def create_ai_provider(
     req: CreateAiProviderRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Create Secret + AICredential + AIProvider bundle for an upstream LLM vendor."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().create_provider(req))
 
 
@@ -374,10 +452,13 @@ async def create_ai_provider(
 async def create_ai_model(
     req: CreateAiModelRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Create or update an AIModel with weighted provider deployments and micro-USD/Mtok pricing."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().create_model(req))
 
 
@@ -395,10 +476,13 @@ async def create_ai_model(
 async def create_ai_gateway_route(
     req: CreateAiGatewayRouteRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Create or update Gateway + HTTPRoute + AIGatewayProfile + AppPolicy attachment bundle."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().create_route(req))
 
 
@@ -417,10 +501,13 @@ async def update_ai_gateway_route_policies(
     route_name: str,
     req: UpdateAiGatewayRoutePoliciesRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Toggle Semantic Cache, Virtual Key Auth, or Prompt Guardrails on an existing AIGatewayRoute."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().update_route_policies(route_name, req))
 
 
@@ -438,10 +525,13 @@ async def update_ai_gateway_route_policies(
 async def create_governance_org(
     req: CreateGovernanceOrgRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Create or update a DSSM Governance Organization with monthly budget and rate limits."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().create_org(req))
 
 
@@ -459,10 +549,13 @@ async def create_governance_org(
 async def create_governance_team(
     req: CreateGovernanceTeamRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Create or update a DSSM Governance Team with model access scope and budgets."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().create_team(req))
 
 
@@ -480,10 +573,13 @@ async def create_governance_team(
 async def create_governance_principal(
     req: CreateGovernancePrincipalRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Create or update a DSSM Governance Principal (user/service/agent) with RBAC role and budgets."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().create_principal(req))
 
 
@@ -501,10 +597,13 @@ async def create_governance_principal(
 async def issue_governance_virtual_key(
     req: IssueVirtualKeyRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Issue a new f5vk_... Virtual Key for a DSSM Principal."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().issue_virtual_key(req))
 
 
@@ -522,8 +621,11 @@ async def issue_governance_virtual_key(
 async def rotate_governance_virtual_key(
     key_id: str,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Rotate an existing DSSM Virtual Key in-place, invalidating the old token secret."""
+    _require_ai_gov_mutable(user, cluster_id, db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().rotate_virtual_key(key_id, cluster_id))
 
 
@@ -541,8 +643,11 @@ async def rotate_governance_virtual_key(
 async def revoke_governance_virtual_key(
     key_id: str,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Revoke an existing DSSM Virtual Key."""
+    _require_ai_gov_mutable(user, cluster_id, db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().revoke_virtual_key(key_id, cluster_id))
 
 
@@ -560,10 +665,13 @@ async def revoke_governance_virtual_key(
 async def remediate_ai_gateway(
     req: RemediateAiGatewayRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Execute automated remediation for AI Gateway readiness checks (controller restart, DNS resolver, Multi-NUMA)."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().remediate(req))
 
 
@@ -581,8 +689,11 @@ async def remediate_ai_gateway(
 async def test_ai_gateway_request(
     req: GatewayInferenceTestRequest,
     cluster_id: int | None = None,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
 ):
     """Polaris Step 8 live inference & policy tester across Virtual Key Auth, Budgets, Semantic Cache, and Failover."""
     if cluster_id is not None:
         req.cluster_id = cluster_id
+    _require_ai_gov_mutable(user, getattr(req, "cluster_id", None), db)
     return await asyncio.to_thread(lambda: AiGatewayGovernanceService().test_gateway_request(req))

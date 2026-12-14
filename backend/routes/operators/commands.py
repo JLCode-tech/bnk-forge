@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import BadRequestError, NotFoundError
 from database import get_db
-from routes.auth import require_operator
+from routes.auth import require_admin
 from services.operator_registry import (
     get_operator,
     list_operators,
@@ -33,7 +33,7 @@ router = APIRouter()
 # Send Command to Operator
 # ---------------------------------------------------------------------------
 
-@router.post("/{operator_id}/command", dependencies=[Depends(require_operator)])
+@router.post("/{operator_id}/command", dependencies=[Depends(require_admin)])
 async def send_operator_command(
     operator_id: str,
     body: SendCommandRequest,
@@ -74,7 +74,7 @@ async def send_operator_command(
 # Multi-cluster command fan-out
 # ---------------------------------------------------------------------------
 
-@router.post("/fan-out", dependencies=[Depends(require_operator)])
+@router.post("/fan-out", dependencies=[Depends(require_admin)])
 async def fan_out_command(
     body: FanOutCommandRequest,
     db: Session = Depends(get_db),
@@ -140,7 +140,7 @@ async def fan_out_command(
 # Connectivity Mode
 # ---------------------------------------------------------------------------
 
-@router.post("/{operator_id}/connectivity", dependencies=[Depends(require_operator)])
+@router.post("/{operator_id}/connectivity", dependencies=[Depends(require_admin)])
 def set_connectivity_mode(
     operator_id: str,
     body: SetConnectivityModeRequest,
@@ -191,7 +191,7 @@ def set_connectivity_mode(
     }
 
 
-@router.post("/{operator_id}/connectivity/preview", dependencies=[Depends(require_operator)])
+@router.post("/{operator_id}/connectivity/preview", dependencies=[Depends(require_admin)])
 def preview_connectivity_setup(
     operator_id: str,
     body: SetConnectivityModeRequest,
@@ -226,7 +226,7 @@ def preview_connectivity_setup(
 # Reverse Tunnel
 # ---------------------------------------------------------------------------
 
-@router.post("/{operator_id}/reverse-tunnel/open", dependencies=[Depends(require_operator)])
+@router.post("/{operator_id}/reverse-tunnel/open", dependencies=[Depends(require_admin)])
 def open_reverse_tunnel(
     operator_id: str,
     db: Session = Depends(get_db),
@@ -263,7 +263,7 @@ def open_reverse_tunnel(
 # Link / Unlink Cluster
 # ---------------------------------------------------------------------------
 
-@router.post("/{operator_id}/link-cluster", dependencies=[Depends(require_operator)])
+@router.post("/{operator_id}/link-cluster", dependencies=[Depends(require_admin)])
 def link_operator_to_cluster(
     operator_id: str,
     body: LinkClusterRequest,
@@ -314,7 +314,7 @@ def link_operator_to_cluster(
     }
 
 
-@router.post("/{operator_id}/unlink-cluster", dependencies=[Depends(require_operator)])
+@router.post("/{operator_id}/unlink-cluster", dependencies=[Depends(require_admin)])
 def unlink_operator_from_cluster(
     operator_id: str,
     db: Session = Depends(get_db),

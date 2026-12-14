@@ -37,6 +37,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
+import { useAuthStore } from "@/stores/authStore";
+import { useRole } from "@/hooks/useRole";
 import {
   Loader2,
   Key,
@@ -145,6 +147,9 @@ function CloudCredStatusBadge({
 
 export default function CredentialTemplates() {
   const queryClient = useQueryClient();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isAdmin } = useRole();
+  const canManage = !currentUser || isAdmin;
   const [isCreateDialogOpen, setIsCreateDialogOpen] = useState(false);
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
   const [editingTemplate, setEditingTemplate] =
@@ -1121,13 +1126,15 @@ export default function CredentialTemplates() {
             </SelectContent>
           </Select>
 
-          <Button
-            data-onboarding="create-auth"
-            onClick={() => setIsCreateDialogOpen(true)}
-          >
-            <Plus className="h-4 w-4 mr-2" />
-            New Template
-          </Button>
+          {canManage && (
+            <Button
+              data-onboarding="create-auth"
+              onClick={() => setIsCreateDialogOpen(true)}
+            >
+              <Plus className="h-4 w-4 mr-2" />
+              New Template
+            </Button>
+          )}
         </div>
 
         {isLoading ? (
@@ -1348,81 +1355,83 @@ export default function CredentialTemplates() {
 
                       {/* Actions dropdown */}
                       <TableCell className="text-right">
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-8 w-8 p-0"
-                              aria-label="Template actions"
-                            >
-                              <MoreVertical className="h-4 w-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            {(template.provider === "aws" ||
-                              template.provider === "ibm" ||
-                              template.provider === "azure") && (
-                              <DropdownMenuItem
-                                onClick={() => testMutation.mutate(template.id)}
-                                disabled={testMutation.isPending}
+                        {canManage && (
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-8 w-8 p-0"
+                                aria-label="Template actions"
                               >
-                                {isRowTesting ? (
-                                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                                ) : (
-                                  <TestTube2 className="h-4 w-4 mr-2" />
-                                )}
-                                Test connection
-                              </DropdownMenuItem>
-                            )}
-                            {((template.provider === "aws" &&
-                              (template.aws_sso_enabled ||
-                                template.aws_auth_method === "sso" ||
-                                !!(
-                                  template.aws_sso_start_url &&
-                                  template.aws_sso_region &&
-                                  template.aws_sso_account_id &&
-                                  template.aws_sso_role_name
-                                ))) ||
-                              (template.provider === "azure" &&
-                                template.azure_auth_method === "sso")) && (
-                              <DropdownMenuItem
-                                onClick={() => {
-                                  setSsoAuthTemplateId(template.id);
-                                  setSsoAuthTemplateName(template.name);
-                                  setSsoAuthTemplateProvider(template.provider);
-                                  setSsoAuthDialogOpen(true);
-                                }}
-                              >
-                                <Shield className="h-4 w-4 mr-2" />
-                                Authenticate SSO
-                              </DropdownMenuItem>
-                            )}
-                            {/* Legacy SSH templates are read-only — managed in SSH Credentials */}
-                            {!isLegacySsh && (
-                              <>
-                                {(template.provider === "aws" ||
-                                  template.provider === "ibm" ||
-                                  template.provider === "azure") && (
-                                  <DropdownMenuSeparator />
-                                )}
+                                <MoreVertical className="h-4 w-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              {(template.provider === "aws" ||
+                                template.provider === "ibm" ||
+                                template.provider === "azure") && (
                                 <DropdownMenuItem
-                                  onClick={() => handleEdit(template)}
+                                  onClick={() => testMutation.mutate(template.id)}
+                                  disabled={testMutation.isPending}
                                 >
-                                  <Edit className="h-4 w-4 mr-2" />
-                                  Edit
+                                  {isRowTesting ? (
+                                    <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                                  ) : (
+                                    <TestTube2 className="h-4 w-4 mr-2" />
+                                  )}
+                                  Test connection
                                 </DropdownMenuItem>
+                              )}
+                              {((template.provider === "aws" &&
+                                (template.aws_sso_enabled ||
+                                  template.aws_auth_method === "sso" ||
+                                  !!(
+                                    template.aws_sso_start_url &&
+                                    template.aws_sso_region &&
+                                    template.aws_sso_account_id &&
+                                    template.aws_sso_role_name
+                                  ))) ||
+                                (template.provider === "azure" &&
+                                  template.azure_auth_method === "sso")) && (
                                 <DropdownMenuItem
-                                  onClick={() => handleDelete(template)}
-                                  disabled={template.projects_count > 0}
+                                  onClick={() => {
+                                    setSsoAuthTemplateId(template.id);
+                                    setSsoAuthTemplateName(template.name);
+                                    setSsoAuthTemplateProvider(template.provider);
+                                    setSsoAuthDialogOpen(true);
+                                  }}
                                 >
-                                  <Trash2 className="h-4 w-4 mr-2 text-destructive" />
-                                  Delete
+                                  <Shield className="h-4 w-4 mr-2" />
+                                  Authenticate SSO
                                 </DropdownMenuItem>
-                              </>
-                            )}
-                          </DropdownMenuContent>
-                        </DropdownMenu>
+                              )}
+                              {/* Legacy SSH templates are read-only — managed in SSH Credentials */}
+                              {!isLegacySsh && (
+                                <>
+                                  {(template.provider === "aws" ||
+                                    template.provider === "ibm" ||
+                                    template.provider === "azure") && (
+                                    <DropdownMenuSeparator />
+                                  )}
+                                  <DropdownMenuItem
+                                    onClick={() => handleEdit(template)}
+                                  >
+                                    <Edit className="h-4 w-4 mr-2" />
+                                    Edit
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onClick={() => handleDelete(template)}
+                                    disabled={template.projects_count > 0}
+                                  >
+                                    <Trash2 className="h-4 w-4 mr-2 text-destructive" />
+                                    Delete
+                                  </DropdownMenuItem>
+                                </>
+                              )}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        )}
                       </TableCell>
                     </TableRow>
                   );

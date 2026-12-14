@@ -4,19 +4,24 @@ Provides REST API for Helm chart and release management.
 """
 
 import logging
-import os
 from typing import Any
 
-import redis as _redis
 from celery.result import AsyncResult
 from fastapi import APIRouter, Body, Depends, File, Query, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
+from core.cache import cache
 from core.errors import NotFoundError, handle_route_errors
 from database import get_db
-from models import KubernetesCluster, Project, User
-from routes.auth import _check_ownership, require_cluster_owner, require_operator, require_viewer
+from models import KubernetesCluster, User
+from routes.auth import (
+    check_cluster_mutable,
+    require_admin,
+    require_cluster_owner,
+    require_cluster_read_access,
+    require_viewer,
+)
 from schemas.helm import (
     HelmChartSearchResponse,
     HelmOperationResponse,
@@ -41,16 +46,12 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 
 
-def _get_redis() -> "_redis.Redis[str]":
-    url = os.environ.get("REDIS_URL", "redis://redis:6379/0")
-    return _redis.from_url(url, decode_responses=True)  # type: ignore[return-value]
-
-
 def _store_task_cluster(task_id: str, cluster_id: int) -> None:
     """Record which cluster a helm write task belongs to (for authz on poll)."""
     try:
-        r = _get_redis()
-        r.setex(f"helm:task:{task_id}:cluster_id", _TASK_CLUSTER_TTL, str(cluster_id))
+        r = cache.redis
+        if r is not None:
+            r.setex(f"helm:task:{task_id}:cluster_id", _TASK_CLUSTER_TTL, str(cluster_id))
     except Exception:
         logger.warning("helm: could not store task→cluster mapping for task %s", task_id)
 
@@ -58,7 +59,9 @@ def _store_task_cluster(task_id: str, cluster_id: int) -> None:
 def _get_task_cluster_id(task_id: str) -> int | None:
     """Return the cluster_id for a helm write task, or None if not found / Redis error."""
     try:
-        r = _get_redis()
+        r = cache.redis
+        if r is None:
+            return None
         val = r.get(f"helm:task:{task_id}:cluster_id")
         if val is None:
             return None
@@ -124,7 +127,7 @@ class AddRepositoryRequest(BaseModel):
 @router.get(
     "/api/k8s/{cluster_id}/helm/releases",
     response_model=HelmReleaseListResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("list helm releases")
 def list_releases(
@@ -132,8 +135,6 @@ def list_releases(
     namespace: str | None = Query(None),
     all_namespaces: bool = Query(False),
 ):
-    from core.cache import cache
-
     cache_key = f"helm:releases:{cluster_id}:{namespace or 'default'}:{all_namespaces}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -154,7 +155,7 @@ def list_releases(
 @router.get(
     "/api/k8s/{cluster_id}/helm/releases/{release_name}",
     response_model=HelmReleaseDetailResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("get helm release")
 def get_release(
@@ -306,7 +307,10 @@ def uninstall_release(
     }
 
 
-@router.get("/api/k8s/{cluster_id}/helm/releases/{release_name}/history", dependencies=[Depends(require_viewer)])
+@router.get(
+    "/api/k8s/{cluster_id}/helm/releases/{release_name}/history",
+    dependencies=[Depends(require_cluster_read_access)],
+)
 @handle_route_errors("get helm release history")
 def get_release_history(
     cluster_id: int,
@@ -324,7 +328,10 @@ def get_release_history(
         return {"success": False, "history": [], "count": 0, "task_id": cel.id, "status": "pending"}
 
 
-@router.get("/api/k8s/{cluster_id}/helm/releases/{release_name}/values", dependencies=[Depends(require_viewer)])
+@router.get(
+    "/api/k8s/{cluster_id}/helm/releases/{release_name}/values",
+    dependencies=[Depends(require_cluster_read_access)],
+)
 @handle_route_errors("get helm release values")
 def get_release_values(
     cluster_id: int,
@@ -342,7 +349,10 @@ def get_release_values(
         return {"success": False, "values": {}, "task_id": cel.id, "status": "pending"}
 
 
-@router.get("/api/k8s/{cluster_id}/helm/releases/{release_name}/manifest", dependencies=[Depends(require_viewer)])
+@router.get(
+    "/api/k8s/{cluster_id}/helm/releases/{release_name}/manifest",
+    dependencies=[Depends(require_cluster_read_access)],
+)
 @handle_route_errors("get helm release manifest")
 def get_release_manifest(
     cluster_id: int,
@@ -375,7 +385,7 @@ def test_release(
 
 
 # Repository Management Endpoints
-@router.post("/api/helm/repositories", dependencies=[Depends(require_operator)])
+@router.post("/api/helm/repositories", dependencies=[Depends(require_admin)])
 @handle_route_errors("add helm repository")
 def add_repository(request: AddRepositoryRequest, db: Session = Depends(get_db)):
     """
@@ -399,7 +409,7 @@ def add_repository(request: AddRepositoryRequest, db: Session = Depends(get_db))
     return result
 
 
-@router.post("/api/helm/repositories/update", dependencies=[Depends(require_operator)])
+@router.post("/api/helm/repositories/update", dependencies=[Depends(require_admin)])
 @handle_route_errors("update helm repositories")
 def update_repositories(db: Session = Depends(get_db)):
     """
@@ -446,7 +456,7 @@ def list_repositories(db: Session = Depends(get_db)):
     return response
 
 
-@router.delete("/api/helm/repositories/{name}", dependencies=[Depends(require_operator)])
+@router.delete("/api/helm/repositories/{name}", dependencies=[Depends(require_admin)])
 @handle_route_errors("remove helm repository")
 def remove_repository(name: str, db: Session = Depends(get_db)):
     """
@@ -525,7 +535,7 @@ def search_charts(
     return {"success": True, "charts": charts, "count": len(charts)}
 
 
-@router.post("/api/helm/charts/upload", dependencies=[Depends(require_operator)])
+@router.post("/api/helm/charts/upload", dependencies=[Depends(require_admin)])
 @handle_route_errors("upload helm chart")
 async def upload_chart(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """
@@ -565,7 +575,7 @@ def list_uploaded_charts(
     return {"success": True, "charts": charts, "count": len(charts)}
 
 
-@router.delete("/api/helm/charts/uploaded/{chart_id}", dependencies=[Depends(require_operator)])
+@router.delete("/api/helm/charts/uploaded/{chart_id}", dependencies=[Depends(require_admin)])
 @handle_route_errors("delete uploaded helm chart")
 def delete_uploaded_chart(chart_id: int, db: Session = Depends(get_db)):
     """
@@ -602,7 +612,7 @@ def get_chart_values(chart_id: int, db: Session = Depends(get_db)):
     return result
 
 
-@router.put("/api/helm/charts/uploaded/{chart_id}/values", dependencies=[Depends(require_operator)])
+@router.put("/api/helm/charts/uploaded/{chart_id}/values", dependencies=[Depends(require_admin)])
 @handle_route_errors("update helm chart values")
 def update_chart_values(
     chart_id: int, values: str = Body(..., description="New values.yaml content"), db: Session = Depends(get_db)
@@ -623,7 +633,7 @@ def update_chart_values(
     return result
 
 
-@router.post("/api/helm/charts/clone", dependencies=[Depends(require_operator)])
+@router.post("/api/helm/charts/clone", dependencies=[Depends(require_admin)])
 @handle_route_errors("clone helm chart")
 async def clone_chart(
     chart: str = Query(..., description="Chart reference (e.g., 'bitnami/nginx')"),
@@ -649,7 +659,10 @@ async def clone_chart(
     return result
 
 
-@router.get("/api/k8s/{cluster_id}/helm/releases/{release_name}/compare", dependencies=[Depends(require_viewer)])
+@router.get(
+    "/api/k8s/{cluster_id}/helm/releases/{release_name}/compare",
+    dependencies=[Depends(require_cluster_read_access)],
+)
 @handle_route_errors("compare helm revisions")
 def compare_revisions(
     cluster_id: int,
@@ -675,29 +688,16 @@ def get_helm_task_status(
     user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
-    """Poll the result of a helm write Celery task by its task ID.
-
-    Authz: the task must have been registered with a cluster_id, and the caller
-    must be able to view that cluster (same project membership check as other
-    cluster-scoped routes). Returns 404 for unknown task IDs to avoid leaking
-    whether a task exists in another tenant's cluster.
-    """
+    """Poll the result of a helm write Celery task by its task ID."""
     cluster_id = _get_task_cluster_id(task_id)
     if cluster_id is None:
-        # Task not found in our registry — either expired TTL, wrong ID, or
-        # belongs to a read task that was never registered. Return 404 to avoid
-        # information leakage about cross-tenant tasks.
         raise NotFoundError("helm task", task_id)
 
-    # Verify the cluster exists and the caller belongs to its project.
     cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
     if not cluster:
         raise NotFoundError("cluster", cluster_id)
 
-    project = db.query(Project).filter(Project.id == cluster.project_id).first()
-    if not project:
-        raise NotFoundError("project", cluster.project_id)
-    _check_ownership(user, project)
+    check_cluster_mutable(user, cluster, db)
 
     result = AsyncResult(task_id)
     if result.ready():

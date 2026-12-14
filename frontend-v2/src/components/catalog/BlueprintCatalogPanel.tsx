@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
+import { useAuthStore } from "@/stores/authStore";
+import { useRole } from "@/hooks/useRole";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import {
@@ -289,6 +291,9 @@ interface BlueprintGroup {
 
 export default function BlueprintCatalogPanel() {
   const navigate = useNavigate();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isAdmin } = useRole();
+  const canManageCatalog = !currentUser || isAdmin;
   const [search, setSearch] = useState("");
   const [platformFilter, setPlatformFilter] = useState("all");
   const [sourceFilter, setSourceFilter] = useState("all");
@@ -713,37 +718,41 @@ export default function BlueprintCatalogPanel() {
               </button>
             </div>
 
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => navigate("/system?tab=catalog-curation")}
-            >
-              <SlidersHorizontal className="mr-1.5 h-4 w-4" />
-              Curate Catalog
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setIsSourcesOpen(true)}
-            >
-              <Settings className="mr-1.5 h-4 w-4" />
-              Sources
-            </Button>
-            <Button
-              variant="default"
-              size="sm"
-              onClick={handleSyncAll}
-              disabled={
-                isSyncingAll || syncMutation.isPending || !sources?.length
-              }
-            >
-              {isSyncingAll ? (
-                <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-              ) : (
-                <RefreshCw className="mr-1.5 h-4 w-4" />
-              )}
-              Sync all
-            </Button>
+            {canManageCatalog && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigate("/system?tab=catalog-curation")}
+                >
+                  <SlidersHorizontal className="mr-1.5 h-4 w-4" />
+                  Curate Catalog
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setIsSourcesOpen(true)}
+                >
+                  <Settings className="mr-1.5 h-4 w-4" />
+                  Sources
+                </Button>
+                <Button
+                  variant="default"
+                  size="sm"
+                  onClick={handleSyncAll}
+                  disabled={
+                    isSyncingAll || syncMutation.isPending || !sources?.length
+                  }
+                >
+                  {isSyncingAll ? (
+                    <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="mr-1.5 h-4 w-4" />
+                  )}
+                  Sync all
+                </Button>
+              </>
+            )}
           </div>
         </div>
 
@@ -1211,6 +1220,10 @@ function BlueprintCardGrid({
   removePending,
   visibilityPending,
 }: BlueprintTableProps) {
+  const currentUser = useAuthStore((s) => s.user);
+  const { isAdmin, isOperator } = useRole();
+  const canManageCatalog = !currentUser || isAdmin;
+  const canDeployBlueprints = !currentUser || isOperator;
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [expandedDetails, setExpandedDetails] = useState<Set<string>>(
     new Set(),
@@ -1504,23 +1517,25 @@ function BlueprintCardGrid({
             <div className="mt-3 pt-3 border-t border-border/60 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-3">
-                  <div className="flex items-center gap-1.5">
-                    <Switch
-                      checked={latest.is_active}
-                      onCheckedChange={(checked) =>
-                        onSetVisibility(latest, checked)
-                      }
-                      disabled={
-                        visibilityPending ||
-                        isDiscoveredOnly ||
-                        isRemovedRelease(latest)
-                      }
-                      aria-label={`Toggle visibility for ${latest.blueprint_name} v${latest.blueprint_version}`}
-                    />
-                    <span className="text-[11px] text-muted-foreground">
-                      Visible
-                    </span>
-                  </div>
+                  {canManageCatalog && (
+                    <div className="flex items-center gap-1.5">
+                      <Switch
+                        checked={latest.is_active}
+                        onCheckedChange={(checked) =>
+                          onSetVisibility(latest, checked)
+                        }
+                        disabled={
+                          visibilityPending ||
+                          isDiscoveredOnly ||
+                          isRemovedRelease(latest)
+                        }
+                        aria-label={`Toggle visibility for ${latest.blueprint_name} v${latest.blueprint_version}`}
+                      />
+                      <span className="text-[11px] text-muted-foreground">
+                        Visible
+                      </span>
+                    </div>
+                  )}
 
                   <button
                     type="button"
@@ -1560,20 +1575,23 @@ function BlueprintCardGrid({
                 </div>
 
                 <div className="flex items-center justify-end gap-1.5">
-                  <Button
-                    size="sm"
-                    onClick={() => onDeploy(latest)}
-                    disabled={!canDeploy}
-                    title={
-                      !canDeploy
-                        ? "Import this release first to deploy it"
-                        : undefined
-                    }
-                  >
-                    <Rocket className="mr-1.5 h-3.5 w-3.5" />
-                    Deploy
-                  </Button>
-                  {!isBuiltin &&
+                  {canDeployBlueprints && (
+                    <Button
+                      size="sm"
+                      onClick={() => onDeploy(latest)}
+                      disabled={!canDeploy}
+                      title={
+                        !canDeploy
+                          ? "Import this release first to deploy it"
+                          : undefined
+                      }
+                    >
+                      <Rocket className="mr-1.5 h-3.5 w-3.5" />
+                      Deploy
+                    </Button>
+                  )}
+                  {canManageCatalog &&
+                    !isBuiltin &&
                     isDiscoveredOnly &&
                     latest.validation_state === "valid" && (
                       <Button
@@ -1590,7 +1608,7 @@ function BlueprintCardGrid({
                         Import
                       </Button>
                     )}
-                  {!isBuiltin && isImported ? (
+                  {canManageCatalog && !isBuiltin && isImported ? (
                     <Button
                       size="sm"
                       variant="ghost"
@@ -1612,7 +1630,7 @@ function BlueprintCardGrid({
                         <Trash2 className="h-3.5 w-3.5 text-destructive" />
                       )}
                     </Button>
-                  ) : !isBuiltin ? (
+                  ) : canManageCatalog && !isBuiltin ? (
                     <Button
                       size="sm"
                       variant="ghost"
@@ -1780,6 +1798,10 @@ function BlueprintTable({
   removePending,
   visibilityPending,
 }: BlueprintTableProps) {
+  const currentUser = useAuthStore((s) => s.user);
+  const { isAdmin, isOperator } = useRole();
+  const canManageCatalog = !currentUser || isAdmin;
+  const canDeployBlueprints = !currentUser || isOperator;
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [expandedDetails, setExpandedDetails] = useState<Set<string>>(
     new Set(),
@@ -2131,35 +2153,44 @@ function BlueprintTable({
                     {releaseStateBadge(latest.release_state)}
                   </TableCell>
                   <TableCell>
-                    <Switch
-                      checked={latest.is_active}
-                      onCheckedChange={(checked) =>
-                        onSetVisibility(latest, checked)
-                      }
-                      disabled={
-                        visibilityPending ||
-                        isDiscoveredOnly ||
-                        isRemovedRelease(latest)
-                      }
-                      aria-label={`Toggle visibility for ${latest.blueprint_name} v${latest.blueprint_version}`}
-                    />
+                    {canManageCatalog ? (
+                      <Switch
+                        checked={latest.is_active}
+                        onCheckedChange={(checked) =>
+                          onSetVisibility(latest, checked)
+                        }
+                        disabled={
+                          visibilityPending ||
+                          isDiscoveredOnly ||
+                          isRemovedRelease(latest)
+                        }
+                        aria-label={`Toggle visibility for ${latest.blueprint_name} v${latest.blueprint_version}`}
+                      />
+                    ) : (
+                      <Badge variant={latest.is_active ? "success" : "muted"} className="text-2xs">
+                        {latest.is_active ? "Visible" : "Hidden"}
+                      </Badge>
+                    )}
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex items-center justify-end gap-1">
-                      <Button
-                        size="sm"
-                        onClick={() => onDeploy(latest)}
-                        disabled={!canDeploy}
-                        title={
-                          !canDeploy
-                            ? "Import this release first to deploy it"
-                            : undefined
-                        }
-                      >
-                        <Rocket className="mr-1.5 h-3.5 w-3.5" />
-                        Deploy
-                      </Button>
-                      {!isBuiltin &&
+                      {canDeployBlueprints && (
+                        <Button
+                          size="sm"
+                          onClick={() => onDeploy(latest)}
+                          disabled={!canDeploy}
+                          title={
+                            !canDeploy
+                              ? "Import this release first to deploy it"
+                              : undefined
+                          }
+                        >
+                          <Rocket className="mr-1.5 h-3.5 w-3.5" />
+                          Deploy
+                        </Button>
+                      )}
+                      {canManageCatalog &&
+                        !isBuiltin &&
                         isDiscoveredOnly &&
                         latest.validation_state === "valid" && (
                           <Button
@@ -2176,7 +2207,7 @@ function BlueprintTable({
                             Import
                           </Button>
                         )}
-                      {!isBuiltin && isImported ? (
+                      {canManageCatalog && !isBuiltin && isImported ? (
                         <Button
                           size="sm"
                           variant="ghost"
@@ -2198,7 +2229,7 @@ function BlueprintTable({
                             <Trash2 className="h-3.5 w-3.5 text-destructive" />
                           )}
                         </Button>
-                      ) : !isBuiltin ? (
+                      ) : canManageCatalog && !isBuiltin ? (
                         <Button
                           size="sm"
                           variant="ghost"

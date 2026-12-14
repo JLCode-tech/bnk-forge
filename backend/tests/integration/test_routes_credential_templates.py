@@ -78,8 +78,8 @@ class TestCreateCredentialTemplate:
     """POST /api/credential-templates."""
 
     @patch("routes.credential_templates.CredentialTemplateService")
-    def test_create_template(self, mock_svc_cls, client, operator_headers, all_test_users):
-        """Operator can create a credential template — returns 201."""
+    def test_create_template(self, mock_svc_cls, client, admin_headers, all_test_users):
+        """Admin can create a credential template — returns 201."""
         mock_svc = MagicMock()
         mock_svc.create_template.return_value = _make_template_response(
             id=10, name="New Template", provider="aws"
@@ -89,7 +89,7 @@ class TestCreateCredentialTemplate:
         response = client.post(
             "/api/credential-templates",
             json={"name": "New Template", "provider": "aws"},
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 201
         data = response.json()
@@ -98,7 +98,7 @@ class TestCreateCredentialTemplate:
         mock_svc.create_template.assert_called_once()
 
     @patch("routes.credential_templates.CredentialTemplateService")
-    def test_create_ibm_template(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_create_ibm_template(self, mock_svc_cls, client, admin_headers, all_test_users):
         mock_svc = MagicMock()
         mock_svc.create_template.return_value = _make_template_response(
             id=11,
@@ -114,7 +114,7 @@ class TestCreateCredentialTemplate:
         response = client.post(
             "/api/credential-templates",
             json={"name": "IBM Production", "provider": "ibm", "region": "us-south", "ibmcloud_api_key": "secret"},
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 201
         data = response.json()
@@ -122,7 +122,7 @@ class TestCreateCredentialTemplate:
         assert data["has_ibmcloud_api_key"] is True
 
     @patch("routes.credential_templates.CredentialTemplateService")
-    def test_create_rejects_misspelled_provider_with_422(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_create_rejects_misspelled_provider_with_422(self, mock_svc_cls, client, admin_headers, all_test_users):
         """Issue #191: provider='ibmcloud' is a 422 at the API boundary, not a
         silently-empty template — and the service is never reached.
 
@@ -138,7 +138,7 @@ class TestCreateCredentialTemplate:
             "/api/credential-templates",
             json={"name": "IBM ROKs Testing", "provider": "ibmcloud",
                   "region": "us-east", "ibmcloud_api_key": secret},
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 422
         body = response.json()
@@ -176,13 +176,13 @@ class TestDeleteCredentialTemplate:
     """DELETE /api/credential-templates/{id}."""
 
     @patch("routes.credential_templates.CredentialTemplateService")
-    def test_delete_template(self, mock_svc_cls, client, operator_headers, all_test_users):
-        """Operator can delete a credential template — returns 204."""
+    def test_delete_template(self, mock_svc_cls, client, admin_headers, all_test_users):
+        """Admin can delete a credential template — returns 204."""
         mock_svc = MagicMock()
         mock_svc.delete_template.return_value = None
         mock_svc_cls.return_value = mock_svc
 
-        response = client.delete("/api/credential-templates/5", headers=operator_headers)
+        response = client.delete("/api/credential-templates/5", headers=admin_headers)
         assert response.status_code == 204
         mock_svc.delete_template.assert_called_once_with(5)
 

@@ -9,7 +9,7 @@ Covers:
   - Credential template summary (nested in project responses)
 """
 
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -66,6 +66,9 @@ class ProjectCreate(BaseModel):
     state_config: dict[str, Any] | None = Field(default=None, description="State backend configuration")
     color: str | None = Field(default="#a8337a", description="UI color theme")
     icon: str | None = Field(default="", description="UI icon")
+    visibility: Literal["private", "team", "public"] | None = Field(
+        default="private", description="Workspace visibility: private, team, or public"
+    )
     credential_template_id: int | None = Field(
         default=None, description="Credential template ID to use for this project"
     )
@@ -136,6 +139,7 @@ class ProjectUpdate(BaseModel):
     ssh_credential_id: int | None = None
     color: str | None = None
     icon: str | None = None
+    visibility: Literal["private", "team", "public"] | None = None
     target_platform_profile: str | None = None
     platform_provider: str | None = None
     management_boundary: str | None = None
@@ -201,6 +205,7 @@ class ProjectListItem(BaseModel):
     owner: str | None = None
     team: str | None = None
     visibility: str | None = "private"
+    is_protected: bool = False
     # Project type
     project_type: str | None = None
     target_platform_profile: str | None = None
@@ -263,6 +268,7 @@ class ProjectDetailResponse(BaseModel):
     owner: str | None = None
     team: str | None = None
     visibility: str | None = "private"
+    is_protected: bool = False
     # Project type
     project_type: str | None = None
     target_platform_profile: str | None = None

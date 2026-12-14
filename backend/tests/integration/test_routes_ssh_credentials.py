@@ -107,8 +107,8 @@ class TestSSHCredentialCRUD:
         assert data[0]["name"] == "bastion-prod"
 
     @patch("routes.ssh_credentials.SSHCredentialService")
-    def test_update_credential(self, mock_svc_cls, client, operator_headers, all_test_users):
-        """Operator can update an SSH credential."""
+    def test_update_credential(self, mock_svc_cls, client, admin_headers, all_test_users):
+        """Admin can update an SSH credential."""
         mock_svc = MagicMock()
         mock_svc.update_credential.return_value = _make_ssh_response(
             id=5, name="renamed-bastion", host="192.168.1.1"
@@ -118,7 +118,7 @@ class TestSSHCredentialCRUD:
         response = client.put(
             "/api/ssh-credentials/5",
             json={"name": "renamed-bastion", "host": "192.168.1.1"},
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -145,16 +145,23 @@ class TestSSHCredentialRBAC:
     """RBAC: admin/operator can mutate, viewer can only read."""
 
     @patch("routes.ssh_credentials.SSHCredentialService")
-    def test_operator_can_create(self, mock_svc_cls, client, operator_headers, all_test_users):
-        """Operator can create SSH credentials."""
+    def test_operator_cannot_create_admin_can(
+        self, mock_svc_cls, client, admin_headers, operator_headers, all_test_users
+    ):
+        """Operator gets 403 on SSH credential creation; admin succeeds."""
         mock_svc = MagicMock()
-        mock_svc.create_credential.return_value = _make_ssh_response(id=20, name="op-cred")
+        mock_svc.create_credential.return_value = _make_ssh_response(id=20, name="adm-cred")
         mock_svc_cls.return_value = mock_svc
 
-        response = client.post(
+        assert client.post(
             "/api/ssh-credentials",
             json=_SSH_CREATE_PAYLOAD,
             headers=operator_headers,
+        ).status_code == 403
+        response = client.post(
+            "/api/ssh-credentials",
+            json=_SSH_CREATE_PAYLOAD,
+            headers=admin_headers,
         )
         assert response.status_code == 201
 
@@ -301,7 +308,7 @@ class TestSSHCredentialErrors:
         assert "Cannot delete" in data["error"]["message"]
 
     @patch("routes.ssh_credentials.SSHCredentialService")
-    def test_update_duplicate_name(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_update_duplicate_name(self, mock_svc_cls, client, admin_headers, all_test_users):
         """PUT with name that collides with another credential returns 400."""
         from core.errors import BadRequestError
 
@@ -314,7 +321,7 @@ class TestSSHCredentialErrors:
         response = client.put(
             "/api/ssh-credentials/1",
             json={"name": "taken-name"},
-            headers=operator_headers,
+            headers=admin_headers,
         )
         assert response.status_code == 400
         data = response.json()
@@ -345,7 +352,7 @@ class TestSSHCredentialTestEndpoint:
         mock_svc.test_credential.assert_called_once_with(1)
 
     @patch("routes.ssh_credentials.SSHCredentialService")
-    def test_test_failure(self, mock_svc_cls, client, operator_headers, all_test_users):
+    def test_test_failure(self, mock_svc_cls, client, admin_headers, all_test_users):
         """Test endpoint returns failure result when connection fails."""
         mock_svc = MagicMock()
         mock_svc.test_credential.return_value = {
@@ -354,7 +361,7 @@ class TestSSHCredentialTestEndpoint:
         }
         mock_svc_cls.return_value = mock_svc
 
-        response = client.post("/api/ssh-credentials/1/test", headers=operator_headers)
+        response = client.post("/api/ssh-credentials/1/test", headers=admin_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["success"] is False

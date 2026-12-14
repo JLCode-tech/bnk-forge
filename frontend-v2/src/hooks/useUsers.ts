@@ -12,12 +12,13 @@ import { queryKeys } from '@/lib/queryKeys';
 import type { UserCreateData, UserUpdateData } from '@/types';
 import { useAppMutation } from '@/hooks/lib/useAppMutation';
 
-/** Fetch all users with project counts */
-export function useUsers() {
+/** Fetch all users with project counts (admin only) */
+export function useUsers(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: queryKeys.auth.users(),
     queryFn: () => api.getUsers(),
     staleTime: QUERY_STALE_TIME.DEFAULT,
+    enabled: options?.enabled ?? true,
   });
 }
 

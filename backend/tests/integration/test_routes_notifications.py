@@ -48,15 +48,16 @@ class TestListNotifications:
         assert "Deployment Complete" in titles
         assert "Drift Detected" in titles
 
-    def test_list_empty(self, client, viewer_headers, all_test_users):
-        """Listing notifications for user with none returns empty list."""
+    def test_list_empty(self, client, viewer_headers, admin_headers, all_test_users):
+        """Own notifications return empty list; cross-user query is blocked for non-admin."""
+        assert client.get("/api/notifications?user=nobody", headers=viewer_headers).status_code == 403
+        assert client.get("/api/notifications?user=nobody", headers=admin_headers).json() == []
         response = client.get(
-            "/api/notifications?user=nobody",
+            "/api/notifications?user=testviewer",
             headers=viewer_headers,
         )
         assert response.status_code == 200
-        data = response.json()
-        assert data == []
+        assert response.json() == []
 
 
 class TestGetUnreadCount:
@@ -126,19 +127,21 @@ class TestMarkAsRead:
 class TestCreateNotification:
     """POST /api/notifications."""
 
-    def test_create_notification(self, client, viewer_headers, all_test_users):
-        """Viewer can create a notification (system use)."""
+    def test_create_notification(self, client, admin_headers, viewer_headers, all_test_users):
+        """Admin can create a notification; viewer is blocked with 403."""
+        payload = {
+            "user": "testviewer",
+            "type": "system",
+            "title": "System Alert",
+            "message": "A new update is available",
+            "resource_type": "system",
+            "resource_id": 1,
+        }
+        assert client.post("/api/notifications", json=payload, headers=viewer_headers).status_code == 403
         response = client.post(
             "/api/notifications",
-            json={
-                "user": "testviewer",
-                "type": "system",
-                "title": "System Alert",
-                "message": "A new update is available",
-                "resource_type": "system",
-                "resource_id": 1,
-            },
-            headers=viewer_headers,
+            json=payload,
+            headers=admin_headers,
         )
         assert response.status_code == 200
         data = response.json()

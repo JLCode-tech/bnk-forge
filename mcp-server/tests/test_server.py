@@ -181,3 +181,28 @@ def test_observability_proxy_preserves_tool_names() -> None:
         return "ok"
 
     assert "sample_tool" in mcp.tools
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_app_enforces_per_request_bearer_token(
+    config: MCPConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP /mcp and /mcp/ require a valid per-request Bearer token through the real ASGI app."""
+    from starlette.testclient import TestClient
+
+    from bnk_forge_mcp.client import BNKForgeClient, _request_bearer_token
+
+    async def fake_verify(self: BNKForgeClient, token: str) -> bool:
+        return token == "SYNTH_VALID_USER_BEARER"
+
+    monkeypatch.setattr(BNKForgeClient, "verify_request_token", fake_verify)
+    mcp = create_server(config)
+    hdrs = {"Accept": "application/json, text/event-stream"}
+    rpc = {"jsonrpc": "2.0", "method": "ping", "id": 1}
+
+    with TestClient(mcp.streamable_http_app()) as http:
+        assert http.post("/mcp", json=rpc, headers=hdrs).status_code == 401
+        assert http.post("/mcp/", json=rpc, headers={**hdrs, "Authorization": "Bearer bad"}).status_code == 401
+        ok = http.post("/mcp/", json=rpc, headers={**hdrs, "Authorization": "Bearer SYNTH_VALID_USER_BEARER"})
+        assert ok.status_code == 200 and "result" in ok.text
+    assert _request_bearer_token.get() is None

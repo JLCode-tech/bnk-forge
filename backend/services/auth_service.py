@@ -367,11 +367,10 @@ def get_user_from_token(db: Session, token: str) -> User:
         from services.api_token_service import clamp_role
 
         user.request_role = clamp_role(token_role, user.role)
+    else:
+        user.request_role = None
 
-    scoped_projects = _extract_scoped_project_ids(payload)
-    if scoped_projects is not None:
-        user.request_project_ids = scoped_projects
-
+    user.request_project_ids = _extract_scoped_project_ids(payload)
     return user
 
 

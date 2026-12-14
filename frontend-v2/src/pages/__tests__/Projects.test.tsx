@@ -5,12 +5,14 @@
  * create dialog, empty state, navigation to project detail.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
 import { render } from '@/test/test-utils';
 import Projects from '@/pages/Projects';
+import { useAuthStore } from '@/stores/authStore';
+import { mockUser } from '@/test/test-fixtures';
 
 const mockNavigate = vi.fn();
 vi.mock('react-router-dom', async () => {
@@ -21,6 +23,9 @@ vi.mock('react-router-dom', async () => {
 describe('Projects', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    act(() => {
+      useAuthStore.getState().login('mock-admin-jwt', mockUser);
+    });
   });
 
   it('renders page title and New Project button', async () => {

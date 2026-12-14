@@ -21,8 +21,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
-from database import get_db
-from routes.auth import require_viewer
+from database import get_db, release_db_session
+from routes.auth import require_cluster_explore, require_cluster_mutable, require_cluster_read_access
 from services.kubernetes_service import KubernetesService
 from services.tmm_debug_service import (
     discover_configview_uuids,
@@ -108,7 +108,7 @@ def _resolve_namespace(cluster) -> str:
 
 @router.get(
     "/k8s/clusters/{cluster_id}/tmm-debug/pods",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 @handle_route_errors("list TMM debug pods")
 def get_tmm_debug_pods(
@@ -124,6 +124,7 @@ def get_tmm_debug_pods(
     k8s_service = KubernetesService(db)
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
+    release_db_session(db)
 
     pods = list_tmm_debug_pods(api_client, cluster_id)
 
@@ -136,7 +137,7 @@ def get_tmm_debug_pods(
 
 @router.post(
     "/k8s/clusters/{cluster_id}/tmm-debug/exec",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_mutable)],
 )
 @handle_route_errors("exec TMM debug command")
 def post_tmm_debug_exec(
@@ -154,6 +155,7 @@ def post_tmm_debug_exec(
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
     namespace = body.namespace or _resolve_namespace(cluster)
+    release_db_session(db)
 
     # Split command string into list for exec
     # Use shell-like splitting to handle quoted arguments
@@ -172,7 +174,7 @@ def post_tmm_debug_exec(
 
 @router.post(
     "/k8s/clusters/{cluster_id}/tmm-debug/tmctl",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_explore)],
 )
 @handle_route_errors("exec tmctl command")
 def post_tmm_debug_tmctl(
@@ -190,6 +192,7 @@ def post_tmm_debug_tmctl(
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
     namespace = body.namespace or _resolve_namespace(cluster)
+    release_db_session(db)
 
     result = exec_tmctl(
         api_client,
@@ -207,7 +210,7 @@ def post_tmm_debug_tmctl(
 
 @router.post(
     "/k8s/clusters/{cluster_id}/tmm-debug/configview",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_explore)],
 )
 @handle_route_errors("exec configview command")
 def post_tmm_debug_configview(
@@ -222,6 +225,7 @@ def post_tmm_debug_configview(
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
     namespace = body.namespace or _resolve_namespace(cluster)
+    release_db_session(db)
 
     result = exec_configview(
         api_client, body.pod_name, namespace, body.uuid, cluster_id=cluster_id
@@ -232,7 +236,7 @@ def post_tmm_debug_configview(
 
 @router.post(
     "/k8s/clusters/{cluster_id}/tmm-debug/configview/uuids",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_explore)],
 )
 @handle_route_errors("discover configview UUIDs")
 def post_tmm_debug_configview_uuids(
@@ -247,6 +251,7 @@ def post_tmm_debug_configview_uuids(
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
     namespace = body.namespace or _resolve_namespace(cluster)
+    release_db_session(db)
 
     result = discover_configview_uuids(
         api_client, body.pod_name, namespace, cluster_id=cluster_id
@@ -257,7 +262,7 @@ def post_tmm_debug_configview_uuids(
 
 @router.post(
     "/k8s/clusters/{cluster_id}/tmm-debug/bdt",
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_explore)],
 )
 @handle_route_errors("exec bdt_cli command")
 def post_tmm_debug_bdt(
@@ -274,6 +279,7 @@ def post_tmm_debug_bdt(
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
     namespace = body.namespace or _resolve_namespace(cluster)
+    release_db_session(db)
 
     result = exec_bdt_cli(
         api_client, body.pod_name, namespace, body.subcommand, cluster_id=cluster_id

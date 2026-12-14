@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
-from routes.auth import require_operator, require_viewer
+from routes.auth import require_admin, require_viewer
 from services.credential_template_service import CredentialTemplateService
 from utils.validators import validate_aws_region, validate_azure_region, validate_gcp_region, validate_ibm_region
 
@@ -211,7 +211,7 @@ def get_credential_template(template_id: int, db: Session = Depends(get_db)):
     return CredentialTemplateService(db).get_template(template_id)
 
 
-@router.post("", response_model=CredentialTemplateResponse, status_code=201, dependencies=[Depends(require_operator)])
+@router.post("", response_model=CredentialTemplateResponse, status_code=201, dependencies=[Depends(require_admin)])
 @handle_route_errors("create credential template")
 def create_credential_template(template_data: CredentialTemplateCreate, db: Session = Depends(get_db)):
     """Create a new credential template."""
@@ -220,7 +220,7 @@ def create_credential_template(template_data: CredentialTemplateCreate, db: Sess
     return result
 
 
-@router.put("/{template_id}", response_model=CredentialTemplateResponse, dependencies=[Depends(require_operator)])
+@router.put("/{template_id}", response_model=CredentialTemplateResponse, dependencies=[Depends(require_admin)])
 @handle_route_errors("update credential template")
 def update_credential_template(
     template_id: int, template_data: CredentialTemplateUpdate, db: Session = Depends(get_db)
@@ -231,7 +231,7 @@ def update_credential_template(
     return result
 
 
-@router.delete("/{template_id}", status_code=204, dependencies=[Depends(require_operator)])
+@router.delete("/{template_id}", status_code=204, dependencies=[Depends(require_admin)])
 @handle_route_errors("delete credential template")
 def delete_credential_template(template_id: int, db: Session = Depends(get_db)):
     """Delete a credential template."""
@@ -245,13 +245,13 @@ def delete_credential_template(template_id: int, db: Session = Depends(get_db)):
 # ============================================================================
 
 
-@router.post("/{template_id}/test", dependencies=[Depends(require_operator)])
+@router.post("/{template_id}/test", dependencies=[Depends(require_admin)])
 def test_credential_template(template_id: int, db: Session = Depends(get_db)):
     """Test if credential template credentials are valid."""
     return CredentialTemplateService(db).test_template(template_id)
 
 
-@router.post("/{template_id}/authenticate-sso", dependencies=[Depends(require_operator)])
+@router.post("/{template_id}/authenticate-sso", dependencies=[Depends(require_admin)])
 @handle_route_errors("initiate SSO authentication")
 def initiate_sso_authentication(template_id: int, db: Session = Depends(get_db)):
     """Initiate AWS SSO device code flow."""
@@ -260,7 +260,7 @@ def initiate_sso_authentication(template_id: int, db: Session = Depends(get_db))
     return result
 
 
-@router.post("/{template_id}/poll-sso", dependencies=[Depends(require_operator)])
+@router.post("/{template_id}/poll-sso", dependencies=[Depends(require_admin)])
 @handle_route_errors("poll SSO authentication")
 def poll_sso_authentication(template_id: int, request: SSOPollRequest, db: Session = Depends(get_db)):
     """Poll for SSO authentication completion."""
@@ -272,7 +272,7 @@ def poll_sso_authentication(template_id: int, request: SSOPollRequest, db: Sessi
     return result
 
 
-@router.post("/{template_id}/refresh-sso", dependencies=[Depends(require_operator)])
+@router.post("/{template_id}/refresh-sso", dependencies=[Depends(require_admin)])
 @handle_route_errors("refresh SSO credentials")
 def refresh_sso_credentials(template_id: int, db: Session = Depends(get_db)):
     """Refresh AWS SSO credentials using stored refresh token."""

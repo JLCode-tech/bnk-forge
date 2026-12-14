@@ -21,8 +21,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from database import get_db
-from routes.auth import require_operator, require_viewer
+from database import get_db, release_db_session
+from models import KubernetesCluster, User
+from routes.auth import (
+    is_cluster_mutable,
+    require_cluster_owner,
+    require_cluster_read_access,
+)
 from services.kubernetes_service import KubernetesService
 from services.operator_registry import (
     get_operator_for_cluster,
@@ -191,6 +196,7 @@ async def _try_operator_dispatch(
     action: str,
     payload: dict | None = None,
     timeout: float = 60.0,
+    release_before_io: bool = False,
 ) -> dict | None:
     """
     Try to dispatch a CWC command via the connected operator.
@@ -208,6 +214,9 @@ async def _try_operator_dispatch(
     if not operator_connections.is_connected(operator_id):
         return None
 
+    if release_before_io:
+        release_db_session(db)
+
     try:
         result = await operator_connections.send_command(
             operator_id=operator_id,
@@ -223,6 +232,47 @@ async def _try_operator_dispatch(
         return None
 
 
+def _strip_verified_at(val: object) -> object:
+    if isinstance(val, dict):
+        return {k: _strip_verified_at(v) for k, v in val.items() if k != "verified_at"}
+    return val
+
+
+def _sync_license_status_if_changed(db: Session, cluster_id: int, cwc_payload: dict) -> None:
+    """Sync verification summary onto cluster/stacks, skipping DB write when unchanged."""
+    from models import KubernetesCluster
+    from services.stack_verification_service import (
+        evaluate_cwc_status_payload,
+        find_stacks_linked_to_cluster,
+        sanitize_verification_summary,
+        sync_cluster_verification_to_stacks,
+    )
+
+    if not isinstance(db, Session):
+        return
+    cluster = db.get(KubernetesCluster, cluster_id)
+    if cluster is None or cluster.project_id is None:
+        release_db_session(db)
+        return
+    existing_cwc = (
+        cluster.meta_data.get("cwc_license_verification")
+        if isinstance(cluster.meta_data, dict)
+        else None
+    )
+    candidate = sanitize_verification_summary(
+        evaluate_cwc_status_payload(cwc_payload, response_kind="status")
+    )
+    if isinstance(existing_cwc, dict) and _strip_verified_at(existing_cwc) == _strip_verified_at(candidate):
+        linked = find_stacks_linked_to_cluster(db, cluster)
+        expected_licensed = bool(candidate.get("verified"))
+        if all(bool(getattr(s, "licensed", False)) == expected_licensed for s in linked):
+            release_db_session(db)
+            return
+    sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=cwc_payload, response_kind="status")
+    db.commit()
+    release_db_session(db)
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -231,30 +281,35 @@ async def _try_operator_dispatch(
 @router.get(
     "/{cluster_id}/status",
     response_model=LicenseStatusResponse,
-    dependencies=[Depends(require_viewer)],
 )
 async def get_license_status_endpoint(
     cluster_id: int,
     force: bool = False,
     create_client_pod: bool = False,
+    user: User = Depends(require_cluster_read_access),
     db: Session = Depends(get_db),
 ):
     """Get CWC license and telemetry status for a cluster."""
     from core.cache import cache
 
+    cluster_obj = db.get(KubernetesCluster, cluster_id) if isinstance(user, User) else None
+    can_mutate = bool(
+        cluster_obj is not None and isinstance(user, User) and is_cluster_mutable(user, cluster_obj, db)
+    )
+    allow_create_pod = (create_client_pod or force) and can_mutate
     cache_key = f"license:status:{cluster_id}"
     if not force:
         cached = cache.get(cache_key)
-        if cached is not None and not (create_client_pod and cached.get("client_pod_running") is False):
+        if cached is not None and not (allow_create_pod and cached.get("client_pod_running") is False):
+            release_db_session(db)
             return cached
 
     # Try operator path
-    from services.stack_verification_service import sync_cluster_verification_to_stacks
-
     result = await _try_operator_dispatch(
         db,
         cluster_id,
         "cwc_license_status",
+        release_before_io=True,
     )
     if result is not None:
         if not result.get("success"):
@@ -264,8 +319,7 @@ async def get_license_status_endpoint(
             )
         response = {**result, "operator_dispatch": True}
         cache.set(cache_key, response, ttl_seconds=120)
-        sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=response, response_kind="status")
-        db.commit()
+        _sync_license_status_if_changed(db, cluster_id, response)
         return response
 
     # Legacy fallback
@@ -276,13 +330,15 @@ async def get_license_status_endpoint(
             k8s_service,
             cluster_id,
             force=force,
-            allow_create_pod=create_client_pod or force,
+            allow_create_pod=allow_create_pod,
         )
         if response.get("success") or response.get("installed") is False:
-            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=response, response_kind="status")
-            db.commit()
+            _sync_license_status_if_changed(db, cluster_id, response)
+        else:
+            release_db_session(db)
         return response
     except QKViewError as e:
+        release_db_session(db)
         raise HTTPException(
             status_code=e.status_code or 502,
             detail=str(e),
@@ -292,7 +348,7 @@ async def get_license_status_endpoint(
 @router.get(
     "/{cluster_id}/report",
     response_model=LicenseReportResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 async def get_license_report_endpoint(
     cluster_id: int,
@@ -311,6 +367,7 @@ async def get_license_report_endpoint(
     if not force:
         cached = cache.get(cache_key)
         if cached is not None:
+            release_db_session(db)
             return cached
 
     # Try operator path
@@ -319,6 +376,7 @@ async def get_license_report_endpoint(
         cluster_id,
         "cwc_license_report",
         timeout=30.0,
+        release_before_io=True,
     )
     if result is not None:
         if not result.get("success"):
@@ -333,8 +391,11 @@ async def get_license_report_endpoint(
     # Legacy fallback
     try:
         k8s_service = KubernetesService(db)
-        return await asyncio.to_thread(legacy_get_license_report, k8s_service, cluster_id, force=force)
+        res = await asyncio.to_thread(legacy_get_license_report, k8s_service, cluster_id, force=force)
+        release_db_session(db)
+        return res
     except QKViewError as e:
+        release_db_session(db)
         raise HTTPException(
             status_code=e.status_code or 502,
             detail=str(e),
@@ -344,7 +405,7 @@ async def get_license_report_endpoint(
 @router.post(
     "/{cluster_id}/activate",
     response_model=LicenseActionResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 async def activate_license_endpoint(
     cluster_id: int,
@@ -409,7 +470,7 @@ async def activate_license_endpoint(
 @router.post(
     "/{cluster_id}/renew",
     response_model=LicenseActionResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 async def renew_license_endpoint(
     cluster_id: int,
@@ -494,7 +555,7 @@ async def renew_license_endpoint(
 @router.post(
     "/{cluster_id}/receipt",
     response_model=LicenseActionResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 async def post_license_receipt_endpoint(
     cluster_id: int,
@@ -558,7 +619,7 @@ async def post_license_receipt_endpoint(
 @router.post(
     "/{cluster_id}/validate-jwks",
     response_model=LicenseActionResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 def validate_jwks_endpoint(
     cluster_id: int,
@@ -590,7 +651,7 @@ def validate_jwks_endpoint(
 @router.get(
     "/{cluster_id}/cwc-setup-status",
     response_model=CWCAPISetupStatusResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 async def get_cwc_setup_status_endpoint(
     cluster_id: int,
@@ -618,7 +679,7 @@ async def get_cwc_setup_status_endpoint(
 @router.post(
     "/{cluster_id}/cwc-setup",
     response_model=CWCAPISetupResponse,
-    dependencies=[Depends(require_operator)],
+    dependencies=[Depends(require_cluster_owner)],
 )
 async def run_cwc_setup_endpoint(
     cluster_id: int,
@@ -647,7 +708,7 @@ async def run_cwc_setup_endpoint(
 @router.get(
     "/{cluster_id}/cwc-status",
     response_model=CWCStatusResponse,
-    dependencies=[Depends(require_viewer)],
+    dependencies=[Depends(require_cluster_read_access)],
 )
 async def get_cwc_status_endpoint(
     cluster_id: int,

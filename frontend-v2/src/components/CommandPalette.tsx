@@ -94,8 +94,16 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     },
   ];
 
-  // Role level (defaults to admin when user is not yet populated in store)
-  const userLevel = user?.role ? ROLE_LEVEL[user.role] : ROLE_LEVEL.admin;
+  // Role level (fail-closed: defaults to viewer when user is not yet populated in store)
+  const userLevel = user?.role ? ROLE_LEVEL[user.role] : ROLE_LEVEL.viewer;
+
+  // Quick actions filtered by role
+  const visibleQuickActions = quickActions.filter((action) => {
+    if (action.id === "new-project") {
+      return userLevel >= ROLE_LEVEL.operator;
+    }
+    return true;
+  });
 
   // Navigation items derived dynamically from navigationSections
   const navigationItems = navigationSections
@@ -163,7 +171,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 
         {/* Quick Actions */}
         <CommandGroup heading="Quick Actions">
-          {quickActions.map((action) => {
+          {visibleQuickActions.map((action) => {
             const Icon = action.icon;
             return (
               <CommandItem

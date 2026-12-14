@@ -8,13 +8,10 @@
  * #203 reskin: SectionCard, space-y-6, semantic tokens, no isDark/useTheme.
  */
 
-import { useEffect } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import { SectionCard } from '@/components/ui/section-card';
 import { EmptyState } from '@/components/ui/empty-state';
 import { RefreshCw, ArrowRightLeft } from 'lucide-react';
-import { useClusterScan } from '@/hooks/useK8s';
-import { queryKeys } from '@/lib/queryKeys';
+import { useClusterScan, useClusterSavedScan } from '@/hooks/useK8s';
 import { ExistingProxiesCard } from './ExistingProxiesCard';
 import { CisMigrationCard } from './CisMigrationCard';
 
@@ -25,22 +22,11 @@ interface MigrationPanelProps {
 
 export function MigrationPanel({ clusterId }: MigrationPanelProps) {
   const scanMutation = useClusterScan();
-  const queryClient = useQueryClient();
+  const savedScanQuery = useClusterSavedScan(clusterId);
 
-  // Trigger scan when the cluster changes
-  useEffect(() => {
-    if (clusterId) scanMutation.mutate(clusterId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clusterId]);
-
-  // Prefer cached data over mutation data so the view stays populated on tab switch
-  const scanData =
-    scanMutation.data ??
-    (clusterId
-      ? queryClient.getQueryData<typeof scanMutation.data>(
-          queryKeys.k8s.clusters.scan(clusterId)
-        )
-      : undefined);
+  // Read cached/persisted scan via GET /scan on mount without mutating or triggering a scan storm
+  const scanData = scanMutation.data ?? savedScanQuery.data ?? undefined;
+  const isLoadingScan = savedScanQuery.isLoading || scanMutation.isPending;
 
   const proxies = scanData?.prerequisites?.existing_proxies?.proxies ?? [];
   const discoveredCount = scanData?.prerequisites?.existing_proxies?.discovered_count ?? 0;
@@ -58,17 +44,11 @@ export function MigrationPanel({ clusterId }: MigrationPanelProps) {
       )}
 
       {/* Content */}
-      {!scanData && !scanMutation.isPending ? (
-        <SectionCard>
-          <div className="py-4 text-center text-sm text-muted-foreground">
-            Scan is loading — please wait.
-          </div>
-        </SectionCard>
-      ) : !scanData && scanMutation.isPending ? (
+      {!scanData && isLoadingScan ? (
         <SectionCard>
           <div className="py-4 text-center text-sm text-muted-foreground flex items-center justify-center gap-2">
             <RefreshCw className="h-4 w-4 animate-spin" />
-            Scanning cluster for migration candidates…
+            Loading migration candidates…
           </div>
         </SectionCard>
       ) : !hasAnything ? (

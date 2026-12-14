@@ -178,7 +178,7 @@ export const navigationSections: NavSection[] = [
   {
     label: "Settings & Access",
     icon: KeyRound,
-    minRole: "viewer",
+    minRole: "operator",
     items: [
       {
         name: "Credentials & Registries",
@@ -186,7 +186,7 @@ export const navigationSections: NavSection[] = [
         matchPaths: ["/access-methods", "/auth-templates"],
         description: "SSH keys, cloud credentials & container registries",
         icon: KeyRound,
-        minRole: "viewer",
+        minRole: "operator",
       },
       {
         name: "Users",

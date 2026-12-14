@@ -6,9 +6,11 @@
  * triggers navigation and closes palette.
  */
 import { describe, it, expect, vi, beforeEach, beforeAll } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import { render } from "@/test/test-utils";
 import { CommandPalette } from "@/components/CommandPalette";
+import { useAuthStore } from "@/stores/authStore";
+import { mockUser, mockViewerUser } from "@/test/test-fixtures";
 
 // Mock scrollIntoView (used by cmdk library, not available in jsdom)
 beforeAll(() => {
@@ -30,6 +32,9 @@ describe("CommandPalette", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    act(() => {
+      useAuthStore.getState().login("mock-admin-jwt", mockUser);
+    });
   });
 
   it("renders search input when open", () => {
@@ -119,5 +124,16 @@ describe("CommandPalette", () => {
       const shortcuts = screen.getAllByText(/⌘/);
       expect(shortcuts.length).toBeGreaterThan(0);
     });
+  });
+
+  it("hides admin/operator actions and navigation items for viewer users", async () => {
+    act(() => {
+      useAuthStore.getState().login("mock-viewer-jwt", mockViewerUser);
+    });
+    render(<CommandPalette {...defaultProps} />);
+    await waitFor(() => expect(screen.getByText("Overview")).toBeInTheDocument());
+    expect(screen.queryByText("Create New Workspace")).not.toBeInTheDocument();
+    expect(screen.queryByText("Credentials & Registries")).not.toBeInTheDocument();
+    expect(screen.queryByText("System")).not.toBeInTheDocument();
   });
 });
