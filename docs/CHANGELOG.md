@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.6.7 (2026-12-14) — patch bump
+
+- promote(staging): v4.6.7 passive License CR/DB fallback, header layout, RBAC CTAs & AI empty states (#47)
+- fix(licensing,ux): passive License CR/DB fallback, header layout, RBAC CTAs & AI empty states (#46)
+
 ## v4.6.6 (2026-12-14) — patch bump
 
 - promote(staging): v4.6.6 guided SA/SE walkthrough, 4-stage readiness, Multus/Infra recovery & dead-code cleanup (#45)
