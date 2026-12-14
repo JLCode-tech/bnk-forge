@@ -39,7 +39,8 @@ interface CNFOverviewProps {
   dnsZonesCount: number;
   cnatCount: number;
   diameterCount: number;
-  ipsCount: number;
+  ipamCount?: number;
+  ipsCount?: number;
   onNavigateTab: (tab: "dns" | "telco" | "network-graph") => void;
 }
 
@@ -51,12 +52,14 @@ export function CNFOverview({
   dnsZonesCount,
   cnatCount,
   diameterCount,
+  ipamCount,
   ipsCount,
   onNavigateTab,
 }: CNFOverviewProps) {
   const navigate = useNavigate();
+  const resolvedIpamCount = ipamCount ?? ipsCount ?? 0;
   const totalDns = dnsCachesCount + dnsAppsCount + dnsZonesCount;
-  const totalTelco = cnatCount + diameterCount + ipsCount;
+  const totalTelco = cnatCount + diameterCount + resolvedIpamCount;
 
   const [recsExpanded, setRecsExpanded] = useState(false);
 
@@ -143,7 +146,7 @@ export function CNFOverview({
               {totalTelco}
             </div>
             <p className="text-xs text-muted-foreground mt-1">
-              {cnatCount} CGNAT • {diameterCount} Diameter • {ipsCount} IPS
+              {cnatCount} CGNAT • {diameterCount} Diameter • {resolvedIpamCount} IPAM
             </p>
             <div className="mt-3 flex items-center text-xs text-primary font-medium">
               View Telco Policies <ArrowRight className="h-3 w-3 ml-1" />

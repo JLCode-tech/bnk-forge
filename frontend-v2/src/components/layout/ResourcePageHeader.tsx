@@ -258,11 +258,14 @@ export function ResourcePageHeader({
               </span>
             </SelectTrigger>
             <SelectContent>
-              {selectedNamespace === "all" && (
-                <SelectItem value="all" className="font-semibold text-warning">
-                  All Namespaces (cluster-wide)
-                </SelectItem>
-              )}
+              <SelectItem
+                value="all"
+                className={cn(
+                  selectedNamespace === "all" && "font-semibold text-warning",
+                )}
+              >
+                All Namespaces
+              </SelectItem>
               {namespaceList.map((ns) => (
                 <SelectItem key={ns} value={ns}>
                   {ns}

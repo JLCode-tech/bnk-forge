@@ -142,6 +142,57 @@ function hasAnyPhase(modules: ProjectModule[]): boolean {
   return modules.some((m) => !!m.phase);
 }
 
+const VERIFICATION_STAGE_RANK: Record<string, number> = {
+  unverified: 0,
+  infrastructure_created: 1,
+  bnk_ready: 2,
+  licensed: 3,
+  traffic_verified: 4,
+  verified: 4,
+};
+
+function VerificationStagePill({
+  stack,
+}: {
+  stack: import("@/types").StackInstance;
+}) {
+  const rank = VERIFICATION_STAGE_RANK[stack.verification_stage || "unverified"] ?? 0;
+  const stages = [
+    { key: "infra", label: "Infra", done: Boolean(stack.infrastructure_created || rank >= 1) },
+    { key: "bnk", label: "BNK Ready", done: Boolean(stack.bnk_ready || rank >= 2) },
+    { key: "licensed", label: "Licensed", done: Boolean(stack.licensed || rank >= 3) },
+    { key: "traffic", label: "Traffic Verified", done: Boolean(stack.traffic_verified || rank >= 4) },
+  ];
+  return (
+    <div
+      data-testid="verification-stage-pill"
+      onClick={(e) => e.stopPropagation()}
+      className="hidden md:inline-flex items-center gap-1 rounded-full border border-border/80 bg-card/80 px-2.5 py-0.5 text-[11px]"
+      title={`Readiness stage: ${stack.verification_stage || "unverified"}`}
+    >
+      {stages.map((s, idx) => (
+        <span key={s.key} className="inline-flex items-center gap-1">
+          {idx > 0 && <span className="text-muted-foreground/50">→</span>}
+          <span
+            className={cn(
+              "inline-flex items-center gap-1 font-medium whitespace-nowrap",
+              s.done ? "text-success" : "text-muted-foreground",
+            )}
+          >
+            <span
+              className={cn(
+                "h-1.5 w-1.5 rounded-full",
+                s.done ? "bg-success" : "bg-muted-foreground/40",
+              )}
+            />
+            {s.label}
+          </span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export function ModuleGroupTable({
   title,
   icon,
@@ -392,6 +443,10 @@ export function ModuleGroupTable({
               />
               {stackStatus.label}
             </Badge>
+          )}
+
+          {isStack && stackInstance && (
+            <VerificationStagePill stack={stackInstance} />
           )}
 
           {isStackInProgress && currentPhaseDetail && (

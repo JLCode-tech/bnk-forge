@@ -122,6 +122,21 @@ import {
 // Diagnostics View — tabbed layout: Licensing + TMM Debug + QKView + Runbooks + Recovery
 // ---------------------------------------------------------------------------
 
+const DIAGNOSTIC_TABS = new Set([
+  "licensing",
+  "tmm-debug",
+  "qkview",
+  "runbooks",
+  "recovery",
+]);
+
+type DiagnosticTab =
+  | "licensing"
+  | "tmm-debug"
+  | "qkview"
+  | "runbooks"
+  | "recovery";
+
 function DiagnosticsView({
   clusterId,
   descClass,
@@ -129,9 +144,17 @@ function DiagnosticsView({
   clusterId: number;
   descClass: string;
 }) {
-  const [activeTab, setActiveTab] = useState<
-    "licensing" | "tmm-debug" | "qkview" | "runbooks" | "recovery"
-  >("licensing");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlTab = (searchParams.get("tab") || "").toLowerCase().trim();
+  const [activeTab, setActiveTab] = useState<DiagnosticTab>(() =>
+    DIAGNOSTIC_TABS.has(urlTab) ? (urlTab as DiagnosticTab) : "licensing",
+  );
+
+  useEffect(() => {
+    if (DIAGNOSTIC_TABS.has(urlTab) && urlTab !== activeTab) {
+      setActiveTab(urlTab as DiagnosticTab);
+    }
+  }, [urlTab, activeTab]);
 
   return (
     <div className="p-6 overflow-y-auto">
@@ -160,16 +183,13 @@ function DiagnosticsView({
             variant="inline"
             aria-label="Diagnostics views"
             active={activeTab}
-            onChange={(tab) =>
-              setActiveTab(
-                tab as
-                  | "licensing"
-                  | "tmm-debug"
-                  | "qkview"
-                  | "runbooks"
-                  | "recovery",
-              )
-            }
+            onChange={(tab) => {
+              const nextTab = tab as DiagnosticTab;
+              setActiveTab(nextTab);
+              const next = new URLSearchParams(searchParams);
+              next.set("tab", nextTab);
+              setSearchParams(next, { replace: true });
+            }}
             tabs={[
               { key: "licensing", label: "Licensing" },
               { key: "tmm-debug", label: "TMM Debug" },
@@ -432,7 +452,11 @@ function mapParamToViewOrResource(param?: string | null): string | null {
     p === "matrix"
   )
     return VIEW_POLICY_MAP;
-  if (p === "diagnostics" || p === "view-diagnostics" || p === "qkview")
+  if (
+    p === "diagnostics" ||
+    p === "view-diagnostics" ||
+    DIAGNOSTIC_TABS.has(p)
+  )
     return VIEW_DIAGNOSTICS;
   if (p === "upgrade" || p === "view-upgrade" || p === "releases")
     return VIEW_UPGRADE;

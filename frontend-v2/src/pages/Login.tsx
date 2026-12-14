@@ -368,7 +368,7 @@ export default function Login() {
           </Card>
 
           {/* Version footer */}
-          <p className="text-center text-muted-foreground/50 text-xs mt-6">
+          <p className="text-center text-muted-foreground text-xs mt-6">
             v{__APP_VERSION__}
           </p>
         </div>

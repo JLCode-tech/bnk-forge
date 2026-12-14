@@ -539,7 +539,7 @@ export default function CNF() {
                     dnsZonesCount={dnsZones.length}
                     cnatCount={cgnatInstances.length}
                     diameterCount={diameterInstances.length}
-                    ipsCount={ipamInstances.length}
+                    ipamCount={ipamInstances.length}
                     onNavigateTab={(tab) => setView(tab)}
                   />
                 )}

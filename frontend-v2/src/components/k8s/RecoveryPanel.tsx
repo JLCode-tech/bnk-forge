@@ -40,6 +40,7 @@ import {
 } from "lucide-react";
 import type { RecoveryStep, PlatformRestartResult } from "@/types";
 import { useAppMutation } from "@/hooks/lib/useAppMutation";
+import { RoleGuard } from "@/components/layout/RoleGuard";
 import { useAuthStore } from "@/stores/authStore";
 import { useRole } from "@/hooks/useRole";
 import { useAllClusters } from "@/hooks/useK8sClusters";
@@ -142,6 +143,20 @@ function RestartResultList({ results }: { results: PlatformRestartResult[] }) {
       })}
     </div>
   );
+}
+
+function MutableActionGuard({
+  hasUser,
+  canMutate,
+  children,
+}: {
+  hasUser: boolean;
+  canMutate: boolean;
+  children: React.ReactNode;
+}) {
+  if (!canMutate) return null;
+  if (!hasUser) return <>{children}</>;
+  return <RoleGuard require="operator">{children}</RoleGuard>;
 }
 
 // ---- Main component ----
@@ -248,6 +263,37 @@ export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
     },
   });
 
+  // Multus & Infra 1-click recovery mutation
+  const multusRecovery = useAppMutation({
+    mutationFn: () => recoveryApi.recoverMultusInfra(clusterId),
+    onSuccess: (data) => {
+      if (data.success) {
+        notify.success("Multus & Infra recovery started", data.message, {
+          category: "cluster",
+        });
+      } else {
+        notify.error("Multus & Infra recovery blocked", data.message, {
+          category: "cluster",
+        });
+      }
+      setTimeout(() => {
+        queryClient.invalidateQueries({
+          queryKey: ["recovery", "status", clusterId],
+        });
+        queryClient.invalidateQueries({
+          queryKey: ["k8s", "clusters", clusterId],
+        });
+        queryClient.invalidateQueries({ queryKey: ["bnk-resources"] });
+        refreshBnkData(queryClient, clusterId);
+      }, 3000);
+    },
+    onError: (error: Error) => {
+      notify.error("Multus & Infra recovery failed", error.message, {
+        category: "cluster",
+      });
+    },
+  });
+
   if (statusLoading && !status) {
     return (
       <div className="flex items-center justify-center py-12">
@@ -286,6 +332,8 @@ export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
                   <>
                     {status.cwc_cert_stale && "CWC certs are stale. "}
                     {status.vlans_failed && "VLANs have programming failures. "}
+                    {status.multus_infra_stale &&
+                      "TMM Multus secondary interfaces or Infra underlay need recovery. "}
                     {"Use the actions below to recover."}
                   </>
                 )}
@@ -375,7 +423,7 @@ export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
             </div>
           )}
 
-          {canMutate && (
+          <MutableActionGuard hasUser={!!currentUser} canMutate={canMutate}>
             <Button
               onClick={() => cwcResync.mutate()}
               disabled={
@@ -392,9 +440,81 @@ export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
               )}
               {cwcResync.isPending ? "Re-syncing..." : "Re-sync CWC Certs"}
             </Button>
-          )}
+          </MutableActionGuard>
 
           {cwcResync.data && <StepList steps={cwcResync.data.steps} />}
+        </CardContent>
+      </Card>
+
+      {/* TMM Multus Secondary Interface & Infra CR Recovery Card */}
+      <Card data-testid="multus-infra-recovery-card">
+        <CardHeader>
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Network className="h-5 w-5 text-primary" />
+              <CardTitle>TMM Multus &amp; Infra Underlay Recovery</CardTitle>
+            </div>
+            {status && (
+              <Badge
+                variant={
+                  status.multus_infra_status === "not_applicable"
+                    ? "outline"
+                    : status.multus_infra_stale ||
+                        status.multus_infra_status === "prereq_unhealthy"
+                      ? "warning"
+                      : "success"
+                }
+                className="text-xs"
+              >
+                {status.multus_infra_status === "not_applicable"
+                  ? "Not Applicable"
+                  : status.multus_infra_stale
+                    ? "Needs Recovery"
+                    : status.multus_infra_status === "prereq_unhealthy"
+                      ? "Prereq Pending"
+                      : "OK"}
+              </Badge>
+            )}
+          </div>
+          <CardDescription>
+            Detects <code className="font-mono text-2xs">f5-tmm</code> pods
+            missing secondary Multus interfaces (<code className="font-mono text-2xs">net1</code>/
+            <code className="font-mono text-2xs">net2</code>) after a node boot
+            race, or <code className="font-mono text-2xs">Infra</code> CRs stuck
+            in <code className="font-mono text-2xs">Programmed=False</code> /{" "}
+            <code className="font-mono text-2xs">VLANCreationFailed</code> while
+            Multus and NADs are healthy.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {status?.multus_infra_detail && (
+            <p className="text-xs mb-3 text-muted-foreground">
+              {status.multus_infra_detail}
+            </p>
+          )}
+          <MutableActionGuard hasUser={!!currentUser} canMutate={canMutate}>
+            <Button
+              data-testid="recover-multus-infra-btn"
+              onClick={() => multusRecovery.mutate()}
+              disabled={
+                multusRecovery.isPending ||
+                status?.multus_infra_status === "not_applicable" ||
+                status?.multus_infra_status === "prereq_unhealthy"
+              }
+              variant={status?.multus_infra_stale ? "default" : "outline"}
+              size="sm"
+            >
+              {multusRecovery.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              {multusRecovery.isPending
+                ? "Recovering Multus & Infra..."
+                : "Recover Multus & Infra"}
+            </Button>
+          </MutableActionGuard>
+          {multusRecovery.data && <StepList steps={multusRecovery.data.steps} />}
         </CardContent>
       </Card>
 
@@ -515,7 +635,7 @@ export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
             )}
           </div>
 
-          {canMutate && (
+          <MutableActionGuard hasUser={!!currentUser} canMutate={canMutate}>
             <Button
               onClick={() => platformRestart.mutate()}
               disabled={
@@ -534,7 +654,7 @@ export function RecoveryPanel({ clusterId }: RecoveryPanelProps) {
                 ? "Restarting..."
                 : "Restart Selected Components"}
             </Button>
-          )}
+          </MutableActionGuard>
 
           {platformRestart.data && (
             <RestartResultList results={platformRestart.data.restarted} />

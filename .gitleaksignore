@@ -1,0 +1,13 @@
+# Reviewed historical Oct-Nov 2026 false positives (public Ed25519 verification key,
+# doc placeholder token, test literal, K8s CRD api_group, and LLM tokenizer model names).
+610bf4f72aaf02ee3bf05cc8bce8d95e7c8983f1:backend/services/licensing_service.py:generic-api-key:33
+610bf4f72aaf02ee3bf05cc8bce8d95e7c8983f1:pkg/licensing/licensing.go:generic-api-key:16
+2c1b292a7d0775def11fc22b60fc544280e8dad0:mcp-server/tests/test_fleet_enrollment_tools.py:generic-api-key:50
+6a3840de599d1bac74eea99f15dd427ce5db0725:docs/architecture/DEPLOYMENT_MODELS_AND_PREREQUISITES.md:generic-api-key:188
+6a3840de599d1bac74eea99f15dd427ce5db0725:docs/architecture/DEPLOYMENT_MODELS_AND_PREREQUISITES.md:generic-api-key:201
+e59cc48c303da0dd798a3b432f468842caa8d975:backend/core/k8s_resource_registry.py:generic-api-key:423
+6bacdf0183d365770b0bcd9b771522161d1fa6f8:backend/core/k8s_resource_registry.py:generic-api-key:551
+35628f82645bfbd9f921a7901115ceda537501e9:frontend-v2/src/pages/ai/AgentFleetPage.tsx:generic-api-key:70
+35628f82645bfbd9f921a7901115ceda537501e9:frontend-v2/src/pages/ai/AgentFleetPage.tsx:generic-api-key:113
+35628f82645bfbd9f921a7901115ceda537501e9:frontend-v2/src/pages/ai/AgentFleetPage.tsx:generic-api-key:191
+35628f82645bfbd9f921a7901115ceda537501e9:frontend-v2/src/pages/ai/AgentFleetPage.tsx:generic-api-key:230

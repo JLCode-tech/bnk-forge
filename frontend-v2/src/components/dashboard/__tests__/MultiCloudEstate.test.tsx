@@ -74,10 +74,10 @@ describe("MultiCloudEstate", () => {
     expect(screen.getAllByText("AWS").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("Azure").length).toBeGreaterThanOrEqual(1);
 
-    // Groups are collapsed by default; click Expand All
-    await user.click(screen.getByText("Expand All"));
+    // Populated provider groups are expanded by default
     expect(screen.getByText("eks-cluster-oregon")).toBeInTheDocument();
     expect(screen.getByText("prod-aws-edge")).toBeInTheDocument();
+    await user.click(screen.getByText("Collapse All"));
   });
 
   it("allows toggling between Grouped and Flat view modes", async () => {
