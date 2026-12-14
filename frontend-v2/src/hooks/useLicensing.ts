@@ -51,18 +51,24 @@ function parseLicenseStatus(
   const installed = data.installed;
   const readOnly = data.read_only === true ? true : undefined;
   const clientPodRunning = data.client_pod_running;
+  const passiveSource = data.passive_source ?? undefined;
   const errorMsg =
     data.error ??
     (typeof data.error_message === "string" ? data.error_message : undefined) ??
     undefined;
   const suggestedAction = data.suggested_action ?? undefined;
 
-  if (!data.success || installed === false || clientPodRunning === false) {
+  if (
+    !data.success ||
+    installed === false ||
+    (clientPodRunning === false && !data.license_state)
+  ) {
     return {
       state: "unavailable",
       installed,
       readOnly,
       clientPodRunning,
+      passiveSource,
       error: errorMsg,
       suggestedAction,
     };
@@ -141,6 +147,7 @@ function parseLicenseStatus(
     installed,
     readOnly,
     clientPodRunning,
+    passiveSource,
     rawState: licenseState,
     entitlementType: data.entitlement_type ?? undefined,
     digitalAssetId: data.digital_asset_id ?? undefined,

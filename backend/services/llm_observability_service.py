@@ -361,6 +361,19 @@ class LlmObservabilityService:
             return self._k8s.load_kubeconfig(cluster)
         return self._k8s.load_kubeconfig(cluster_or_id)
 
+    def _safe_single_client(self, cluster_id: int, _api_client: Any = None) -> Any | None:
+        if _api_client is not None:
+            return _api_client
+        from core.errors import NotFoundError
+
+        try:
+            return self._client(cluster_id)
+        except NotFoundError:
+            raise
+        except Exception as e:
+            logger.warning("Failed to load kubeconfig for cluster_id=%s: %s", cluster_id, e)
+            return None
+
     def _resolve_active_clients(
         self, errors: dict[str, str], project_id: int | None = None
     ) -> list[tuple[KubernetesCluster, Any]]:
@@ -605,7 +618,9 @@ class LlmObservabilityService:
                 errors=errors,
             )
 
-        api_client = _api_client if _api_client is not None else self._client(cluster_id)
+        api_client = self._safe_single_client(cluster_id, _api_client)
+        if api_client is None:
+            return self._unavailable("kubeconfig")
         if self._ch_password(cluster_id, api_client):
             ch_res = self._stats_clickhouse(cluster_id, api_client, range_, model, status)
             if ch_res is not None:
@@ -744,7 +759,9 @@ class LlmObservabilityService:
                 merged_series.append({"name": s_name, "points": points})
             return self._ok(metric=metric, step_s=step_s, series=merged_series, errors=errors)
 
-        api_client = _api_client if _api_client is not None else self._client(cluster_id)
+        api_client = self._safe_single_client(cluster_id, _api_client)
+        if api_client is None:
+            return self._unavailable("kubeconfig")
         step_s = self._step_s(range_)
         end_s = (int(time.time()) // step_s) * step_s
         end_ns = end_s * 1_000_000_000
@@ -943,7 +960,9 @@ class LlmObservabilityService:
                 merged_series.append({"name": s_name, "points": points})
             return self._ok(metric=metric, step_s=step_s, series=merged_series, errors=errors)
 
-        api_client = _api_client if _api_client is not None else self._client(cluster_id)
+        api_client = self._safe_single_client(cluster_id, _api_client)
+        if api_client is None:
+            return self._unavailable("kubeconfig")
         step_s = self._step_s(range_)
         end_s = (int(time.time()) // step_s) * step_s
         end_ns = end_s * 1_000_000_000
@@ -1061,7 +1080,9 @@ class LlmObservabilityService:
             rows.sort(key=lambda x: x["requests"], reverse=True)
             return self._ok(rows=rows, errors=errors)
 
-        api_client = _api_client if _api_client is not None else self._client(cluster_id)
+        api_client = self._safe_single_client(cluster_id, _api_client)
+        if api_client is None:
+            return self._unavailable("kubeconfig")
         if self._ch_password(cluster_id, api_client):
             ch_res = self._rankings_clickhouse(cluster_id, api_client, range_, model, status)
             if ch_res is not None:
@@ -1231,7 +1252,9 @@ class LlmObservabilityService:
                     next_end = str(oldest_ns - 1)
             return self._ok(rows=trimmed, next_end=next_end, errors=errors)
 
-        api_client = _api_client if _api_client is not None else self._client(cluster_id)
+        api_client = self._safe_single_client(cluster_id, _api_client)
+        if api_client is None:
+            return self._unavailable("kubeconfig")
         if _cluster is not None:
             cluster_name = _cluster.name
         else:
@@ -1349,7 +1372,9 @@ class LlmObservabilityService:
             statuses = sorted(set(s for r in valid for s in r.get("statuses", [])))
             return self._ok(models=models, statuses=statuses, errors=errors)
 
-        api_client = _api_client if _api_client is not None else self._client(cluster_id)
+        api_client = self._safe_single_client(cluster_id, _api_client)
+        if api_client is None:
+            return self._unavailable("kubeconfig")
         if self._ch_password(cluster_id, api_client):
             ch_res = self._filterdata_clickhouse(cluster_id, api_client, range_)
             if ch_res is not None:

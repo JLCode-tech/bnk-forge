@@ -4,12 +4,14 @@
  * Covers: renders greeting, loading skeletons, Hero Omnisearch, Multi-Cloud Estate,
  * Fleets overview, and action buttons.
  */
-import { describe, it, expect, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { screen, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { server } from "@/test/mocks/server";
 import { render } from "@/test/test-utils";
+import { useAuthStore } from "@/stores/authStore";
+import { mockUser } from "@/test/test-fixtures";
 import Dashboard from "@/pages/Dashboard";
 
 // Mock navigation
@@ -20,6 +22,11 @@ vi.mock("react-router-dom", async () => {
 });
 
 describe("Dashboard", () => {
+  beforeEach(() => {
+    act(() => {
+      useAuthStore.getState().login("mock-admin-jwt", mockUser);
+    });
+  });
   it("renders greeting text", async () => {
     render(<Dashboard />);
     await waitFor(() => {

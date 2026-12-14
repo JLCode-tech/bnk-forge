@@ -502,7 +502,7 @@ export default function LlmDashboard() {
     discoveredNamespaces,
   ]);
 
-  const { data: llmStats } = useLlmStats(f.clusterId, {
+  const { data: llmStats, isLoading: statsLoading } = useLlmStats(f.clusterId, {
     range: f.range,
     model: f.model,
     status: f.status,
@@ -973,15 +973,29 @@ export default function LlmDashboard() {
 
   const activeTab = f.tab === "chargeback" ? "rankings" : f.tab;
   const activeViewMeta = VIEW_META[activeTab] ?? VIEW_META.overview;
+  const hasAnyAiGatewayConfig =
+    (govOverview?.tenants?.length ?? 0) > 0 ||
+    (govOverview?.routes?.length ?? 0) > 0 ||
+    (govOverview?.models?.length ?? 0) > 0 ||
+    (govOverview?.providers?.length ?? 0) > 0 ||
+    (govOverview?.virtual_keys?.length ?? 0) > 0 ||
+    (govOverview?.request_audit_logs?.length ?? 0) > 0;
+  const hasAnyLiveTelemetry = Boolean(
+    llmStats?.available &&
+      (llmStats.total_requests > 0 ||
+        llmStats.total_tokens > 0 ||
+        llmStats.models > 0),
+  );
   const isAiGatewayNotInstalled =
     f.clusterId !== null &&
     !govLoading &&
-    llmStats?.available === false &&
-    (govOverview?.tenants?.length ?? 0) === 0 &&
-    (govOverview?.routes?.length ?? 0) === 0 &&
-    (govOverview?.models?.length ?? 0) === 0 &&
-    (govOverview?.providers?.length ?? 0) === 0 &&
-    (govOverview?.request_audit_logs?.length ?? 0) === 0;
+    !statsLoading &&
+    !hasAnyAiGatewayConfig &&
+    !hasAnyLiveTelemetry;
+  const isTelemetryTab =
+    activeTab === "overview" ||
+    activeTab === "rankings" ||
+    activeTab === "providers";
 
   return (
     <Tabs
@@ -1133,6 +1147,7 @@ export default function LlmDashboard() {
         </div>
 
         {/* Gateway Telemetry & Governance Summary */}
+        {!(isAiGatewayNotInstalled && isTelemetryTab) && (
         <SectionCard compact className="border-border">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2 border-b border-border/60">
             <div className="flex items-center gap-2">
@@ -1145,9 +1160,9 @@ export default function LlmDashboard() {
               <span className="text-xs text-muted-foreground">
                 · {scopeName}
               </span>
-              {!unifiedLive && llmStats && !llmStats.available && (
-                <Badge variant="outline" className="text-2xs">
-                  No telemetry{llmStats.reason ? ` · ${llmStats.reason}` : ""}
+              {(isAiGatewayNotInstalled || (!unifiedLive && llmStats && !llmStats.available)) && (
+                <Badge variant="outline" className="text-2xs text-muted-foreground">
+                  AI Gateway not installed
                 </Badge>
               )}
               {(govOverview?.virtual_keys?.length ?? 0) > 0 && (
@@ -1228,6 +1243,7 @@ export default function LlmDashboard() {
             </div>
           </div>
         </SectionCard>
+        )}
 
         {!hasExplicitCluster &&
           isOperator &&
@@ -1251,8 +1267,8 @@ export default function LlmDashboard() {
             <SectionCard data-testid="ai-gateway-not-installed-card" className="border-border">
               <EmptyState
                 icon={Cpu}
-                title={`AI Gateway Not Installed on ${scopeName}`}
-                description="F5 AI Gateway CRDs (inference.k8s.f5.com) and LLM telemetry were not detected on this cluster. Switch to an AI-enabled cluster above, or open Tenants & Profiles to provision AI Gateway resources."
+                title="AI Gateway Telemetry Not Installed on This Cluster"
+                description={`No F5 AI Gateway telemetry or configured AI Gateway resources were detected on ${scopeName}. Switch to an AI-enabled cluster above, or open Tenants & Profiles to provision AI Gateway resources.`}
                 illustration={false}
               />
             </SectionCard>
@@ -1347,41 +1363,49 @@ export default function LlmDashboard() {
                   description="Creates Gateway + HTTPRoute + AIGatewayProfile + AppPolicy with Semantic Cache connection pooling"
                   compact
                 >
-                  <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 pt-1">
                     <Input
                       value={newRouteName}
                       onChange={(e) => setNewRouteName(e.target.value)}
                       placeholder="Route name (e.g. prod-llm)"
-                      className="h-8 text-xs"
+                      className="h-8 text-xs min-w-0"
                     />
                     <Input
                       value={newRouteVip}
                       onChange={(e) => setNewRouteVip(e.target.value)}
                       placeholder="VIP (10.10.20.90)"
-                      className="h-8 text-xs font-mono"
+                      className="h-8 text-xs font-mono min-w-0"
                     />
                     <Input
                       value={newRoutePort}
                       onChange={(e) => setNewRoutePort(e.target.value)}
                       placeholder="Port (8080)"
-                      className="h-8 text-xs font-mono"
+                      className="h-8 text-xs font-mono min-w-0"
                     />
-                    <select
-                      aria-label="Authentication Mode"
+                    <Select
                       value={newRouteAuth}
-                      onChange={(e) => setNewRouteAuth(e.target.value)}
-                      className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                      onValueChange={setNewRouteAuth}
                     >
-                      <option value="virtual-key">Auth: VirtualKey</option>
-                      <option value="jwt">Auth: JWT</option>
-                      <option value="none">Auth: None</option>
-                    </select>
+                      <SelectTrigger
+                        aria-label="Authentication Mode"
+                        className="h-8 text-xs min-w-0"
+                      >
+                        <SelectValue placeholder="Auth mode" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="virtual-key">
+                          Auth: VirtualKey
+                        </SelectItem>
+                        <SelectItem value="jwt">Auth: JWT</SelectItem>
+                        <SelectItem value="none">Auth: None</SelectItem>
+                      </SelectContent>
+                    </Select>
                     <Input
                       value={newRoutePoolMaxSize}
                       onChange={(e) => setNewRoutePoolMaxSize(e.target.value)}
                       placeholder="Cache Pool Max (64)"
                       title="semantic_cache_pool_max_size"
-                      className="h-8 text-xs font-mono"
+                      className="h-8 text-xs font-mono min-w-0"
                     />
                     <Input
                       value={newRoutePoolIdleTimeout}
@@ -1390,7 +1414,7 @@ export default function LlmDashboard() {
                       }
                       placeholder="Pool Idle (300s)"
                       title="semantic_cache_pool_idle_timeout"
-                      className="h-8 text-xs font-mono"
+                      className="h-8 text-xs font-mono min-w-0"
                     />
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-3">
