@@ -16,8 +16,10 @@ Endpoints:
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
+from kubernetes import client as k8s_client
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -273,6 +275,114 @@ def _sync_license_status_if_changed(db: Session, cluster_id: int, cwc_payload: d
     release_db_session(db)
 
 
+def _parse_expiry_days(expiry_str: object) -> int | None:
+    if not isinstance(expiry_str, str) or not expiry_str.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(expiry_str.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return int((dt - datetime.now(UTC)).total_seconds() // 86400)
+    except ValueError:
+        return None
+
+
+def _resolve_passive_license_fallback(
+    cluster_obj: KubernetesCluster | None,
+    k8s_service: KubernetesService | None,
+) -> dict | None:
+    """Read License CR status (f5-utils / f5-cne-core) or cached DB verification without creating pods."""
+    if cluster_obj is None:
+        return None
+
+    # 1. Try reading cluster License CRs passively (zero pod creation, zero Secret reads)
+    if k8s_service is not None:
+        try:
+            from services.qkview_service import _detect_cwc_namespace
+
+            api_client = k8s_service.load_kubeconfig(cluster_obj)
+            try:
+                preferred_ns = _detect_cwc_namespace(api_client)
+            except Exception:
+                preferred_ns = "f5-utils"
+            co_api = k8s_client.CustomObjectsApi(api_client)
+            candidates: list[tuple[int, str, str, str, dict]] = []
+            for group, version, plural in (
+                ("k8s.f5net.com", "v1", "licenses"),
+                ("license.k8s.f5net.com", "v1", "licenses"),
+            ):
+                try:
+                    cr_list = co_api.list_cluster_custom_object(
+                        group, version, plural, _request_timeout=(3, 6)
+                    )
+                except Exception:
+                    continue
+                for item in (cr_list or {}).get("items", []) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    status = item.get("status")
+                    if not isinstance(status, dict):
+                        continue
+                    state = str(status.get("state") or "").strip()
+                    if not state:
+                        continue
+                    meta = item.get("metadata") or {}
+                    cr_ns = str(meta.get("namespace") or "")
+                    cr_name = str(meta.get("name") or "bnk-license")
+                    exp_str = str(status.get("licenseExpiryDate") or "")
+                    ns_prio = 2 if cr_ns == preferred_ns else (1 if cr_ns in ("f5-utils", "f5-cne-core") else 0)
+                    candidates.append((ns_prio, exp_str, cr_ns, cr_name, status))
+
+            if candidates:
+                candidates.sort(key=lambda row: (row[1], row[0]), reverse=True)
+                _, exp_str, cr_ns, cr_name, status = candidates[0]
+                expiry_date = exp_str or None
+                desc = str(status.get("stateDescription") or "License verification complete").strip()
+                return {
+                    "success": True,
+                    "installed": True,
+                    "client_pod_running": False,
+                    "passive_source": "license_cr",
+                    "license_state": str(status.get("state") or "Active").strip(),
+                    "entitlement_type": status.get("entitlementType"),
+                    "digital_asset_id": status.get("digitalAssetID") or status.get("digitalAssetId"),
+                    "license_expiry_date": expiry_date,
+                    "license_expiry_days": _parse_expiry_days(expiry_date),
+                    "cluster_name": cluster_obj.name,
+                    "telemetry_state": "Passive (License CR)",
+                    "telemetry_message": f"{desc} ({cr_ns}/{cr_name})",
+                }
+        except Exception as cr_err:
+            logger.debug("Passive License CR lookup skipped for cluster %s: %s", cluster_obj.id, cr_err)
+
+    # 2. Fall back to last verified CWC license summary stored on the cluster record
+    meta_data = getattr(cluster_obj, "meta_data", None)
+    meta_lic = meta_data.get("cwc_license_verification") if isinstance(meta_data, dict) else None
+    if isinstance(meta_lic, dict) and (meta_lic.get("verified") or meta_lic.get("license_state")):
+        expiry_date = meta_lic.get("license_expiry_date")
+        expiry_days = _parse_expiry_days(expiry_date)
+        if expiry_days is None and isinstance(meta_lic.get("license_expiry_days"), int):
+            expiry_days = meta_lic["license_expiry_days"]
+        return {
+            "success": True,
+            "installed": True,
+            "client_pod_running": False,
+            "passive_source": "cached_db",
+            "license_state": str(
+                meta_lic.get("license_state") or ("Active" if meta_lic.get("verified") else "Unknown")
+            ),
+            "entitlement_type": meta_lic.get("entitlement_type"),
+            "digital_asset_id": meta_lic.get("digital_asset_id"),
+            "license_expiry_date": expiry_date,
+            "license_expiry_days": expiry_days,
+            "cluster_name": cluster_obj.name,
+            "telemetry_state": "Cached (Last Verified)",
+            "telemetry_message": "Last verified CWC license state — click Refresh for live mTLS check",
+        }
+
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -322,9 +432,9 @@ async def get_license_status_endpoint(
         _sync_license_status_if_changed(db, cluster_id, response)
         return response
 
-    # Legacy fallback
+    # Legacy fallback (with passive License CR + cached DB fallback when CWC pod/creds unavailable)
+    k8s_service = KubernetesService(db)
     try:
-        k8s_service = KubernetesService(db)
         response = await asyncio.to_thread(
             legacy_get_license_status,
             k8s_service,
@@ -332,17 +442,30 @@ async def get_license_status_endpoint(
             force=force,
             allow_create_pod=allow_create_pod,
         )
+        if not response.get("success") and response.get("installed") is not False:
+            fallback = await asyncio.to_thread(_resolve_passive_license_fallback, cluster_obj, k8s_service)
+            if fallback is not None:
+                cache.set(cache_key, fallback, ttl_seconds=60)
+                release_db_session(db)
+                return fallback
         if response.get("success") or response.get("installed") is False:
             _sync_license_status_if_changed(db, cluster_id, response)
         else:
             release_db_session(db)
         return response
-    except QKViewError as e:
+    except Exception as e:
+        fallback = await asyncio.to_thread(_resolve_passive_license_fallback, cluster_obj, k8s_service)
+        if fallback is not None:
+            cache.set(cache_key, fallback, ttl_seconds=60)
+            release_db_session(db)
+            return fallback
         release_db_session(db)
-        raise HTTPException(
-            status_code=e.status_code or 502,
-            detail=str(e),
-        )
+        if isinstance(e, QKViewError):
+            raise HTTPException(
+                status_code=e.status_code or 502,
+                detail=str(e),
+            )
+        raise
 
 
 @router.get(
@@ -673,7 +796,17 @@ async def get_cwc_setup_status_endpoint(
         }
 
     k8s_service = KubernetesService(db)
-    return await asyncio.to_thread(legacy_check_cwc_api_setup_status, k8s_service, cluster_id)
+    try:
+        return await asyncio.to_thread(legacy_check_cwc_api_setup_status, k8s_service, cluster_id)
+    except Exception as e:
+        return {
+            "setup_complete": False,
+            "cert_manager_available": False,
+            "server_cert_exists": False,
+            "client_cert_exists": False,
+            "certs_mounted": False,
+            "message": str(e),
+        }
 
 
 @router.post(

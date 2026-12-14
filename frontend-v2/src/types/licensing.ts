@@ -15,6 +15,8 @@ export interface LicenseStatusResponse {
   read_only?: boolean;
   /** False when passive status check found no running CWC client pod (no pod was created) */
   client_pod_running?: boolean;
+  /** Source of passive status fallback when CWC mTLS client pod was not invoked */
+  passive_source?: "license_cr" | "cached_db" | null;
 
   /** Normalized license state — e.g. "Active", "Device Registration Failed" */
   license_state?: string;
@@ -116,6 +118,8 @@ export interface LicenseInfo {
   readOnly?: boolean;
   /** False when passive status check found no running CWC client pod */
   clientPodRunning?: boolean;
+  /** Source of passive fallback ("license_cr" or "cached_db") */
+  passiveSource?: "license_cr" | "cached_db";
   /** Raw license state string from CWC (e.g. "Active", "Device Registration Failed") */
   rawState?: string;
   entitlementType?: string;

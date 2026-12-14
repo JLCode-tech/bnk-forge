@@ -96,8 +96,8 @@ export function ResourcePageHeader({
       )}
     >
       {/* Compact single-row: title + search on left, scope selectors + actions on right */}
-      <div className="flex items-center justify-between gap-2.5 flex-wrap">
-        <div className="flex items-center gap-3 min-w-0 flex-1">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className="flex items-center gap-2.5 shrink-0 max-w-full">
           {title && (
             <div className="flex items-center gap-2 min-w-0 shrink-0">
               <h1 className="text-sm font-semibold tracking-tight text-foreground whitespace-nowrap">
@@ -106,11 +106,11 @@ export function ResourcePageHeader({
               {titleBadge}
               {subtitle &&
                 (typeof subtitle === "string" ? (
-                  <span className="text-xs text-muted-foreground truncate hidden xl:inline max-w-[260px]">
+                  <span className="text-xs text-muted-foreground truncate hidden 2xl:inline max-w-[220px]">
                     {subtitle}
                   </span>
                 ) : (
-                  <div className="text-xs text-muted-foreground truncate hidden xl:block max-w-[260px]">
+                  <div className="text-xs text-muted-foreground truncate hidden 2xl:block max-w-[220px]">
                     {subtitle}
                   </div>
                 ))}
@@ -118,8 +118,8 @@ export function ResourcePageHeader({
           )}
 
           {/* Search Input */}
-          <div className="relative min-w-[180px] max-w-xs flex-1">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+          <div className="relative w-40 sm:w-44 xl:w-48 2xl:w-60 shrink-0">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground pointer-events-none" />
             <Input
               ref={searchInputRef}
               data-testid="resource-search-input"
@@ -127,16 +127,16 @@ export function ResourcePageHeader({
               aria-label="Search resources"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              className="pl-8 h-8 text-xs transition-all focus:w-full"
+              className="pl-8 h-8 w-full text-xs"
             />
           </div>
         </div>
 
         {/* Right-Aligned Scope Selectors + Actions */}
-        <div className="ml-auto flex items-center gap-2 flex-wrap">
+        <div className="ml-auto flex items-center gap-1.5 flex-wrap min-w-0">
           {/* Optional Project Selector */}
           {projects && onProjectChange && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               <Select
                 value={
                   selectedProjectId !== null && selectedProjectId !== undefined
@@ -153,7 +153,7 @@ export function ResourcePageHeader({
               >
                 <SelectTrigger
                   data-testid="project-selector"
-                  className="w-[150px] h-8 text-xs"
+                  className="w-[140px] xl:w-[150px] h-8 text-xs"
                 >
                   <div className="flex items-center gap-1.5 min-w-0">
                     <LayoutGrid className="h-3.5 w-3.5 text-muted-foreground flex-shrink-0" />
@@ -202,9 +202,11 @@ export function ResourcePageHeader({
           >
             <SelectTrigger
               data-testid="cluster-selector"
-              className="w-[180px] h-8 text-xs"
+              className="w-[160px] xl:w-[175px] h-8 text-xs shrink-0"
             >
-              <SelectValue placeholder="Select Cluster" />
+              <span className="min-w-0 flex-1 truncate text-left">
+                <SelectValue placeholder="Select Cluster" />
+              </span>
             </SelectTrigger>
             <SelectContent>
               {allowAllClusters && (
@@ -249,7 +251,7 @@ export function ResourcePageHeader({
           >
             <SelectTrigger
               data-testid="namespace-selector"
-              className="w-[150px] h-8 text-xs font-medium"
+              className="w-[135px] xl:w-[145px] h-8 text-xs font-medium shrink-0"
             >
               <span className="truncate">
                 {selectedNamespace === "all"
