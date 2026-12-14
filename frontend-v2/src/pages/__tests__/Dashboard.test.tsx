@@ -100,10 +100,7 @@ describe("Dashboard", () => {
   });
 
   it("renders BNK version in cluster cards", async () => {
-    const user = userEvent.setup();
     render(<Dashboard />);
-    const expandBtn = await screen.findByText("Expand All");
-    await user.click(expandBtn);
     await waitFor(() => {
       const bnkVersions = screen.getAllByText("BNK 2.3.0");
       expect(bnkVersions.length).toBeGreaterThanOrEqual(1);

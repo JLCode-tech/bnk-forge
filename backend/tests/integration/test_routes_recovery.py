@@ -501,3 +501,68 @@ class TestFloNotPresentMessaging:
         flo_result = data["restarted"][0]
         assert flo_result["status"] == "not_found"
         assert "expected on a direct-helm install" in flo_result["message"]
+
+
+class TestMultusInfraRecoveryEndpoints:
+    """Compact integration tests for Multus secondary interface & Infra CR check + 1-click fix."""
+
+    @patch("routes.k8s.recovery._detect_bnk_tenant_namespace", return_value="f5-bnk")
+    @patch("routes.k8s.recovery._check_vlans_failed", return_value=(False, "OK"))
+    @patch("routes.k8s.recovery._check_cwc_cert_stale", return_value=(False, "OK", "ok"))
+    @patch("routes.k8s.recovery.k8s_client")
+    @patch("routes.k8s.recovery.KubernetesService")
+    def test_status_detects_missing_multus_ifaces_and_recover_restarts_tmm_and_infra(
+        self, mock_k8s_svc, mock_k8s, _m_cert, _m_vlan, _m_ns, client, operator_headers, viewer_headers
+    ):
+        mock_k8s_svc.return_value.get_cluster.return_value = MagicMock()
+        mock_k8s_svc.return_value.load_kubeconfig.return_value = MagicMock()
+
+        tmm_pod = MagicMock()
+        tmm_pod.metadata.name = "f5-tmm-aks01"
+        tmm_pod.metadata.namespace = "f5-bnk"
+        tmm_pod.metadata.deletion_timestamp = None
+        tmm_pod.metadata.annotations = {
+            "k8s.v1.cni.cncf.io/networks": "external-net, internal-net",
+            "k8s.v1.cni.cncf.io/network-status": json.dumps([{"name": "azure", "interface": "eth0", "default": True}]),
+        }
+        mock_k8s.CoreV1Api.return_value.list_namespaced_pod.return_value.items = [tmm_pod]
+
+        multus_ds = MagicMock()
+        multus_ds.metadata.name = "kube-multus-ds"
+        multus_ds.metadata.namespace = "kube-system"
+        multus_ds.status.desired_number_scheduled = 2
+        multus_ds.status.number_ready = 2
+        tmm_ds = MagicMock()
+        tmm_ds.metadata.name = "f5-tmm"
+        mock_apps = mock_k8s.AppsV1Api.return_value
+        mock_apps.list_daemon_set_for_all_namespaces.return_value.items = [multus_ds]
+        mock_apps.list_namespaced_daemon_set.return_value.items = [tmm_ds]
+
+        infra_cr = {
+            "metadata": {"name": "aks-infra", "namespace": "f5-bnk"},
+            "spec": {"vlans": [{"nad": "external-net"}, {"nad": "internal-net"}]},
+            "status": {"conditions": [{"type": "Programmed", "status": "False", "reason": "VLANCreationFailed"}]},
+        }
+        nads = {"items": [{"metadata": {"name": "external-net", "namespace": "f5-bnk"}}, {"metadata": {"name": "internal-net", "namespace": "f5-bnk"}}]}
+        mock_custom = mock_k8s.CustomObjectsApi.return_value
+        mock_custom.list_cluster_custom_object.side_effect = lambda group, **_: (
+            {"items": [infra_cr]} if group == "gateway.k8s.f5.com" else nads
+        )
+
+        status_resp = client.get("/api/k8s/clusters/1/recovery/status?force=true", headers=operator_headers)
+        assert status_resp.status_code == 200
+        s_body = status_resp.json()
+        assert s_body["multus_infra_stale"] is True
+        assert s_body["multus_infra_status"] == "needs_recovery"
+        assert s_body["platform_healthy"] is False
+
+        assert client.post("/api/k8s/clusters/1/recovery/multus-infra", headers=viewer_headers).status_code == 403
+
+        fix_resp = client.post("/api/k8s/clusters/1/recovery/multus-infra", headers=operator_headers)
+        assert fix_resp.status_code == 200
+        f_body = fix_resp.json()
+        assert f_body["success"] is True
+        assert f_body["verification"]["tmm_restarted"] is True
+        assert "f5-bnk/aks-infra" in f_body["verification"]["reconciled_infras"]
+        mock_apps.patch_namespaced_daemon_set.assert_called_once()
+        mock_custom.patch_namespaced_custom_object.assert_called_once()

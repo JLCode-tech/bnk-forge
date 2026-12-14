@@ -87,6 +87,8 @@ import {
 } from "@/hooks/useLlmObservability";
 import { useBenchmarkSummary } from "@/hooks/useBenchmarks";
 import { useAllClusters, useClusterNamespaces } from "@/hooks/useK8sClusters";
+import { useProjects } from "@/hooks/useProjects";
+import { useRole } from "@/hooks/useRole";
 import { useTopology } from "@/hooks/useTopology";
 import { ResourceTopologyGraph } from "@/components/k8s/ResourceTopologyGraph";
 import { ResourceDescribeViewer } from "@/components/k8s/ResourceDescribeViewer";
@@ -394,6 +396,31 @@ export default function LlmDashboard() {
   const { refresh, isRefreshing } = usePageRefresh(LLM_REFRESH_KEYS);
 
   const effectiveClusterId = f.clusterId ?? clusters[0]?.id ?? 1;
+  const { isOperator, canMutateCluster } = useRole();
+  const { data: projectsData } = useProjects();
+  const selectedClusterObj = useMemo(
+    () =>
+      f.clusterId != null
+        ? (clusters.find((c) => c.id === f.clusterId) ?? null)
+        : null,
+    [clusters, f.clusterId],
+  );
+  const selectedProjectObj = useMemo(
+    () =>
+      projectsData?.find((p) => p.id === selectedClusterObj?.project_id) ?? null,
+    [projectsData, selectedClusterObj],
+  );
+  const hasExplicitCluster = f.clusterId !== null;
+  const canWriteAiGateway =
+    hasExplicitCluster &&
+    isOperator &&
+    (!selectedClusterObj || canMutateCluster(selectedClusterObj, selectedProjectObj));
+  const requireWriteClusterId = (): number => {
+    if (f.clusterId == null) {
+      throw new Error("Select a target cluster above before modifying AI Gateway resources");
+    }
+    return f.clusterId;
+  };
   const { data: namespacesData } = useClusterNamespaces(f.clusterId ?? 0, {
     enabled: !!f.clusterId,
   });
@@ -563,7 +590,7 @@ export default function LlmDashboard() {
 
   const createTenantMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.createTenant(effectiveClusterId, {
+      llmObservabilityApi.createTenant(requireWriteClusterId(), {
         name: newTenantName.trim(),
       }),
     onSuccess: () => {
@@ -574,7 +601,7 @@ export default function LlmDashboard() {
 
   const createProviderMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.createProvider(effectiveClusterId, {
+      llmObservabilityApi.createProvider(requireWriteClusterId(), {
         name: newProviderName.trim(),
         namespace: targetNamespace,
         tenant_ref: govOverview?.tenants[0]?.name ?? "",
@@ -591,7 +618,7 @@ export default function LlmDashboard() {
 
   const createModelMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.createModel(effectiveClusterId, {
+      llmObservabilityApi.createModel(requireWriteClusterId(), {
         name: newModelName.trim(),
         namespace: targetNamespace,
         tenant_ref: govOverview?.tenants[0]?.name ?? "",
@@ -615,7 +642,7 @@ export default function LlmDashboard() {
 
   const createRouteMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.createRoute(effectiveClusterId, {
+      llmObservabilityApi.createRoute(requireWriteClusterId(), {
         name: newRouteName.trim(),
         namespace: targetNamespace,
         gateway_name: `${newRouteName.trim()}-gw`,
@@ -654,7 +681,7 @@ export default function LlmDashboard() {
 
   const testRequestMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.testGatewayRequest(effectiveClusterId, {
+      llmObservabilityApi.testGatewayRequest(requireWriteClusterId(), {
         route_name: testRouteName || govOverview?.routes[0]?.name || null,
         model_id: testModelId.trim() || govOverview?.models[0]?.model_id || "",
         prompt: testPrompt.trim() || "Health check",
@@ -667,7 +694,7 @@ export default function LlmDashboard() {
 
   const createOrgMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.createOrg(effectiveClusterId, {
+      llmObservabilityApi.createOrg(requireWriteClusterId(), {
         name: newOrgName.trim(),
         tenant_ref: govOverview?.tenants[0]?.name ?? "",
         monthly_budget_usd: Number(newOrgBudget) || 0,
@@ -680,7 +707,7 @@ export default function LlmDashboard() {
 
   const createTeamMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.createTeam(effectiveClusterId, {
+      llmObservabilityApi.createTeam(requireWriteClusterId(), {
         name: newTeamName.trim(),
         org_id: newTeamOrgId || govOverview?.organizations[0]?.id || "",
         monthly_budget_usd: Number(newTeamBudget) || 0,
@@ -694,7 +721,7 @@ export default function LlmDashboard() {
 
   const createPrincipalMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.createPrincipal(effectiveClusterId, {
+      llmObservabilityApi.createPrincipal(requireWriteClusterId(), {
         name: newPrincipalName.trim(),
         team_id: newPrincipalTeamId || govOverview?.teams[0]?.id || "",
         principal_type: newPrincipalType,
@@ -707,7 +734,7 @@ export default function LlmDashboard() {
 
   const issueKeyMut = useMutation({
     mutationFn: () =>
-      llmObservabilityApi.issueVirtualKey(effectiveClusterId, {
+      llmObservabilityApi.issueVirtualKey(requireWriteClusterId(), {
         name: newKeyName.trim(),
         principal_id: newKeyPrincipalId || govOverview?.principals[0]?.id || "",
         allowed_models: govOverview?.models.map((m) => m.model_id) ?? [],
@@ -727,7 +754,7 @@ export default function LlmDashboard() {
 
   const rotateKeyMut = useMutation({
     mutationFn: (keyId: string) =>
-      llmObservabilityApi.rotateVirtualKey(effectiveClusterId, keyId),
+      llmObservabilityApi.rotateVirtualKey(requireWriteClusterId(), keyId),
     onSuccess: (rotated) => {
       setIssuedCleartextKey(rotated.cleartext_key ?? null);
       if (rotated.cleartext_key) {
@@ -739,13 +766,13 @@ export default function LlmDashboard() {
 
   const revokeKeyMut = useMutation({
     mutationFn: (keyId: string) =>
-      llmObservabilityApi.revokeVirtualKey(effectiveClusterId, keyId),
+      llmObservabilityApi.revokeVirtualKey(requireWriteClusterId(), keyId),
     onSuccess: () => invalidateGov(),
   });
 
   const remediateMut = useMutation({
     mutationFn: (action: string) =>
-      llmObservabilityApi.remediate(effectiveClusterId, {
+      llmObservabilityApi.remediate(requireWriteClusterId(), {
         action,
         namespace: targetNamespace,
       }),
@@ -946,6 +973,15 @@ export default function LlmDashboard() {
 
   const activeTab = f.tab === "chargeback" ? "rankings" : f.tab;
   const activeViewMeta = VIEW_META[activeTab] ?? VIEW_META.overview;
+  const isAiGatewayNotInstalled =
+    f.clusterId !== null &&
+    !govLoading &&
+    llmStats?.available === false &&
+    (govOverview?.tenants?.length ?? 0) === 0 &&
+    (govOverview?.routes?.length ?? 0) === 0 &&
+    (govOverview?.models?.length ?? 0) === 0 &&
+    (govOverview?.providers?.length ?? 0) === 0 &&
+    (govOverview?.request_audit_logs?.length ?? 0) === 0;
 
   return (
     <Tabs
@@ -1193,34 +1229,84 @@ export default function LlmDashboard() {
           </div>
         </SectionCard>
 
+        {!hasExplicitCluster &&
+          isOperator &&
+          ["tenants", "catalog", "governance", "diagnostics"].includes(
+            activeTab,
+          ) && (
+            <div
+              data-testid="select-cluster-for-ai-writes"
+              className="rounded-lg border border-info/30 bg-info/10 px-3.5 py-2.5 text-xs text-info flex items-center gap-2"
+            >
+              <Info className="h-4 w-4 shrink-0" />
+              <span>
+                All Clusters view is read-only. Select a specific target cluster
+                above to create or modify AI Gateway resources.
+              </span>
+            </div>
+          )}
+
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab
-            clusterId={f.clusterId}
-            params={f.queryParams}
-            active={f.tab === "overview"}
-            auditLogs={filteredAuditLogs}
-          />
+          {isAiGatewayNotInstalled ? (
+            <SectionCard data-testid="ai-gateway-not-installed-card" className="border-border">
+              <EmptyState
+                icon={Cpu}
+                title={`AI Gateway Not Installed on ${scopeName}`}
+                description="F5 AI Gateway CRDs (inference.k8s.f5.com) and LLM telemetry were not detected on this cluster. Switch to an AI-enabled cluster above, or open Tenants & Profiles to provision AI Gateway resources."
+                illustration={false}
+              />
+            </SectionCard>
+          ) : (
+            <OverviewTab
+              clusterId={f.clusterId}
+              params={f.queryParams}
+              active={f.tab === "overview"}
+              auditLogs={filteredAuditLogs}
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="rankings" className="mt-0">
-          <RankingsTab
-            clusterId={f.clusterId}
-            params={f.queryParams}
-            active={activeTab === "rankings"}
-            govOverview={govOverview}
-            modelFilter={f.model}
-            statusFilter={f.status}
-          />
+          {isAiGatewayNotInstalled ? (
+            <SectionCard data-testid="ai-gateway-not-installed-card" className="border-border">
+              <EmptyState
+                icon={Trophy}
+                title={`AI Gateway Not Installed on ${scopeName}`}
+                description="No AI Gateway model routing or telemetry is installed on this cluster."
+                illustration={false}
+              />
+            </SectionCard>
+          ) : (
+            <RankingsTab
+              clusterId={f.clusterId}
+              params={f.queryParams}
+              active={activeTab === "rankings"}
+              govOverview={govOverview}
+              modelFilter={f.model}
+              statusFilter={f.status}
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="providers" className="mt-0">
-          <ProviderUsageTab
-            clusterId={f.clusterId}
-            params={f.queryParams}
-            active={activeTab === "providers"}
-            auditLogs={filteredAuditLogs}
-            govOverview={govOverview}
-          />
+          {isAiGatewayNotInstalled ? (
+            <SectionCard data-testid="ai-gateway-not-installed-card" className="border-border">
+              <EmptyState
+                icon={Layers}
+                title={`AI Gateway Not Installed on ${scopeName}`}
+                description="No AI Gateway providers or LLM telemetry are installed on this cluster."
+                illustration={false}
+              />
+            </SectionCard>
+          ) : (
+            <ProviderUsageTab
+              clusterId={f.clusterId}
+              params={f.queryParams}
+              active={activeTab === "providers"}
+              auditLogs={filteredAuditLogs}
+              govOverview={govOverview}
+            />
+          )}
         </TabsContent>
 
         {/* AI Gateway Tenants, Profiles & Route Policies */}
@@ -1243,7 +1329,9 @@ export default function LlmDashboard() {
                     size="sm"
                     className="w-full h-8 text-xs gap-1.5"
                     disabled={
-                      !newTenantName.trim() || createTenantMut.isPending
+                      !canWriteAiGateway ||
+                      !newTenantName.trim() ||
+                      createTenantMut.isPending
                     }
                     onClick={() => createTenantMut.mutate()}
                   >
@@ -1342,7 +1430,9 @@ export default function LlmDashboard() {
                       size="sm"
                       className="h-8 text-xs gap-1.5"
                       disabled={
-                        !newRouteName.trim() || createRouteMut.isPending
+                        !canWriteAiGateway ||
+                        !newRouteName.trim() ||
+                        createRouteMut.isPending
                       }
                       onClick={() => createRouteMut.mutate()}
                     >
@@ -1686,6 +1776,7 @@ export default function LlmDashboard() {
                     size="sm"
                     className="h-8 text-xs gap-1.5"
                     disabled={
+                      !canWriteAiGateway ||
                       (govOverview?.routes?.length ?? 0) === 0 ||
                       testRequestMut.isPending
                     }
@@ -1795,7 +1886,9 @@ export default function LlmDashboard() {
                     size="sm"
                     className="w-full h-8 text-xs gap-1.5"
                     disabled={
-                      !newProviderName.trim() || createProviderMut.isPending
+                      !canWriteAiGateway ||
+                      !newProviderName.trim() ||
+                      createProviderMut.isPending
                     }
                     onClick={() => createProviderMut.mutate()}
                   >
@@ -1856,7 +1949,11 @@ export default function LlmDashboard() {
                   <Button
                     size="sm"
                     className="w-full h-8 text-xs gap-1.5"
-                    disabled={!newModelName.trim() || createModelMut.isPending}
+                    disabled={
+                      !canWriteAiGateway ||
+                      !newModelName.trim() ||
+                      createModelMut.isPending
+                    }
                     onClick={() => createModelMut.mutate()}
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -2073,7 +2170,11 @@ export default function LlmDashboard() {
                   <Button
                     size="sm"
                     className="w-full h-8 text-xs gap-1.5"
-                    disabled={!newOrgName.trim() || createOrgMut.isPending}
+                    disabled={
+                      !canWriteAiGateway ||
+                      !newOrgName.trim() ||
+                      createOrgMut.isPending
+                    }
                     onClick={() => createOrgMut.mutate()}
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -2118,7 +2219,11 @@ export default function LlmDashboard() {
                     <Button
                       size="sm"
                       className="h-8 text-xs gap-1.5 shrink-0"
-                      disabled={!newTeamName.trim() || createTeamMut.isPending}
+                      disabled={
+                        !canWriteAiGateway ||
+                        !newTeamName.trim() ||
+                        createTeamMut.isPending
+                      }
                       onClick={() => createTeamMut.mutate()}
                     >
                       <Plus className="h-3.5 w-3.5" />
@@ -2173,7 +2278,9 @@ export default function LlmDashboard() {
                       size="sm"
                       className="h-8 text-xs gap-1.5 shrink-0"
                       disabled={
-                        !newPrincipalName.trim() || createPrincipalMut.isPending
+                        !canWriteAiGateway ||
+                        !newPrincipalName.trim() ||
+                        createPrincipalMut.isPending
                       }
                       onClick={() => createPrincipalMut.mutate()}
                     >
@@ -2231,7 +2338,11 @@ export default function LlmDashboard() {
                   <Button
                     size="sm"
                     className="h-8 text-xs gap-1 shrink-0"
-                    disabled={!newKeyName.trim() || issueKeyMut.isPending}
+                    disabled={
+                      !canWriteAiGateway ||
+                      !newKeyName.trim() ||
+                      issueKeyMut.isPending
+                    }
                     onClick={() => issueKeyMut.mutate()}
                   >
                     <KeyRound className="h-3.5 w-3.5" />
@@ -2874,7 +2985,7 @@ export default function LlmDashboard() {
                           size="sm"
                           variant="outline"
                           className="h-8 text-xs gap-1.5"
-                          disabled={remediateMut.isPending}
+                          disabled={!canWriteAiGateway || remediateMut.isPending}
                           onClick={() =>
                             remediateMut.mutate(d.remediation_action!)
                           }

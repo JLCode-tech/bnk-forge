@@ -2,6 +2,8 @@ import { useEffect, useRef, useCallback } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { notificationsApi } from '@/lib/api/notifications';
 import { logger } from '@/lib/logger';
+import { STORAGE_KEYS } from '@/lib/storage-keys';
+import { useAuthStore } from '@/stores/authStore';
 
 interface DeploymentNotification {
   deployment_id: number;
@@ -28,6 +30,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const connectTimeoutRef = useRef<number | null>(null);
   const notifiedDeploymentsRef = useRef<Set<number>>(new Set());
   const queryClient = useQueryClient();
+  const authToken = useAuthStore((s) => s.token);
 
   const createNotification = useCallback(async (
     type: 'success' | 'error' | 'info' | 'warning',
@@ -112,9 +115,17 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   }, [createNotification]);
 
   useEffect(() => {
+    const token =
+      authToken ||
+      (typeof window !== 'undefined'
+        ? window.localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN)
+        : null);
+    if (!token) {
+      return;
+    }
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsHost = `${wsProtocol}//${window.location.host}`;
-    const wsUrl = `${wsHost}/api/notifications/ws/deployments`;
+    const wsUrl = `${wsHost}/api/notifications/ws/deployments?token=${encodeURIComponent(token)}`;
 
     connectTimeoutRef.current = window.setTimeout(() => {
       try {
@@ -183,7 +194,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         wsRef.current = null;
       }
     };
-  }, [queryClient, showDeploymentNotification]);
+  }, [authToken, queryClient, showDeploymentNotification]);
 
   return <>{children}</>;
 }

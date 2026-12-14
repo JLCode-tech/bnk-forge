@@ -17,7 +17,9 @@ These are safe idempotent operations — they just restart pods that the
 Deployment controller will recreate.
 """
 
+import json
 import logging
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
@@ -26,7 +28,7 @@ from sqlalchemy.orm import Session
 from core.cache import cache
 from core.errors import handle_route_errors
 from database import get_db, release_db_session
-from routes.auth import require_cluster_owner, require_cluster_read_access
+from routes.auth import require_cluster_mutable, require_cluster_read_access
 from services.kubernetes_service import KubernetesService
 from services.qkview_service import (
     CWC_LICENSE_CERTS_SECRET,
@@ -100,9 +102,27 @@ class RecoveryStatusResponse(BaseModel):
     vlans_failed: bool = Field(
         description="True if any VLANs have Programmed=False"
     )
+    multus_infra_stale: bool = Field(
+        default=False,
+        description="True if f5-tmm lacks Multus secondary interfaces or Infra is stuck in Programmed=False / VLANCreationFailed",
+    )
+    multus_infra_status: str = Field(
+        default="ok",
+        description="ok | needs_recovery | prereq_unhealthy | not_applicable",
+    )
     cwc_cert_detail: str | None = None
     vlans_detail: str | None = None
+    multus_infra_detail: str | None = None
     platform_healthy: bool = True
+
+
+class MultusInfraRecoveryResponse(BaseModel):
+    """Response for 1-click Multus secondary interface & Infra CR recovery."""
+
+    success: bool
+    message: str
+    steps: list[dict] = Field(default_factory=list)
+    verification: dict = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +308,226 @@ def _check_vlans_failed(api_client: k8s_client.ApiClient) -> tuple[bool, str]:
     return False, f"All {len(items)} VLANs programmed — OK"
 
 
+def _parse_multus_networks(raw: str, default_ns: str) -> list[tuple[str, str, str | None]]:
+    """Parse k8s.v1.cni.cncf.io/networks annotation (JSON array or comma-separated)."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    out: list[tuple[str, str, str | None]] = []
+    if text.startswith("["):
+        try:
+            items = json.loads(text)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("name"):
+                        out.append((
+                            str(item.get("namespace") or default_ns),
+                            str(item["name"]),
+                            str(item["interface"]) if item.get("interface") else None,
+                        ))
+                return out
+        except (ValueError, TypeError):
+            pass
+    for token in text.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        iface = None
+        if "@" in part:
+            part, iface = part.split("@", 1)
+        if "/" in part:
+            ns, name = part.split("/", 1)
+            out.append((ns.strip() or default_ns, name.strip(), iface.strip() if iface else None))
+        else:
+            out.append((default_ns, part, iface.strip() if iface else None))
+    return out
+
+
+def _extract_infra_nad_refs(obj: object, default_ns: str) -> set[tuple[str, str]]:
+    """Extract referenced NetworkAttachmentDefinition (namespace, name) pairs from Infra.spec."""
+    refs: set[tuple[str, str]] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = k.lower()
+            if kl in ("networkattachmentdefinition", "nad", "nadname", "networkattachment") and isinstance(v, str) and v:
+                if "/" in v:
+                    ns, name = v.split("/", 1)
+                    refs.add((ns or default_ns, name))
+                else:
+                    refs.add((default_ns, v))
+            elif kl in ("networkattachmentdefinitions", "nads") and isinstance(v, list):
+                for item in v:
+                    if isinstance(item, str) and item:
+                        refs.add((default_ns, item))
+                    elif isinstance(item, dict) and item.get("name"):
+                        refs.add((str(item.get("namespace") or default_ns), str(item["name"])))
+            else:
+                refs.update(_extract_infra_nad_refs(v, default_ns))
+    elif isinstance(obj, list):
+        for item in obj:
+            refs.update(_extract_infra_nad_refs(item, default_ns))
+    return refs
+
+
+def _inspect_multus_and_infra(api_client: k8s_client.ApiClient, cluster=None) -> dict:
+    """Inspect f5-tmm Multus secondary interfaces, Infra CRs, Multus DS, and NADs."""
+    from services.scanner.prereqs import pick_primary_multus_daemonset
+
+    core_v1 = k8s_client.CoreV1Api(api_client)
+    apps_v1 = k8s_client.AppsV1Api(api_client)
+    custom_api = k8s_client.CustomObjectsApi(api_client)
+    bnk_ns = _detect_bnk_tenant_namespace(api_client, cluster)
+
+    referenced_nads: set[tuple[str, str]] = set()
+    multus_tmm_pods: list[str] = []
+    degraded_tmm: list[str] = []
+
+    try:
+        pods = core_v1.list_namespaced_pod(bnk_ns, _request_timeout=(3, 8)).items or []
+    except k8s_client.rest.ApiException:
+        pods = []
+
+    for p in pods:
+        meta = p.metadata
+        if not meta or not (meta.name or "").startswith("f5-tmm") or getattr(meta, "deletion_timestamp", None):
+            continue
+        ann = meta.annotations or {}
+        req_nets = _parse_multus_networks(ann.get("k8s.v1.cni.cncf.io/networks", ""), meta.namespace or bnk_ns)
+        if not req_nets:
+            continue
+        multus_tmm_pods.append(meta.name)
+        for ns, nad_name, _ in req_nets:
+            referenced_nads.add((ns, nad_name))
+
+        raw_status = ann.get("k8s.v1.cni.cncf.io/network-status", "")
+        secondary_ifaces: set[str] = set()
+        if raw_status:
+            try:
+                parsed = json.loads(raw_status)
+                if isinstance(parsed, list):
+                    for entry in parsed:
+                        if isinstance(entry, dict) and not entry.get("default"):
+                            iface = str(entry.get("interface") or "")
+                            if iface and iface != "eth0":
+                                secondary_ifaces.add(iface)
+            except (ValueError, TypeError):
+                pass
+        expected_ifaces = {
+            iface or f"net{idx + 1}"
+            for idx, (_, _, iface) in enumerate(req_nets)
+        }
+        missing_ifaces = sorted(expected_ifaces - secondary_ifaces)
+        if not raw_status or len(secondary_ifaces) < len(req_nets) or missing_ifaces:
+            label = ", ".join(missing_ifaces) if missing_ifaces else "network-status missing"
+            degraded_tmm.append(f"{meta.name} (missing {label})")
+
+    infra_items: list[tuple[str, str, str, dict]] = []
+    stuck_infras: list[tuple[str, str, str, str]] = []
+    for ver in ("v1alpha1", "v1"):
+        try:
+            resp = custom_api.list_cluster_custom_object(
+                group="gateway.k8s.f5.com", version=ver, plural="infras", _request_timeout=(3, 8)
+            )
+            for item in resp.get("items", []) or []:
+                meta = item.get("metadata") or {}
+                i_ns = meta.get("namespace") or bnk_ns
+                i_name = meta.get("name") or "?"
+                infra_items.append((i_ns, i_name, ver, item))
+                referenced_nads.update(_extract_infra_nad_refs(item.get("spec") or {}, i_ns))
+                for cond in (item.get("status") or {}).get("conditions") or []:
+                    c_type = cond.get("type")
+                    c_status = cond.get("status")
+                    c_reason = cond.get("reason") or ""
+                    c_msg = cond.get("message") or ""
+                    if (c_type == "Programmed" and c_status != "True") or c_reason == "VLANCreationFailed" or "VLANCreationFailed" in c_msg:
+                        stuck_infras.append((i_ns, i_name, ver, c_reason or c_msg or "Programmed=False"))
+                        break
+            break
+        except k8s_client.rest.ApiException:
+            continue
+
+    ds_dicts: list[dict] = []
+    try:
+        for ds in apps_v1.list_daemon_set_for_all_namespaces(_request_timeout=(3, 8)).items or []:
+            ds_dicts.append({
+                "name": ds.metadata.name or "",
+                "namespace": ds.metadata.namespace or "kube-system",
+                "desired": ds.status.desired_number_scheduled or 0,
+                "ready": ds.status.number_ready or 0,
+            })
+    except k8s_client.rest.ApiException:
+        pass
+    multus_ds = pick_primary_multus_daemonset(ds_dicts)
+    multus_ready = bool(multus_ds and multus_ds["desired"] > 0 and multus_ds["ready"] >= multus_ds["desired"])
+
+    existing_nads: set[tuple[str, str]] = set()
+    existing_nad_names: set[str] = set()
+    try:
+        nad_resp = custom_api.list_cluster_custom_object(
+            group="k8s.cni.cncf.io", version="v1", plural="network-attachment-definitions", _request_timeout=(3, 8)
+        )
+        for nad in nad_resp.get("items", []) or []:
+            n_meta = nad.get("metadata") or {}
+            if n_meta.get("name"):
+                existing_nads.add((n_meta.get("namespace") or bnk_ns, n_meta["name"]))
+                existing_nad_names.add(n_meta["name"])
+    except k8s_client.rest.ApiException:
+        pass
+
+    missing_nads = sorted(
+        f"{ns}/{name}"
+        for (ns, name) in referenced_nads
+        if (ns, name) not in existing_nads and name not in existing_nad_names
+    )
+
+    return {
+        "bnk_ns": bnk_ns,
+        "multus_tmm_pods": multus_tmm_pods,
+        "degraded_tmm": degraded_tmm,
+        "infra_items": infra_items,
+        "stuck_infras": stuck_infras,
+        "multus_ds": multus_ds,
+        "multus_ready": multus_ready,
+        "referenced_nads": sorted(f"{ns}/{name}" for ns, name in referenced_nads),
+        "existing_nad_count": len(existing_nads),
+        "missing_nads": missing_nads,
+    }
+
+
+def _check_multus_infra_issue(api_client: k8s_client.ApiClient, cluster=None) -> tuple[bool, str, str]:
+    """Return (needs_recovery, detail_message, status) for TMM Multus & Infra CR health."""
+    info = _inspect_multus_and_infra(api_client, cluster)
+    if not info["multus_tmm_pods"] and not info["infra_items"]:
+        return False, "No secondary Multus networks or Infra CRs configured", "not_applicable"
+
+    prereqs_ok = info["multus_ready"] and not info["missing_nads"]
+    issues: list[str] = []
+    if info["degraded_tmm"]:
+        issues.append(f"TMM missing Multus secondary interfaces: {'; '.join(info['degraded_tmm'])}")
+    if info["stuck_infras"] and prereqs_ok:
+        stuck_desc = "; ".join(f"{ns}/{name} ({reason})" for ns, name, _, reason in info["stuck_infras"])
+        issues.append(f"Infra stuck while Multus & NADs healthy: {stuck_desc}")
+
+    if issues:
+        status = "needs_recovery" if prereqs_ok else "prereq_unhealthy"
+        return True, " | ".join(issues), status
+
+    if info["stuck_infras"] and not prereqs_ok:
+        prereq_bits = []
+        if not info["multus_ready"]:
+            prereq_bits.append("kube-multus-ds not ready")
+        if info["missing_nads"]:
+            prereq_bits.append(f"missing NADs: {', '.join(info['missing_nads'])}")
+        return False, f"Infra not programmed ({', '.join(prereq_bits)})", "prereq_unhealthy"
+
+    parts = []
+    if info["multus_tmm_pods"]:
+        parts.append(f"{len(info['multus_tmm_pods'])} f5-tmm pod(s) with Multus secondary interfaces")
+    if info["infra_items"]:
+        parts.append(f"{len(info['infra_items'])} Infra CR(s) programmed")
+    return False, f"{' and '.join(parts)} — OK", "ok"
+
+
 def _find_and_restart_pods(
     api_client: k8s_client.ApiClient,
     namespace: str,
@@ -357,14 +597,18 @@ def get_recovery_status(
 
     cert_stale, cert_detail, cert_status = _check_cwc_cert_stale(api_client)
     vlans_failed, vlans_detail = _check_vlans_failed(api_client)
+    multus_stale, multus_detail, multus_status = _check_multus_infra_issue(api_client, cluster)
 
     res = RecoveryStatusResponse(
         cwc_cert_stale=cert_stale,
         cwc_cert_status=cert_status,
         vlans_failed=vlans_failed,
+        multus_infra_stale=multus_stale,
+        multus_infra_status=multus_status,
         cwc_cert_detail=cert_detail,
         vlans_detail=vlans_detail,
-        platform_healthy=not cert_stale and not vlans_failed,
+        multus_infra_detail=multus_detail,
+        platform_healthy=not cert_stale and not vlans_failed and not multus_stale,
     )
     cache.set(cache_key, res.model_dump(), ttl_seconds=60)
     return res
@@ -381,7 +625,7 @@ def _invalidate_cwc_caches(cluster_id: int) -> None:
 @router.post(
     "/k8s/clusters/{cluster_id}/recovery/cwc-certs",
     response_model=CWCCertResyncResponse,
-    dependencies=[Depends(require_cluster_owner)],
+    dependencies=[Depends(require_cluster_mutable)],
 )
 @handle_route_errors("resync CWC certs")
 def resync_cwc_certs(
@@ -481,7 +725,7 @@ def resync_cwc_certs(
 @router.post(
     "/k8s/clusters/{cluster_id}/recovery/platform-restart",
     response_model=PlatformRestartResponse,
-    dependencies=[Depends(require_cluster_owner)],
+    dependencies=[Depends(require_cluster_mutable)],
 )
 @handle_route_errors("platform restart")
 def platform_restart(
@@ -620,3 +864,155 @@ def platform_restart(
         message=f"Restarted: {component_list}" if component_list else "No components restarted",
         restarted=restarted,
     )
+
+
+@router.post(
+    "/k8s/clusters/{cluster_id}/recovery/multus-infra",
+    response_model=MultusInfraRecoveryResponse,
+    dependencies=[Depends(require_cluster_mutable)],
+)
+@handle_route_errors("recover Multus and Infra")
+def recover_multus_infra(
+    cluster_id: int,
+    db: Session = Depends(get_db),
+):
+    """
+    1-click recovery for TMM Multus secondary interfaces & stuck Infra CRs.
+
+    Pre-verifies kube-multus-ds readiness and referenced NADs, patches
+    daemonset/f5-tmm for a rolling restart, reconciles stuck Infra CRs,
+    and returns crisp verification state.
+    """
+    k8s_service = KubernetesService(db)
+    cluster = k8s_service.get_cluster(cluster_id)
+    api_client = k8s_service.load_kubeconfig(cluster)
+    release_db_session(db)
+
+    info = _inspect_multus_and_infra(api_client, cluster)
+    bnk_ns = info["bnk_ns"]
+    steps: list[dict] = []
+
+    multus_ds = info["multus_ds"]
+    if not info["multus_ready"]:
+        ds_detail = (
+            f"{multus_ds['namespace']}/{multus_ds['name']} ({multus_ds['ready']}/{multus_ds['desired']} ready)"
+            if multus_ds
+            else "kube-multus-ds not found"
+        )
+        return MultusInfraRecoveryResponse(
+            success=False,
+            message=f"Multus DaemonSet is not ready ({ds_detail}). Fix Multus before restarting TMM.",
+            steps=[{"step": "verify_multus_daemonset", "status": "failed", "detail": ds_detail}],
+            verification={"multus_ready": False, "nads_verified": False},
+        )
+    steps.append({
+        "step": "verify_multus_daemonset",
+        "status": "ok",
+        "detail": f"{multus_ds['namespace']}/{multus_ds['name']} ({multus_ds['ready']}/{multus_ds['desired']} ready)",
+    })
+
+    if info["missing_nads"]:
+        missing_str = ", ".join(info["missing_nads"])
+        return MultusInfraRecoveryResponse(
+            success=False,
+            message=f"Referenced NetworkAttachmentDefinition(s) missing: {missing_str}",
+            steps=steps + [{"step": "verify_network_attachment_definitions", "status": "failed", "detail": missing_str}],
+            verification={"multus_ready": True, "nads_verified": False, "missing_nads": info["missing_nads"]},
+        )
+    steps.append({
+        "step": "verify_network_attachment_definitions",
+        "status": "ok",
+        "detail": f"{len(info['referenced_nads'])} referenced NAD(s) verified",
+    })
+
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    apps_v1 = k8s_client.AppsV1Api(api_client)
+    custom_api = k8s_client.CustomObjectsApi(api_client)
+    tmm_restarted = False
+    reconciled_infras: list[str] = []
+
+    try:
+        ds_name = "f5-tmm"
+        try:
+            ds_list = apps_v1.list_namespaced_daemon_set(bnk_ns, _request_timeout=(3, 8)).items or []
+            for ds in ds_list:
+                if (ds.metadata.name or "").startswith("f5-tmm"):
+                    ds_name = ds.metadata.name
+                    break
+        except k8s_client.rest.ApiException:
+            pass
+
+        try:
+            apps_v1.patch_namespaced_daemon_set(
+                name=ds_name,
+                namespace=bnk_ns,
+                body={"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": now_iso}}}}},
+                _request_timeout=(3, 10),
+            )
+            tmm_restarted = True
+            steps.append({
+                "step": "rolling_restart_f5_tmm",
+                "status": "ok",
+                "detail": f"Patched daemonset/{ds_name} in {bnk_ns} (restartedAt={now_iso})",
+            })
+        except k8s_client.rest.ApiException as exc:
+            return MultusInfraRecoveryResponse(
+                success=False,
+                message=f"Failed to patch daemonset/{ds_name} in {bnk_ns}: {exc.reason}",
+                steps=steps + [{"step": "rolling_restart_f5_tmm", "status": "failed", "detail": str(exc.reason)}],
+                verification={"multus_ready": True, "nads_verified": True, "tmm_restarted": False},
+            )
+
+        targets = info["stuck_infras"] or [(ns, name, ver, "reconcile") for ns, name, ver, _ in info["infra_items"]]
+        if targets:
+            for i_ns, i_name, ver, _ in targets:
+                try:
+                    custom_api.patch_namespaced_custom_object(
+                        group="gateway.k8s.f5.com",
+                        version=ver,
+                        namespace=i_ns,
+                        plural="infras",
+                        name=i_name,
+                        body={"metadata": {"annotations": {"bnk-forge.f5.com/reconciledAt": now_iso}}},
+                        _request_timeout=(3, 10),
+                    )
+                    reconciled_infras.append(f"{i_ns}/{i_name}")
+                except k8s_client.rest.ApiException as exc:
+                    steps.append({
+                        "step": "reconcile_infra_cr",
+                        "status": "warning",
+                        "detail": f"{i_ns}/{i_name}: {exc.reason}",
+                    })
+            if reconciled_infras:
+                steps.append({
+                    "step": "reconcile_infra_cr",
+                    "status": "ok",
+                    "detail": f"Reconciled {', '.join(reconciled_infras)}",
+                })
+        else:
+            steps.append({"step": "reconcile_infra_cr", "status": "skipped", "detail": "No Infra CRs present"})
+
+        return MultusInfraRecoveryResponse(
+            success=True,
+            message=(
+                f"Triggered rolling restart on daemonset/{ds_name} in {bnk_ns}"
+                + (f" and reconciled {', '.join(reconciled_infras)}" if reconciled_infras else "")
+                + ". TMM secondary Multus interfaces (net1/net2) and Infra programming settle within ~60-90s."
+            ),
+            steps=steps,
+            verification={
+                "namespace": bnk_ns,
+                "multus_ready": True,
+                "nads_verified": True,
+                "referenced_nads": info["referenced_nads"],
+                "tmm_daemonset": ds_name,
+                "tmm_restarted": tmm_restarted,
+                "reconciled_infras": reconciled_infras,
+                "restarted_at": now_iso,
+            },
+        )
+    finally:
+        cache.delete(f"recovery:status:{cluster_id}")
+        cache.delete(f"bnk:pods:{cluster_id}")
+        cache.delete_pattern(f"bnk:data:{cluster_id}:*")
+        cache.delete(f"tmm:debug:pods:{cluster_id}")

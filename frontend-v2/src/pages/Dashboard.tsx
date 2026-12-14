@@ -42,6 +42,7 @@ import {
   HeroOmniSearch,
   MultiCloudEstate,
   AIGatewayPulseBanner,
+  GuidedWalkthroughCard,
 } from "@/components/dashboard";
 import type { AttentionItem as AttentionItemType } from "@/components/dashboard";
 import {
@@ -287,6 +288,9 @@ export default function Dashboard() {
           </>
         }
       />
+
+      {/* 1b. SA/SE GUIDED WALKTHROUGH (toggleable / dismissible) */}
+      <GuidedWalkthroughCard />
 
       {/* 2. HERO OMNISEARCH — Instant FQDN, Ingress, VIP, Cluster, and Project jumping */}
       <HeroOmniSearch

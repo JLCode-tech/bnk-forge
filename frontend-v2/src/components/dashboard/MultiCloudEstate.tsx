@@ -81,9 +81,9 @@ export function MultiCloudEstate({
     Record<string, boolean>
   >({});
 
-  const toggleGroup = (groupId: string) => {
+  const toggleGroup = (groupId: string, defaultCollapsed = false) => {
     setCollapsedGroups((prev) => {
-      const current = prev[groupId] ?? true;
+      const current = prev[groupId] ?? defaultCollapsed;
       return {
         ...prev,
         [groupId]: !current,
@@ -277,7 +277,9 @@ export function MultiCloudEstate({
   }, [groups, selectedProvider]);
 
   const allCollapsed = useMemo(() => {
-    return filteredGroups.every((g) => collapsedGroups[g.id] ?? true);
+    return filteredGroups.every(
+      (g) => collapsedGroups[g.id] ?? g.environments.length === 0,
+    );
   }, [filteredGroups, collapsedGroups]);
 
   const toggleAllGroups = () => {
@@ -657,8 +659,9 @@ export function MultiCloudEstate({
         viewLayout === "grouped" && (
           <div className="space-y-6">
             {filteredGroups.map((group) => {
-              const isCollapsed = collapsedGroups[group.id] ?? true;
               const groupEnvCount = group.environments.length;
+              const isCollapsed =
+                collapsedGroups[group.id] ?? groupEnvCount === 0;
 
               return (
                 <div
@@ -666,7 +669,7 @@ export function MultiCloudEstate({
                   className="rounded-xl border border-border/80 bg-card/40 overflow-hidden shadow-xs transition-all"
                 >
                   <div
-                    onClick={() => toggleGroup(group.id)}
+                    onClick={() => toggleGroup(group.id, groupEnvCount === 0)}
                     className="flex items-center justify-between px-4 py-3 bg-muted/40 hover:bg-muted/60 cursor-pointer border-b border-border/60 select-none transition-colors"
                   >
                     <div className="flex items-center gap-3">
