@@ -129,14 +129,13 @@ function StatusDot({ ok, label }: { ok: boolean; label: string }) {
 export function LicensingPanel({ clusterId }: LicensingPanelProps) {
   const queryClient = useQueryClient();
 
-  // Data hooks — opening the dedicated Licensing tab opts into creating the
-  // CWC client pod when one is not yet running.
+  // Data hooks — passive GET avoids creating pods or triggering 403s for read-only users.
   const {
     licenseInfo,
     isLoading: statusLoading,
     isError: statusError,
     isFetching: statusFetching,
-  } = useLicenseStatus(clusterId, true, { createClientPod: true });
+  } = useLicenseStatus(clusterId, true, { createClientPod: false });
 
   const { data: cwcStatus, isLoading: cwcLoading } = useCWCStatus(clusterId);
   const { data: cwcApiSetupStatus } = useCWCAPISetupStatus(
@@ -312,22 +311,30 @@ export function LicensingPanel({ clusterId }: LicensingPanelProps) {
   const handleDownloadReport = useCallback(async () => {
     const result = await fetchReport();
     if (result.data) {
-      const raw = result.data.raw || JSON.stringify(result.data, null, 2);
-      // Copy to clipboard
-      try {
-        await navigator.clipboard.writeText(raw);
-      } catch {
-        // Fallback: download as file
-        const blob = new Blob([raw], { type: "text/plain" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `telemetry-report-cluster-${clusterId}.txt`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-      }
+      const payload =
+        typeof result.data.raw === "string"
+          ? (() => {
+              try {
+                return JSON.stringify(JSON.parse(result.data.raw), null, 2);
+              } catch {
+                return JSON.stringify(result.data, null, 2);
+              }
+            })()
+          : JSON.stringify(result.data, null, 2);
+      const blob = new Blob([payload], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `telemetry-report-cluster-${clusterId}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      notify.success(
+        "Telemetry report downloaded",
+        `telemetry-report-cluster-${clusterId}.json`,
+        { category: "security" },
+      );
     }
   }, [fetchReport, clusterId]);
 
@@ -355,8 +362,40 @@ export function LicensingPanel({ clusterId }: LicensingPanelProps) {
       (cwcStatus && !cwcStatus.cwc_service_found);
     const certsNotMounted = cwcStatus && !cwcStatus.certs_mounted;
 
-    // If CWC service doesn't exist on this cluster, hide the panel entirely
-    if (cwcNotFound) return null;
+    // If CWC service doesn't exist on this cluster, show a clean informational card
+    if (cwcNotFound) {
+      return (
+        <Card data-testid="cwc-not-installed-card">
+          <CardContent className="pt-6">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <ShieldQuestion className="h-6 w-6 text-muted-foreground shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium text-foreground">
+                    CWC Licensing Not Installed on This Cluster
+                  </p>
+                  <p className="text-sm text-muted-foreground">
+                    No Cluster-Wide Controller (CWC) service was detected. Deploy
+                    F5 BNK with CWC enabled to manage JWT licenses, telemetry
+                    reports, and QKView diagnostics here.
+                  </p>
+                </div>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => void refreshLicensing(queryClient, clusterId)}
+                disabled={statusFetching}
+              >
+                <RefreshCw
+                  className={cn("h-3.5 w-3.5", statusFetching && "animate-spin")}
+                />
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      );
+    }
 
     const unavailableDetail = licenseInfo.readOnly
       ? "Cluster credentials are read-only. Querying CWC license status requires permission to read CWC Secrets and create/exec the CWC client pod in the CWC namespace."

@@ -10,7 +10,7 @@ import { useSearchParams } from "react-router-dom";
 import { useQueryClient, useIsFetching } from "@tanstack/react-query";
 import { STORAGE_KEYS } from "@/lib/storage-keys";
 import { useProjects } from "@/hooks/useProjects";
-import { useAllClusters } from "@/hooks/useK8sClusters";
+import { useAllClusters, useClusterNamespaces } from "@/hooks/useK8sClusters";
 import { useAutoSelectProjectCluster } from "@/hooks/useAutoSelectProjectCluster";
 import { ResourceExplorerLayout } from "@/components/layout/ResourceExplorerLayout";
 import { ResourcePageHeader } from "@/components/layout/ResourcePageHeader";
@@ -117,6 +117,16 @@ export default function CRExplorer() {
     });
   };
 
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedNamespace, setSelectedNamespace] = useState("all");
+  const { data: namespacesData } = useClusterNamespaces(selectedCluster ?? 0, {
+    enabled: !!selectedCluster,
+  });
+  const namespaces = useMemo(
+    () => namespacesData?.namespaces ?? [],
+    [namespacesData?.namespaces],
+  );
+
   return (
     <ResourceExplorerLayout>
       <ResourcePageHeader
@@ -129,11 +139,11 @@ export default function CRExplorer() {
         selectedClusterId={selectedCluster}
         onClusterChange={handleClusterChange}
         allowAllClusters={true}
-        namespaces={[]}
-        selectedNamespace="all"
-        onNamespaceChange={() => {}}
-        searchQuery=""
-        onSearchChange={() => {}}
+        namespaces={namespaces}
+        selectedNamespace={selectedNamespace}
+        onNamespaceChange={setSelectedNamespace}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
         onRefresh={selectedCluster ? handleRefresh : undefined}
         isRefreshing={isFetchingCrds}
       />
@@ -150,10 +160,13 @@ export default function CRExplorer() {
             />
           </ResourceExplorerLayout.Content>
         ) : (
-          <ResourceExplorerLayout.Content className="overflow-hidden flex flex-col">
+          <ResourceExplorerLayout.Content className="overflow-hidden flex flex-col p-6">
             <K8sCrdExplorerPanel
               clusterId={selectedCluster}
               initialCrd={crdParam}
+              externalSearchTerm={searchQuery}
+              externalNamespace={selectedNamespace}
+              onExternalNamespaceChange={setSelectedNamespace}
             />
           </ResourceExplorerLayout.Content>
         )}

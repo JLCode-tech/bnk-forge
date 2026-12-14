@@ -4268,6 +4268,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/k8s/clusters/{cluster_id}/recovery/multus-infra": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Recover Multus Infra
+         * @description 1-click recovery for TMM Multus secondary interfaces & stuck Infra CRs.
+         *
+         *     Pre-verifies kube-multus-ds readiness and referenced NADs, patches
+         *     daemonset/f5-tmm for a rolling restart, reconciles stuck Infra CRs,
+         *     and returns crisp verification state.
+         */
+        post: operations["recover_multus_infra_api_k8s_clusters__cluster_id__recovery_multus_infra_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/k8s/tunnels": {
         parameters: {
             query?: never;
@@ -23307,6 +23331,24 @@ export interface components {
             at: unknown;
         };
         /**
+         * MultusInfraRecoveryResponse
+         * @description Response for 1-click Multus secondary interface & Infra CR recovery.
+         */
+        MultusInfraRecoveryResponse: {
+            /** Success */
+            success: boolean;
+            /** Message */
+            message: string;
+            /** Steps */
+            steps?: {
+                [key: string]: unknown;
+            }[];
+            /** Verification */
+            verification?: {
+                [key: string]: unknown;
+            };
+        };
+        /**
          * NamespaceInfo
          * @description Single namespace.
          */
@@ -25170,10 +25212,24 @@ export interface components {
              * @description True if any VLANs have Programmed=False
              */
             vlans_failed: boolean;
+            /**
+             * Multus Infra Stale
+             * @description True if f5-tmm lacks Multus secondary interfaces or Infra is stuck in Programmed=False / VLANCreationFailed
+             * @default false
+             */
+            multus_infra_stale: boolean;
+            /**
+             * Multus Infra Status
+             * @description ok | needs_recovery | prereq_unhealthy | not_applicable
+             * @default ok
+             */
+            multus_infra_status: string;
             /** Cwc Cert Detail */
             cwc_cert_detail?: string | null;
             /** Vlans Detail */
             vlans_detail?: string | null;
+            /** Multus Infra Detail */
+            multus_infra_detail?: string | null;
             /**
              * Platform Healthy
              * @default true
@@ -36307,6 +36363,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlatformRestartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    recover_multus_infra_api_k8s_clusters__cluster_id__recovery_multus_infra_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MultusInfraRecoveryResponse"];
                 };
             };
             /** @description Validation Error */

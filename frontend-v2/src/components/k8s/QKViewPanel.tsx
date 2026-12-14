@@ -21,6 +21,16 @@ import { Label } from '@/components/ui/label';
 import { Card } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import {
   Archive,
   CheckCircle2,
   ChevronDown,
@@ -643,6 +653,7 @@ function QKViewItemCard({
   const deleteMutation = useDeleteQKView();
   const cancelMutation = useCancelQKView();
   const downloadMutation = useDownloadQKView();
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const qkviewId = item.id || '';
   const isInProgress = item.status?.toLowerCase() === 'in_progress' ||
@@ -763,11 +774,10 @@ function QKViewItemCard({
             <Button
               variant="ghost"
               size="sm"
+              aria-label={`Delete QKView ${item.filename || qkviewId}`}
               onClick={(e) => {
                 e.stopPropagation();
-                deleteMutation.mutate({ qkviewId, clusterId }, {
-                  onSuccess: () => notify.success('QKView Deleted', `Deleted ${qkviewId}`, { category: 'cluster' }),
-                });
+                setConfirmDeleteOpen(true);
               }}
               disabled={deleteMutation.isPending}
               className="gap-1 h-7 text-xs text-destructive hover:text-destructive"
@@ -775,6 +785,44 @@ function QKViewItemCard({
               <Trash2 className="h-3 w-3" />
             </Button>
           )}
+
+          <AlertDialog open={confirmDeleteOpen} onOpenChange={setConfirmDeleteOpen}>
+            <AlertDialogContent onClick={(e) => e.stopPropagation()}>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete QKView?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Delete diagnostic archive{" "}
+                  <span className="font-mono font-medium">
+                    {item.filename || qkviewId}
+                  </span>{" "}
+                  from CWC storage? This action cannot be undone.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction
+                  className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                  onClick={() => {
+                    deleteMutation.mutate(
+                      { qkviewId, clusterId },
+                      {
+                        onSuccess: () => {
+                          notify.success(
+                            'QKView Deleted',
+                            `Deleted ${qkviewId}`,
+                            { category: 'cluster' },
+                          );
+                          setConfirmDeleteOpen(false);
+                        },
+                      },
+                    );
+                  }}
+                >
+                  Delete
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
 
           {expanded ? (
             <ChevronDown className="h-4 w-4 text-muted-foreground" />

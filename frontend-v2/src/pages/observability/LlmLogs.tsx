@@ -237,6 +237,11 @@ export default function LlmLogs() {
   const activeStatusMeta =
     TRAFFIC_STATUS_VIEWS.find((v) => v.value === f.status) ??
     TRAFFIC_STATUS_VIEWS[0];
+  const isAiLogsNotInstalled =
+    f.clusterId !== null &&
+    !logs.isLoading &&
+    logs.data?.available === false &&
+    sortedRows.length === 0;
 
   return (
     <div className="flex min-h-[calc(100vh-3rem)]">
@@ -382,6 +387,17 @@ export default function LlmLogs() {
           </DropdownMenu>
         </div>
 
+        {isAiLogsNotInstalled ? (
+          <SectionCard data-testid="ai-logs-not-installed-card" className="border-border">
+            <EmptyState
+              icon={Boxes}
+              title="AI Gateway Telemetry Not Installed on This Cluster"
+              description="No F5 AI Gateway log store (Loki / ClickHouse) was detected on the selected cluster. Switch to an AI-enabled cluster or All Clusters above to inspect prompt and token audit logs."
+              illustration={false}
+            />
+          </SectionCard>
+        ) : (
+        <>
         {/* Stat strip */}
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           <StatTile
@@ -573,6 +589,8 @@ export default function LlmLogs() {
             </div>
           )}
         </SectionCard>
+        </>
+        )}
 
         <LogDetailDrawer
           rows={sortedRows}

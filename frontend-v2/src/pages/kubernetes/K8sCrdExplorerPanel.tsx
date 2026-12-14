@@ -55,11 +55,17 @@ import type { K8sResource } from "@/types";
 interface K8sCrdExplorerPanelProps {
   clusterId: number | null;
   initialCrd?: string | null;
+  externalSearchTerm?: string;
+  externalNamespace?: string;
+  onExternalNamespaceChange?: (ns: string) => void;
 }
 
 export function K8sCrdExplorerPanel({
   clusterId,
   initialCrd,
+  externalSearchTerm,
+  externalNamespace,
+  onExternalNamespaceChange,
 }: K8sCrdExplorerPanelProps) {
   const [searchParams] = useSearchParams();
   const initialMode =
@@ -68,10 +74,14 @@ export function K8sCrdExplorerPanel({
       ? "topology"
       : "browser";
   const [viewMode, setViewMode] = useState<"browser" | "topology">(initialMode);
-  const [searchTerm, setSearchTerm] = useState("");
+  const [internalSearchTerm, setInternalSearchTerm] = useState("");
+  const searchTerm = externalSearchTerm ?? internalSearchTerm;
+  const setSearchTerm = setInternalSearchTerm;
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
   const [selectedCrd, setSelectedCrd] = useState<CRDInfo | null>(null);
-  const [selectedNamespace, setSelectedNamespace] = useState<string>("all");
+  const [internalNamespace, setInternalNamespace] = useState<string>("all");
+  const selectedNamespace = externalNamespace ?? internalNamespace;
+  const setSelectedNamespace = onExternalNamespaceChange ?? setInternalNamespace;
   const [selectedInstance, setSelectedInstance] = useState<K8sResource | null>(
     null,
   );
@@ -235,15 +245,17 @@ export function K8sCrdExplorerPanel({
 
         {viewMode === "browser" ? (
           <>
-            <div className="relative w-72">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Input
-                placeholder="Search CRDs by kind or group..."
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="pl-9 h-9"
-              />
-            </div>
+            {externalSearchTerm === undefined && (
+              <div className="relative w-72">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                <Input
+                  placeholder="Search CRDs by kind or group..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  className="pl-9 h-9"
+                />
+              </div>
+            )}
 
             {groups.length > 0 && (
               <Select
@@ -285,7 +297,7 @@ export function K8sCrdExplorerPanel({
           </>
         ) : (
           <div className="flex items-center gap-2 ml-auto">
-            {namespaces.length > 0 && (
+            {externalNamespace === undefined && namespaces.length > 0 && (
               <Select
                 value={selectedNamespace}
                 onValueChange={setSelectedNamespace}

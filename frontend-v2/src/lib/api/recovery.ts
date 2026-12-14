@@ -11,15 +11,18 @@ import type {
   CWCCertResyncResponse,
   PlatformRestartRequest,
   PlatformRestartResponse,
+  MultusInfraRecoveryResponse,
 } from '@/types';
 
 const BASE = '/api/k8s/clusters';
 
 export const recoveryApi = {
   /** Check what (if anything) needs recovery */
-  getStatus: (clusterId: number) =>
+  getStatus: (clusterId: number, force = false) =>
     apiClient
-      .get<RecoveryStatusResponse>(`${BASE}/${clusterId}/recovery/status`)
+      .get<RecoveryStatusResponse>(`${BASE}/${clusterId}/recovery/status`, {
+        params: force ? { force: true } : undefined,
+      })
       .then((res) => res.data),
 
   /** Re-sync CWC certs from cert-manager and restart CWC + agent pods */
@@ -32,5 +35,11 @@ export const recoveryApi = {
   platformRestart: (clusterId: number, data: PlatformRestartRequest) =>
     apiClient
       .post<PlatformRestartResponse>(`${BASE}/${clusterId}/recovery/platform-restart`, data)
+      .then((res) => res.data),
+
+  /** 1-click rolling restart of f5-tmm + Infra CR reconcile after Multus boot race */
+  recoverMultusInfra: (clusterId: number) =>
+    apiClient
+      .post<MultusInfraRecoveryResponse>(`${BASE}/${clusterId}/recovery/multus-infra`)
       .then((res) => res.data),
 };

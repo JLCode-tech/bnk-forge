@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.6.4"
+    "version": "4.6.5"
   },
   "paths": {
     "/": {
@@ -12623,6 +12623,49 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PlatformRestartResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/k8s/clusters/{cluster_id}/recovery/multus-infra": {
+      "post": {
+        "tags": [
+          "k8s-recovery"
+        ],
+        "summary": "Recover Multus Infra",
+        "description": "1-click recovery for TMM Multus secondary interfaces & stuck Infra CRs.\n\nPre-verifies kube-multus-ds readiness and referenced NADs, patches\ndaemonset/f5-tmm for a rolling restart, reconciles stuck Infra CRs,\nand returns crisp verification state.",
+        "operationId": "recover_multus_infra_api_k8s_clusters__cluster_id__recovery_multus_infra_post",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MultusInfraRecoveryResponse"
                 }
               }
             }
@@ -62691,6 +62734,38 @@
         "title": "ModuleStateTransitionEntry",
         "description": "One row of a module's state-transition audit log (Phase 2)."
       },
+      "MultusInfraRecoveryResponse": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "steps": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "verification": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Verification"
+          }
+        },
+        "type": "object",
+        "required": [
+          "success",
+          "message"
+        ],
+        "title": "MultusInfraRecoveryResponse",
+        "description": "Response for 1-click Multus secondary interface & Infra CR recovery."
+      },
       "NamespaceInfo": {
         "properties": {
           "name": {
@@ -67839,6 +67914,18 @@
             "title": "Vlans Failed",
             "description": "True if any VLANs have Programmed=False"
           },
+          "multus_infra_stale": {
+            "type": "boolean",
+            "title": "Multus Infra Stale",
+            "description": "True if f5-tmm lacks Multus secondary interfaces or Infra is stuck in Programmed=False / VLANCreationFailed",
+            "default": false
+          },
+          "multus_infra_status": {
+            "type": "string",
+            "title": "Multus Infra Status",
+            "description": "ok | needs_recovery | prereq_unhealthy | not_applicable",
+            "default": "ok"
+          },
           "cwc_cert_detail": {
             "anyOf": [
               {
@@ -67860,6 +67947,17 @@
               }
             ],
             "title": "Vlans Detail"
+          },
+          "multus_infra_detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Multus Infra Detail"
           },
           "platform_healthy": {
             "type": "boolean",

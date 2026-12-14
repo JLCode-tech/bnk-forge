@@ -74,7 +74,6 @@ import type {
   BareMetalHost,
 } from "@/types";
 import { notify } from "@/lib/notify";
-import { startValueJourney } from "@/lib/value-journey";
 import { CloudRegionSelector } from "@/components/cloud/CloudRegionSelector";
 import { getRegionInfo } from "@/lib/aws-regions";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -1040,13 +1039,6 @@ export function StackDetailDialog({
         "Modules created. Run Init → Plan → Apply to deploy, then validate with Performance Benchmarks.",
         { category: "deployment" },
       );
-
-      // Start value journey for guided flow (GAP-004)
-      startValueJourney({
-        projectId,
-        blueprintSlug: template.slug,
-        blueprintName: template.name,
-      });
 
       // Invalidate queries to refresh data
       queryClient.invalidateQueries({ queryKey: ["projects"] });

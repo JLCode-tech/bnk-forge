@@ -1482,6 +1482,9 @@ export default function ProjectDetailV2() {
                               (a, b) => a.deployment_order - b.deployment_order,
                             );
                             const isDeployed = stackInst?.status === "deployed";
+                            const isSingleStackWorkspace =
+                              Object.keys(stackGroups).length <= 1 &&
+                              standaloneModules.length === 0;
                             return (
                               <ModuleGroupTable
                                 key={stackId}
@@ -1499,7 +1502,9 @@ export default function ProjectDetailV2() {
                                 stackInstance={stackInst}
                                 projectId={projectId}
                                 collapsible
-                                defaultCollapsed={isDeployed}
+                                defaultCollapsed={
+                                  isDeployed && !isSingleStackWorkspace
+                                }
                                 storageKey={`bnk-forge:project-${projectId}:stack-${stackId}:collapsed`}
                                 readOnly={!isOwner}
                               />
