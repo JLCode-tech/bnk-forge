@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from jose import JWTError
+from jwt import ExpiredSignatureError, PyJWTError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
@@ -54,6 +54,7 @@ def _verify_api_token(token: str) -> "User":
 # Paths that never require authentication
 PUBLIC_PATHS = {
     "/api/auth/login",
+    "/api/system/maintenance",
     "/ping",
     "/",
     "/docs",
@@ -114,8 +115,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
 
-        # Skip public paths
-        if path in PUBLIC_PATHS:
+        # Skip public paths when no Authorization header is supplied (or on login),
+        # while still verifying any explicitly supplied Bearer token so bogus/revoked
+        # API tokens are rejected on unguarded routes.
+        if path in PUBLIC_PATHS and (path == "/api/auth/login" or not request.headers.get("Authorization")):
             return await call_next(request)
 
         # Skip public prefixes
@@ -170,6 +173,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 # non-blocking (same treatment as token_user_state below).
                 user = await run_in_threadpool(_verify_api_token, token)
                 enforce_password_change(path, user)
+                request.state.user = user
             else:
                 from services.auth_service import decode_token, token_user_state
 
@@ -178,23 +182,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 # not human Users in the database. Their authorizations are gated by
                 # downstream route dependencies.
                 if payload.get("role") != "agent":
-                    # #184/#186: the dependency-only gate is bypassed on routes that
-                    # declare no get_current_user; enforce must_change here too, where
-                    # auth is actually resolved. decode_token already succeeded, so a
-                    # None from token_user_state is a VALID JWT whose user can't be
-                    # resolved (deleted/disabled/DB error) -- the fail-CLOSED case, per
-                    # its own contract and the WS validators. Refuse it, don't skip the
-                    # gate (bonnyr-f5 #186 r2: skipping was a fail-open bypass on the
-                    # ~32 dependency-less routes).
-                    # bonnyr-f5 #186 r5 (Major): token_user_state opens a SYNC DB
-                    # session on every authenticated request. Run it in a worker
-                    # thread so the blocking DB round-trip never stalls the event
-                    # loop (the gate previously only paid this cost for rare bnk_
-                    # tokens; it now runs for every JWT request).
                     jwt_user = await run_in_threadpool(token_user_state, token)
                     if jwt_user is None:
                         raise UnauthorizedError("Token subject could not be resolved")
                     enforce_password_change(path, jwt_user)
+                    request.state.user = jwt_user
         except ForbiddenError as exc:
             return JSONResponse(
                 status_code=403,
@@ -207,7 +199,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     }
                 },
             )
-        except (JWTError, UnauthorizedError):
+        except (ExpiredSignatureError, PyJWTError, UnauthorizedError):
             return JSONResponse(
                 status_code=401,
                 content={

@@ -229,6 +229,22 @@ def fetch_iam_bearer_token(api_key: str) -> str | None:
     back to whatever token is currently embedded in the kubeconfig if we
     can't refresh.
     """
+    import hashlib
+
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    redis_key = f"roks:iam_token:{key_hash}"
+    try:
+        from core.cache import cache
+        from core.encryption import decrypt_value
+
+        cached_enc = cache.get(redis_key)
+        if cached_enc and isinstance(cached_enc, str):
+            decrypted = decrypt_value(cached_enc)
+            if decrypted:
+                return decrypted
+    except Exception:
+        pass
+
     try:
         from services.ibm_cloud_service import IBMCloudService
 
@@ -236,7 +252,16 @@ def fetch_iam_bearer_token(api_key: str) -> str | None:
         # doesn't actually use self.db. Pass None.
         svc = IBMCloudService.__new__(IBMCloudService)
         svc.db = None  # type: ignore[assignment]
-        return svc._exchange_api_key(api_key)
+        token = svc._exchange_api_key(api_key)
+        if token:
+            try:
+                from core.cache import cache
+                from core.encryption import encrypt_value
+
+                cache.set(redis_key, encrypt_value(token), ttl_seconds=2700)
+            except Exception:
+                pass
+        return token
     except Exception as e:
         logger.warning(f"Failed to refresh IBM IAM bearer token: {e}")
         return None

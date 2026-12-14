@@ -463,17 +463,20 @@ def _generate_gcp_token(sa_info: dict) -> str | None:
     are intentionally identical — collapse later if a refactor warrants it.
     """
     try:
-        from google.auth.transport.requests import Request
+        from google.auth.transport.requests import Request  # noqa: F401
         from google.oauth2 import service_account
     except ImportError:
         logger.warning("google-auth not available — cannot generate GCP token natively")
         return None
 
+    from services.gcp_service import gcp_auth_request
+
     credentials = service_account.Credentials.from_service_account_info(
         sa_info,
         scopes=["https://www.googleapis.com/auth/cloud-platform"],
     )
-    credentials.refresh(Request())
+    with gcp_auth_request() as auth_req:
+        credentials.refresh(auth_req)
     return credentials.token
 
 

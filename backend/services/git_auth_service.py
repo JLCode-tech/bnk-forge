@@ -598,14 +598,21 @@ class GitAuthService:
         return sanitized
 
     @classmethod
-    def build_git_environment(cls, auth: GitAuthContext, base_env: dict[str, str] | None = None) -> tuple[dict[str, str], Callable[[], None]]:
+    def build_git_env(cls, base_env: dict[str, str] | None = None) -> dict[str, str]:
+        """Return a non-interactive, timeout-bounded git subprocess environment."""
         env = dict(base_env or os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
-        # Bound stalled HTTP git operations: abort if transfer drops below 1 KB/s
-        # for 30 consecutive seconds. Prevents a blackholed git host from hanging
-        # the boot path indefinitely (applies to both clone and fetch operations).
         env["GIT_HTTP_LOW_SPEED_LIMIT"] = "1000"
-        env["GIT_HTTP_LOW_SPEED_TIME"] = "30"
+        env["GIT_HTTP_LOW_SPEED_TIME"] = "15"
+        env.setdefault(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2",
+        )
+        return env
+
+    @classmethod
+    def build_git_environment(cls, auth: GitAuthContext, base_env: dict[str, str] | None = None) -> tuple[dict[str, str], Callable[[], None]]:
+        env = cls.build_git_env(base_env)
 
         temp_dir = tempfile.mkdtemp(prefix="git-auth-")
 
@@ -652,6 +659,9 @@ class GitAuthService:
                     "exec ssh "
                     f'-i "{key_path}" '
                     "-o BatchMode=yes "
+                    "-o ConnectTimeout=10 "
+                    "-o ServerAliveInterval=15 "
+                    "-o ServerAliveCountMax=2 "
                     "-o IdentitiesOnly=yes "
                     "-o StrictHostKeyChecking=yes "
                     "-o GlobalKnownHostsFile=/dev/null "

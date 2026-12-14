@@ -102,7 +102,13 @@ def _get_async_redis() -> aioredis.Redis | None:
     pid = os.getpid()
     if _async_redis_client is None or _async_redis_pid != pid:
         _async_redis_pid = pid
-        _async_redis_client = aioredis.from_url(REDIS_URL, encoding="utf-8", decode_responses=True)
+        _async_redis_client = aioredis.from_url(
+            REDIS_URL,
+            encoding="utf-8",
+            decode_responses=True,
+            socket_connect_timeout=2.0,
+            max_connections=16,
+        )
     return _async_redis_client
 
 
@@ -195,6 +201,60 @@ def get_agent_ws_owner(agent_id: int) -> str | None:
         return val if isinstance(val, str) and val else None
     except Exception:
         return None
+
+
+def get_connected_agent_ids() -> set[int]:
+    """Return agent IDs currently registered across all uvicorn workers in Redis."""
+    r = _sync_redis()
+    if r is None:
+        return set()
+    ids: set[int] = set()
+    try:
+        for key in r.scan_iter(match="ws:bench_agent:owner:*", count=100):
+            suffix = str(key).rsplit(":", 1)[-1]
+            if suffix.isdigit():
+                ids.add(int(suffix))
+    except Exception:
+        pass
+    return ids
+
+
+def register_dispatching_run(run_id: int, ttl_sec: int = 60) -> None:
+    """Mark a benchmark run ID as in-flight dispatching across all workers."""
+    r = _sync_redis()
+    if r is None:
+        return
+    try:
+        r.setex(f"ws:bench_run:dispatching:{int(run_id)}", max(5, int(ttl_sec)), get_worker_id())
+    except Exception:
+        pass
+
+
+def clear_dispatching_run(run_id: int) -> None:
+    """Clear the cross-worker dispatching marker once WS handoff finishes or reverts."""
+    r = _sync_redis()
+    if r is None:
+        return
+    try:
+        r.delete(f"ws:bench_run:dispatching:{int(run_id)}")
+    except Exception:
+        pass
+
+
+def get_dispatching_run_ids() -> set[int]:
+    """Return benchmark run IDs currently in _DISPATCHING across all workers."""
+    r = _sync_redis()
+    if r is None:
+        return set()
+    ids: set[int] = set()
+    try:
+        for key in r.scan_iter(match="ws:bench_run:dispatching:*", count=100):
+            suffix = str(key).rsplit(":", 1)[-1]
+            if suffix.isdigit():
+                ids.add(int(suffix))
+    except Exception:
+        pass
+    return ids
 
 
 def publish_agent_close(agent_id: int) -> None:
@@ -656,7 +716,13 @@ async def start_ws_worker_relay() -> None:
             client: aioredis.Redis | None = None
             pubsub: aioredis.client.PubSub | None = None
             try:
-                client = aioredis.from_url(REDIS_URL, encoding="utf-8", decode_responses=True)
+                client = aioredis.from_url(
+                    REDIS_URL,
+                    encoding="utf-8",
+                    decode_responses=True,
+                    socket_connect_timeout=2.0,
+                    max_connections=16,
+                )
                 pubsub = client.pubsub()
                 await pubsub.subscribe(req_chan, _BROADCAST_CHANNEL)
                 logger.info("WS worker relay subscribed on %s", req_chan)

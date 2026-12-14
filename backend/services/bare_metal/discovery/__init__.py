@@ -258,8 +258,9 @@ class BareMetalDiscoveryService:
                 password = cred_data["password"]
                 # SSHSession expects file paths, so write key to temp file if present
                 if cred_data["private_key_content"]:
-                    key_path = Path(tempfile.mktemp(prefix="forge-ssh-", suffix=".key"))
-                    key_path.write_text(cred_data["private_key_content"])
+                    with tempfile.NamedTemporaryFile(mode="w", prefix="forge-ssh-", suffix=".key", delete=False) as tf:
+                        tf.write(cred_data["private_key_content"])
+                        key_path = Path(tf.name)
                     key_path.chmod(0o600)
                     private_key_path = str(key_path)
 
@@ -282,8 +283,11 @@ class BareMetalDiscoveryService:
                         }
                         # Include jumphost key material (write to temp file)
                         if jh_data["private_key_content"]:
-                            jh_key_path = Path(tempfile.mktemp(prefix="forge-jh-", suffix=".key"))
-                            jh_key_path.write_text(jh_data["private_key_content"])
+                            with tempfile.NamedTemporaryFile(
+                                mode="w", prefix="forge-jh-", suffix=".key", delete=False
+                            ) as jh_tf:
+                                jh_tf.write(jh_data["private_key_content"])
+                                jh_key_path = Path(jh_tf.name)
                             jh_key_path.chmod(0o600)
                             jh_info["private_key_path"] = str(jh_key_path)
                         elif jh_data["password"]:

@@ -116,7 +116,7 @@ def _fetch_version(
     auth_lock: Lock | None = None,
 ) -> dict[str, Any] | None:
     try:
-        v = client.VersionApi(api_client).get_code()
+        v = client.VersionApi(api_client).get_code(_request_timeout=5)
         return {
             "major": v.major,
             "minor": v.minor,

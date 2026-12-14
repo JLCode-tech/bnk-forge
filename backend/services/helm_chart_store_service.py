@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import uuid
 from typing import Any
 
 import yaml as pyyaml
@@ -345,25 +346,34 @@ class HelmChartStoreMixin:
             repository = None
             chart_name = chart_reference
 
-        # Create download directory
+        # Create download directory and pull into an isolated per-invocation staging dir
         upload_dir = "/app/helm_charts"
+        stage_dir = f"{upload_dir}/.pull-{uuid.uuid4().hex}"
         command = ["helm", "pull", chart_reference, "--untar=false"]
         if version:
             command.extend(["--version", version])
-        command.extend(["--destination", upload_dir])
+        command.extend(["--destination", stage_dir])
 
         def _pull_and_parse_sync() -> tuple[str, dict[str, Any], int, str]:
             os.makedirs(upload_dir, exist_ok=True)
-            result = subprocess.run(command, capture_output=True, text=True, timeout=120)
-            if result.returncode != 0:
-                raise RuntimeError(f"Failed to clone chart: {result.stderr}")
+            os.makedirs(stage_dir, exist_ok=True)
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+                if result.returncode != 0:
+                    raise RuntimeError(f"Failed to clone chart: {result.stderr}")
 
-            # Find the downloaded file (Helm pull creates: chartname-version.tgz)
-            files = [f for f in os.listdir(upload_dir) if f.endswith(".tgz")]
-            if not files:
-                raise RuntimeError("Chart was downloaded but file not found")
+                # Find the downloaded file (Helm pull creates: chartname-version.tgz)
+                files = [f for f in os.listdir(stage_dir) if f.endswith(".tgz")]
+                if not files:
+                    raise RuntimeError("Chart was downloaded but file not found")
 
-            downloaded_path = max([os.path.join(upload_dir, f) for f in files], key=os.path.getmtime)
+                fname = files[0]
+                staged_path = os.path.join(stage_dir, fname)
+                downloaded_path = os.path.join(upload_dir, fname)
+                if staged_path != downloaded_path:
+                    os.replace(staged_path, downloaded_path)
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
             with tarfile.open(downloaded_path, "r:gz") as tar:
                 chart_yaml_member = None

@@ -27,9 +27,9 @@ FROM python:3.12-slim@sha256:a39549e211a16149edf74e5fdc9ef03a6767e46cd987c5048b6
 # Slice E / #300: replaces `| bash` pipe with verified download.
 # Re-pin when bumping HELM_VERSION.
 ARG TARGETARCH=amd64
-ENV HELM_VERSION=3.20.0
-ENV HELM_SHA256_amd64=dbb4c8fc8e19d159d1a63dda8db655f9ffa4aac1b9a6b188b34a40957119b286
-ENV HELM_SHA256_arm64=bfb14953295d5324d47ab55f3dfba6da28d46c848978c8fbf412d4271bdc29f1
+ENV HELM_VERSION=3.21.4
+ENV HELM_SHA256_amd64=61f88ab166748cb19604d7884cb100ae9ccb13804ddeb98e08af167eacbb6a14
+ENV HELM_SHA256_arm64=b54c04b4e0b2540bbdc08c17a121dab70e9a2ed0de5705528fec68a5fd3b85a7
 
 # Install Helm CLI + ca-certificates for TLS.
 # Downloads tarball, verifies SHA256, installs, then removes curl.

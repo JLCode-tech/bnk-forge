@@ -284,8 +284,9 @@ def _matrix(data: dict[str, Any] | None) -> list[tuple[dict[str, str], list[dict
 class LlmObservabilityService:
     """Live LogQL / ClickHouse proxy for the ``llm-gateway`` request stream."""
 
-    def __init__(self, db: Session | None = None) -> None:
+    def __init__(self, db: Session | None = None, *, force_refresh: bool = False) -> None:
         self.db = db
+        self._force_refresh = force_refresh
         self._k8s = KubernetesService(db)
         self._ns = settings.LOKI_NAMESPACE
         self._svc = settings.LOKI_SERVICE
@@ -521,17 +522,18 @@ class LlmObservabilityService:
         }
 
     def _cached(self, key: str, compute: Callable[[], dict[str, Any]], use_cache: bool) -> dict[str, Any]:
-        """Cache clean top-level service responses in Redis for 30s when available."""
+        """Cache clean top-level service responses in Redis with SWR (60s soft / 300s hard)."""
         if not use_cache or (self.db is not None and not isinstance(self.db, Session)):
             return compute()
         from core.cache import cache
 
-        cached = cache.get(key)
-        if cached is not None:
-            return cached
+        if not self._force_refresh:
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
         result = compute()
         if isinstance(result, dict) and result.get("available") and not result.get("errors"):
-            cache.set(key, result, ttl_seconds=30)
+            cache.set_swr(key, result, soft_ttl=60, hard_ttl=300)
         return result
 
     # -- endpoints --------------------------------------------------------

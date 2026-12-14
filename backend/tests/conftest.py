@@ -155,7 +155,9 @@ def _noop_cache():
     """Return a mock CacheService that always misses."""
     mock = MagicMock()
     mock.get.return_value = None
+    mock.get_swr.return_value = (None, True)
     mock.set.return_value = True
+    mock.set_swr.return_value = True
     mock.delete.return_value = True
     mock.delete_pattern.return_value = 0
     mock.redis = None

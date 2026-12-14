@@ -12,6 +12,7 @@ Operator-relayed CRD discovery is deferred (see D-018 Out of Scope).
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any
 
@@ -30,6 +31,36 @@ from services.reachability import with_breaker
 logger = logging.getLogger(__name__)
 
 CRD_CACHE_TTL_SECONDS = 120
+CRD_SCHEMA_CACHE_TTL_SECONDS = 600
+
+# Built-in Kubernetes core/standard API groups excluded from custom-resource discovery
+_BUILTIN_K8S_API_GROUPS: frozenset[str] = frozenset(
+    {
+        "admissionregistration.k8s.io",
+        "apiextensions.k8s.io",
+        "apiregistration.k8s.io",
+        "apps",
+        "authentication.k8s.io",
+        "authorization.k8s.io",
+        "autoscaling",
+        "batch",
+        "certificates.k8s.io",
+        "coordination.k8s.io",
+        "discovery.k8s.io",
+        "events.k8s.io",
+        "flowcontrol.apiserver.k8s.io",
+        "internal.apiserver.k8s.io",
+        "metrics.k8s.io",
+        "networking.k8s.io",
+        "node.k8s.io",
+        "policy",
+        "rbac.authorization.k8s.io",
+        "resource.k8s.io",
+        "scheduling.k8s.io",
+        "storage.k8s.io",
+        "storagemigration.k8s.io",
+    }
+)
 
 
 def _get_attr(obj: Any, key: str, default: Any = None) -> Any:
@@ -342,6 +373,29 @@ class CrdDiscoveryService(KubernetesServiceBase):
         spec = target_raw.get("spec") or {}
         names = spec.get("names") or {}
         group = spec.get("group") or ""
+        plural = names.get("plural") or ""
+        fq_name = (target_raw.get("metadata") or {}).get("name") or f"{plural}.{group}"
+
+        # Lightweight /apis discovery omits openAPIV3Schema; fetch the single CRD definition
+        # on demand and cache it under crd_schema:{cluster_id}:{fq_name} for 600s.
+        versions_probe = spec.get("versions") or []
+        has_inline_schema = any(
+            isinstance(v, dict) and "schema" in v
+            or hasattr(v, "schema") and getattr(v, "schema", None) is not None
+            for v in versions_probe
+        )
+        if not has_inline_schema and fq_name:
+            schema_cache_key = f"crd_schema:{cluster_id}:{fq_name}"
+            cached_full = cache.get(schema_cache_key)
+            if isinstance(cached_full, dict):
+                target_raw = cached_full
+            else:
+                target_raw = self._read_crd_definition(cluster, fq_name)
+                cache.set(schema_cache_key, target_raw, CRD_SCHEMA_CACHE_TTL_SECONDS)
+
+        spec = target_raw.get("spec") or {}
+        names = spec.get("names") or {}
+        group = spec.get("group") or ""
         kind = names.get("kind") or ""
         plural = names.get("plural") or ""
         singular = names.get("singular") or None
@@ -417,23 +471,66 @@ class CrdDiscoveryService(KubernetesServiceBase):
             conditions=conditions,
         )
 
-    def _discover(self, cluster: Any) -> list[dict[str, Any]]:
-        """Fetch all CRDs from the cluster via ApiextensionsV1Api.
-
-        This is the I/O mock point for component tests.
-        Raises NetworkUnreachableError (via translate_k8s_exception) on failure.
-        """
+    def _read_crd_definition(self, cluster: Any, fq_name: str) -> dict[str, Any]:
+        """Fetch a single full V1CustomResourceDefinition (including openAPIV3Schema) by name."""
         try:
             api_client = self.load_kubeconfig(cluster)
             ext_api = client.ApiextensionsV1Api(api_client)
-            result = ext_api.list_custom_resource_definition(_request_timeout=(3, 8))
-            raw = []
-            for item in result.items or []:
-                if hasattr(item, "to_dict"):
-                    raw.append(item.to_dict())
-                elif isinstance(item, dict):
-                    raw.append(item)
-            return raw
+            item = ext_api.read_custom_resource_definition(fq_name, _request_timeout=(3, 8))
+            if hasattr(item, "to_dict"):
+                return item.to_dict()
+            if isinstance(item, dict):
+                return item
+            raise NotFoundError("CRD", fq_name)
+        except client.ApiException as exc:
+            if exc.status == 404:
+                raise NotFoundError("CRD", fq_name) from exc
+            raise translate_k8s_exception(
+                exc,
+                target_id=cluster.id,
+                target_name=cluster.name,
+            ) from exc
+        except Exception as exc:
+            if isinstance(exc, AppError):
+                raise
+            raise translate_k8s_exception(
+                exc,
+                target_id=cluster.id,
+                target_name=cluster.name,
+            ) from exc
+
+    def _discover(self, cluster: Any, *, api_client: Any = None) -> list[dict[str, Any]]:
+        """Discover installed CRDs via lightweight `/apis` + `/apis/<group>/<version>` (~32 KB vs 12.5 MiB).
+
+        Enumerates all versions of each custom API group so CRDs served only in
+        non-preferred versions (e.g. v1alpha2 alongside preferred v1) are retained
+        with their actual per-resource served versions. Broken aggregated API
+        groups (503 / timeout) are logged and skipped without failing the cluster.
+
+        This is the I/O mock point for component tests.
+        Raises NetworkUnreachableError (via translate_k8s_exception) on core `/apis` failure.
+        """
+        try:
+            if api_client is None:
+                api_client = self.load_kubeconfig(cluster)
+            apis_resp = client.ApisApi(api_client).get_api_versions(_request_timeout=(3, 5))
+            group_specs: list[tuple[str, str, list[str]]] = []
+            for grp in apis_resp.groups or []:
+                gname = getattr(grp, "name", None) or ""
+                if not gname or gname in _BUILTIN_K8S_API_GROUPS:
+                    continue
+                pref_obj = getattr(grp, "preferred_version", None)
+                pref_ver = getattr(pref_obj, "version", None) if pref_obj else None
+                all_vers = [
+                    v.version
+                    for v in (getattr(grp, "versions", None) or [])
+                    if getattr(v, "version", None)
+                ]
+                if not pref_ver and all_vers:
+                    pref_ver = all_vers[0]
+                if pref_ver:
+                    ordered_vers = list(dict.fromkeys([pref_ver, *all_vers]))
+                    group_specs.append((gname, pref_ver, ordered_vers))
         except Exception as exc:
             if isinstance(exc, AppError):
                 raise  # let load_kubeconfig's AppError propagate with its original message
@@ -442,3 +539,79 @@ class CrdDiscoveryService(KubernetesServiceBase):
                 target_id=cluster.id,
                 target_name=cluster.name,
             ) from exc
+
+        if not group_specs:
+            return []
+
+        def _fetch_group(spec_tuple: tuple[str, str, list[str]]) -> list[dict[str, Any]]:
+            group_name, preferred_ver, version_names = spec_tuple
+            by_plural: dict[str, dict[str, Any]] = {}
+            for ver_name in version_names:
+                try:
+                    res_list, status_code, _ = api_client.call_api(
+                        f"/apis/{group_name}/{ver_name}",
+                        "GET",
+                        auth_settings=["BearerToken"],
+                        response_type="object",
+                        _return_http_data_only=False,
+                        _request_timeout=(2, 5),
+                    )
+                    if status_code >= 400 or not isinstance(res_list, dict):
+                        continue
+                except Exception as grp_exc:
+                    logger.warning(
+                        "CRD discovery: skipping unavailable group version %s/%s on cluster %s: %s",
+                        group_name,
+                        ver_name,
+                        getattr(cluster, "name", cluster.id),
+                        grp_exc,
+                    )
+                    continue
+
+                for res in res_list.get("resources") or []:
+                    plural = res.get("name") or ""
+                    if not plural or "/" in plural:
+                        continue
+                    entry = by_plural.get(plural)
+                    if entry is None:
+                        entry = {
+                            "metadata": {"name": f"{plural}.{group_name}"},
+                            "spec": {
+                                "group": group_name,
+                                "names": {
+                                    "kind": res.get("kind") or "",
+                                    "plural": plural,
+                                    "singular": res.get("singularName") or None,
+                                    "shortNames": list(res.get("shortNames") or []),
+                                },
+                                "scope": "Namespaced" if res.get("namespaced", True) else "Cluster",
+                                "versions": [],
+                            },
+                        }
+                        by_plural[plural] = entry
+                    entry["spec"]["versions"].append(
+                        {
+                            "name": ver_name,
+                            "served": True,
+                            "storage": ver_name == preferred_ver,
+                        }
+                    )
+            return list(by_plural.values())
+
+        raw: list[dict[str, Any]] = []
+        pool = ThreadPoolExecutor(max_workers=min(8, len(group_specs)))
+        try:
+            futures = [(gs[0], pool.submit(_fetch_group, gs)) for gs in group_specs]
+            for gname, fut in futures:
+                try:
+                    raw.extend(fut.result(timeout=8))
+                except Exception as fut_exc:
+                    logger.warning(
+                        "CRD discovery: skipping failed API group %s on cluster %s: %s",
+                        gname,
+                        getattr(cluster, "name", cluster.id),
+                        fut_exc,
+                    )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return raw

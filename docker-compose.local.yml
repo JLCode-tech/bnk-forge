@@ -85,22 +85,25 @@ services:
     network_mode: !reset null
     networks:
       - bnk-local
+    command: postgres -c listen_addresses=*
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
 
   redis:
     network_mode: !reset null
     networks:
       - bnk-local
+    command: redis-server --maxmemory 512mb --maxmemory-policy volatile-lru --appendonly yes --requirepass ${REDIS_PASSWORD:-bnkforge_redis_dev}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
   backend:
     network_mode: !reset null
     networks:
       - bnk-local
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       <<: *local-backend-env
     # Override volumes to remove Docker socket and HOST_REPO_PATH (not needed on laptop)
@@ -192,6 +195,7 @@ services:
       # every startup so backend and MCP always stay in sync. No shipped default
       # (#186): the old mcp-service-changeme can no longer authenticate.
       BNK_FORGE_PASSWORD: ${MCP_SERVICE_PASSWORD:-${MCP_PASSWORD:-}}
+      MCP_HOST: "0.0.0.0"
       MCP_PORT: "8081"
 
   postgres-backup:

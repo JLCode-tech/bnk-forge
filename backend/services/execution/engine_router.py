@@ -969,14 +969,16 @@ def _inject_gke_bearer_token(kubeconfig_content: str, cluster, project, db) -> s
             )
             return kubeconfig_content
 
-        from google.auth.transport.requests import Request as GoogleAuthRequest
         from google.oauth2 import service_account
+
+        from services.gcp_service import gcp_auth_request
 
         creds = service_account.Credentials.from_service_account_info(
             sa_info,
             scopes=["https://www.googleapis.com/auth/cloud-platform"],
         )
-        creds.refresh(GoogleAuthRequest())
+        with gcp_auth_request() as auth_req:
+            creds.refresh(auth_req)
         token = creds.token
         if not token:
             logger.warning(

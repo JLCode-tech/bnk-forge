@@ -24,7 +24,6 @@ Architecture (see DECISIONS.md D3):
 """
 
 import base64
-import io
 import json
 import logging
 import shlex
@@ -498,17 +497,11 @@ def _delete_client_pod(
         logger.warning(f"Failed to delete qkview client pod {pod_name}: {e}")
 
 
-# CWC client metadata (namespace, cert secret, REST port) is shared through the
-# cache. The admin token stays in process memory so it never lands in Redis.
+# CWC client metadata (namespace, cert secret, REST port) and encrypted admin
+# bearer token (Fernet ciphertext, TTL 240s) are shared through Redis across all workers.
 _CWC_META_TTL_SEC = 300
+_CWC_TOKEN_TTL_SEC = 240
 _cwc_token_cache: dict[str, tuple[float, str]] = {}
-
-
-def _sweep_cwc_token_cache() -> None:
-    now = time.monotonic()
-    expired = [k for k, (exp, _) in _cwc_token_cache.items() if exp <= now]
-    for k in expired:
-        _cwc_token_cache.pop(k, None)
 
 
 def _cwc_meta_key(api_client: k8s_client.ApiClient) -> str:
@@ -518,11 +511,15 @@ def _cwc_meta_key(api_client: k8s_client.ApiClient) -> str:
     return f"cwc:client_meta:{getattr(api_client.configuration, 'host', 'default')}"
 
 
+def _cwc_token_key(meta_key: str) -> str:
+    return f"{meta_key}:token"
+
+
 def _invalidate_cwc_client_meta(api_client: k8s_client.ApiClient) -> None:
     key = _cwc_meta_key(api_client)
     cache.delete(key)
+    cache.delete(_cwc_token_key(key))
     _cwc_token_cache.pop(key, None)
-    _sweep_cwc_token_cache()
 
 
 def _cleanup_all_client_pods(api_client: k8s_client.ApiClient, cwc_namespace: str = CWC_DEFAULT_NAMESPACE):
@@ -559,6 +556,10 @@ def _get_admin_token(api_client: k8s_client.ApiClient, cwc_namespace: str) -> st
     return None
 
 
+class _PassivePodAbsentError(QKViewError):
+    """Raised when a passive CWC check finds no running client pod yet."""
+
+
 def _build_curl_command(
     cert_secret: dict,
     cwc_url: str,
@@ -567,26 +568,29 @@ def _build_curl_command(
     raw_body: str | None = None,
     output_file: str | None = None,
     bearer_token: str | None = None,
+    timeout: int = 30,
+    use_stdin_config: bool = False,
 ) -> str:
     """
-    Build a shell command string for curl with mTLS certs + Bearer token.
+    Build a shell command string for curl with mTLS certs + bounded timeouts.
 
-    CWC requires both mTLS client certificate AND Bearer token (per F5
-    Admin Access docs). The token comes from the cwc-auth-token secret.
-
-    Args:
-        body: JSON body (sent as application/json)
-        raw_body: Raw string body (sent as-is, for /reactivate and /receipt
-                  which expect raw JWT/manifest data per F5 docs)
+    When `use_stdin_config=True`, reads a single curl config line (`header = ...`)
+    from pod stdin (`fd 0`) and pipes it to `curl -K -` so the Bearer token never
+    appears in `sh -c` or `curl` process `argv`.
     """
     cert_file = f"/certs/{cert_secret['cert']}"
     key_file = f"/certs/{cert_secret['key']}"
+    safe_timeout = max(5, int(timeout))
 
     parts = [
         "curl",
         "-s",
         "-S",
         "-k",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        str(safe_timeout),
         "--cert",
         cert_file,
         "--key",
@@ -597,13 +601,12 @@ def _build_curl_command(
         r"\n---HTTP_STATUS:%{http_code}---",
     ]
 
-    if bearer_token:
+    if use_stdin_config:
+        parts.extend(["-K", "-"])
+    elif bearer_token:
         parts.extend(["-H", f"Authorization: Bearer {bearer_token}"])
 
     if raw_body is not None:
-        # /reactivate and /receipt expect raw data, not JSON.
-        # Content-Type: application/json is still required per the manual
-        # licensing script that works in production.
         parts.extend(["-H", "Content-Type: application/json"])
         parts.extend(["-d", raw_body])
     elif body is not None:
@@ -615,8 +618,15 @@ def _build_curl_command(
 
     parts.append(cwc_url)
 
-    # shlex.join properly quotes each argument for sh -c
-    return shlex.join(parts)
+    curl_cmd = shlex.join(parts)
+    if use_stdin_config:
+        return f'IFS= read -r _cwc_hdr && printf \'%s\\n\' "$_cwc_hdr" | {curl_cmd}'
+    return curl_cmd
+
+
+def _format_curl_bearer_config(bearer_token: str) -> str:
+    escaped = bearer_token.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "").replace("\r", "")
+    return f'header = "Authorization: Bearer {escaped}"\n'
 
 
 def _exec_in_pod(
@@ -624,25 +634,62 @@ def _exec_in_pod(
     pod_name: str,
     command: list[str],
     cwc_namespace: str = CWC_DEFAULT_NAMESPACE,
+    timeout: int = 30,
+    stdin_data: str | None = None,
 ) -> str:
-    """Exec a command in the client pod and return stdout."""
+    """Exec a command in the client pod with bounded timeout and optional stdin stream."""
     from services.kubernetes._base import _close_api_client_quietly, clone_unpooled_api_client
 
+    req_timeout = max(15, int(timeout) + 15)
     stream_ac, owns_ac = clone_unpooled_api_client(api_client)
     try:
         core_v1 = k8s_client.CoreV1Api(stream_ac)
-        return k8s_stream(
+        if stdin_data is None:
+            return k8s_stream(
+                core_v1.connect_get_namespaced_pod_exec,
+                pod_name,
+                cwc_namespace,
+                container="client",
+                command=command,
+                stderr=True,
+                stdin=False,
+                stdout=True,
+                tty=False,
+                _preload_content=True,
+                _request_timeout=req_timeout,
+            )
+
+        resp = k8s_stream(
             core_v1.connect_get_namespaced_pod_exec,
             pod_name,
             cwc_namespace,
             container="client",
             command=command,
             stderr=True,
-            stdin=False,
+            stdin=True,
             stdout=True,
             tty=False,
-            _preload_content=True,
+            _preload_content=False,
+            _request_timeout=req_timeout,
         )
+        if isinstance(resp, str):
+            return resp
+        deadline = time.monotonic() + max(5, int(timeout))
+        out_parts: list[str] = []
+        try:
+            resp.write_stdin(stdin_data)
+            while resp.is_open():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise QKViewError(f"Pod exec timed out after {timeout}s")
+                resp.update(timeout=min(5.0, remaining))
+                if resp.peek_stdout():
+                    out_parts.append(resp.read_stdout())
+                if resp.peek_stderr():
+                    out_parts.append(resp.read_stderr())
+        finally:
+            resp.close()
+        return "".join(out_parts)
     finally:
         if owns_ac:
             _close_api_client_quietly(stream_ac)
@@ -654,77 +701,78 @@ def _copy_file_from_pod(
     remote_path: str,
     local_path: str,
     cwc_namespace: str = CWC_DEFAULT_NAMESPACE,
+    timeout: int = 180,
 ) -> None:
     """
-    Copy a file from a pod to the local filesystem.
-
-    Uses the same approach as `kubectl cp`: exec `tar cf -` in the pod
-    and stream the tar archive back, then extract locally. This handles
-    large binary files reliably (unlike cat through websocket).
-
-    The k8s websocket multiplexes stdout/stderr on separate channels.
-    We read raw bytes from channel 1 (stdout) to avoid unicode issues.
+    Stream a file from a pod to `local_path` via tar without buffering the
+    entire archive in Python heap RAM.
     """
     from services.kubernetes._base import _close_api_client_quietly, clone_unpooled_api_client
 
-    stream_ac, owns_ac = clone_unpooled_api_client(api_client)
-    try:
-        core_v1 = k8s_client.CoreV1Api(stream_ac)
+    deadline = time.monotonic() + max(30, int(timeout))
+    with tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024, mode="w+b") as tar_spool:
+        stream_ac, owns_ac = clone_unpooled_api_client(api_client)
+        try:
+            core_v1 = k8s_client.CoreV1Api(stream_ac)
+            resp = k8s_stream(
+                core_v1.connect_get_namespaced_pod_exec,
+                pod_name,
+                cwc_namespace,
+                container="client",
+                command=["tar", "cf", "-", "-C", "/", remote_path.lstrip("/")],
+                stderr=True,
+                stdin=False,
+                stdout=True,
+                tty=False,
+                _preload_content=False,
+                binary=True,
+                _request_timeout=max(30, int(timeout) + 15),
+            )
+            tar_size = 0
+            try:
+                while resp.is_open():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise QKViewError("Timed out streaming QKView archive from pod")
+                    resp.update(timeout=min(15.0, remaining))
+                    if resp.peek_stdout():
+                        chunk = resp.read_stdout()
+                        if chunk:
+                            tar_spool.write(chunk)
+                            tar_size += len(chunk)
+                    if resp.peek_stderr():
+                        err = resp.read_stderr()
+                        if err:
+                            logger.warning(f"tar stderr: {err}")
+            finally:
+                resp.close()
+        finally:
+            if owns_ac:
+                _close_api_client_quietly(stream_ac)
 
-        # Stream the tar output (don't preload — read in chunks)
-        resp = k8s_stream(
-            core_v1.connect_get_namespaced_pod_exec,
-            pod_name,
-            cwc_namespace,
-            container="client",
-            command=["tar", "cf", "-", "-C", "/", remote_path.lstrip("/")],
-            stderr=True,
-            stdin=False,
-            stdout=True,
-            tty=False,
-            _preload_content=False,
-            binary=True,  # Return raw bytes, not decoded strings
-        )
+        logger.info(f"Received tar stream: {tar_size} bytes")
+        if tar_size == 0:
+            raise QKViewError("Received empty tar stream from pod")
 
-        # Read all chunks from the websocket stream into a buffer
-        tar_buffer = io.BytesIO()
-        while resp.is_open():
-            resp.update(timeout=300)
-            if resp.peek_stdout():
-                chunk = resp.read_stdout()
-                if chunk:
-                    tar_buffer.write(chunk)
-            if resp.peek_stderr():
-                err = resp.read_stderr()
-                if err:
-                    logger.warning(f"tar stderr: {err}")
-        resp.close()
-    finally:
-        if owns_ac:
-            _close_api_client_quietly(stream_ac)
-
-    tar_buffer.seek(0)
-    tar_size = tar_buffer.getbuffer().nbytes
-    logger.info(f"Received tar stream: {tar_size} bytes")
-
-    if tar_size == 0:
-        raise QKViewError("Received empty tar stream from pod")
-
-    # Extract the single file from the tar archive
-    with tarfile.open(fileobj=tar_buffer) as tar:
-        members = tar.getmembers()
-        if not members:
-            raise QKViewError("tar archive from pod was empty")
-        member = members[0]
-        extracted = tar.extractfile(member)
-        if extracted is None:
-            raise QKViewError(f"Could not extract {member.name} from tar")
-        with open(local_path, "wb") as f:
-            while True:
-                chunk = extracted.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
+        tar_spool.seek(0)
+        with tarfile.open(fileobj=tar_spool, mode="r|*") as tar:
+            extracted_any = False
+            for member in tar:
+                if not member.isfile():
+                    continue
+                extracted = tar.extractfile(member)
+                if extracted is None:
+                    continue
+                with open(local_path, "wb") as f:
+                    while True:
+                        chunk = extracted.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                extracted_any = True
+                break
+            if not extracted_any:
+                raise QKViewError("tar archive from pod contained no regular file")
 
     logger.info(f"Copied {remote_path} from pod to {local_path}")
 
@@ -737,21 +785,15 @@ def _cwc_request(
     raw_body: str | None = None,
     stream: bool = False,
     allow_create_pod: bool = True,
-) -> dict | bytes:
+    stream_to_tempfile: bool = False,
+    timeout: int | None = None,
+) -> dict | bytes | str:
     """
-    Make a request to the CWC REST API by:
-      1. Auto-detecting the CWC namespace
-      2. Getting/creating a reusable client pod with mTLS certs
-      3. Exec'ing curl inside it
-      4. Pod stays alive for reuse (NOT deleted per-request)
+    Make a request to the CWC REST API via the shared client pod with bounded
+    timeouts, encrypted Redis bearer token caching, and unique per-download temp files.
+    """
+    from core.encryption import decrypt_value, encrypt_value
 
-    Args:
-        body: JSON body (sent as application/json)
-        raw_body: Raw string body (sent as-is, for /reactivate and /receipt)
-        stream: If True, return raw bytes (for binary downloads)
-        allow_create_pod: If False, only reuse an already-running client pod
-            and do not create a new pod in the cluster.
-    """
     meta_key = _cwc_meta_key(api_client)
     cached_meta = cache.get(meta_key)
     if isinstance(cached_meta, list) and len(cached_meta) == 3:
@@ -769,7 +811,7 @@ def _cwc_request(
             cwc_ns,
         )
         if not pod_name:
-            raise QKViewError(
+            raise _PassivePodAbsentError(
                 "CWC client pod is not running (passive status check does not create pods in cluster)",
                 status_code=503,
             )
@@ -779,61 +821,106 @@ def _cwc_request(
         cache.set(meta_key, [cwc_ns, cert_secret, cwc_port], ttl_seconds=_CWC_META_TTL_SEC)
     cwc_url = f"https://{CWC_SERVICE}.{cwc_ns}:{cwc_port}{path}"
 
-    _sweep_cwc_token_cache()
-    token_entry = _cwc_token_cache.get(meta_key)
-    if token_entry and token_entry[0] > time.monotonic():
-        bearer_token: str | None = token_entry[1]
-    else:
+    bearer_token: str | None = None
+    tok_key = _cwc_token_key(meta_key)
+    enc_tok = cache.get(tok_key)
+    if isinstance(enc_tok, str) and enc_tok:
+        try:
+            bearer_token = decrypt_value(enc_tok)
+        except Exception:
+            bearer_token = None
+    if not bearer_token:
+        token_entry = _cwc_token_cache.get(meta_key)
+        if token_entry and token_entry[0] > time.monotonic():
+            bearer_token = token_entry[1]
+    if not bearer_token:
         bearer_token = _get_admin_token(api_client, cwc_ns)
         if bearer_token:
-            _cwc_token_cache[meta_key] = (time.monotonic() + _CWC_META_TTL_SEC, bearer_token)
+            try:
+                if not cache.set(tok_key, encrypt_value(bearer_token), ttl_seconds=_CWC_TOKEN_TTL_SEC):
+                    _cwc_token_cache[meta_key] = (time.monotonic() + _CWC_TOKEN_TTL_SEC, bearer_token)
+            except Exception:
+                _cwc_token_cache[meta_key] = (time.monotonic() + _CWC_TOKEN_TTL_SEC, bearer_token)
 
     if pod_name is None:
         pod_name = _get_or_create_client_pod(api_client, cert_secret, cwc_ns)
 
+    effective_timeout = int(timeout) if timeout is not None else (180 if (stream or stream_to_tempfile) else 30)
+
+    stdin_cfg = _format_curl_bearer_config(bearer_token) if bearer_token else None
+
     try:
-        if stream:
-            # For downloads: curl saves to file in the pod, then we copy
-            # it to a local temp file using tar-stream (like kubectl cp).
-            # This is reliable for large files (40MB+ tarballs) unlike
-            # piping binary through the k8s exec websocket directly.
+        if stream or stream_to_tempfile:
+            import os
+
+            remote_tmp = f"/tmp/qkview-{uuid.uuid4().hex[:12]}.bin"
             dl_cmd = _build_curl_command(
                 cert_secret,
                 cwc_url,
                 method,
                 body,
                 raw_body=raw_body,
-                output_file="/tmp/download.bin",
-                bearer_token=bearer_token,
+                output_file=remote_tmp,
+                timeout=effective_timeout,
+                use_stdin_config=bool(stdin_cfg),
             )
-            exec_resp = _exec_in_pod(api_client, pod_name, ["sh", "-c", dl_cmd], cwc_ns)
-            logger.info(f"CWC {method} {path} (download) status line: {exec_resp[-60:]}")
-            _check_curl_status(exec_resp, path)
-
-            # Verify file was written
-            size_resp = _exec_in_pod(
-                api_client,
-                pod_name,
-                ["sh", "-c", "stat -c %s /tmp/download.bin 2>/dev/null || echo 0"],
-                cwc_ns,
+            quoted_remote = shlex.quote(remote_tmp)
+            wrapped_dl = (
+                f"trap 'rc=$?; [ \"$rc\" -ne 0 ] && rm -f {quoted_remote}; exit $rc' EXIT; "
+                f"{dl_cmd}"
             )
-            file_size = int(size_resp.strip() or "0")
-            if file_size == 0:
-                raise QKViewError("Download produced an empty file")
-            logger.info(f"Download file size in pod: {file_size} bytes")
-
-            # Copy from pod to local temp file via tar stream
-            local_tmp = tempfile.mktemp(suffix=".tar.gz", dir="/tmp")
             try:
-                _copy_file_from_pod(api_client, pod_name, "/tmp/download.bin", local_tmp, cwc_ns)
-                with open(local_tmp, "rb") as f:
-                    return f.read()
+                exec_resp = _exec_in_pod(
+                    api_client,
+                    pod_name,
+                    ["sh", "-c", wrapped_dl],
+                    cwc_ns,
+                    timeout=effective_timeout,
+                    stdin_data=stdin_cfg,
+                )
+                logger.info(f"CWC {method} {path} (download) status line: {exec_resp[-60:]}")
+                _check_curl_status(exec_resp, path)
+
+                size_resp = _exec_in_pod(
+                    api_client,
+                    pod_name,
+                    ["sh", "-c", f"stat -c %s {quoted_remote} 2>/dev/null || echo 0"],
+                    cwc_ns,
+                    timeout=15,
+                )
+                file_size = int(size_resp.strip() or "0")
+                if file_size == 0:
+                    raise QKViewError("Download produced an empty file")
+                logger.info(f"Download file size in pod: {file_size} bytes")
+
+                with tempfile.NamedTemporaryFile(prefix="qkview-", suffix=".tar.gz", delete=False) as tf:
+                    local_tmp = tf.name
+                try:
+                    _copy_file_from_pod(
+                        api_client, pod_name, remote_tmp, local_tmp, cwc_ns, timeout=effective_timeout
+                    )
+                    if stream_to_tempfile:
+                        return local_tmp
+                    with open(local_tmp, "rb") as f:
+                        return f.read()
+                except Exception:
+                    try:
+                        os.unlink(local_tmp)
+                    except OSError:
+                        pass
+                    raise
+                finally:
+                    if not stream_to_tempfile:
+                        try:
+                            os.unlink(local_tmp)
+                        except OSError:
+                            pass
             finally:
                 try:
-                    import os
-
-                    os.unlink(local_tmp)
-                except OSError:
+                    _exec_in_pod(
+                        api_client, pod_name, ["sh", "-c", f"rm -f {quoted_remote}"], cwc_ns, timeout=10
+                    )
+                except Exception:
                     pass
         else:
             cmd = _build_curl_command(
@@ -842,9 +929,17 @@ def _cwc_request(
                 method,
                 body,
                 raw_body=raw_body,
-                bearer_token=bearer_token,
+                timeout=effective_timeout,
+                use_stdin_config=bool(stdin_cfg),
             )
-            exec_resp = _exec_in_pod(api_client, pod_name, ["sh", "-c", cmd], cwc_ns)
+            exec_resp = _exec_in_pod(
+                api_client,
+                pod_name,
+                ["sh", "-c", cmd],
+                cwc_ns,
+                timeout=effective_timeout,
+                stdin_data=stdin_cfg,
+            )
             logger.info(f"CWC {method} {path} raw response: {exec_resp[:500]}")
             return _parse_curl_response(exec_resp, path)
 
@@ -1432,8 +1527,13 @@ def check_cwc_available(k8s_service: KubernetesService, cluster_id: int, force: 
         }
 
 
-def list_qkviews(k8s_service: KubernetesService, cluster_id: int, force: bool = False) -> list[dict]:
-    """List all QKView jobs on the cluster."""
+def list_qkviews(
+    k8s_service: KubernetesService,
+    cluster_id: int,
+    force: bool = False,
+    allow_create_pod: bool = False,
+) -> list[dict]:
+    """List all QKView jobs on the cluster (passive by default; does not create pods on GET)."""
     cache_key = f"cwc:qkviews:{cluster_id}"
     if not force:
         cached = cache.get(cache_key)
@@ -1443,7 +1543,12 @@ def list_qkviews(k8s_service: KubernetesService, cluster_id: int, force: bool = 
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
 
-    result = _cwc_request(api_client, "GET", "/v1/qkview")
+    try:
+        result = _cwc_request(api_client, "GET", "/v1/qkview", allow_create_pod=allow_create_pod)
+    except _PassivePodAbsentError:
+        if not allow_create_pod:
+            return []
+        raise
     items = []
     if isinstance(result, list):
         items = result
@@ -1488,13 +1593,34 @@ def get_qkview_status(k8s_service: KubernetesService, cluster_id: int, qkview_id
     return result if isinstance(result, dict) else {"status": str(result)}
 
 
-def download_qkview(k8s_service: KubernetesService, cluster_id: int, qkview_id: str) -> bytes:
-    """Download the QKView tarball as bytes."""
+def download_qkview_to_tempfile(k8s_service: KubernetesService, cluster_id: int, qkview_id: str) -> str:
+    """Stream the QKView tarball from CWC to a caller-owned temp file path (zero full-archive heap copy)."""
     cluster = k8s_service.get_cluster(cluster_id)
     api_client = k8s_service.load_kubeconfig(cluster)
-    result = _cwc_request(api_client, "GET", f"/v1/qkview/{qkview_id}/download", stream=True)
+    result = _cwc_request(api_client, "GET", f"/v1/qkview/{qkview_id}/download", stream_to_tempfile=True)
+    if isinstance(result, str):
+        return result
+    raise QKViewError("Expected temp file path from streaming download endpoint")
+
+
+def download_qkview(k8s_service: KubernetesService, cluster_id: int, qkview_id: str) -> bytes:
+    """Download the QKView tarball as bytes."""
+    import os
+
+    cluster = k8s_service.get_cluster(cluster_id)
+    api_client = k8s_service.load_kubeconfig(cluster)
+    result = _cwc_request(api_client, "GET", f"/v1/qkview/{qkview_id}/download", stream_to_tempfile=True)
     if isinstance(result, bytes):
         return result
+    if isinstance(result, str) and os.path.exists(result):
+        try:
+            with open(result, "rb") as f:
+                return f.read()
+        finally:
+            try:
+                os.unlink(result)
+            except OSError:
+                pass
     raise QKViewError("Expected binary data from download endpoint")
 
 
@@ -1610,7 +1736,7 @@ def _normalize_cwc_status(raw: dict[str, Any]) -> dict[str, Any]:
     _raw_expiry = license_details.get("LicenseExpiryInDays")
     try:
         expiry_days = int(_raw_expiry) if _raw_expiry is not None else None
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         expiry_days = None
 
     # Telemetry may be flat or nested under NextReport

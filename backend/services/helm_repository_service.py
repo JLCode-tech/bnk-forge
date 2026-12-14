@@ -5,12 +5,28 @@ Extracted from helm_service.py (R4-012) to keep the monolith under control.
 Provides repository CRUD and chart browsing/search capabilities.
 """
 
+import fcntl
 import json
 import logging
 import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_HELM_REPO_LOCK_PATH = Path(tempfile.gettempdir()) / "bnk-forge-helm-repo.lock"
+
+
+@contextmanager
+def _helm_repo_lock():
+    with open(_HELM_REPO_LOCK_PATH, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 class HelmRepositoryMixin:
@@ -46,16 +62,20 @@ class HelmRepositoryMixin:
         self._validate_arg("password", password)
 
         command = ['helm', 'repo', 'add', name, url]
+        stdin_data: str | None = None
 
         if username and password:
-            command.extend(['--username', username, '--password', password])
+            command.extend(['--username', username, '--password-stdin'])
+            stdin_data = f"{password}\n"
 
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=60
-        )
+        with _helm_repo_lock():
+            result = subprocess.run(
+                command,
+                input=stdin_data,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
 
         if result.returncode != 0:
             raise RuntimeError(f"Failed to add repository: {result.stderr}")
@@ -77,12 +97,13 @@ class HelmRepositoryMixin:
         Returns:
             Result dictionary
         """
-        result = subprocess.run(
-            ['helm', 'repo', 'update'],
-            capture_output=True,
-            text=True,
-            timeout=120
-        )
+        with _helm_repo_lock():
+            result = subprocess.run(
+                ['helm', 'repo', 'update'],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
 
         return {
             'success': result.returncode == 0,
@@ -103,12 +124,13 @@ class HelmRepositoryMixin:
         """
         self._validate_arg("name", name)
 
-        result = subprocess.run(
-            ['helm', 'repo', 'remove', name],
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
+        with _helm_repo_lock():
+            result = subprocess.run(
+                ['helm', 'repo', 'remove', name],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
 
         if result.returncode != 0:
             raise Exception(f"Failed to remove repository: {result.stderr}")

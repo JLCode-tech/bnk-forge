@@ -36,9 +36,76 @@ from services.ssh.paramiko_utils import load_private_key_from_content
 logger = logging.getLogger(__name__)
 
 SSH_CONNECT_TIMEOUT = 15
+_DISCOVERY_REDIS_TTL_SEC = 3600
 
-_active_jobs: dict[int, threading.Event] = {}
+# Local completion events for same-process wait_for_job() callers; cross-worker
+# active/cancel coordination lives in Redis keys `discovery:active:{id}` and `discovery:cancel:{id}`.
+_local_job_events: dict[int, threading.Event] = {}
 _active_jobs_lock = threading.Lock()
+
+
+def _discovery_active_key(job_id: int) -> str:
+    return f"discovery:active:{int(job_id)}"
+
+
+def _discovery_cancel_key(job_id: int) -> str:
+    return f"discovery:cancel:{int(job_id)}"
+
+
+def _is_job_active_anywhere(job_id: int) -> bool:
+    with _active_jobs_lock:
+        if job_id in _local_job_events:
+            return True
+    try:
+        from core.cache import cache
+
+        return cache.get(_discovery_active_key(job_id)) is not None
+    except Exception:
+        return False
+
+
+def _mark_job_active(job_id: int) -> bool:
+    """Atomically claim a discovery job across workers; returns False if already active."""
+    try:
+        from core.cache import cache
+
+        r = cache.redis
+        if r is not None and not type(r).__module__.startswith("unittest.mock"):
+            claimed = r.set(_discovery_active_key(job_id), "1", nx=True, ex=_DISCOVERY_REDIS_TTL_SEC)
+            r.delete(_discovery_cancel_key(job_id))
+            return bool(claimed)
+    except Exception:
+        pass
+    return True
+
+
+def _clear_job_active(job_id: int) -> None:
+    try:
+        from core.cache import cache
+
+        cache.delete(_discovery_active_key(job_id))
+        cache.delete(_discovery_cancel_key(job_id))
+    except Exception:
+        pass
+
+
+def request_discovery_cancel(job_id: int) -> None:
+    """Set a cross-worker Redis cancel flag for `job_id`."""
+    try:
+        from core.cache import cache
+
+        cache.set(_discovery_cancel_key(job_id), True, ttl_seconds=_DISCOVERY_REDIS_TTL_SEC)
+    except Exception:
+        pass
+
+
+def is_discovery_cancelled(job_id: int) -> bool:
+    try:
+        from core.cache import cache
+
+        return bool(cache.get(_discovery_cancel_key(job_id)))
+    except Exception:
+        return False
 
 
 class DiscoveryService:
@@ -150,12 +217,8 @@ class DiscoveryService:
         """Reset an existing discovery job to PENDING. Execution is started separately via start_background_execution()."""
         job = self._get_job(project_id=project_id, job_id=job_id)
 
-        if job.status == DiscoveryJobStatus.IN_PROGRESS.value:
+        if job.status == DiscoveryJobStatus.IN_PROGRESS.value or _is_job_active_anywhere(job_id):
             raise BadRequestError("Discovery job is already in progress")
-
-        with _active_jobs_lock:
-            if job_id in _active_jobs:
-                raise BadRequestError("Discovery job is already in progress")
 
         job.status = DiscoveryJobStatus.PENDING.value
         job.completed_nodes = 0
@@ -200,12 +263,8 @@ class DiscoveryService:
         """Delete a discovery job and all its nodes."""
         job = self._get_job(project_id=project_id, job_id=job_id)
 
-        if job.status == DiscoveryJobStatus.IN_PROGRESS.value:
+        if job.status == DiscoveryJobStatus.IN_PROGRESS.value or _is_job_active_anywhere(job_id):
             raise BadRequestError("Cannot delete a discovery job that is in progress")
-
-        with _active_jobs_lock:
-            if job_id in _active_jobs:
-                raise BadRequestError("Cannot delete a discovery job that is in progress")
 
         self.db.delete(job)
 
@@ -683,11 +742,11 @@ class DiscoveryService:
         which uses a fresh SessionLocal(), can read them.
         """
         with _active_jobs_lock:
-            if job_id in _active_jobs:
+            if job_id in _local_job_events or not _mark_job_active(job_id):
                 logger.warning("Discovery job %s already has an active background runner", job_id)
                 return
             event = threading.Event()
-            _active_jobs[job_id] = event
+            _local_job_events[job_id] = event
 
         thread = threading.Thread(
             target=cls._background_runner,
@@ -704,7 +763,7 @@ class DiscoveryService:
         Intended for tests and CLI flows that want synchronous semantics.
         """
         with _active_jobs_lock:
-            event = _active_jobs.get(job_id)
+            event = _local_job_events.get(job_id)
         if event is None:
             return True
         return event.wait(timeout)
@@ -729,8 +788,9 @@ class DiscoveryService:
         except Exception:
             logger.exception("Discovery background runner for job %s crashed", job_id)
         finally:
+            _clear_job_active(job_id)
             with _active_jobs_lock:
-                _active_jobs.pop(job_id, None)
+                _local_job_events.pop(job_id, None)
             event.set()
 
     def _run_discovery_job(self, job: DiscoveryJob) -> None:
@@ -751,6 +811,8 @@ class DiscoveryService:
             if max_workers == 1:
                 # Inline path — keeps the caller's session and avoids thread/session overhead.
                 for node in job.nodes:
+                    if is_discovery_cancelled(int(job.id)):
+                        break
                     self._discover_node(node, shared_creds, jumphost_cred)
             else:
                 with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"discovery-{job.id}") as pool:

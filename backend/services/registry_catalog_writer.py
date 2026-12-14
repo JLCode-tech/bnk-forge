@@ -60,8 +60,13 @@ def _extract_archive(tarball_bytes: bytes, target_dir: Path) -> None:
 
     if not extracted:
         try:
+            resolved_root = target_dir.resolve()
             with zipfile.ZipFile(BytesIO(tarball_bytes)) as zf:
-                zf.extractall(target_dir)
+                for member in zf.infolist():
+                    dest = (resolved_root / member.filename).resolve()
+                    if dest != resolved_root and resolved_root not in dest.parents:
+                        raise CatalogWriteError(f"Unsafe zip member path: {member.filename}")
+                    zf.extract(member, resolved_root)
                 extracted = True
         except zipfile.BadZipFile as exc:
             raise CatalogWriteError(f"Archive is neither tar nor zip: {exc}") from exc

@@ -33,7 +33,13 @@ def _celery_task_int(celery_task_id: str | None, fallback: int = 0) -> int:
     return int.from_bytes(digest[:8], "big") & 0x7FFFFFFFFFFFFFFF
 
 
-@celery_app.task(bind=True, name="tasks.bnk_upgrade.execute_upgrade", queue="default")
+@celery_app.task(
+    bind=True,
+    name="tasks.bnk_upgrade.execute_upgrade",
+    queue="default",
+    soft_time_limit=3600,
+    time_limit=3900,
+)
 def execute_upgrade_task(self, upgrade_id: int):
     """
     Execute a BNK upgrade plan asynchronously.
@@ -176,7 +182,13 @@ def execute_upgrade_task(self, upgrade_id: int):
             return {"success": False, "error": str(e), "upgrade_id": upgrade_id}
 
 
-@celery_app.task(bind=True, name="tasks.bnk_upgrade.rollback_upgrade", queue="default")
+@celery_app.task(
+    bind=True,
+    name="tasks.bnk_upgrade.rollback_upgrade",
+    queue="default",
+    soft_time_limit=3600,
+    time_limit=3900,
+)
 def rollback_upgrade_task(self, upgrade_id: int):
     """
     Execute a rollback for a failed BNK upgrade.

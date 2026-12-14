@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
 import requests
@@ -14,6 +16,15 @@ from core.encryption import decrypt_value
 logger = logging.getLogger(__name__)
 
 GKE_API_URL = "https://container.googleapis.com/v1"
+
+
+@contextmanager
+def gcp_auth_request(timeout: tuple[float, float] = (5.0, 15.0)):
+    """Yield a google-auth Request transport with bounded timeout and closed Session."""
+    from google.auth.transport.requests import Request
+
+    with requests.Session() as session:
+        yield partial(Request(session=session), timeout=timeout)
 
 
 def _gcp_service_account_info_from_template(template) -> dict[str, Any]:
@@ -27,7 +38,6 @@ def _gcp_service_account_info_from_template(template) -> dict[str, Any]:
 def _gcp_access_token(template) -> str:
     """Mint a GCP access token from the template's service-account JSON."""
     try:
-        from google.auth.transport.requests import Request
         from google.oauth2.service_account import Credentials
     except ImportError as exc:  # pragma: no cover - dependency may be absent in minimal installs
         raise RuntimeError("google-auth is required for GKE cluster discovery") from exc
@@ -37,7 +47,8 @@ def _gcp_access_token(template) -> str:
         sa_info,
         scopes=["https://www.googleapis.com/auth/cloud-platform"],
     )
-    creds.refresh(Request())
+    with gcp_auth_request() as auth_req:
+        creds.refresh(auth_req)
     return creds.token
 
 
@@ -57,7 +68,7 @@ def list_gke_clusters_from_template(template) -> list[dict[str, Any]]:
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
         },
-        timeout=30,
+        timeout=(5, 20),
     )
     if response.status_code in {401, 403}:
         raise RuntimeError("GCP credentials are not authorized to list GKE clusters")

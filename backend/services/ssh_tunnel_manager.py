@@ -225,6 +225,8 @@ class SSHTunnelManager:
             if not _skip_host_ssh:
                 sock = socket.create_connection((ssh_host, ssh_port), timeout=self.SSH_CONNECT_TIMEOUT)
                 transport = paramiko.Transport(sock)
+                transport.banner_timeout = 10
+                transport.auth_timeout = 10
 
                 # Enable keepalive — CRITICAL for tunnel stability
                 transport.set_keepalive(self.SSH_KEEPALIVE_INTERVAL)
@@ -467,6 +469,8 @@ class SSHTunnelManager:
                     timeout=self.SSH_CONNECT_TIMEOUT
                 )
                 transport = paramiko.Transport(sock)
+                transport.banner_timeout = 10
+                transport.auth_timeout = 10
                 transport.set_keepalive(self.SSH_KEEPALIVE_INTERVAL)
 
                 if ssh_auth_type == 'key' and ssh_key_content:
@@ -682,6 +686,8 @@ class SSHTunnelManager:
             "port": jh_port,
             "username": jh_user,
             "timeout": self.SSH_CONNECT_TIMEOUT,
+            "banner_timeout": 10,
+            "auth_timeout": 10,
             "look_for_keys": False,
             "allow_agent": False,
         }
