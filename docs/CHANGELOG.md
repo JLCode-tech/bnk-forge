@@ -4,6 +4,13 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.8.0 (2026-12-15) — minor bump
+
+- Merge pull request #53 from JLCode-tech/staging
+- perf(backend): remove dead modules, enforce zero-mock honesty, unblock event loop, and harden SSH TOFU (#52)
+- feat(frontend): wave 2a subtractive diet, zero-mock honesty, tab RBAC, and chunk splitting (#51)
+- fix(security): harden v4.7.1 RBAC, kubeconfig exec, runtime isolation, and SA preservation (#50)
+
 ## v4.7.0 (2026-12-14) — minor bump
 
 - Merge pull request #49 from JLCode-tech/staging
