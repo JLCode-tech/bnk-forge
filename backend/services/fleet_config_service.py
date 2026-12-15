@@ -7,9 +7,11 @@ import logging
 import yaml
 from sqlalchemy.orm import Session
 
-from core.errors import BadRequestError, NotFoundError
+from core.errors import BadRequestError, ForbiddenError, NotFoundError
 from models.fleet_config import FleetDeployableConfig
 from models.kubernetes import KubernetesCluster
+from models.system import User
+from routes.auth import ROLE_ADMIN, check_cluster_mutable, check_cluster_read_access, effective_role
 from schemas.fleet_config import (
     ClusterDeployResult,
     ClusterResourceResult,
@@ -96,6 +98,16 @@ def create_deployable_config(
     return config
 
 
+def _require_config_owner_or_admin(config: FleetDeployableConfig, actor: User | None) -> None:
+    if actor is None:
+        return
+    if effective_role(actor) == ROLE_ADMIN and getattr(actor, "request_project_ids", None) is None:
+        return
+    if config.created_by and config.created_by == actor.username:
+        return
+    raise ForbiddenError("Only the creator or Platform Admin can modify or delete this fleet config")
+
+
 def update_deployable_config(
     db: Session,
     config_id: int,
@@ -105,9 +117,11 @@ def update_deployable_config(
     target_namespace: str | None = None,
     config_yaml: str | None = None,
     fleet_id: int | None = None,
+    actor: User | None = None,
 ) -> FleetDeployableConfig:
     """Update an existing deployable config."""
     config = get_deployable_config(db, config_id)
+    _require_config_owner_or_admin(config, actor)
 
     if name is not None:
         if not name.strip():
@@ -135,9 +149,10 @@ def update_deployable_config(
     return config
 
 
-def delete_deployable_config(db: Session, config_id: int) -> None:
+def delete_deployable_config(db: Session, config_id: int, actor: User | None = None) -> None:
     """Delete a deployable config."""
     config = get_deployable_config(db, config_id)
+    _require_config_owner_or_admin(config, actor)
     db.delete(config)
     db.commit()
 
@@ -149,6 +164,7 @@ def deploy_or_validate_fleet_config(
     config_id: int | None = None,
     target_namespace: str | None = None,
     dry_run: bool = True,
+    user: User | None = None,
 ) -> DeployFleetConfigResponse:
     """
     Validate (dry_run=True) or deploy (dry_run=False) YAML across multiple clusters.
@@ -190,6 +206,19 @@ def deploy_or_validate_fleet_config(
 
     clusters = db.query(KubernetesCluster).filter(KubernetesCluster.id.in_(target_cluster_ids)).all()
     cluster_by_id = {c.id: c for c in clusters}
+
+    if user is not None:
+        scoped_ids = getattr(user, "request_project_ids", None)
+        for cluster_id_item in target_cluster_ids:
+            target_cluster = cluster_by_id.get(cluster_id_item)
+            if target_cluster is None:
+                if scoped_ids is not None:
+                    raise ForbiddenError("Token is not authorized to access this cluster")
+                continue
+            if dry_run:
+                check_cluster_read_access(user, target_cluster, db)
+            else:
+                check_cluster_mutable(user, target_cluster, db)
 
     cluster_results: list[ClusterDeployResult] = []
     k8s_svc = KubernetesService(db)

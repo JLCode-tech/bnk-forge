@@ -157,6 +157,10 @@ class KubernetesRunner(ContainerRunner):
             import urllib3.util
 
             from services.kubernetes._base import _BoundedApiClient
+            from services.kubernetes.auth_lifecycle import validate_kubeconfig_security
+
+            with open(kubeconfig_path, encoding="utf-8") as kc_fh:
+                validate_kubeconfig_security(kc_fh.read())
 
             cfg = k8s_client.Configuration()
             k8s_config.load_kube_config(

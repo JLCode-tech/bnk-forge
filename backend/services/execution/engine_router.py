@@ -557,6 +557,9 @@ class EngineRouter:
             # KubeconfigUnportableError here means a legacy row survived pre-fix;
             # the error propagates to the job with an actionable re-upload message.
             kubeconfig_content = normalize_kubeconfig(kubeconfig_content, source=NormalizationSource.INTERNAL_REREAD)
+            from services.kubernetes.auth_lifecycle import validate_kubeconfig_security
+
+            validate_kubeconfig_security(kubeconfig_content)
 
             kubeconfig_dir = "/tmp/bnk-forge-kubeconfigs"
             os.makedirs(kubeconfig_dir, exist_ok=True)

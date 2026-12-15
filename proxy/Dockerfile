@@ -21,18 +21,26 @@ RUN printf '%s\n' 'https://nginx.org/packages/alpine/v3.24/main' >> /etc/apk/rep
 # Remove default nginx config
 RUN rm -f /etc/nginx/conf.d/default.conf
 
-# Generate self-signed TLS certificate (valid 10 years)
-# In production, replace with a real cert via volume mount.
-# Certs are world-readable so uid 101 (nginx) can read them at runtime.
+# Prepare /etc/nginx/ssl (writable by uid 101) and generate self-signed TLS
+# cert/key at container startup when not mounted, never baking private keys into image layers.
 RUN mkdir -p /etc/nginx/ssl && \
-    openssl req -x509 -nodes -days 3650 \
-      -newkey rsa:2048 \
-      -keyout /etc/nginx/ssl/server.key \
-      -out /etc/nginx/ssl/server.crt \
-      -subj "/CN=bnk-forge/O=BNK-Forge/C=AU" && \
-    chmod 644 /etc/nginx/ssl/server.crt && \
-    chmod 640 /etc/nginx/ssl/server.key && \
-    chown -R nginx:nginx /etc/nginx/ssl
+    chmod 700 /etc/nginx/ssl && \
+    chown -R nginx:nginx /etc/nginx/ssl && \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      'set -eu' \
+      'if [ ! -f /etc/nginx/ssl/server.key ] || [ ! -f /etc/nginx/ssl/server.crt ]; then' \
+      '  openssl req -x509 -nodes -days 3650 \' \
+      '    -newkey rsa:2048 \' \
+      '    -keyout /etc/nginx/ssl/server.key \' \
+      '    -out /etc/nginx/ssl/server.crt \' \
+      '    -subj "/CN=bnk-forge/O=BNK-Forge/C=AU"' \
+      '  chmod 644 /etc/nginx/ssl/server.crt' \
+      '  chmod 600 /etc/nginx/ssl/server.key' \
+      'fi' \
+      'exec "$@"' \
+      > /usr/local/bin/proxy-entrypoint.sh && \
+    chmod 755 /usr/local/bin/proxy-entrypoint.sh
 
 # Copy our proxy config
 COPY nginx.conf /etc/nginx/conf.d/
@@ -41,4 +49,5 @@ COPY nginx.conf /etc/nginx/conf.d/
 USER nginx
 
 EXPOSE 8082 8443
+ENTRYPOINT ["/usr/local/bin/proxy-entrypoint.sh"]
 CMD ["nginx", "-g", "daemon off;"]

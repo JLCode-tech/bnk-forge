@@ -52,19 +52,20 @@ spec:
           {{- end }}
           env:
             {{- include "bnk-forge.backendEnv" . | nindent 12 }}
+          args: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=127.0.0.1"]
           ports:
             - containerPort: 8000
               name: http
           readinessProbe:
             httpGet:
-              path: /api/system/health
+              path: /api/health
               port: 8000
             initialDelaySeconds: 15
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
-              path: /api/system/health
+              path: /api/health
               port: 8000
             initialDelaySeconds: 30
             periodSeconds: 30

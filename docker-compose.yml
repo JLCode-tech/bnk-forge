@@ -63,7 +63,7 @@ x-backend-env: &backend-env
   # every backend auto-generates. Set real values in .env for production.
   JWT_SECRET_KEY:
   ENCRYPTION_KEY:
-  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
 
 x-worker-volumes: &worker-volumes
   # Module catalog persisted in Docker volume
@@ -167,7 +167,7 @@ services:
     container_name: bnk-forge-backend
     network_mode: host
     logging: *default-logging
-    command: ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
+    command: ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=127.0.0.1"]
     environment:
       <<: *backend-env
       BNK_FORGE_DEPLOY_MODE: ${BNK_FORGE_DEPLOY_MODE:-server}
@@ -210,7 +210,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/system/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -291,8 +291,6 @@ services:
       # Distinct host port from the narrow proxy's 2375; loopback only, for the
       # same reason (never bind a root-equivalent API on a routable address).
       - "127.0.0.1:2376:2375"
-    networks:
-      - bnk-forge-artifacts
     logging: *default-logging
     environment:
       CONTAINERS: "1"
@@ -326,14 +324,6 @@ services:
     # local (bridge) overlay overrides workers to the service-DNS form.
     ports:
       - "127.0.0.1:2375:2375"
-    # Also on the artifact-runner network so container artifacts can reach the
-    # proxy by service DNS (#445). This is the ONLY service that can join it:
-    # every other service is network_mode: host on a server install, and a
-    # host-networked service may not attach to a bridge network. Without this
-    # there is no address an artifact can use — the published port above is the
-    # HOST loopback, which inside an artifact container is its own loopback.
-    networks:
-      - bnk-forge-artifacts
     logging: *default-logging
     environment:
       # Allow only container create + start/logs/wait. Everything else stays 0.
@@ -496,7 +486,7 @@ services:
     # 8082, not 8080, because the frontend container already owns host :8080.
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -fk https://localhost:8443/api/system/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fk https://localhost:8443/api/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -682,21 +672,9 @@ services:
           cpus: '0.1'
           memory: 64M
 
-# The artifact runner network (bnk-forge-artifacts) is declared EXTERNAL: it is
-# created by `make ensure-artifact-network` (a prerequisite of deploy/up/install)
-# and by dist/install.sh, which pick a free subnet — a fixed one collides with
-# some hosts' VPN/management routes (#422). external:true keeps that ownership:
-# compose attaches to it but never creates it with a default subnet.
-#
-# Only docker-socket-proxy joins it (#445), so artifacts can reach the scoped
-# daemon API by service DNS. No other service can: under host networking a
-# service may not also attach to a bridge network. The DockerRunner attaches
-# artifact steps to the same network by name — see CONTAINER_ARTIFACT_NETWORK.
-
-networks:
-  bnk-forge-artifacts:
-    external: true
-    name: ${ARTIFACT_NETWORK:-bnk-forge-artifacts}
+# The artifact runner network (bnk-forge-artifacts) is created externally by
+# `make ensure-artifact-network` / `dist/install.sh`. No host-side daemon proxy
+# joins it so untrusted artifact containers can never reach :2375.
 
 volumes:
   module_catalog:

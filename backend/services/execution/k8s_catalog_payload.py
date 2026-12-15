@@ -15,12 +15,13 @@ from typing import Any
 
 import jinja2
 import yaml
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from services.execution.engine_interface import ModuleContext
 
 _VAR_PATTERN = re.compile(r"\$\{\s*([a-zA-Z0-9_.-]+)\s*\}")
 _JINJA_VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
-_JINJA_ENV = jinja2.Environment(
+_JINJA_ENV = ImmutableSandboxedEnvironment(
     variable_start_string="${",
     variable_end_string="}",
     block_start_string="{%",

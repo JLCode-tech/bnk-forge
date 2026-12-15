@@ -2,10 +2,16 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@/test/test-utils';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
+import { useAuthStore } from '@/stores/authStore';
 import { SystemHealthPanel } from '../SystemHealthPanel';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useAuthStore.setState({
+    user: { id: 1, username: 'admin', email: 'admin@test.local', role: 'admin', is_active: true },
+    token: 'test-token',
+    isAuthenticated: true,
+  });
 });
 
 describe('SystemHealthPanel', () => {

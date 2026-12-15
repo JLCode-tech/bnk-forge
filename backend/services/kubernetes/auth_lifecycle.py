@@ -44,7 +44,11 @@ from core.encryption import EncryptionService
 from core.errors import AppError, BadRequestError, ServiceError
 from models import KubernetesCluster
 from services.cluster_utils import _maybe_open_ssh_tunnel
-from services.kubeconfig_normalizer import NormalizationSource, normalize_kubeconfig
+from services.kubeconfig_normalizer import (
+    KubeconfigUnportableError,
+    NormalizationSource,
+    normalize_kubeconfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +113,267 @@ _FLAGS_WITH_VALUE: frozenset[str] = frozenset(
 _INTROSPECTION_CACHE_MAX = 256
 _introspection_cache: OrderedDict[tuple[int, str | None], tuple[SteadyStateAuthMode, str | None]] = OrderedDict()
 _introspection_lock = threading.Lock()
+
+_STRICT_EXEC_COMMANDS: frozenset[str] = frozenset(
+    {"aws", "aws-iam-authenticator", "gke-gcloud-auth-plugin", "kubelogin"}
+)
+_AWS_GLOBAL_FLAGS: frozenset[str] = frozenset({"--region", "--profile", "--output"})
+_AWS_SUBCMD_FLAGS: frozenset[str] = frozenset(
+    {"--cluster-name", "--region", "--role-arn", "--profile", "--output"}
+)
+_AWS_IAM_AUTH_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-i", "--cluster-id", "-r", "--role", "-s", "--session-name"}
+)
+_KUBELOGIN_ALLOWED_FLAGS: frozenset[str] = frozenset(
+    {"--login", "--server-id", "--tenant-id", "--client-id", "--environment"}
+)
+_KUBELOGIN_SAFE_LOGINS: frozenset[str] = frozenset(
+    {"spn", "azurecli", "msi", "workloadidentity", "devicecode"}
+)
+_ALLOWED_EXEC_ENV_VARS: dict[str, frozenset[str]] = {
+    "aws": frozenset({"AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_STS_REGIONAL_ENDPOINTS"}),
+    "aws-iam-authenticator": frozenset(
+        {"AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_STS_REGIONAL_ENDPOINTS"}
+    ),
+    "gke-gcloud-auth-plugin": frozenset({"CLOUDSDK_CORE_PROJECT"}),
+    "kubelogin": frozenset(),
+}
+_SAFE_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+
+
+def _validate_non_flag_exec_value(value: Any, *, flag: str) -> str:
+    if not isinstance(value, str):
+        raise KubeconfigUnportableError(
+            field="exec.args",
+            user_message=f"Invalid non-string value for exec argument `{flag}`.",
+        )
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-") or any(ch in value for ch in ("\x00", "\n", "\r")):
+        raise KubeconfigUnportableError(
+            field="exec.args",
+            user_message=f"Disallowed or flag-like value for exec argument `{flag}`.",
+        )
+    return cleaned
+
+
+def _parse_strict_exec_flag_pairs(
+    tokens: list[str],
+    *,
+    value_flags: frozenset[str],
+    bool_flags: frozenset[str] = frozenset(),
+) -> list[tuple[str, str | None]]:
+    parsed: list[tuple[str, str | None]] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok.startswith("-"):
+            raise KubeconfigUnportableError(
+                field="exec.args",
+                user_message=f"Unexpected positional exec argument `{tok}`.",
+            )
+        if "=" in tok:
+            flag, raw_val = tok.split("=", 1)
+            if flag not in value_flags:
+                raise KubeconfigUnportableError(
+                    field="exec.args",
+                    user_message=f"Disallowed exec flag `{flag}`.",
+                )
+            parsed.append((flag, _validate_non_flag_exec_value(raw_val, flag=flag)))
+            i += 1
+        elif tok in bool_flags:
+            parsed.append((tok, None))
+            i += 1
+        elif tok in value_flags:
+            if i + 1 >= len(tokens):
+                raise KubeconfigUnportableError(
+                    field="exec.args",
+                    user_message=f"Missing value for exec flag `{tok}`.",
+                )
+            parsed.append((tok, _validate_non_flag_exec_value(tokens[i + 1], flag=tok)))
+            i += 2
+        else:
+            raise KubeconfigUnportableError(
+                field="exec.args",
+                user_message=f"Disallowed exec flag `{tok}`.",
+            )
+    return parsed
+
+
+def _validate_exec_env_block(command: str, env_val: Any) -> None:
+    if env_val is None:
+        return
+    if not isinstance(env_val, list):
+        raise KubeconfigUnportableError(
+            field="exec.env",
+            user_message="Kubeconfig `exec.env` must be a list of allowlisted `{name, value}` pairs.",
+        )
+    allowed_names = _ALLOWED_EXEC_ENV_VARS.get(command, frozenset())
+    for item in env_val:
+        if not isinstance(item, dict) or not (set(item.keys()) <= {"name", "value"}):
+            raise KubeconfigUnportableError(
+                field="exec.env",
+                user_message="Kubeconfig `exec.env` entries must only contain `name` and `value`.",
+            )
+        name = item.get("name")
+        val = item.get("value")
+        if not isinstance(name, str) or name not in allowed_names:
+            raise KubeconfigUnportableError(
+                field="exec.env",
+                user_message=f"Disallowed kubeconfig `exec.env` variable `{name}`.",
+            )
+        if not isinstance(val, str) or val.startswith("-") or not _SAFE_ENV_VALUE_RE.fullmatch(val):
+            raise KubeconfigUnportableError(
+                field="exec.env",
+                user_message=f"Disallowed value for kubeconfig `exec.env` variable `{name}`.",
+            )
+        if name == "AWS_STS_REGIONAL_ENDPOINTS" and val not in ("regional", "legacy"):
+            raise KubeconfigUnportableError(
+                field="exec.env",
+                user_message="Invalid `AWS_STS_REGIONAL_ENDPOINTS` value in `exec.env`.",
+            )
+
+
+def _validate_exec_args_block(command: str, raw_args: Any) -> None:
+    if raw_args is None:
+        args: list[str] = []
+    elif isinstance(raw_args, list) and all(isinstance(a, str) for a in raw_args):
+        args = list(raw_args)
+    else:
+        raise KubeconfigUnportableError(
+            field="exec.args",
+            user_message="Kubeconfig `exec.args` must be a list of strings.",
+        )
+
+    if command == "aws":
+        pre_pairs: list[tuple[str, str | None]] = []
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-"):
+            tok = args[idx]
+            if "=" in tok:
+                flag, raw_val = tok.split("=", 1)
+                if flag not in _AWS_GLOBAL_FLAGS:
+                    raise KubeconfigUnportableError(
+                        field="exec.args",
+                        user_message=f"Disallowed `aws` global exec flag `{flag}`.",
+                    )
+                pre_pairs.append((flag, _validate_non_flag_exec_value(raw_val, flag=flag)))
+                idx += 1
+            elif tok in _AWS_GLOBAL_FLAGS:
+                if idx + 1 >= len(args):
+                    raise KubeconfigUnportableError(
+                        field="exec.args",
+                        user_message=f"Missing value for exec flag `{tok}`.",
+                    )
+                pre_pairs.append((tok, _validate_non_flag_exec_value(args[idx + 1], flag=tok)))
+                idx += 2
+            else:
+                raise KubeconfigUnportableError(
+                    field="exec.args",
+                    user_message=f"Disallowed `aws` global exec flag `{tok}`.",
+                )
+        if idx + 1 >= len(args) or args[idx] != "eks" or args[idx + 1] != "get-token":
+            raise KubeconfigUnportableError(
+                field="exec.args",
+                user_message="`aws` exec plugin must invoke `eks get-token` with allowlisted flags only.",
+            )
+        post_pairs = _parse_strict_exec_flag_pairs(args[idx + 2 :], value_flags=_AWS_SUBCMD_FLAGS)
+        for flag, val in pre_pairs + post_pairs:
+            if flag == "--output" and val not in ("json", "yaml"):
+                raise KubeconfigUnportableError(
+                    field="exec.args",
+                    user_message="Disallowed `--output` format in `aws eks get-token`.",
+                )
+            if flag in ("--profile", "--region", "--cluster-name") and val and (
+                "/" in val or "\\" in val or ".." in val
+            ):
+                raise KubeconfigUnportableError(
+                    field="exec.args",
+                    user_message=f"Disallowed path characters in `{flag}` value.",
+                )
+        return
+
+    if command == "aws-iam-authenticator":
+        if len(args) < 2 or args[0] != "token" or not (args[1] == "-i" or args[1].startswith("-i=")):
+            raise KubeconfigUnportableError(
+                field="exec.args",
+                user_message="`aws-iam-authenticator` exec plugin must begin with `['token', '-i', ...]`.",
+            )
+        _parse_strict_exec_flag_pairs(
+            args[1:],
+            value_flags=_AWS_IAM_AUTH_VALUE_FLAGS,
+            bool_flags=frozenset({"--token-only"}),
+        )
+        return
+
+    if command == "gke-gcloud-auth-plugin":
+        if args:
+            raise KubeconfigUnportableError(
+                field="exec.args",
+                user_message="`gke-gcloud-auth-plugin` does not allow extra arguments.",
+            )
+        return
+
+    if command == "kubelogin":
+        if not args or args[0] != "get-token":
+            raise KubeconfigUnportableError(
+                field="exec.args",
+                user_message="`kubelogin` exec plugin must begin with `['get-token', ...]`.",
+            )
+        pairs = _parse_strict_exec_flag_pairs(args[1:], value_flags=_KUBELOGIN_ALLOWED_FLAGS)
+        for flag, val in pairs:
+            if flag == "--login" and val not in _KUBELOGIN_SAFE_LOGINS:
+                raise KubeconfigUnportableError(
+                    field="exec.args",
+                    user_message=f"Disallowed `kubelogin --login` mode `{val}`.",
+                )
+        return
+
+
+def validate_kubeconfig_security(yaml_or_dict: str | dict[str, Any]) -> None:
+    """Reject kubeconfig `auth-provider` and validate `exec.command` / `exec.env` / `exec.args`."""
+    if isinstance(yaml_or_dict, str):
+        try:
+            parsed = yaml.safe_load(yaml_or_dict)
+        except yaml.YAMLError as exc:
+            raise KubeconfigUnportableError(
+                field="yaml",
+                user_message=f"Kubeconfig could not be parsed as YAML: {exc}",
+            ) from exc
+    else:
+        parsed = yaml_or_dict
+    if not isinstance(parsed, dict):
+        raise KubeconfigUnportableError(
+            field="yaml",
+            user_message="Kubeconfig must be a YAML mapping.",
+        )
+
+    for entry in parsed.get("users") or []:
+        user = (entry or {}).get("user") if isinstance(entry, dict) else None
+        if not isinstance(user, dict):
+            continue
+        if "auth-provider" in user and user.get("auth-provider") is not None:
+            raise KubeconfigUnportableError(
+                field="auth-provider",
+                user_message=(
+                    "Kubeconfig `auth-provider` plugins are deprecated and not supported. "
+                    "Use a static ServiceAccount bearer token or an allowlisted `exec` plugin."
+                ),
+            )
+        if "exec" in user and user.get("exec") is not None:
+            exec_block = user.get("exec")
+            if not isinstance(exec_block, dict):
+                raise KubeconfigUnportableError(
+                    field="exec",
+                    user_message="Kubeconfig `exec` block must be a YAML mapping.",
+                )
+            command = exec_block.get("command", "")
+            if not isinstance(command, str) or command not in _STRICT_EXEC_COMMANDS:
+                raise KubeconfigUnportableError(
+                    field="exec.command",
+                    user_message=f"Unsupported kubeconfig exec plugin `{command}`.",
+                )
+            _validate_exec_env_block(command, exec_block.get("env"))
+            _validate_exec_args_block(command, exec_block.get("args"))
 
 
 def _sanitize_exec_command(exec_block: dict[str, Any]) -> str:
@@ -405,6 +670,7 @@ def _build_static_verify_client(
                 c_block.pop("certificate-authority-data", None)
 
     cfg = client.Configuration()
+    validate_kubeconfig_security(kc_copy)
     k8s_config.load_kube_config_from_dict(
         kc_copy,
         context=context_name,
@@ -612,6 +878,7 @@ def bootstrap_service_account_kubeconfig(
         )
 
     normalized_yaml = normalize_kubeconfig(raw_yaml, source=NormalizationSource.INTERNAL_REREAD)
+    validate_kubeconfig_security(normalized_yaml)
     parsed_kc = yaml.safe_load(normalized_yaml) or {}
     _, cluster_dict, _, _ = _select_kubeconfig_context_parts(parsed_kc, cluster.context)
     if not isinstance(cluster_dict, dict) or not cluster_dict.get("server"):

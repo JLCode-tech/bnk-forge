@@ -5,11 +5,12 @@
  * recent errors, database stats, cleanup database mutation, container
  * status, restart containers mutation, and error handling.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
+import { useAuthStore } from '@/stores/authStore';
 import {
   useSystemHealth,
   useQueueMetrics,
@@ -21,6 +22,14 @@ import {
   useRestartContainers,
 } from '@/hooks/useSystem';
 import React from 'react';
+
+beforeEach(() => {
+  useAuthStore.setState({
+    user: { id: 1, username: 'admin', email: 'admin@test.local', role: 'admin', is_active: true },
+    token: 'test-token',
+    isAuthenticated: true,
+  });
+});
 
 function createWrapper() {
   const queryClient = new QueryClient({

@@ -327,7 +327,15 @@ def publish_task_update(
         if exit_code is not None:
             message["exit_code"] = exit_code
         if error:
-            message["error"] = redact_log_text_for_project(None, project_id, error)
+            from database import SessionLocal
+
+            db = SessionLocal()
+            try:
+                message["error"] = redact_log_text_for_project(db, project_id, error)
+            except Exception:
+                message["error"] = redact_log_text_for_project(None, None, error)
+            finally:
+                db.close()
         if duration_seconds is not None:
             message["duration_seconds"] = duration_seconds
         if metadata:
@@ -344,7 +352,52 @@ def publish_task_update(
         logger.error(f"Error publishing task update: {e}")
 
 
-def publish_module_log(module_id: int, line: str) -> None:
+_MODULE_PROJECT_CACHE: dict[int, int] = {}
+_PROJECT_REDACT_CACHE: dict[int, tuple[float, tuple[set[str], list[str]]]] = {}
+_PROJECT_REDACT_TTL_SEC = 30.0
+
+
+def _redact_module_line(module_id: int, line: str, project_id: int | None = None) -> str:
+    """Resolve owning project_id for *module_id* and redact project secrets from *line*."""
+    import time
+
+    from database import SessionLocal
+    from models import ProjectModule
+    from services.secret_containment import redact_log_text_for_project
+
+    resolved_project_id = project_id if project_id is not None else _MODULE_PROJECT_CACHE.get(module_id)
+    now = time.monotonic()
+    cached_entry = _PROJECT_REDACT_CACHE.get(resolved_project_id) if isinstance(resolved_project_id, int) else None
+    if isinstance(resolved_project_id, int) and cached_entry and (now - cached_entry[0]) < _PROJECT_REDACT_TTL_SEC:
+        shim_cache = {resolved_project_id: cached_entry[1]}
+        # Non-None sentinel satisfies `if db is not None` when _project_cache already holds resolved schemas/values
+        return redact_log_text_for_project(True, resolved_project_id, line, _project_cache=shim_cache) or ""  # type: ignore[arg-type]
+
+    db = SessionLocal()
+    try:
+        if resolved_project_id is None:
+            row = db.query(ProjectModule.project_id).filter(ProjectModule.id == module_id).first()
+            if row and row[0] is not None:
+                resolved_project_id = int(row[0])
+                if len(_MODULE_PROJECT_CACHE) > 2048:
+                    _MODULE_PROJECT_CACHE.clear()
+                _MODULE_PROJECT_CACHE[module_id] = resolved_project_id
+        local_cache: dict[int, tuple[set[str], list[str]]] = {}
+        redacted = redact_log_text_for_project(
+            db, resolved_project_id, line, _project_cache=local_cache
+        )
+        if isinstance(resolved_project_id, int) and resolved_project_id in local_cache:
+            if len(_PROJECT_REDACT_CACHE) > 512:
+                _PROJECT_REDACT_CACHE.clear()
+            _PROJECT_REDACT_CACHE[resolved_project_id] = (now, local_cache[resolved_project_id])
+        return redacted or ""
+    except Exception:
+        return redact_log_text_for_project(None, None, line) or ""
+    finally:
+        db.close()
+
+
+def publish_module_log(module_id: int, line: str, project_id: int | None = None) -> None:
     """Publish a single log line for a module to Redis for WebSocket broadcast.
 
     Called from Celery tasks (synchronous context) during SSH execution
@@ -352,14 +405,12 @@ def publish_module_log(module_id: int, line: str) -> None:
     Best-effort: failures are silently logged, never block execution.
     """
     try:
-        from services.secret_containment import redact_log_text_for_project
-
         redis_client = get_sync_redis_client()
 
         message = {
             "type": "module_log",
             "module_id": module_id,
-            "line": redact_log_text_for_project(None, None, line) or "",
+            "line": _redact_module_line(module_id, line, project_id=project_id),
             "timestamp": datetime.now(UTC).isoformat() + "Z",
         }
 

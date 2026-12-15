@@ -62,13 +62,14 @@ class TestExecuteRunbook:
     @patch("routes.runbooks.KubernetesService")
     @patch("routes.runbooks.execute_runbook")
     def test_execute_runbook(
-        self, mock_execute, mock_k8s_svc_cls, client, viewer_headers, all_test_users
+        self, mock_execute, mock_k8s_svc_cls, client, viewer_headers, all_test_users, sample_project, make_k8s_cluster
     ):
         """Viewer can execute a runbook against a cluster."""
+        cluster = make_k8s_cluster(project=sample_project)
         mock_execute.return_value = {
             "runbook_id": "pod-health",
             "runbook_name": "Pod Health Check",
-            "cluster_id": 1,
+            "cluster_id": cluster.id,
             "status": "completed",
             "steps": [
                 {"name": "Check Pod Status", "status": "pass", "message": "All pods healthy"},
@@ -80,7 +81,7 @@ class TestExecuteRunbook:
 
         response = client.post(
             "/api/runbooks/pod-health/run",
-            json={"cluster_id": 1},
+            json={"cluster_id": cluster.id},
             headers=viewer_headers,
         )
         assert response.status_code == 200
@@ -95,14 +96,15 @@ class TestExecuteRunbook:
     @patch("routes.runbooks.KubernetesService")
     @patch("routes.runbooks.execute_runbook")
     def test_execute_nonexistent_runbook(
-        self, mock_execute, mock_k8s_svc_cls, client, viewer_headers, all_test_users
+        self, mock_execute, mock_k8s_svc_cls, client, viewer_headers, all_test_users, sample_project, make_k8s_cluster
     ):
         """Executing a nonexistent runbook returns 404."""
+        cluster = make_k8s_cluster(project=sample_project)
         mock_execute.side_effect = ValueError("Unknown runbook: does-not-exist")
 
         response = client.post(
             "/api/runbooks/does-not-exist/run",
-            json={"cluster_id": 1},
+            json={"cluster_id": cluster.id},
             headers=viewer_headers,
         )
         assert response.status_code == 404

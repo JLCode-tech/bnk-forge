@@ -27,6 +27,8 @@ inside BNK-Forge:
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import json
 import logging
 import secrets
@@ -2385,6 +2387,7 @@ class AiGatewayGovernanceService:
 
         token = secrets.token_hex(16)
         raw_key = f"f5vk_{token}"
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
         masked = f"f5vk_{token[:4]}••••••••••••{token[-4:]}"
         key_id = f"vk-{secrets.token_hex(4)}-{cid}"
 
@@ -2392,6 +2395,7 @@ class AiGatewayGovernanceService:
             "id": key_id,
             "name": req.name,
             "masked_key": masked,
+            "key_hash": key_hash,
             "raw_key": None,
             "principal_id": req.principal_id,
             "principal_name": prin_name,
@@ -2430,6 +2434,7 @@ class AiGatewayGovernanceService:
                 if vk["id"] == key_id:
                     token = secrets.token_hex(16)
                     raw_key = f"f5vk_{token}"
+                    vk["key_hash"] = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
                     vk["masked_key"] = f"f5vk_{token[:4]}••••••••••••{token[-4:]}"
                     vk["status"] = "active"
                     vk["created_at"] = _now_iso()
@@ -2622,15 +2627,13 @@ class AiGatewayGovernanceService:
         matched_vk: dict[str, Any] | None = None
         if route.get("virtual_keys_enabled", True):
             vk_token = (req.virtual_key or "").strip()
+            vk_digest = hashlib.sha256(vk_token.encode("utf-8")).hexdigest() if vk_token else ""
             active_keys = [vk for vk in state.get("virtual_keys", []) if vk.get("status") == "active"]
             matched_vk = next(
                 (
                     vk
                     for vk in active_keys
-                    if vk["id"] == vk_token
-                    or vk["name"] == vk_token
-                    or vk["masked_key"] == vk_token
-                    or (vk_token.startswith("f5vk_") and len(vk_token) > 8)
+                    if vk_token and bool(vk.get("key_hash")) and hmac.compare_digest(str(vk["key_hash"]), vk_digest)
                 ),
                 None,
             )

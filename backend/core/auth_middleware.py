@@ -54,6 +54,7 @@ def _verify_api_token(token: str) -> "User":
 # Paths that never require authentication
 PUBLIC_PATHS = {
     "/api/auth/login",
+    "/api/health",
     "/api/system/maintenance",
     "/ping",
     "/",
@@ -66,18 +67,19 @@ PUBLIC_PATHS = {
 # (these paths have their own token-based auth, not JWT)
 PUBLIC_PREFIXES = (
     "/api/auth/login",
-    "/api/system/health",  # Docker healthcheck + proxy healthcheck (no token available)
     "/ws/",  # WebSocket connections (have their own auth via registration token)
     "/api/operators/install/",  # Operator install YAML (auth via token in URL)
     "/api/operators/register-poll",  # Polling operator registration (uses registration token)
 )
 
 # Operator polling paths — authenticated via registration token, not JWT
-# These are matched by pattern: /api/operators/{id}/poll, /results, /heartbeat
+# These are matched by pattern: /api/operators/{id}/poll, /results, /heartbeat, /health, /llm-metrics
 OPERATOR_POLLING_PATTERNS = (
     "/poll",
     "/results/",
     "/heartbeat",
+    "/health",
+    "/llm-metrics",
 )
 
 # Benchmark agent endpoints — governed by BENCHMARK_AGENT_AUTH_REQUIRED (via
@@ -178,10 +180,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 from services.auth_service import decode_token, token_user_state
 
                 payload = decode_token(token)  # Will raise UnauthorizedError if invalid
-                # Agent tokens carry role="agent" and represent machine daemons/runners,
-                # not human Users in the database. Their authorizations are gated by
-                # downstream route dependencies.
-                if payload.get("role") != "agent":
+                # Agent tokens carry role="agent" and represent benchmark runner daemons,
+                # restricted strictly to /api/benchmarks/agents/ agent endpoints.
+                if payload.get("role") == "agent":
+                    if not path.startswith("/api/benchmarks/agents/"):
+                        raise UnauthorizedError("Agent tokens are not authorized for non-agent API endpoints")
+                else:
                     jwt_user = await run_in_threadpool(token_user_state, token)
                     if jwt_user is None:
                         raise UnauthorizedError("Token subject could not be resolved")

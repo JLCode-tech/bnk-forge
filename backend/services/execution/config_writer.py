@@ -376,6 +376,9 @@ def _resolve_project_kubeconfig_path(project) -> str | None:
                 kubeconfig_content = normalize_kubeconfig(
                     kubeconfig_content, source=NormalizationSource.INTERNAL_REREAD
                 )
+                from services.kubernetes.auth_lifecycle import validate_kubeconfig_security
+
+                validate_kubeconfig_security(kubeconfig_content)
 
                 # If the cluster has SSH tunnelling enabled (e.g. on-prem
                 # clusters whose API IP isn't routable from the worker

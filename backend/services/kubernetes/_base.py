@@ -217,6 +217,9 @@ class KubernetesServiceBase:
         kubeconfig_dict = yaml_lib.safe_load(kubeconfig_yaml)
         if not isinstance(kubeconfig_dict, dict):
             raise ValueError("Kubeconfig payload is not a valid YAML dictionary")
+        from services.kubernetes.auth_lifecycle import validate_kubeconfig_security
+
+        validate_kubeconfig_security(kubeconfig_dict)
 
         # Check if project uses SSH credential template -- open tunnel if so
         tunnel_port = self._maybe_open_ssh_tunnel(cluster)

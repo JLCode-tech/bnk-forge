@@ -223,10 +223,13 @@ def _record_audit(request: Request, response: Response, path: str, method: str, 
         # so we'll just mark it as "auth_attempt"
         username = "auth_attempt"
 
-    # Get client IP
+    # Get client IP (prefer unspoofable X-Real-IP set by local reverse proxy over X-Forwarded-For)
     ip_address: str | None = None
+    real_ip = request.headers.get("X-Real-IP")
     forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
+    if real_ip and real_ip.strip():
+        ip_address = real_ip.strip()
+    elif forwarded:
         ip_address = forwarded.split(",")[0].strip()
     elif request.client:
         ip_address = request.client.host

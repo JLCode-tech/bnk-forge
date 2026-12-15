@@ -11,8 +11,14 @@ from httpx import Response
 
 respx = pytest.importorskip("respx", reason="respx package not installed in this environment")
 
-from bnk_forge_mcp.client import APIError, BNKForgeClient
-from bnk_forge_mcp.config import MCPConfig
+from bnk_forge_mcp.client import BNKForgeClient, bind_request_bearer_token  # noqa: E402
+from bnk_forge_mcp.config import MCPConfig  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _bind_default_bearer():
+    with bind_request_bearer_token("test-token-123"):
+        yield
 
 
 @pytest.fixture
@@ -154,47 +160,31 @@ async def test_api_error_plain_text(client: BNKForgeClient) -> None:
 
 
 # ------------------------------------------------------------------
-# Auto-login
+# Fail-closed caller token isolation
 # ------------------------------------------------------------------
 
 
 @respx.mock
-async def test_auto_login_when_no_token(client_no_token: BNKForgeClient) -> None:
-    """Client logs in automatically when no token is configured."""
-    login_route = respx.post("http://test-backend:8000/api/auth/login").mock(
-        return_value=Response(200, json={"token": "new-token-456", "user": {"role": "admin"}})
-    )
-    data_route = respx.get("http://test-backend:8000/api/clusters").mock(
-        return_value=Response(200, json=[{"id": 1}])
-    )
+async def test_fails_closed_when_no_bearer_token_bound(client_no_token: BNKForgeClient) -> None:
+    """Client refuses to fall back to shared service-account credentials when no caller token is bound."""
+    from bnk_forge_mcp.client import _request_bearer_token
 
-    result = await client_no_token.get("/api/clusters")
-
-    assert login_route.called
-    assert data_route.called
-    # The data request should use the new token
-    assert data_route.calls[0].request.headers["Authorization"] == "Bearer new-token-456"
-    assert result == [{"id": 1}]
+    login_route = respx.post("http://test-backend:8000/api/auth/login").mock(return_value=Response(200, json={"token": "x"}))
+    tok = _request_bearer_token.set(None)
+    try:
+        result = await client_no_token.get("/api/clusters")
+    finally:
+        _request_bearer_token.reset(tok)
+    assert not login_route.called and result["ok"] is False and result["error"]["status_code"] == 401
 
 
 @respx.mock
-async def test_auto_relogin_on_401(client: BNKForgeClient) -> None:
-    """Client re-authenticates when token is expired (401)."""
-    # First call returns 401 (expired token)
-    data_route = respx.get("http://test-backend:8000/api/clusters")
-    data_route.side_effect = [
-        Response(401, json={"detail": "Token expired"}),
-        Response(200, json=[{"id": 1}]),
-    ]
-
-    # Login succeeds
-    respx.post("http://test-backend:8000/api/auth/login").mock(
-        return_value=Response(200, json={"token": "refreshed-token"})
-    )
-
+async def test_does_not_relogin_with_service_credentials_on_401(client: BNKForgeClient) -> None:
+    """Expired caller token returns 401 without falling back to shared service credentials."""
+    respx.get("http://test-backend:8000/api/clusters").mock(return_value=Response(401, json={"detail": "Token expired"}))
+    login_route = respx.post("http://test-backend:8000/api/auth/login").mock(return_value=Response(200, json={"token": "y"}))
     result = await client.get("/api/clusters")
-
-    assert result == [{"id": 1}]
+    assert not login_route.called and result["ok"] is False and result["error"]["status_code"] == 401
 
 
 # ------------------------------------------------------------------
@@ -204,8 +194,8 @@ async def test_auto_relogin_on_401(client: BNKForgeClient) -> None:
 
 @respx.mock
 async def test_health_check_no_auth(client: BNKForgeClient) -> None:
-    """Health check does NOT send auth headers."""
-    route = respx.get("http://test-backend:8000/api/system/health").mock(
+    """Health check hits public liveness endpoint without auth headers."""
+    route = respx.get("http://test-backend:8000/api/health").mock(
         return_value=Response(200, json={"status": "healthy"})
     )
 

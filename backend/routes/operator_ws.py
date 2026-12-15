@@ -96,15 +96,29 @@ async def operator_websocket(
         cluster_name = init_msg.get("cluster_name", f"cluster-{token_record.name}")
         operator_version = init_msg.get("operator_version")
         extra_labels = init_msg.get("labels", {})
+        claimed_operator_id = init_msg.get("operator_id")
+        bound_operator_id = (token_record.labels or {}).get("operator_id") if isinstance(token_record.labels, dict) else None
+        if claimed_operator_id and bound_operator_id and str(claimed_operator_id) != str(bound_operator_id):
+            await websocket.close(code=4003, reason="Registration token does not own requested operator_id")
+            return
 
-        # Register in DB
-        operator_record = register_operator(
-            db=db,
-            token=token_record,
-            cluster_name=cluster_name,
-            operator_version=operator_version,
-            extra_labels=extra_labels,
-        )
+        # Register in DB (enforces token -> operator_id/cluster_id ownership)
+        from core.errors import ForbiddenError
+
+        try:
+            operator_record = register_operator(
+                db=db,
+                token=token_record,
+                cluster_name=cluster_name,
+                operator_version=operator_version,
+                extra_labels=extra_labels if isinstance(extra_labels, dict) else {},
+            )
+            db.commit()
+        except ForbiddenError as auth_err:
+            db.rollback()
+            await websocket.close(code=4003, reason=str(auth_err))
+            return
+
         operator_id = operator_record.operator_id
 
         # Register in-memory connection

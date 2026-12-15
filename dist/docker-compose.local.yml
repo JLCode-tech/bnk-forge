@@ -52,6 +52,9 @@ services:
     network_mode: !reset null
     networks:
       - bnk-local
+    command: postgres -c listen_addresses=*
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bnkforge_dev_password}
     ports:
       - "5432:5432"
 
@@ -59,6 +62,9 @@ services:
     network_mode: !reset null
     networks:
       - bnk-local
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-bnkforge_redis_dev}
+    command: redis-server --maxmemory 512mb --maxmemory-policy volatile-lru --appendonly yes --requirepass ${REDIS_PASSWORD:-bnkforge_redis_dev}
     ports:
       - "6379:6379"
 
@@ -66,6 +72,7 @@ services:
     network_mode: !reset null
     networks:
       - bnk-local
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
     ports:
       - "8000:8000"
     environment:
@@ -149,6 +156,7 @@ services:
       # bonnyr-f5 #193 B1: PASSWORD aliased from legacy MCP_PASSWORD; USERNAME is not.
       BNK_FORGE_USERNAME: ${MCP_SERVICE_USERNAME:-mcp}
       BNK_FORGE_PASSWORD: ${MCP_SERVICE_PASSWORD:-${MCP_PASSWORD:-}}
+      MCP_HOST: "0.0.0.0"
       MCP_PORT: "8081"
 
   postgres-backup:

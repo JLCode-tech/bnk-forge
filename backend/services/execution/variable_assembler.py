@@ -178,7 +178,14 @@ def _inject_cluster_kubeconfig(
     try:
         _kc = decrypt_value(first_cluster.kubeconfig_encrypted)
         if _kc:
+            import yaml as _yaml
+
+            from services.kubernetes.auth_lifecycle import validate_kubeconfig_security
+
             _kc = normalize_kubeconfig(_kc, source=NormalizationSource.INTERNAL_REREAD)
+            _parsed_kc = _yaml.safe_load(_kc)
+            if isinstance(_parsed_kc, dict):
+                validate_kubeconfig_security(_parsed_kc)
             variables["kubeconfig_content"] = _kc
             logger.debug(
                 "Auto-injected kubeconfig_content from registered cluster %s",
@@ -1758,16 +1765,20 @@ def render_as3(template: str | dict, variables: dict[str, Any]) -> dict:
             return _json.loads(rendered_str)
 
         if isinstance(template, str):
-            # Try Jinja2 first (if available), fall back to simple substitution
+            # Try sandboxed Jinja2 first (if available), fall back to simple substitution
             try:
-                from jinja2 import Environment, Undefined
+                from jinja2 import Undefined
+                from jinja2.exceptions import SecurityError
+                from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-                env = Environment(undefined=Undefined)
+                env = ImmutableSandboxedEnvironment(undefined=Undefined)
                 rendered_str = env.from_string(template).render(**variables)
             except ImportError:
                 rendered_str = _substitute(template, variables)
+            except SecurityError as sec_exc:
+                raise ValueError(f"Unsafe AS3 template expression blocked: {sec_exc}") from sec_exc
             except Exception:
-                # Jinja2 render failed — fall back to simple substitution
+                # Non-security Jinja2 syntax mismatch — fall back to simple substitution
                 rendered_str = _substitute(template, variables)
 
             try:
