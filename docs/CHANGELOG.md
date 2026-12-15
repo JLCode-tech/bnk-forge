@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.8.1 (2026-12-15) — patch bump
+
+- Merge pull request #55 from JLCode-tech/staging
+- fix(deploy): isolate docker-socket-proxy onto collision-safe bridge network (#54)
+
 ## v4.8.0 (2026-12-15) — minor bump
 
 - Merge pull request #53 from JLCode-tech/staging
