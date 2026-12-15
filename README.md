@@ -185,7 +185,7 @@ cd bnk-forge-4.0.0
 ```bash
 git clone https://github.com/JLCode-tech/bnk-forge.git
 cd bnk-forge
-docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts   # once per host
+bash scripts/artifact_network.sh ensure   # creates bnk-forge-artifacts + bnk-forge-socket-proxy once per host
 make local-deploy
 ```
 
@@ -196,7 +196,7 @@ Open **https://localhost** (or **http://localhost:8080**) in your browser.
 ```bash
 git clone https://github.com/JLCode-tech/bnk-forge.git
 cd bnk-forge
-docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts   # once per host
+bash scripts/artifact_network.sh ensure   # creates bnk-forge-artifacts + bnk-forge-socket-proxy once per host
 make deploy
 ```
 
@@ -221,21 +221,24 @@ docker exec bnk-forge-backend cat /app/keys/initial_admin_password
 
 ---
 
-### Prerequisite: the artifact runner network
+### Prerequisite: isolated artifact & socket-proxy networks
 
-BNK Forge's container-image engine runs each deployment artifact step in its own isolated container attached to a dedicated bridge network named **`bnk-forge-artifacts`**. Create it once per host:
+BNK Forge uses two disjoint host-route-safe bridge networks — **`bnk-forge-artifacts`** (for isolated deployment artifact steps) and **`bnk-forge-socket-proxy`** (for `docker-socket-proxy`, keeping `:2375` unreachable from artifact steps and preventing Docker Compose from creating an implicit `172.18.0.0/16` default bridge). Provision both idempotently once per host:
 
 ```bash
-docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts
+bash scripts/artifact_network.sh ensure
+# Or manually with any two free /24 CIDRs:
+# docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts
+# docker network create --driver bridge --subnet 10.200.1.0/24 bnk-forge-socket-proxy
 ```
 
 <details>
 <summary><b>Why is this required? (Technical Details)</b></summary>
 
-1. **Subnet Isolation:** Docker's auto-assigned IP pools can overlap with host VPNs or corporate subnets. Pinning a dedicated subnet prevents mid-deployment network collisions.
-2. **Outside Compose:** On Linux servers, BNK Forge runs with `network_mode: host` for performance, which prevents Compose from declaring a bridge network in the same stack. The artifact network exists strictly for ephemeral runner containers.
-3. **Subnet Customization:** You can define a custom CIDR via `ARTIFACT_NETWORK_SUBNET=<cidr>` or set `ARTIFACT_NETWORK_SUBNET=auto` in `.env`.
-4. **Convenience:** Running `make deploy` or `make local-deploy` automatically invokes `make ensure-artifact-network` if it does not already exist.
+1. **Subnet Isolation:** Docker's auto-assigned IP pools can overlap with host VPNs or corporate subnets. Pinning dedicated `/24` subnets prevents mid-deployment network collisions.
+2. **Outside Compose:** On Linux servers, BNK Forge runs with `network_mode: host` for performance, while `docker-socket-proxy` stays bridge-isolated on `bnk-forge-socket-proxy` (`external: true`) separate from `bnk-forge-artifacts`.
+3. **Subnet Customization:** You can define custom CIDRs via `ARTIFACT_NETWORK_SUBNET=<cidr>` and `SOCKET_PROXY_NETWORK_SUBNET=<cidr>` (or `auto`) in `.env`.
+4. **Convenience:** Running `make deploy`, `make local-deploy`, or `./upgrade.sh` automatically invokes `scripts/artifact_network.sh ensure`.
 
 </details>
 

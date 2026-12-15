@@ -58,37 +58,40 @@ Accept the self-signed certificate warning. Login as **admin**. Set `DEFAULT_ADM
 
 ## Manual Installation (without install.sh)
 
-> **Create the artifact runner network first.** The container-image engine runs
-> each artifact step on a dedicated bridge network (`bnk-forge-artifacts`) so
-> artifact containers don't share the default bridge with the rest of the host.
-> `docker compose up` does **not** create it — no service references it, and
-> under host networking none can — so without this step every container-engine
-> deployment fails with `network not found`. `install.sh` does this for you; a
-> manual install must do it explicitly. It is idempotent.
+> **Create the artifact runner and socket-proxy networks first.** BNK-Forge uses
+> two isolated bridge networks:
+> - `bnk-forge-artifacts`: each container-engine artifact step attaches here so
+>   untrusted artifact containers never share the default bridge or reach `:2375`.
+> - `bnk-forge-socket-proxy`: `docker-socket-proxy` attaches here (`external: true`
+>   in `docker-compose.yml`) so Docker Compose never implicitly creates a
+>   `<project>_default` network on `172.18.0.0/16` (which collides with VPN and
+>   management routes).
 >
-> Any non-overlapping subnet works — `install.sh` doesn't hardcode a single
-> default (a fixed `10.200.0.0/24` collided on one field site); it resolves
-> one automatically, but only the FIRST time it creates the network: an
-> explicit `ARTIFACT_NETWORK_SUBNET=<cidr>` (or `auto` to defer to Docker's
-> `default-address-pools`) wins, otherwise it picks the first non-colliding
-> entry from `ARTIFACT_NETWORK_SUBNET_CANDIDATES` against the host's routes.
-> Both may be set in `.env`. To dedicate a Docker pool for `auto` mode, add to
-> `/etc/docker/daemon.json` and restart docker:
+> `docker compose up` does **not** create either external network — `install.sh`
+> creates both automatically with disjoint host-route-safe `/24` subnets; a
+> manual install or manual upgrade must create both explicitly (idempotent).
+>
+> Any two non-overlapping `/24` subnets work — `install.sh` resolves disjoint
+> CIDRs automatically on first creation: explicit `ARTIFACT_NETWORK_SUBNET=<cidr>`
+> / `SOCKET_PROXY_NETWORK_SUBNET=<cidr>` (or `auto` to defer to Docker's
+> `default-address-pools`) wins, otherwise it picks non-colliding entries from
+> `ARTIFACT_NETWORK_SUBNET_CANDIDATES` against the host's routes and existing
+> Docker networks. All three may be set in `.env`. To dedicate a Docker pool for
+> `auto` mode, add to `/etc/docker/daemon.json` and restart docker:
 > ```json
 > { "default-address-pools": [ { "base": "192.168.200.0/20", "size": 24 } ] }
 > ```
 >
-> On a re-run against an existing network, `install.sh` is a no-op here
-> except for a one-time warning if you've pinned an explicit CIDR that no
-> longer matches what's actually there — it never re-detects (the network's
-> own subnet would otherwise look like a collision with itself).
+> On a re-run against existing networks, `install.sh` is a no-op except for a
+> one-time warning if an explicit CIDR no longer matches what's actually there.
 
 ### Linux Server
 
 ```bash
 cp .env.example .env
 # Edit .env with your registry and passwords
-docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts   # once; skip if it exists; any free --subnet <cidr> works
+docker network inspect bnk-forge-artifacts >/dev/null 2>&1 || docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts          # once; any free --subnet <cidr> works
+docker network inspect bnk-forge-socket-proxy >/dev/null 2>&1 || docker network create --driver bridge --subnet 10.200.1.0/24 bnk-forge-socket-proxy    # once; distinct free --subnet <cidr>
 docker compose pull
 docker compose up -d
 ```
@@ -98,7 +101,8 @@ docker compose up -d
 ```bash
 cp .env.example .env
 # Edit .env with your registry and passwords
-docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts   # once; skip if it exists; any free --subnet <cidr> works
+docker network inspect bnk-forge-artifacts >/dev/null 2>&1 || docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts          # once; any free --subnet <cidr> works
+docker network inspect bnk-forge-socket-proxy >/dev/null 2>&1 || docker network create --driver bridge --subnet 10.200.1.0/24 bnk-forge-socket-proxy    # once; distinct free --subnet <cidr>
 docker compose -f docker-compose.yml -f docker-compose.local.yml pull
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 ```
@@ -134,9 +138,12 @@ docker compose down -v                     # Stop + delete all data (⚠️ dest
 
 ### Upgrade
 ```bash
-# Update BNK_FORGE_VERSION in .env, then:
+# Update BNK_FORGE_VERSION in .env, then re-run ./install.sh (recommended), or manually:
+docker network inspect bnk-forge-artifacts >/dev/null 2>&1 || docker network create --driver bridge --subnet 10.200.0.0/24 bnk-forge-artifacts
+docker network inspect bnk-forge-socket-proxy >/dev/null 2>&1 || docker network create --driver bridge --subnet 10.200.1.0/24 bnk-forge-socket-proxy
 docker compose pull
 docker compose up -d --force-recreate
+docker network rm bnk-forge_default 2>/dev/null || true
 ```
 
 ### Backup database
