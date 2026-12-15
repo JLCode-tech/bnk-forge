@@ -6,26 +6,44 @@
  * two state pills (Light / Dark).
  */
 
-import { useState, useEffect } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useState, useEffect, lazy, Suspense } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import PerformanceMonitor from "@/components/settings/PerformanceMonitor";
 import DatabaseManagement from "@/components/settings/DatabaseManagement";
 import ContainerManagement from "@/components/settings/ContainerManagement";
-import SystemDefaults from "@/components/settings/SystemDefaults";
 import SystemUpgrade from "@/components/settings/SystemUpgrade";
-import AuditLog from "@/components/settings/AuditLog";
-import { AlertChannels } from "@/components/settings/AlertChannels";
-import { BackupPanel } from "@/components/settings/BackupPanel";
-import { McpPanel } from "@/components/system/McpPanel";
-import CatalogCurationPanel from "@/components/catalog/CatalogCurationPanel";
 // eslint-disable-next-line no-restricted-imports -- Vertical flush sub-sidebar requires Radix TabsList + TabsTrigger
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { SectionCard } from "@/components/ui/section-card";
+
+const SystemDefaults = lazy(
+  () => import("@/components/settings/SystemDefaults"),
+);
+const AuditLog = lazy(() => import("@/components/settings/AuditLog"));
+const AlertChannels = lazy(() =>
+  import("@/components/settings/AlertChannels").then((m) => ({
+    default: m.AlertChannels,
+  })),
+);
+const BackupPanel = lazy(() =>
+  import("@/components/settings/BackupPanel").then((m) => ({
+    default: m.BackupPanel,
+  })),
+);
+const McpPanel = lazy(() =>
+  import("@/components/system/McpPanel").then((m) => ({
+    default: m.McpPanel,
+  })),
+);
+const CatalogCurationPanel = lazy(
+  () => import("@/components/catalog/CatalogCurationPanel"),
+);
 import { cn } from "@/lib/utils";
 import {
   Palette,
@@ -75,6 +93,7 @@ const SYSTEM_TABS = [
 ] as const;
 
 export default function System() {
+  const navigate = useNavigate();
   const { theme, setTheme } = useUIStore();
   const { refresh, isRefreshing } = usePageRefresh();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -87,7 +106,7 @@ export default function System() {
 
   useEffect(() => {
     if (urlTab && URL_TAB_REDIRECTS[urlTab]) {
-      window.location.replace(URL_TAB_REDIRECTS[urlTab]);
+      navigate(URL_TAB_REDIRECTS[urlTab], { replace: true });
       return;
     }
     const resolved =
@@ -95,7 +114,7 @@ export default function System() {
         ? urlTab
         : "monitor";
     setActiveTab(resolved);
-  }, [urlTab]);
+  }, [urlTab, navigate]);
 
   const handleTabChange = (tab: string) => {
     setActiveTab(tab);
@@ -183,23 +202,43 @@ export default function System() {
         </TabsContent>
 
         <TabsContent value="catalog-curation" className="mt-0">
-          <CatalogCurationPanel />
+          {activeTab === "catalog-curation" && (
+            <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+              <CatalogCurationPanel />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="mcp" className="mt-0">
-          <McpPanel />
+          {activeTab === "mcp" && (
+            <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+              <McpPanel />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="audit" className="mt-0">
-          <AuditLog />
+          {activeTab === "audit" && (
+            <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+              <AuditLog />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="alerts" className="mt-0">
-          <AlertChannels />
+          {activeTab === "alerts" && (
+            <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+              <AlertChannels />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="defaults" className="mt-0">
-          <SystemDefaults />
+          {activeTab === "defaults" && (
+            <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+              <SystemDefaults />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="appearance" className="mt-0">
@@ -266,7 +305,11 @@ export default function System() {
         </TabsContent>
 
         <TabsContent value="backup" className="mt-0">
-          <BackupPanel />
+          {activeTab === "backup" && (
+            <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+              <BackupPanel />
+            </Suspense>
+          )}
         </TabsContent>
       </div>
     </Tabs>

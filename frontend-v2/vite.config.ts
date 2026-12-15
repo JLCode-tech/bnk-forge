@@ -95,12 +95,27 @@ export default defineConfig({
             return "vendor-ui";
           }
 
-          // React Flow - only used in dependency graphs
+          // React Flow & Dagre - only used in dependency/topology graphs
           if (
             id.includes("node_modules/reactflow/") ||
-            id.includes("node_modules/@reactflow/")
+            id.includes("node_modules/@reactflow/") ||
+            id.includes("node_modules/@dagrejs/")
           ) {
             return "vendor-flow";
+          }
+
+          // Recharts & D3 - only used in analytics/benchmark charts
+          if (
+            id.includes("node_modules/recharts/") ||
+            id.includes("node_modules/victory-vendor/") ||
+            id.includes("node_modules/d3-")
+          ) {
+            return "vendor-charts";
+          }
+
+          // YAML parser - only used in YAML/manifest editors
+          if (id.includes("node_modules/js-yaml/")) {
+            return "vendor-yaml";
           }
 
           // Terminal - only used in K8s pods
@@ -123,7 +138,6 @@ export default defineConfig({
             id.includes("node_modules/clsx/") ||
             id.includes("node_modules/tailwind-merge/") ||
             id.includes("node_modules/class-variance-authority/") ||
-            id.includes("node_modules/js-yaml/") ||
             id.includes("node_modules/zustand/")
           ) {
             return "vendor-utils";

@@ -3,7 +3,9 @@ import { SectionCard } from "@/components/ui/section-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
+import { cn } from "@/lib/utils";
 import {
+  AlertTriangle,
   Bot,
   ShieldCheck,
   TrendingUp,
@@ -16,17 +18,22 @@ import { useLlmStats } from "@/hooks/useLlmObservability";
 import { useBenchmarkSummary } from "@/hooks/useBenchmarks";
 
 export function AIGatewayPulseBanner() {
-  const { data: clustersData } = useAllClusters();
+  const { data: clustersData, isError: clustersError } = useAllClusters();
   const clusters = clustersData?.clusters ?? [];
   const clusterCount = clusters.length;
 
-  const { data: llmStats, isLoading: statsLoading } = useLlmStats(null, {
+  const {
+    data: llmStats,
+    isLoading: statsLoading,
+    isError: statsError,
+  } = useLlmStats(null, {
     range: "24h",
   });
-  const { data: benchmarkSummary } = useBenchmarkSummary();
+  const { data: benchmarkSummary, isError: benchError } = useBenchmarkSummary();
+  const hasTelemetryError = clustersError || statsError || benchError;
 
   // Live values only — "—" when telemetry hasn't loaded or is unavailable.
-  const live = llmStats?.available ? llmStats : undefined;
+  const live = !statsError && llmStats?.available ? llmStats : undefined;
   const empty = statsLoading ? "…" : "—";
   const totalRequests = live ? live.total_requests.toLocaleString() : empty;
   const totalTokens = live
@@ -44,17 +51,18 @@ export function AIGatewayPulseBanner() {
       : null;
   const modelsCount = live ? live.models : empty;
 
-  const benchP50 =
-    benchmarkSummary?.avg_latency_p50 != null
-      ? `${benchmarkSummary.avg_latency_p50.toFixed(1)}ms`
-      : "—";
+  const hasBenchLatency =
+    !benchError && benchmarkSummary?.avg_latency_p50 != null;
+  const benchP50 = hasBenchLatency
+    ? `${benchmarkSummary!.avg_latency_p50!.toFixed(1)}ms`
+    : "—";
   const benchRps =
-    benchmarkSummary?.avg_rps != null
+    !benchError && benchmarkSummary?.avg_rps != null
       ? benchmarkSummary.avg_rps.toFixed(1)
       : "—";
   // avg_success_rate is already a percentage (0–100).
   const benchPassRate =
-    benchmarkSummary?.avg_success_rate != null
+    !benchError && benchmarkSummary?.avg_success_rate != null
       ? Math.round(benchmarkSummary.avg_success_rate)
       : null;
 
@@ -75,6 +83,15 @@ export function AIGatewayPulseBanner() {
                 <Server className="h-3.5 w-3.5" />
                 {clusterCount} {clusterCount === 1 ? "Cluster" : "Clusters"}
               </span>
+              {hasTelemetryError && (
+                <Badge
+                  variant="outline"
+                  className="text-2xs border-warning/40 bg-warning/10 text-warning gap-1"
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  Telemetry degraded
+                </Badge>
+              )}
             </div>
           </div>
         </div>
@@ -97,7 +114,7 @@ export function AIGatewayPulseBanner() {
             variant="default"
             className="h-7 text-xs gap-1.5"
           >
-            <Link to="/ai/governance">
+            <Link to="/ai/token-governance">
               Governance Hub
               <ArrowRight className="h-3 w-3" />
             </Link>
@@ -131,7 +148,7 @@ export function AIGatewayPulseBanner() {
 
         {/* Metric 2: Token Quotas & Throttling */}
         <Link
-          to="/ai/governance"
+          to="/ai/token-governance"
           className="group block p-3 rounded-lg border border-border bg-card/50 hover:bg-muted/40 hover:border-border transition-colors"
         >
           <div className="flex items-center justify-between mb-1">
@@ -157,9 +174,11 @@ export function AIGatewayPulseBanner() {
             <Progress value={successRate} className="h-1 mt-2" />
           ) : (
             <p className="mt-1.5 text-2xs text-muted-foreground">
-              {statsLoading
-                ? "Loading telemetry…"
-                : "No AI infrastructure telemetry"}
+              {statsError
+                ? "AI telemetry unavailable"
+                : statsLoading
+                  ? "Loading telemetry…"
+                  : "No AI infrastructure telemetry"}
             </p>
           )}
         </Link>
@@ -181,7 +200,12 @@ export function AIGatewayPulseBanner() {
             )}
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-xl font-bold tabular-nums text-success">
+            <span
+              className={cn(
+                "text-xl font-bold tabular-nums",
+                hasBenchLatency ? "text-success" : "text-muted-foreground",
+              )}
+            >
               {benchP50}
             </span>
             <span className="text-xs text-muted-foreground">
@@ -189,7 +213,9 @@ export function AIGatewayPulseBanner() {
             </span>
           </div>
           <div className="mt-1.5 text-2xs text-muted-foreground">
-            {benchmarkSummary?.total_runs ?? "—"} runs
+            {benchError
+              ? "Benchmark summary unavailable"
+              : `${benchmarkSummary?.total_runs ?? "—"} runs`}
           </div>
         </Link>
       </div>

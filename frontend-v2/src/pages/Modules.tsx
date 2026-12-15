@@ -318,12 +318,8 @@ const FRONTEND_PATH_TO_CANONICAL_SLUG: Record<string, string> = {
   "bare-metal/install-multus": "install-multus",
   "k8s/network-setup": "network-setup",
   "bare-metal/network-setup": "network-setup",
-  "bnk/f5-bnk-2.4.1": "f5-bnk-2.4.1",
-  "modules/eks-cluster-bnk241-install": "f5-bnk-2.4.1",
-  "bnk/f5-bnk-2.3": "f5-bnk-2.3",
-  "modules/eks-cluster-bnk-install": "f5-bnk-2.3",
-  "bare-metal/bnk-install": "f5-bnk-2.3",
-  "bnk/f5-bnk-2.2": "f5-bnk-2.2",
+  "modules/eks-cluster-bnk-install": "f5-bnk",
+  "bare-metal/bnk-install": "f5-bnk",
   "bnk/flo": "flo",
   "modules/eks-cluster-install-flo": "flo",
   "bare-metal/bnk-flo": "flo",
@@ -346,9 +342,7 @@ const FRONTEND_CANONICAL_SLUG_TITLES: Record<string, string> = {
   "install-hugepages": "HugePages 2Mi Node DaemonSet",
   "install-multus": "Multus CNI Meta-Plugin",
   "network-setup": "Multi-NIC Host Network & Bridge Setup",
-  "f5-bnk-2.4.1": "F5 BIG-IP Next for Kubernetes 2.4.1",
-  "f5-bnk-2.3": "F5 BIG-IP Next for Kubernetes 2.3.0",
-  "f5-bnk-2.2": "F5 BIG-IP Next for Kubernetes 2.2.0",
+  "f5-bnk": "F5 BIG-IP Next for Kubernetes",
   flo: "F5 Lifecycle Operator (FLO)",
   cneinstance: "BNK CNEInstance (TMM + BGP + CWC)",
   "bnk-crds": "BNK Custom Resource Definitions (CRDs)",
@@ -376,12 +370,23 @@ const FRONTEND_CANONICAL_SLUG_TITLES: Record<string, string> = {
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function resolveModuleCanonicalSlug(m: ModuleLibrary): string {
+  if (m.module_slug) {
+    return m.module_slug.trim().toLowerCase();
+  }
   const normPath = (m.path || "").trim().replace(/^\/+|\/+$/g, "");
   if (FRONTEND_PATH_TO_CANONICAL_SLUG[normPath]) {
     return FRONTEND_PATH_TO_CANONICAL_SLUG[normPath];
   }
-  if (m.module_slug) {
-    return m.module_slug.trim().toLowerCase();
+  const bnkPathMatch = /^bnk\/(f5-bnk-[\d.]+(?:-[\w.-]+)?)$/i.exec(normPath);
+  if (bnkPathMatch) {
+    return bnkPathMatch[1].toLowerCase();
+  }
+  const eksBnkMatch = /^modules\/eks-cluster-bnk(\d)(\d)(\d*)-install$/i.exec(
+    normPath,
+  );
+  if (eksBnkMatch) {
+    const patch = eksBnkMatch[3] ? `.${eksBnkMatch[3]}` : "";
+    return `f5-bnk-${eksBnkMatch[1]}.${eksBnkMatch[2]}${patch}`;
   }
   if (normPath.startsWith("bare-metal/")) {
     return normPath.toLowerCase();
@@ -395,6 +400,12 @@ export function resolveModuleDisplayName(m: ModuleLibrary): string {
   const slug = resolveModuleCanonicalSlug(m);
   if (FRONTEND_CANONICAL_SLUG_TITLES[slug]) {
     return FRONTEND_CANONICAL_SLUG_TITLES[slug];
+  }
+  const bnkVerMatch = /^f5-bnk-([\d.]+(?:-[\w.-]+)?)$/i.exec(slug);
+  if (bnkVerMatch) {
+    return m.name && !m.name.startsWith("f5-bnk")
+      ? m.name
+      : `F5 BIG-IP Next for Kubernetes ${bnkVerMatch[1]}`;
   }
   return m.name;
 }

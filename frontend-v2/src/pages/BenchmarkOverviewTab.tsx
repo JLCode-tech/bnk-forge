@@ -17,6 +17,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { TimeAgo } from "@/components/ui/TimeAgo";
 import { cn } from "@/lib/utils";
 import {
+  AlertTriangle,
   Zap,
   Settings2,
   History,
@@ -74,23 +75,47 @@ export function BenchmarkOverviewTab({
     "all" | "inferencex" | "aiperf"
   >("all");
 
-  const { data: targetsData, isLoading: targetsLoading } = useBenchmarkTargets(
+  const {
+    data: targetsData,
+    isLoading: targetsLoading,
+    isError: targetsError,
+  } = useBenchmarkTargets(
     selectedClusterId ? { cluster_id: selectedClusterId } : undefined,
   );
-  const { data: agents, isLoading: agentsLoading } = useBenchmarkAgents();
-  const { data: configs, isLoading: configsLoading } = useBenchmarkConfigs();
-  const { data: summary } = useBenchmarkSummary(selectedClusterId);
-  const { data: clustersData } = useAllClusters();
+  const {
+    data: agents,
+    isLoading: agentsLoading,
+    isError: agentsError,
+  } = useBenchmarkAgents();
+  const {
+    data: configs,
+    isLoading: configsLoading,
+    isError: configsError,
+  } = useBenchmarkConfigs();
+  const { data: summary, isError: summaryError } =
+    useBenchmarkSummary(selectedClusterId);
+  const { data: clustersData, isError: clustersError } = useAllClusters();
   const clusters = useMemo(
     () => clustersData?.clusters ?? [],
     [clustersData?.clusters],
   );
 
-  const { data: runsData, isLoading: runsLoading } = useBenchmarkRuns({
+  const {
+    data: runsData,
+    isLoading: runsLoading,
+    isError: runsError,
+  } = useBenchmarkRuns({
     cluster_id: selectedClusterId,
     limit: 20,
     pollingEnabled: true,
   });
+  const hasTelemetryError =
+    targetsError ||
+    agentsError ||
+    configsError ||
+    summaryError ||
+    clustersError ||
+    runsError;
 
   const allRuns = useMemo(() => runsData?.runs ?? [], [runsData?.runs]);
   const allCompletedRuns = useMemo(
@@ -261,7 +286,10 @@ export function BenchmarkOverviewTab({
   const isLoading =
     targetsLoading || agentsLoading || configsLoading || runsLoading;
   const hasNothingSetUp =
-    !isLoading && targets.length === 0 && (agents ?? []).length === 0;
+    !isLoading &&
+    !hasTelemetryError &&
+    targets.length === 0 &&
+    (agents ?? []).length === 0;
 
   if (isLoading) {
     return (
@@ -293,6 +321,18 @@ export function BenchmarkOverviewTab({
 
   return (
     <div className="space-y-5">
+      {hasTelemetryError && (
+        <SectionCard compact className="border-warning/40 bg-warning/5">
+          <div className="flex items-center gap-2 text-xs text-warning font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              Benchmark telemetry is degraded — one or more benchmark or cluster
+              endpoints returned an error.
+            </span>
+          </div>
+        </SectionCard>
+      )}
+
       {/* 1. Header Bar: Summary stats + Workload Switcher + Re-run CTA */}
       <div className="flex items-center justify-between gap-4 flex-wrap pb-1">
         <div className="flex items-center gap-3">

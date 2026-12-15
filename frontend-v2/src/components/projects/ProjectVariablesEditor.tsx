@@ -18,6 +18,7 @@ import type { JsonValue } from '@/types';
 
 interface ProjectVariablesEditorProps {
   projectId: number;
+  readOnly?: boolean;
 }
 
 interface ConfigurableVar {
@@ -32,7 +33,10 @@ interface ConfigurableVar {
   value_source: 'user' | 'discovered' | 'default' | 'unset';
 }
 
-export function ProjectVariablesEditor({ projectId }: ProjectVariablesEditorProps) {
+export function ProjectVariablesEditor({
+  projectId,
+  readOnly = false,
+}: ProjectVariablesEditorProps) {
   const { data, isLoading } = useProjectVariables(projectId);
   const updateMutation = useUpdateProjectVariables();
 
@@ -145,6 +149,7 @@ export function ProjectVariablesEditor({ projectId }: ProjectVariablesEditorProp
         <div className="flex items-center gap-2">
           <Switch
             checked={currentValue === true}
+            disabled={readOnly}
             onCheckedChange={(checked) => handleVariableChange(key, checked)}
           />
           <span className="text-sm text-muted-foreground">
@@ -158,6 +163,7 @@ export function ProjectVariablesEditor({ projectId }: ProjectVariablesEditorProp
       return (
         <Input
           type="number"
+          disabled={readOnly}
           value={typeof currentValue === 'number' ? currentValue : (currentValue != null ? String(currentValue) : '')}
           onChange={(e) => handleVariableChange(key, e.target.value ? Number(e.target.value) : null)}
           className="h-8 w-32"
@@ -168,6 +174,7 @@ export function ProjectVariablesEditor({ projectId }: ProjectVariablesEditorProp
     // String or other types
     return (
       <Input
+        disabled={readOnly}
         value={typeof currentValue === 'object' ? JSON.stringify(currentValue) : (currentValue != null ? String(currentValue) : '')}
         onChange={(e) => {
           let val: JsonValue = e.target.value;
@@ -274,7 +281,7 @@ export function ProjectVariablesEditor({ projectId }: ProjectVariablesEditorProp
                         </div>
 
                         {/* Reset button */}
-                        {isUserSet && hasDefault && (
+                        {!readOnly && isUserSet && hasDefault && (
                           <Button
                             variant="ghost"
                             size="sm"
@@ -313,15 +320,17 @@ export function ProjectVariablesEditor({ projectId }: ProjectVariablesEditorProp
             )}
 
             {/* Save Button */}
-            <div className="flex gap-2 pt-4 border-t">
-              <Button
-                onClick={handleSave}
-                disabled={!hasChanges || updateMutation.isPending}
-              >
-                <Save className="h-4 w-4 mr-2" />
-                {updateMutation.isPending ? 'Saving...' : 'Save Variables'}
-              </Button>
-            </div>
+            {!readOnly && (
+              <div className="flex gap-2 pt-4 border-t">
+                <Button
+                  onClick={handleSave}
+                  disabled={!hasChanges || updateMutation.isPending}
+                >
+                  <Save className="h-4 w-4 mr-2" />
+                  {updateMutation.isPending ? 'Saving...' : 'Save Variables'}
+                </Button>
+              </div>
+            )}
           </CardContent>
         </Card>
       )}
@@ -399,39 +408,41 @@ export function ProjectVariablesEditor({ projectId }: ProjectVariablesEditorProp
           <CollapsibleContent>
             <CardContent className="space-y-4">
               {/* Add New Variable Form */}
-              <div className="flex gap-2">
-                <div className="flex-1 space-y-1">
-                  <Label htmlFor="var-key" className="text-xs">Variable Name</Label>
-                  <Input
-                    id="var-key"
-                    placeholder="e.g., custom_setting"
-                    value={newVarKey}
-                    onChange={(e) => setNewVarKey(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleAddVariable();
-                    }}
-                  />
+              {!readOnly && (
+                <div className="flex gap-2">
+                  <div className="flex-1 space-y-1">
+                    <Label htmlFor="var-key" className="text-xs">Variable Name</Label>
+                    <Input
+                      id="var-key"
+                      placeholder="e.g., custom_setting"
+                      value={newVarKey}
+                      onChange={(e) => setNewVarKey(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleAddVariable();
+                      }}
+                    />
+                  </div>
+                  <div className="flex-1 space-y-1">
+                    <Label htmlFor="var-value" className="text-xs">Value</Label>
+                    <Input
+                      id="var-value"
+                      placeholder="e.g., my-value"
+                      value={newVarValue}
+                      onChange={(e) => setNewVarValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleAddVariable();
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs opacity-0">Action</Label>
+                    <Button onClick={handleAddVariable} disabled={!newVarKey || !newVarValue}>
+                      <Plus className="h-4 w-4 mr-2" />
+                      Add
+                    </Button>
+                  </div>
                 </div>
-                <div className="flex-1 space-y-1">
-                  <Label htmlFor="var-value" className="text-xs">Value</Label>
-                  <Input
-                    id="var-value"
-                    placeholder="e.g., my-value"
-                    value={newVarValue}
-                    onChange={(e) => setNewVarValue(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleAddVariable();
-                    }}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-xs opacity-0">Action</Label>
-                  <Button onClick={handleAddVariable} disabled={!newVarKey || !newVarValue}>
-                    <Plus className="h-4 w-4 mr-2" />
-                    Add
-                  </Button>
-                </div>
-              </div>
+              )}
 
               {/* Custom variables that aren't in configurable list */}
               {Object.entries(variables)
@@ -450,14 +461,16 @@ export function ProjectVariablesEditor({ projectId }: ProjectVariablesEditorProp
                             {formatValue(value)}
                           </code>
                         </div>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleDeleteVariable(key)}
-                          aria-label={`Delete ${key}`}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
+                        {!readOnly && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => handleDeleteVariable(key)}
+                            aria-label={`Delete ${key}`}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        )}
                       </div>
                     ))}
                 </div>

@@ -29,26 +29,21 @@ interface ParsedVersion {
 function parseVersion(v: string): ParsedVersion | null {
   if (!v) return null;
   const trimmed = v.trim();
-  const normalized =
-    trimmed === "2.4" || trimmed.toLowerCase() === "2.4.x"
-      ? "2.4.3"
-      : trimmed === "2.3" || trimmed.toLowerCase() === "2.3.x"
-        ? "2.3.1"
-        : trimmed;
-  const m = SEMVER_RE.exec(normalized);
+  const m = SEMVER_RE.exec(trimmed);
   if (!m) return null;
   return {
     major: parseInt(m[1], 10),
     minor: parseInt(m[2], 10),
-    patch: m[3] !== undefined ? parseInt(m[3], 10) : 0,
+    // Minor track selectors ("2.4", "2.4.x") sort above pinned patches on the same minor track
+    patch: m[3] !== undefined ? parseInt(m[3], 10) : Number.MAX_SAFE_INTEGER,
     pre: m[4] ?? null,
     raw: v,
   };
 }
 
 /**
- * Normalize BNK release strings ('v2.4.3', '2.4.1', '2.4', '2.3.x', '2.3.0')
- * preserving explicit patch/track selectors ('2.4', '2.4.1', '2.4.3', 'latest').
+ * Normalize BNK release strings ('v2.4.1', '2.4', '2.3.x', '2.3.0')
+ * preserving explicit patch/track selectors without hardcoded release lists.
  */
 export function normalizeBnkVersion(raw?: string | null): string | null {
   if (!raw) return null;
@@ -57,21 +52,43 @@ export function normalizeBnkVersion(raw?: string | null): string | null {
   if (cleaned.toLowerCase().startsWith("v")) {
     cleaned = cleaned.slice(1).trim();
   }
-  if (cleaned === "2.3.x" || cleaned === "2.3.0" || cleaned === "2.3") {
-    return "2.3";
-  }
-  if (
-    cleaned === "2.2.x" ||
-    cleaned === "2.2.0" ||
-    cleaned === "2.2" ||
-    cleaned === "2.2+"
-  ) {
-    return "2.2";
-  }
-  if (cleaned === "2.4.x" || cleaned === "2.4") {
-    return "2.4";
+  const trackMatch = /^(\d+\.\d+)(?:\.x|\.0|\+)$/i.exec(cleaned);
+  if (trackMatch) {
+    return trackMatch[1];
   }
   return cleaned;
+}
+
+/**
+ * Build a minor-track -> newest GA version map from active BNK release registry items.
+ */
+export function buildBnkTrackReleaseMap(
+  releases?: Array<{
+    product_line?: string | null;
+    ga_label?: string | null;
+  }>,
+): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (!releases) return map;
+  for (const rel of releases) {
+    const rawVer = normalizeBnkVersion(
+      (rel.ga_label || "")
+        .replace(/^(?:f5\s+)?bnk\s+/i, "")
+        .replace(/\s+ga$/i, ""),
+    );
+    if (!rawVer) continue;
+    const minorMatch = /^(\d+\.\d+)/.exec(rawVer);
+    const track =
+      normalizeBnkVersion(rel.product_line) ?? (minorMatch ? minorMatch[1] : null);
+    if (!track) continue;
+    if (
+      !map[track] ||
+      compareBlueprintVersions(rawVer, map[track]) > 0
+    ) {
+      map[track] = rawVer;
+    }
+  }
+  return map;
 }
 
 /**
@@ -546,7 +563,7 @@ export const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = 
     family_name: "OpenShift — F5 BNK on Existing Cluster",
     deployment_pattern: "existing-cluster",
     variant_key: "standard",
-    variant_label: "Worker Host Mode (OCP 4.19–4.22)",
+    variant_label: "Worker Host Mode",
     bnk_version: "2.4",
     is_recommended: true,
   },
@@ -597,22 +614,25 @@ export const CANONICAL_BLUEPRINT_META: Record<string, CanonicalBlueprintMeta> = 
   },
 };
 
-export function resolveBlueprintFamilyMeta(item: {
-  blueprint_id?: string | null;
-  slug?: string | null;
-  name?: string | null;
-  blueprint_name?: string | null;
-  category?: string | null;
-  bnk_version?: string | null;
-  resolved_bnk_version?: string | null;
-  bnk_display_label?: string | null;
-  family_id?: string | null;
-  family_name?: string | null;
-  deployment_pattern?: string | null;
-  variant_key?: string | null;
-  variant_label?: string | null;
-  is_recommended?: boolean;
-}): CanonicalBlueprintMeta & {
+export function resolveBlueprintFamilyMeta(
+  item: {
+    blueprint_id?: string | null;
+    slug?: string | null;
+    name?: string | null;
+    blueprint_name?: string | null;
+    category?: string | null;
+    bnk_version?: string | null;
+    resolved_bnk_version?: string | null;
+    bnk_display_label?: string | null;
+    family_id?: string | null;
+    family_name?: string | null;
+    deployment_pattern?: string | null;
+    variant_key?: string | null;
+    variant_label?: string | null;
+    is_recommended?: boolean;
+  },
+  trackReleaseMap?: Record<string, string>,
+): CanonicalBlueprintMeta & {
   resolved_bnk_version: string | null;
   bnk_display_label: string | null;
 } {
@@ -636,17 +656,19 @@ export function resolveBlueprintFamilyMeta(item: {
     normalizeBnkVersion(item.bnk_version) ?? canonical?.bnk_version ?? null;
   const resolvedBnk =
     normalizeBnkVersion(item.resolved_bnk_version) ??
-    (rawBnk === "2.4"
-      ? "2.4.3"
-      : rawBnk === "2.3"
-        ? "2.3.1"
-        : rawBnk);
+    (rawBnk && trackReleaseMap?.[rawBnk]
+      ? normalizeBnkVersion(trackReleaseMap[rawBnk])
+      : null) ??
+    rawBnk;
+  const isExactSemver = Boolean(
+    resolvedBnk && /^\d+\.\d+\.\d+$/.test(resolvedBnk),
+  );
   const bnkDisplayLabel =
     item.bnk_display_label ||
     (resolvedBnk === "foundation"
       ? "Cluster Foundation"
       : resolvedBnk
-        ? resolvedBnk.toLowerCase().includes("ehf")
+        ? resolvedBnk.toLowerCase().includes("ehf") || !isExactSemver
           ? `BNK ${resolvedBnk}`
           : `BNK ${resolvedBnk} GA`
         : null);

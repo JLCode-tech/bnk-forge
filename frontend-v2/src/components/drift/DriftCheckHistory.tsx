@@ -42,9 +42,14 @@ import type { DriftCheck } from '@/types';
 interface DriftCheckHistoryProps {
   projectId: number;
   moduleId?: number;
+  readOnly?: boolean;
 }
 
-export function DriftCheckHistory({ projectId, moduleId }: DriftCheckHistoryProps) {
+export function DriftCheckHistory({
+  projectId,
+  moduleId,
+  readOnly = false,
+}: DriftCheckHistoryProps) {
   const { data, isLoading, error } = useDriftChecks(projectId, {
     moduleId,
     limit: 20,
@@ -129,24 +134,26 @@ export function DriftCheckHistory({ projectId, moduleId }: DriftCheckHistoryProp
           <p className="text-sm text-muted-foreground">
             {moduleId ? 'Module drift check history' : 'Project drift check history'}
           </p>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleTriggerCheck}
-            disabled={triggerCheck.isPending}
-          >
-            {triggerCheck.isPending ? (
-              <>
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                Triggering...
-              </>
-            ) : (
-              <>
-                <PlayCircle className="h-4 w-4 mr-2" />
-                Check Now
-              </>
-            )}
-          </Button>
+          {!readOnly && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleTriggerCheck}
+              disabled={triggerCheck.isPending}
+            >
+              {triggerCheck.isPending ? (
+                <>
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  Triggering...
+                </>
+              ) : (
+                <>
+                  <PlayCircle className="h-4 w-4 mr-2" />
+                  Check Now
+                </>
+              )}
+            </Button>
+          )}
         </div>
 
         {checks.length === 0 ? (

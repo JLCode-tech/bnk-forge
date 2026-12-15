@@ -341,7 +341,6 @@ export function StackDetailDialog({
   const [collapsedModuleSections, setCollapsedModuleSections] = useState<
     Set<string>
   >(new Set());
-  const [userPublicIpCidr, setUserPublicIpCidr] = useState<string>("");
 
   const toggleModuleSection = (path: string) => {
     setCollapsedModuleSections((prev) => {
@@ -365,29 +364,6 @@ export function StackDetailDialog({
       if (viewport) viewport.scrollTop = 0;
     });
     return () => cancelAnimationFrame(id);
-  }, [open]);
-
-  // Auto-detect: fetch user's public IP when dialog opens (for `user_ip` /32 fields).
-  // Falls back silently if the user's network blocks checkip.amazonaws.com.
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    fetch("https://checkip.amazonaws.com", {
-      signal: AbortSignal.timeout(3000),
-    })
-      .then((r) => (r.ok ? r.text() : Promise.reject()))
-      .then((text) => {
-        const ip = text.trim();
-        if (!cancelled && /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) {
-          setUserPublicIpCidr(`${ip}/32`);
-        }
-      })
-      .catch(() => {
-        // Silent fallback — user types it themselves.
-      });
-    return () => {
-      cancelled = true;
-    };
   }, [open]);
 
   // Auto-detect: fetch AWS account_id via STS (cred-template /test endpoint) so
@@ -494,9 +470,21 @@ export function StackDetailDialog({
       p.description?.toLowerCase().includes("eks"),
   );
 
+  const isOverlayDeploymentPattern =
+    template?.deployment_pattern === "existing-cluster" ||
+    template?.deployment_pattern === "existing_cluster" ||
+    template?.deployment_pattern === "existing_cluster_overlay";
   const requiresRegisteredClusterTarget =
-    !!template?.slug &&
-    EXISTING_CLUSTER_REQUIRED_TEMPLATE_SLUGS.has(template.slug);
+    typeof template?.requires_existing_cluster === "boolean"
+      ? template.requires_existing_cluster
+      : isOverlayDeploymentPattern ||
+        Boolean(
+          template?.prerequisites?.some(
+            (p: StackPrerequisite) => p.type === "kubernetes_cluster",
+          ),
+        ) ||
+        (!!template?.slug &&
+          EXISTING_CLUSTER_REQUIRED_TEMPLATE_SLUGS.has(template.slug));
 
   // Existing-cluster templates require projects with at least one registered cluster.
   // ubuntu-kind-foundation targets discovered blank hosts before cluster registration.
@@ -600,7 +588,6 @@ export function StackDetailDialog({
   //   1. Well-known names (user_ip, ecr_registry) resolve in BOTH 'new' and 'existing' modes.
   //   2. Existing-project module-output mapping resolves only in 'existing' mode.
   const resolveAutoValue = (inputName: string): string | undefined => {
-    if (inputName === "user_ip" && userPublicIpCidr) return userPublicIpCidr;
     if (inputName === "ecr_registry" && awsEcrRegistry) return awsEcrRegistry;
     if (deployMode === "existing") return getAutoPopulatedValue(inputName);
     return undefined;
@@ -700,7 +687,12 @@ export function StackDetailDialog({
     categoryConfig.infrastructure;
   const CategoryIcon = category.icon;
   const isExistingProjectOnlyTemplate =
-    !!template?.slug && EXISTING_PROJECT_ONLY_TEMPLATE_SLUGS.has(template.slug);
+    typeof template?.requires_existing_project === "boolean"
+      ? template.requires_existing_project
+      : requiresRegisteredClusterTarget ||
+        template?.category === "bare-metal" ||
+        (!!template?.slug &&
+          EXISTING_PROJECT_ONLY_TEMPLATE_SLUGS.has(template.slug));
   const allowsNewProjectMode = !isExistingProjectOnlyTemplate;
   const shouldShowCloudProvisioningInputs =
     deployMode === "new" &&
@@ -1096,14 +1088,6 @@ export function StackDetailDialog({
       if (errorCode === "MISSING_SECRETS" && targetProjectId) {
         onOpenChange(false);
         navigate(`/projects/${targetProjectId}?tab=secrets`);
-      }
-
-      // Also show alert for critical config errors to ensure visibility
-      if (
-        errorMsg.includes("System not configured") ||
-        errorMsg.includes("not found in library")
-      ) {
-        alert(`${errorTitle}\n\n${errorDescription}`);
       }
     } finally {
       setIsDeploying(false);

@@ -5,13 +5,14 @@
  * shows current template when assigned, template selection, loading state.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
 import { render } from '@/test/test-utils';
 import { CloudCredentialsDialog } from '@/components/projects/CloudCredentialsDialog';
-import { mockCredentialTemplates } from '@/test/test-fixtures';
+import { mockCredentialTemplates, mockUser } from '@/test/test-fixtures';
+import { useAuthStore } from '@/stores/authStore';
 import type { Project } from '@/types';
 
 const mockProjectNoCredentials = {
@@ -54,6 +55,9 @@ describe('CloudCredentialsDialog', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    act(() => {
+      useAuthStore.getState().login('mock-admin-jwt', mockUser);
+    });
   });
 
   it('renders dialog with title', () => {

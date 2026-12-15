@@ -331,7 +331,7 @@ export default function CatalogCurationPanel() {
               autoComplete="off"
               value={gitHostPrefixInput}
               onChange={(e) => setGitHostPrefixInput(e.target.value)}
-              placeholder="https://github.com/JLCode-tech/"
+              placeholder="https://github.com/example-org/"
             />
           </div>
 

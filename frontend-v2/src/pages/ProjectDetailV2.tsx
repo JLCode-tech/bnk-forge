@@ -1163,6 +1163,7 @@ export default function ProjectDetailV2() {
                 <ProjectSecretsManager
                   projectId={projectId}
                   requiredSecrets={secretsRequired?.required_secrets}
+                  readOnly={!isOwner}
                 />
               )}
             </TabsContent>
@@ -1200,6 +1201,7 @@ export default function ProjectDetailV2() {
                     cloudProvider={project?.cloud_provider}
                     targetPlatformProfile={project?.target_platform_profile}
                     projectSshCredentialId={project?.ssh_credential_id}
+                    readOnly={!isOwner}
                   />
                   {clusters && clusters.length > 0 && (
                     <div className="p-4 rounded-lg border border-border bg-muted/50">
@@ -1264,8 +1266,11 @@ export default function ProjectDetailV2() {
             <TabsContent value="drift" className="mt-0">
               {pageTab === "drift" && (
                 <div className="space-y-6">
-                  <DriftSettings projectId={projectId} />
-                  <DriftCheckHistory projectId={projectId} />
+                  <DriftSettings projectId={projectId} readOnly={!isOwner} />
+                  <DriftCheckHistory
+                    projectId={projectId}
+                    readOnly={!isOwner}
+                  />
                 </div>
               )}
             </TabsContent>
@@ -1273,7 +1278,7 @@ export default function ProjectDetailV2() {
             {/* Snapshots Tab */}
             <TabsContent value="snapshots" className="mt-0">
               {pageTab === "snapshots" && (
-                <SnapshotHistory projectId={projectId} />
+                <SnapshotHistory projectId={projectId} readOnly={!isOwner} />
               )}
             </TabsContent>
 
@@ -1901,7 +1906,10 @@ export default function ProjectDetailV2() {
                     Variables injected into all module deployments. Values from
                     deployed infrastructure are auto-discovered.
                   </p>
-                  <ProjectVariablesEditor projectId={projectId} />
+                  <ProjectVariablesEditor
+                    projectId={projectId}
+                    readOnly={!isOwner}
+                  />
                 </div>
               )}
             </TabsContent>
@@ -1931,10 +1939,11 @@ export default function ProjectDetailV2() {
         project={project}
         open={showCredentialsDialog}
         onOpenChange={setShowCredentialsDialog}
+        readOnly={!isOwner}
       />
       <ProjectDependenciesDialog
         project={project}
-        onUpdate={() => {}}
+        onUpdate={handlePageRefresh}
         open={showDependenciesDialog}
         onOpenChange={setShowDependenciesDialog}
       />

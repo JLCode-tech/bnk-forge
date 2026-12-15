@@ -14,8 +14,6 @@ import type {
   ExecutionPlan,
   DeployAllResponse,
   RunProgress,
-  ParallelExecutionStatus,
-  ParallelExecutionSummary,
   ProjectSecret,
   ValueSecretCreate,
   ValueSecretUpdate,
@@ -271,19 +269,6 @@ export const projectsApi = {
   getProjectDeployments: (projectId: number, params?: { action?: string; status?: string; limit?: number }) =>
     apiClient.get(`/api/project-modules/project/${projectId}/deployments`, { params }).then((res) => res.data),
 
-  // Snapshots & Rollback
-  getModuleSnapshots: (moduleId: number) =>
-    apiClient.get(`/api/snapshots/module/${moduleId}`).then((res) => res.data),
-
-  createModuleSnapshot: (moduleId: number, data: { description?: string; created_by: string }) =>
-    apiClient.post(`/api/snapshots/module/${moduleId}/create`, data).then((res) => res.data),
-
-  rollbackToSnapshot: (moduleId: number, snapshotId: number, data: { auto_approve?: boolean }) =>
-    apiClient.post(`/api/snapshots/module/${moduleId}/rollback/${snapshotId}`, data).then((res) => res.data),
-
-  deleteSnapshot: (snapshotId: number) =>
-    apiClient.delete(`/api/snapshots/${snapshotId}`).then((res) => res.data),
-
   // Variable Defaults
   getVariableDefaults: (projectId: number) =>
     apiClient.get<{
@@ -366,12 +351,6 @@ export const projectsApi = {
 
   fetchRunProgress: (projectId: number, runHandle: string) =>
     apiClient.get<RunProgress>(`/api/projects/${projectId}/orchestration/${runHandle}`).then((res) => res.data),
-
-  fetchParallelExecutionStatus: (projectId: number, executionId: number) =>
-    apiClient.get<ParallelExecutionStatus>(`/api/projects/${projectId}/parallel-executions/${executionId}`).then((res) => res.data),
-
-  fetchParallelExecutions: (projectId: number, limit: number = 10) =>
-    apiClient.get<ParallelExecutionSummary[]>(`/api/projects/${projectId}/parallel-executions`, { params: { limit } }).then((res) => res.data),
 
   // Project Secrets
   listProjectSecrets: (projectId: number) =>

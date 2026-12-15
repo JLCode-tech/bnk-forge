@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Dialog,
   DialogContent,
@@ -23,6 +24,7 @@ import { X, Plus, GitBranch } from 'lucide-react';
 import type { Project, ProjectDependency } from '@/types';
 import { notify } from '@/lib/notify';
 import { api } from '@/lib/api';
+import { queryKeys } from '@/lib/queryKeys';
 
 interface ProjectDependenciesDialogProps {
   open: boolean;
@@ -37,6 +39,7 @@ export function ProjectDependenciesDialog({
   project,
   onUpdate,
 }: ProjectDependenciesDialogProps) {
+  const queryClient = useQueryClient();
   const { data: allProjects } = useProjects();
   const [dependencies, setDependencies] = useState<ProjectDependency[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
@@ -106,6 +109,15 @@ export function ProjectDependenciesDialog({
     setIsSaving(true);
     try {
       await api.updateProjectDependencies(project.id, dependencies);
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.projects.detail(project.id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.projects.all,
+        }),
+      ]);
+      notify.success('Project dependencies updated');
       onUpdate();
       onOpenChange(false);
     } catch {

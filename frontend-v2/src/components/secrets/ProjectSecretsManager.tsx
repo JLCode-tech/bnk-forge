@@ -65,6 +65,8 @@ interface ProjectSecretsManagerProps {
   requiredSecrets?: RequiredSecret[];
   /** Compact mode for embedding in dialogs */
   compact?: boolean;
+  /** Read-only mode when user cannot mutate this workspace */
+  readOnly?: boolean;
   /** Called when secrets change (for parent components to react) */
   onSecretsChange?: () => void;
 }
@@ -73,6 +75,7 @@ export function ProjectSecretsManager({
   projectId,
   requiredSecrets,
   compact = false,
+  readOnly = false,
   onSecretsChange,
 }: ProjectSecretsManagerProps) {
   const { data: secretsData, isLoading } = useProjectSecrets(projectId);
@@ -247,50 +250,52 @@ export function ProjectSecretsManager({
       )}
 
       {/* Quick import helpers for BNK secrets */}
-      <SectionCard title="Quick import (BNK)" compact>
-        <p className="text-xs text-muted-foreground mb-3">
-          Upload FAR/JWT files directly. Forge normalizes and validates them before saving as encrypted value secrets.
-        </p>
-        <div className="flex flex-wrap gap-2">
-          <input
-            ref={farImportInputRef}
-            type="file"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void handleImportSpecialSecret('cne_pull_secret', f);
-              e.currentTarget.value = '';
-            }}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => farImportInputRef.current?.click()}
-            disabled={importSpecialSecret.isPending}
-          >
-            Import FAR Secret File
-          </Button>
+      {!readOnly && (
+        <SectionCard title="Quick import (BNK)" compact>
+          <p className="text-xs text-muted-foreground mb-3">
+            Upload FAR/JWT files directly. Forge normalizes and validates them before saving as encrypted value secrets.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <input
+              ref={farImportInputRef}
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleImportSpecialSecret('cne_pull_secret', f);
+                e.currentTarget.value = '';
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => farImportInputRef.current?.click()}
+              disabled={importSpecialSecret.isPending}
+            >
+              Import FAR Secret File
+            </Button>
 
-          <input
-            ref={jwtImportInputRef}
-            type="file"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void handleImportSpecialSecret('jwt_token', f);
-              e.currentTarget.value = '';
-            }}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => jwtImportInputRef.current?.click()}
-            disabled={importSpecialSecret.isPending}
-          >
-            Import JWT File
-          </Button>
-        </div>
-      </SectionCard>
+            <input
+              ref={jwtImportInputRef}
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleImportSpecialSecret('jwt_token', f);
+                e.currentTarget.value = '';
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => jwtImportInputRef.current?.click()}
+              disabled={importSpecialSecret.isPending}
+            >
+              Import JWT File
+            </Button>
+          </div>
+        </SectionCard>
+      )}
 
       {/* Required secrets (if in stack wizard mode) */}
       {requiredSecrets && requiredSecrets.length > 0 && (
@@ -328,7 +333,7 @@ export function ProjectSecretsManager({
                         <CheckCircle className="h-3 w-3 mr-1" />
                         Configured
                       </Badge>
-                      {rs.source === 'stack_variable' && (
+                      {!readOnly && rs.source === 'stack_variable' && (
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
                             <Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="Secret actions">
@@ -351,6 +356,10 @@ export function ProjectSecretsManager({
                         </DropdownMenu>
                       )}
                     </>
+                  ) : readOnly ? (
+                    <Badge variant="outline" className="text-warning border-warning/30">
+                      Missing
+                    </Badge>
                   ) : (
                     <div className="flex items-center gap-2">
                       {isSpecialImportSecret(rs.variable_name) ? (
@@ -397,7 +406,7 @@ export function ProjectSecretsManager({
               Project Secrets
               <Badge variant="secondary" className="text-xs">{secrets.length}</Badge>
             </div>
-            {(!requiredSecrets || requiredSecrets.length === 0) && (
+            {!readOnly && (!requiredSecrets || requiredSecrets.length === 0) && (
               <Button size="sm" variant="outline" onClick={() => openAddDialog('file')}>
                 <Plus className="h-3 w-3 mr-1" />
                 Add Secret
@@ -409,6 +418,7 @@ export function ProjectSecretsManager({
               <SecretItem
                 key={secret.id}
                 secret={secret}
+                readOnly={readOnly}
                 onDelete={() => handleDelete(secret.id)}
               />
             ))}
@@ -421,21 +431,23 @@ export function ProjectSecretsManager({
         <div className="text-center py-8 rounded-lg border border-dashed border-border">
           <Shield className="h-10 w-10 mx-auto mb-2 text-muted-foreground opacity-50" />
           <p className="text-sm text-muted-foreground mb-3">No secrets configured</p>
-          <div className="flex justify-center gap-2">
-            <Button size="sm" variant="outline" onClick={() => openAddDialog('file')}>
-              <Upload className="h-3 w-3 mr-1" />
-              Upload File
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => openAddDialog('value')}>
-              <Key className="h-3 w-3 mr-1" />
-              Add Value
-            </Button>
-          </div>
+          {!readOnly && (
+            <div className="flex justify-center gap-2">
+              <Button size="sm" variant="outline" onClick={() => openAddDialog('file')}>
+                <Upload className="h-3 w-3 mr-1" />
+                Upload File
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => openAddDialog('value')}>
+                <Key className="h-3 w-3 mr-1" />
+                Add Value
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
       {/* Add buttons (when we have secrets but not in required mode) */}
-      {secrets.length > 0 && (!requiredSecrets || requiredSecrets.length === 0) && (
+      {!readOnly && secrets.length > 0 && (!requiredSecrets || requiredSecrets.length === 0) && (
         <div className="flex gap-2">
           <Button size="sm" variant="outline" onClick={() => openAddDialog('file')}>
             <Upload className="h-3 w-3 mr-1" />
@@ -646,9 +658,11 @@ export function ProjectSecretsManager({
 // Secret item component - wrapped with memo to prevent unnecessary re-renders
 const SecretItem = memo(function SecretItem({
   secret,
+  readOnly = false,
   onDelete,
 }: {
   secret: ProjectSecret;
+  readOnly?: boolean;
   onDelete: () => void;
 }) {
   return (
@@ -674,22 +688,24 @@ const SecretItem = memo(function SecretItem({
           </div>
         </div>
       </div>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="sm" className="h-8 w-8 p-0" aria-label="Secret actions">
-            <MoreVertical className="h-4 w-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem
-            onClick={onDelete}
-            className="text-destructive focus:text-destructive"
-          >
-            <Trash2 className="h-4 w-4 mr-2" />
-            Delete
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      {!readOnly && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="sm" className="h-8 w-8 p-0" aria-label="Secret actions">
+              <MoreVertical className="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem
+              onClick={onDelete}
+              className="text-destructive focus:text-destructive"
+            >
+              <Trash2 className="h-4 w-4 mr-2" />
+              Delete
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
     </div>
   );
 });

@@ -57,8 +57,6 @@ export function F5BNKSidebar({
       groups={groups}
       selectedKey={selectedResourceType}
       onSelect={onSelectResourceType}
-      expandedCategories={[]}
-      onToggleCategory={() => {}}
     />
   );
 }
