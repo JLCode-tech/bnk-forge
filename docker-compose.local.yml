@@ -77,6 +77,7 @@ x-local-backend-env: &local-backend-env
 
 # Shared bridge network — all services can resolve each other by service name
 networks:
+  bnk-forge-socket-proxy: !reset null
   bnk-local:
     driver: bridge
 
@@ -151,7 +152,12 @@ services:
 
   docker-socket-proxy:
     network_mode: !reset null
-    networks:
+    networks: !override
+      - bnk-local
+
+  docker-socket-proxy-infra:
+    network_mode: !reset null
+    networks: !override
       - bnk-local
 
   celery-beat:

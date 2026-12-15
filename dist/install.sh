@@ -231,9 +231,14 @@ docker run --rm \
 # when ARTIFACT_NETWORK_SUBNET is an explicit literal CIDR that doesn't match
 # what's actually there; auto-detected values never warn.
 ARTIFACT_NETWORK="${ARTIFACT_NETWORK:-bnk-forge-artifacts}"
+SOCKET_PROXY_NETWORK="${SOCKET_PROXY_NETWORK:-bnk-forge-socket-proxy}"
 if [ -z "${ARTIFACT_NETWORK_SUBNET+x}" ] && [ -f .env ]; then
   _an_v="$(grep -E '^[[:space:]]*ARTIFACT_NETWORK_SUBNET=' .env 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
   [ -n "$_an_v" ] && ARTIFACT_NETWORK_SUBNET="$_an_v"
+fi
+if [ -z "${SOCKET_PROXY_NETWORK_SUBNET+x}" ] && [ -f .env ]; then
+  _an_v="$(grep -E '^[[:space:]]*SOCKET_PROXY_NETWORK_SUBNET=' .env 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+  [ -n "$_an_v" ] && SOCKET_PROXY_NETWORK_SUBNET="$_an_v"
 fi
 if [ -z "${ARTIFACT_NETWORK_SUBNET_CANDIDATES+x}" ] && [ -f .env ]; then
   _an_v="$(grep -E '^[[:space:]]*ARTIFACT_NETWORK_SUBNET_CANDIDATES=' .env 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
@@ -241,7 +246,8 @@ if [ -z "${ARTIFACT_NETWORK_SUBNET_CANDIDATES+x}" ] && [ -f .env ]; then
 fi
 unset _an_v
 ARTIFACT_NETWORK_SUBNET="${ARTIFACT_NETWORK_SUBNET:-}"
-ARTIFACT_NETWORK_SUBNET_CANDIDATES="${ARTIFACT_NETWORK_SUBNET_CANDIDATES:-10.200.0.0/24 192.168.200.0/24 10.213.37.0/24 172.31.255.0/24}"
+SOCKET_PROXY_NETWORK_SUBNET="${SOCKET_PROXY_NETWORK_SUBNET:-}"
+ARTIFACT_NETWORK_SUBNET_CANDIDATES="${ARTIFACT_NETWORK_SUBNET_CANDIDATES:-10.200.0.0/24 10.200.1.0/24 192.168.200.0/24 192.168.201.0/24 10.213.37.0/24 172.31.255.0/24}"
 
 _an_overlap() {
   awk -v c1="$1" -v c2="$2" '
@@ -276,15 +282,24 @@ _an_routes() {
   return 0
 }
 
+_an_docker_subnets() {
+  _ids="$(docker network ls -q 2>/dev/null || true)"
+  [ -n "$_ids" ] || return 0
+  for _nid in $_ids; do
+    docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "$_nid" 2>/dev/null || true
+  done
+}
+
 _an_resolve() {
-  if [ -n "$ARTIFACT_NETWORK_SUBNET" ]; then
-    echo "$ARTIFACT_NETWORK_SUBNET"
+  _explicit="$1"; _extra="$2"
+  if [ -n "$_explicit" ]; then
+    echo "$_explicit"
     return 0
   fi
-  _an_routes_out="$(_an_routes)"
+  _an_busy="$(_an_routes) $(_an_docker_subnets) $_extra"
   for _an_cand in $ARTIFACT_NETWORK_SUBNET_CANDIDATES; do
     _an_clean=true
-    for _an_r in $_an_routes_out; do
+    for _an_r in $_an_busy; do
       if _an_overlap "$_an_cand" "$_an_r"; then _an_clean=false; break; fi
     done
     if [ "$_an_clean" = true ]; then
@@ -295,48 +310,54 @@ _an_resolve() {
   echo "auto"
 }
 
-if docker network inspect "$ARTIFACT_NETWORK" >/dev/null 2>&1; then
-  # Already exists: nothing to resolve. Only warn if the operator pinned an
-  # explicit CIDR (not unset, not "auto") that doesn't match what's there.
-  if [ -n "$ARTIFACT_NETWORK_SUBNET" ] && [ "$ARTIFACT_NETWORK_SUBNET" != "auto" ]; then
-    existing_subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$ARTIFACT_NETWORK" 2>/dev/null || true)
-    if [ -n "$existing_subnet" ] && [ "$existing_subnet" != "$ARTIFACT_NETWORK_SUBNET" ]; then
+_AN_EXTRA_COLLISIONS=""
+_an_ensure_network() {
+  _net="$1"; _explicit="$2"; _label="$3"
+  if docker network inspect "$_net" >/dev/null 2>&1; then
+    existing_subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$_net" 2>/dev/null || true)
+    if [ -n "$_explicit" ] && [ "$_explicit" != "auto" ] && [ -n "$existing_subnet" ] && [ "$existing_subnet" != "$_explicit" ]; then
       echo ""
       echo "=========================================================="
-      echo "  WARNING: $ARTIFACT_NETWORK subnet does not match config"
+      echo "  WARNING: $_net subnet does not match config"
       echo "  Existing subnet:   $existing_subnet"
-      echo "  Configured subnet: $ARTIFACT_NETWORK_SUBNET"
+      echo "  Configured subnet: $_explicit"
       echo "  This network was not recreated (containers may be attached)."
       echo "  To apply the configured subnet: stop the stack, run"
-      echo "    docker network rm $ARTIFACT_NETWORK"
+      echo "    docker network rm $_net"
       echo "  then re-run this script."
       echo "=========================================================="
     fi
+    [ -n "$existing_subnet" ] && _AN_EXTRA_COLLISIONS="${_AN_EXTRA_COLLISIONS:+$_AN_EXTRA_COLLISIONS }$existing_subnet"
+    return 0
   fi
-else
-  ARTIFACT_NETWORK_RESOLVED="$(_an_resolve)"
+
+  _resolved="$(_an_resolve "$_explicit" "$_AN_EXTRA_COLLISIONS")"
   echo ""
-  echo "=== Creating artifact runner network ($ARTIFACT_NETWORK) ==="
-  if [ "$ARTIFACT_NETWORK_RESOLVED" = "auto" ]; then
-    if [ "$ARTIFACT_NETWORK_SUBNET" = "auto" ]; then
-      echo "  ARTIFACT_NETWORK_SUBNET=auto: deferring to Docker's default-address-pools."
+  echo "=== Creating $_label network ($_net) ==="
+  if [ "$_resolved" = "auto" ]; then
+    if [ "$_explicit" = "auto" ]; then
+      echo "  subnet=auto: deferring to Docker's default-address-pools."
     else
       echo "=========================================================="
       echo "  WARNING: no candidate subnet is free of host-route collisions:"
       echo "    $ARTIFACT_NETWORK_SUBNET_CANDIDATES"
-      echo "  Creating $ARTIFACT_NETWORK without --subnet (Docker will pick from its"
+      echo "  Creating $_net without --subnet (Docker will pick from its"
       echo "  default pool, which may still collide)."
-      echo "  Recommended: set ARTIFACT_NETWORK_SUBNET=<cidr>, or dedicate a Docker"
-      echo "  default-address-pool via /etc/docker/daemon.json:"
+      echo "  Recommended: set ARTIFACT_NETWORK_SUBNET / SOCKET_PROXY_NETWORK_SUBNET,"
+      echo "  or dedicate a Docker default-address-pool via /etc/docker/daemon.json:"
       echo '    { "default-address-pools": [ { "base": "192.168.200.0/20", "size": 24 } ] }'
       echo "  then restart docker."
       echo "=========================================================="
     fi
-    docker network create --driver bridge "$ARTIFACT_NETWORK" >/dev/null
+    docker network create --driver bridge "$_net" >/dev/null
   else
-    docker network create --driver bridge --subnet "$ARTIFACT_NETWORK_RESOLVED" "$ARTIFACT_NETWORK" >/dev/null
+    docker network create --driver bridge --subnet "$_resolved" "$_net" >/dev/null
+    _AN_EXTRA_COLLISIONS="${_AN_EXTRA_COLLISIONS:+$_AN_EXTRA_COLLISIONS }$_resolved"
   fi
-fi
+}
+
+_an_ensure_network "$ARTIFACT_NETWORK" "$ARTIFACT_NETWORK_SUBNET" "artifact runner"
+_an_ensure_network "$SOCKET_PROXY_NETWORK" "$SOCKET_PROXY_NETWORK_SUBNET" "socket proxy"
 
 # ── Start infrastructure ────────────────────────────────────────────────────
 echo ""
@@ -360,6 +381,9 @@ done
 echo ""
 echo "=== Starting all services ==="
 $COMPOSE_CMD up -d
+for _stale_net in "${PROJECT}_default" "bnk-forge_default"; do
+  docker network rm "$_stale_net" >/dev/null 2>&1 || true
+done
 
 # ── Wait for health ─────────────────────────────────────────────────────────
 echo ""

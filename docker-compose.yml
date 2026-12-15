@@ -287,6 +287,8 @@ services:
     image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     container_name: bnk-forge-docker-socket-proxy-infra
     profiles: ["docker-infra"]
+    networks:
+      - bnk-forge-socket-proxy
     ports:
       # Distinct host port from the narrow proxy's 2375; loopback only, for the
       # same reason (never bind a root-equivalent API on a routable address).
@@ -317,6 +319,8 @@ services:
   docker-socket-proxy:
     image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     container_name: bnk-forge-docker-socket-proxy
+    networks:
+      - bnk-forge-socket-proxy
     # NOT network_mode: host — under host networking the proxy would bind
     # 0.0.0.0:2375 on the server (a root-equivalent surface) and the service
     # name would not resolve for the host-net workers. Instead publish ONLY to
@@ -675,6 +679,13 @@ services:
 # The artifact runner network (bnk-forge-artifacts) is created externally by
 # `make ensure-artifact-network` / `dist/install.sh`. No host-side daemon proxy
 # joins it so untrusted artifact containers can never reach :2375.
+#
+# Conversely, docker-socket-proxy(-infra) attach to a dedicated collision-safe
+# external bridge network (bnk-forge-socket-proxy) so Docker Compose never
+# creates an implicit <project>_default network on 172.18.0.0/16.
+networks:
+  bnk-forge-socket-proxy:
+    external: true
 
 volumes:
   module_catalog:
