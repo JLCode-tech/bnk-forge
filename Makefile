@@ -426,21 +426,25 @@ endef
 # and `docker compose up` does NOT create a declared network that no service
 # references. Without this, every artifact step dies with "network not found".
 ARTIFACT_NETWORK ?= bnk-forge-artifacts
+SOCKET_PROXY_NETWORK ?= bnk-forge-socket-proxy
 # Docker's auto-assigned pool (172.17.0.0/16+, typically landing on
 # 172.18.0.0/16) can collide with a host's VPN/management routes, cutting off
 # connectivity mid-deploy. No single hardcoded subnet is safe everywhere (a
-# fixed 10.200.0.0/24 default also collided on a field site), so the subnet
-# is resolved by scripts/artifact_network.sh: explicit ARTIFACT_NETWORK_SUBNET
-# (or "auto" to defer to Docker's default-address-pools) wins; otherwise it
-# auto-detects a free subnet from ARTIFACT_NETWORK_SUBNET_CANDIDATES against
-# the host's routes and existing docker networks. Both vars may also be set
-# in a .env file in the repo root. See issue #422.
+# fixed 10.200.0.0/24 default also collided on a field site), so the subnets
+# for both bnk-forge-artifacts and bnk-forge-socket-proxy are resolved by
+# scripts/artifact_network.sh: explicit *_NETWORK_SUBNET (or "auto" to defer
+# to Docker's default-address-pools) wins; otherwise it auto-detects disjoint
+# free subnets from ARTIFACT_NETWORK_SUBNET_CANDIDATES against host routes and
+# existing docker networks. Vars may also be set in .env. See issue #422.
 ARTIFACT_NETWORK_SUBNET ?=
+SOCKET_PROXY_NETWORK_SUBNET ?=
 ARTIFACT_NETWORK_SUBNET_CANDIDATES ?=
 
 ensure-artifact-network:
 	@export ARTIFACT_NETWORK="$(ARTIFACT_NETWORK)"; \
+	export SOCKET_PROXY_NETWORK="$(SOCKET_PROXY_NETWORK)"; \
 	if [ -n "$(ARTIFACT_NETWORK_SUBNET)" ]; then export ARTIFACT_NETWORK_SUBNET="$(ARTIFACT_NETWORK_SUBNET)"; fi; \
+	if [ -n "$(SOCKET_PROXY_NETWORK_SUBNET)" ]; then export SOCKET_PROXY_NETWORK_SUBNET="$(SOCKET_PROXY_NETWORK_SUBNET)"; fi; \
 	if [ -n "$(ARTIFACT_NETWORK_SUBNET_CANDIDATES)" ]; then export ARTIFACT_NETWORK_SUBNET_CANDIDATES="$(ARTIFACT_NETWORK_SUBNET_CANDIDATES)"; fi; \
 	bash scripts/artifact_network.sh ensure
 
@@ -448,6 +452,7 @@ deploy: build ensure-artifact-network
 	@echo ""
 	@echo "=== Restarting containers ==="
 	$(COMPOSE) up -d --force-recreate
+	@docker network rm bnk-forge_default >/dev/null 2>&1 || true
 	@echo ""
 	$(call wait-healthy,12,5)
 	@echo ""
