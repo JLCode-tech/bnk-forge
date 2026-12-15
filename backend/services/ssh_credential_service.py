@@ -344,8 +344,10 @@ class SSHCredentialService:
         # Connect and execute
         import paramiko
 
+        from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_ssh_host_key_policy(client, known_host_fingerprint=getattr(cred, "known_host_fingerprint", None))
 
         try:
             if private_key:

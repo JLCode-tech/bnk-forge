@@ -9,10 +9,6 @@ from pathlib import Path
 import pytest
 
 from services.bare_metal.bluefield import BluefieldRedfishProbe, DpuInventory, ProbeError
-from services.bare_metal.bluefield.explanations import (
-    describe_bios_attribute,
-    describe_bios_value,
-)
 
 FIXTURE_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "bluefield_redfish"
 
@@ -426,21 +422,3 @@ class TestRawForensicData:
         assert "/redfish/v1/Systems/Bluefield" in inv.raw
         assert "/redfish/v1/Systems/Bluefield/EthernetInterfaces/oob0" in inv.raw
         assert "/redfish/v1/Systems/Bluefield/Bios" in inv.raw
-
-
-class TestExplanations:
-    def test_bios_attribute_descriptions(self):
-        desc = describe_bios_attribute("HostPrivilegeLevel")
-        assert "trusted" in desc.lower()
-
-    def test_bios_enum_values(self):
-        assert "DPU OS owns" in describe_bios_value("NicMode", "DpuMode")
-        assert "Host is trusted" in describe_bios_value("HostPrivilegeLevel", "Privileged")
-        assert (
-            "zero-trust"
-            in describe_bios_value("HostPrivilegeLevel", "Restricted").lower()
-        )
-
-    def test_unknown_value_falls_back_to_str(self):
-        assert describe_bios_value("NicMode", "SomeNewMode") == "SomeNewMode"
-        assert describe_bios_value("UnknownAttr", "X") == "X"

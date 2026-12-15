@@ -124,15 +124,35 @@ class TestSSHSessionConnection:
         assert kwargs["timeout"] == 30
 
     @patch("services.bare_metal.ssh_session.paramiko.SSHClient")
-    def test_connect_sets_autoadd_policy(self, mock_ssh_cls):
-        """set_missing_host_key_policy is called with AutoAddPolicy."""
+    def test_connect_sets_pinned_or_tofu_host_key_policy(self, mock_ssh_cls):
+        """set_missing_host_key_policy uses PinnedOrTofuHostKeyPolicy with optional pinned fingerprint."""
+        from services.ssh.paramiko_utils import (
+            PinnedOrTofuHostKeyPolicy,
+            clear_tofu_host_fingerprint,
+            compute_ssh_key_fingerprint,
+        )
+
         mock_client = mock_ssh_cls.return_value
-        session = SSHSession(host="10.0.0.1", username="root")
+        session = SSHSession(host="10.0.0.1", username="root", known_host_fingerprint="SHA256:expected")
         session._connect()
 
         mock_client.set_missing_host_key_policy.assert_called_once()
         policy_arg = mock_client.set_missing_host_key_policy.call_args[0][0]
-        assert isinstance(policy_arg, paramiko.AutoAddPolicy)
+        assert isinstance(policy_arg, PinnedOrTofuHostKeyPolicy)
+        assert policy_arg.known_host_fingerprint == "SHA256:expected"
+
+        key1 = paramiko.RSAKey.generate(1024)
+        key2 = paramiko.RSAKey.generate(1024)
+        fp1 = compute_ssh_key_fingerprint(key1)
+        PinnedOrTofuHostKeyPolicy(known_host_fingerprint=fp1).missing_host_key(MagicMock(), "10.0.0.1", key1)
+        with pytest.raises(paramiko.SSHException, match="SSH host-key verification failed"):
+            PinnedOrTofuHostKeyPolicy(known_host_fingerprint=fp1).missing_host_key(MagicMock(), "10.0.0.1", key2)
+
+        clear_tofu_host_fingerprint("10.0.0.99")
+        PinnedOrTofuHostKeyPolicy().missing_host_key(MagicMock(), "10.0.0.99", key1)
+        with pytest.raises(paramiko.SSHException, match="SSH TOFU host-key mismatch"):
+            PinnedOrTofuHostKeyPolicy().missing_host_key(MagicMock(), "10.0.0.99", key2)
+        clear_tofu_host_fingerprint("10.0.0.99")
 
     @patch("services.bare_metal.ssh_session.paramiko.SSHClient")
     @patch("services.bare_metal.ssh_session.paramiko.Transport")

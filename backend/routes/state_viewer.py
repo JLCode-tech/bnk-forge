@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # Import database and models
 from core.cache import cache
 from core.errors import BadRequestError, InternalError, NotFoundError, handle_route_errors
-from database import get_db
+from database import get_db, release_db_session, thread_db_scope
 from models import Project, ProjectModule, User
 from models.enums import ModuleStatus
 from routes.auth import (
@@ -115,21 +115,36 @@ async def get_module_state(module_id: int, db: Session = Depends(get_db)):
         - metadata: State file metadata
         - is_encrypted: Whether state is encrypted
     """
-    # Get module
-    module = db.query(ProjectModule).filter(ProjectModule.id == module_id).first()
-    if not module:
-        raise NotFoundError("module", module_id)
+    def _load_module_state_context():
+        with thread_db_scope(db) as worker_db:
+            module = worker_db.query(ProjectModule).filter(ProjectModule.id == module_id).first()
+            if not module:
+                raise NotFoundError("module", module_id)
 
-    # Get project
-    project = db.query(Project).filter(Project.id == module.project_id).first()
-    if not project:
-        raise NotFoundError("project", module.project_id)
+            project = worker_db.query(Project).filter(Project.id == module.project_id).first()
+            if not project:
+                raise NotFoundError("project", module.project_id)
 
-    # Get state file path
-    state_path = get_module_state_path(module, project)
+            state_path = get_module_state_path(module, project)
+            if not check_state_file_exists(state_path):
+                return None, state_path, set(), set(), False, {}
 
-    # Check if state file exists
-    if not check_state_file_exists(state_path):
+            sens_vars, sens_outputs = _module_state_sensitivity(worker_db, module)
+            encrypted = is_state_encrypted(state_path)
+            fallback_outputs: dict = {}
+            if encrypted:
+                normalized_outputs = normalize_module_outputs_in_place(module).outputs
+                fallback_outputs = redact_parsed_state_outputs(
+                    normalized_outputs,
+                    sensitive_output_names=sens_outputs | sens_vars,
+                )
+            return project.id, state_path, sens_vars, sens_outputs, encrypted, fallback_outputs
+
+    release_db_session(db)
+    project_id, state_path, sens_vars, sens_outputs, encrypted, safe_fallback_outputs = await asyncio.to_thread(
+        _load_module_state_context
+    )
+    if project_id is None:
         return JSONResponse(
             status_code=200,
             content={
@@ -144,12 +159,9 @@ async def get_module_state(module_id: int, db: Session = Depends(get_db)):
             },
         )
 
-    sens_vars, sens_outputs = _module_state_sensitivity(db, module)
-
-    # Check if state is encrypted
-    if is_state_encrypted(state_path):
+    if encrypted:
         # PERF-012: Use async decryption to avoid blocking event loop
-        success, decrypted_state = await decrypt_state_async(state_path, project.id, module_id, db)
+        success, decrypted_state = await decrypt_state_async(state_path, project_id, module_id)
 
         if success:
             # Parse decrypted state off the event loop
@@ -174,19 +186,20 @@ async def get_module_state(module_id: int, db: Session = Depends(get_db)):
         else:
             # Decryption failed - return metadata and redacted outputs from DB
             metadata = await asyncio.to_thread(get_state_metadata, state_path)
-            normalized_outputs = normalize_module_outputs_in_place(module).outputs
-            safe_fallback_outputs = redact_parsed_state_outputs(
-                normalized_outputs,
-                sensitive_output_names=sens_outputs | sens_vars,
-            )
+
+            def _redact_err() -> str:
+                with thread_db_scope(db) as worker_db:
+                    return redact_log_text_for_project(
+                        worker_db, project_id, decrypted_state.get("error", "Unknown error")
+                    )
+
+            decryption_error = await asyncio.to_thread(_redact_err)
             return {
                 "exists": True,
                 "state_path": state_path,
                 "is_encrypted": True,
                 "decryption_successful": False,
-                "decryption_error": redact_log_text_for_project(
-                    db, project.id, decrypted_state.get("error", "Unknown error")
-                ),
+                "decryption_error": decryption_error,
                 "resources": [],
                 "outputs": safe_fallback_outputs,
                 "dependencies": [],
@@ -235,27 +248,31 @@ async def get_module_resources(module_id: int, db: Session = Depends(get_db)):
         - counts_by_provider: Resource counts grouped by provider
         - is_encrypted: Whether state is encrypted
     """
-    # Get module and project
-    module = db.query(ProjectModule).filter(ProjectModule.id == module_id).first()
-    if not module:
-        raise NotFoundError("module", module_id)
+    def _load_resources_context():
+        with thread_db_scope(db) as worker_db:
+            module = worker_db.query(ProjectModule).filter(ProjectModule.id == module_id).first()
+            if not module:
+                raise NotFoundError("module", module_id)
 
-    project = db.query(Project).filter(Project.id == module.project_id).first()
-    if not project:
-        raise NotFoundError("project", module.project_id)
+            project = worker_db.query(Project).filter(Project.id == module.project_id).first()
+            if not project:
+                raise NotFoundError("project", module.project_id)
 
-    # Get state file path
-    state_path = get_module_state_path(module, project)
+            state_path = get_module_state_path(module, project)
+            if not check_state_file_exists(state_path):
+                return None, state_path, set(), False
 
-    if not check_state_file_exists(state_path):
+            sens_vars, _ = _module_state_sensitivity(worker_db, module)
+            return project.id, state_path, sens_vars, is_state_encrypted(state_path)
+
+    release_db_session(db)
+    project_id, state_path, sens_vars, encrypted = await asyncio.to_thread(_load_resources_context)
+    if project_id is None:
         return {"exists": False, "is_encrypted": False, "resources": [], "counts_by_type": {}, "counts_by_provider": {}}
 
-    sens_vars, _ = _module_state_sensitivity(db, module)
-
-    # Check if encrypted
-    if is_state_encrypted(state_path):
+    if encrypted:
         # PERF-012: Use async to avoid blocking event loop
-        success, resource_list = await get_state_resources_list_async(state_path, project.id, module_id, db)
+        success, resource_list = await get_state_resources_list_async(state_path, project_id, module_id)
 
         if success:
             # Group resources by type for counts
@@ -278,15 +295,19 @@ async def get_module_resources(module_id: int, db: Session = Depends(get_db)):
                 "counts_by_provider": {},  # Cannot determine without full state
             }
         else:
-            # Failed to get resources
+            def _redact_list_err() -> str:
+                with thread_db_scope(db) as worker_db:
+                    return redact_log_text_for_project(
+                        worker_db,
+                        project_id,
+                        resource_list[0] if resource_list else "Failed to list resources",
+                    )
+
+            err_msg = await asyncio.to_thread(_redact_list_err)
             return {
                 "exists": True,
                 "is_encrypted": True,
-                "error": redact_log_text_for_project(
-                    db,
-                    project.id,
-                    resource_list[0] if resource_list else "Failed to list resources",
-                ),
+                "error": err_msg,
                 "resources": [],
                 "counts_by_type": {},
                 "counts_by_provider": {},

@@ -496,7 +496,10 @@ def test_ai_gateway_governance_service_end_to_end():
         )
     )
     assert first_test.status_code == 200
+    assert first_test.simulated is True
     assert first_test.semantic_cache_status == "MISS"
+    assert first_test.cost_usd == 0.0
+    assert first_test.audit_record is None
 
     second_test = svc.test_gateway_request(
         GatewayInferenceTestRequest(
@@ -509,6 +512,7 @@ def test_ai_gateway_governance_service_end_to_end():
         )
     )
     assert second_test.status_code == 200
+    assert second_test.simulated is True
     assert second_test.semantic_cache_status == "HIT"
     assert second_test.estimated_cost_usd == 0.0
 

@@ -522,42 +522,44 @@ async def decrypt_state_async(
     state_path: str,
     project_id: int,
     module_id: int,
-    db_session,
+    db_session=None,
     timeout: int = 30
 ) -> tuple[bool, dict[str, Any]]:
     """
     Async wrapper for decrypt_state_with_tofu.
 
     PERF-012: Runs the blocking subprocess calls in a ThreadPoolExecutor
-    to avoid blocking the FastAPI event loop.
-
-    Args:
-        Same as decrypt_state_with_tofu
-
-    Returns:
-        Same as decrypt_state_with_tofu
+    to avoid blocking the FastAPI event loop, opening a thread-isolated
+    Session instead of sharing a request-scoped Session across threads.
     """
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(
-        _executor,
-        lambda: decrypt_state_with_tofu(state_path, project_id, module_id, db_session, timeout)
-    )
+    from database import thread_db_scope
+
+    def _run() -> tuple[bool, dict[str, Any]]:
+        with thread_db_scope(db_session) as worker_db:
+            return decrypt_state_with_tofu(state_path, project_id, module_id, worker_db, timeout)
+
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_executor, _run)
 
 
 async def get_state_resources_list_async(
     state_path: str,
     project_id: int,
     module_id: int,
-    db_session,
+    db_session=None,
     timeout: int = 30
 ) -> tuple[bool, list]:
     """
     Async wrapper for get_state_resources_list.
 
-    PERF-012: Runs the blocking subprocess calls in a ThreadPoolExecutor.
+    PERF-012: Runs the blocking subprocess calls in a ThreadPoolExecutor
+    with a thread-isolated database Session.
     """
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(
-        _executor,
-        lambda: get_state_resources_list(state_path, project_id, module_id, db_session, timeout)
-    )
+    from database import thread_db_scope
+
+    def _run() -> tuple[bool, list]:
+        with thread_db_scope(db_session) as worker_db:
+            return get_state_resources_list(state_path, project_id, module_id, worker_db, timeout)
+
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_executor, _run)

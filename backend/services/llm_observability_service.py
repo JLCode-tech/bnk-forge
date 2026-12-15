@@ -53,11 +53,6 @@ _CH_SERVICE = "f5-aigateway-clickhouse"
 _CH_PORT = 8123
 _CH_ENDPOINT = f"http://{_CH_SERVICE}.{_CH_NAMESPACE}:{_CH_PORT}"
 
-
-def _esc_sql(value: str) -> str:
-    """Escape a string literal for ClickHouse SQL single-quoted strings."""
-    return value.replace("\\", "\\\\").replace("'", "\\'")
-
 # Presets → true window length in seconds and matching query_range step.
 _RANGE_SECONDS: dict[str, int] = {
     "1h": 3600,
@@ -1451,13 +1446,20 @@ class LlmObservabilityService:
         return None
 
     def _ch_query(
-        self, cluster_id: int, api_client: Any, sql: str
+        self,
+        cluster_id: int,
+        api_client: Any,
+        sql: str,
+        query_params: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]] | None, str | None]:
         pw = self._ch_password(cluster_id, api_client)
         if not pw:
             return None, "ClickHouse auth secret not found"
         path = _proxy_path("http", _CH_NAMESPACE, _CH_SERVICE, _CH_PORT, "")
         params = [("user", "otel"), ("password", pw), ("query", f"{sql} FORMAT JSON")]
+        if query_params:
+            for key, val in query_params.items():
+                params.append((f"param_{key}", val))
         try:
             raw = api_client.call_api(
                 resource_path=path,
@@ -1484,24 +1486,27 @@ class LlmObservabilityService:
         end_ms: int | None = None,
         start_ms: int | None = None,
         content_search: str | None = None,
-    ) -> str:
+    ) -> tuple[str, dict[str, str]]:
         end_v = int(end_ms) if end_ms is not None else int(time.time() * 1000)
         start_v = int(start_ms) if start_ms is not None else (end_v - self._range_s(range_) * 1000)
-        clauses = [f"ts_ms >= {start_v}", f"ts_ms <= {end_v}"]
+        clauses = ["ts_ms >= {start_ms:Int64}", "ts_ms <= {end_ms:Int64}"]
+        ch_params: dict[str, str] = {"start_ms": str(start_v), "end_ms": str(end_v)}
         if model:
-            clauses.append(f"model = '{_esc_sql(model)}'")
+            clauses.append("model = {model:String}")
+            ch_params["model"] = model
         if status:
-            clauses.append(f"toString(http_status) = '{_esc_sql(status)}'")
+            clauses.append("toString(http_status) = {status:String}")
+            ch_params["status"] = status
         if content_search:
-            esc = _esc_sql(content_search)
+            ch_params["content_search"] = content_search
             clauses.append(
-                f"(positionCaseInsensitive(model, '{esc}') > 0 "
-                f"OR positionCaseInsensitive(provider, '{esc}') > 0 "
-                f"OR positionCaseInsensitive(principal_id, '{esc}') > 0 "
-                f"OR positionCaseInsensitive(org_id, '{esc}') > 0 "
-                f"OR positionCaseInsensitive(request_id, '{esc}') > 0)"
+                "(positionCaseInsensitive(model, {content_search:String}) > 0 "
+                "OR positionCaseInsensitive(provider, {content_search:String}) > 0 "
+                "OR positionCaseInsensitive(principal_id, {content_search:String}) > 0 "
+                "OR positionCaseInsensitive(org_id, {content_search:String}) > 0 "
+                "OR positionCaseInsensitive(request_id, {content_search:String}) > 0)"
             )
-        return " AND ".join(clauses)
+        return " AND ".join(clauses), ch_params
 
     def _ok_ch(self, **data: Any) -> dict[str, Any]:
         return {
@@ -1519,7 +1524,7 @@ class LlmObservabilityService:
         model: str | None,
         status: str | None,
     ) -> dict[str, Any] | None:
-        where = self._ch_where(range_, model=model, status=status)
+        where, ch_params = self._ch_where(range_, model=model, status=status)
         sql = (
             "SELECT "
             "count() AS total_requests, "
@@ -1532,7 +1537,7 @@ class LlmObservabilityService:
             f"FROM otel.aigw_requests WHERE {where} "
             "AND if(model != '', model, if(served_model != '', served_model, '')) != ''"
         )
-        rows, err = self._ch_query(cluster_id, api_client, sql)
+        rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
         if err or not rows:
             return None
         r = rows[0]
@@ -1566,7 +1571,7 @@ class LlmObservabilityService:
         step_s = self._step_s(range_)
         step_ms = step_s * 1000
         end_s = (int(time.time()) // step_s) * step_s
-        where = self._ch_where(range_, model=model, status=status)
+        where, ch_params = self._ch_where(range_, model=model, status=status)
         bucket_expr = f"least(intDiv(ts_ms, {step_ms}) * {step_s}, {end_s})"
 
         def _all_buckets(rs: list[dict[str, Any]]) -> list[int]:
@@ -1584,7 +1589,7 @@ class LlmObservabilityService:
                 f"FROM otel.aigw_requests WHERE {where} "
                 "GROUP BY bucket_s ORDER BY bucket_s ASC"
             )
-            rows, err = self._ch_query(cluster_id, api_client, sql)
+            rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
             if err or rows is None:
                 return None
             buckets = _all_buckets(rows)
@@ -1610,7 +1615,7 @@ class LlmObservabilityService:
                 f"FROM otel.aigw_requests WHERE {where} "
                 "GROUP BY bucket_s ORDER BY bucket_s ASC"
             )
-            rows, err = self._ch_query(cluster_id, api_client, sql)
+            rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
             if err or rows is None:
                 return None
             buckets = _all_buckets(rows)
@@ -1634,7 +1639,7 @@ class LlmObservabilityService:
                 "AND if(model != '', model, if(served_model != '', served_model, '')) != '' "
                 "GROUP BY bucket_s, eff_model ORDER BY bucket_s ASC"
             )
-            rows, err = self._ch_query(cluster_id, api_client, sql)
+            rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
             if err or rows is None:
                 return None
             buckets = _all_buckets(rows)
@@ -1664,7 +1669,7 @@ class LlmObservabilityService:
                 f"FROM otel.aigw_requests WHERE {where} "
                 "GROUP BY bucket_s ORDER BY bucket_s ASC"
             )
-            rows, err = self._ch_query(cluster_id, api_client, sql)
+            rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
             if err or rows is None:
                 return None
             series = []
@@ -1691,7 +1696,7 @@ class LlmObservabilityService:
         step_s = self._step_s(range_)
         step_ms = step_s * 1000
         end_s = (int(time.time()) // step_s) * step_s
-        where = self._ch_where(range_, model=model, status=status)
+        where, ch_params = self._ch_where(range_, model=model, status=status)
         bucket_expr = f"least(intDiv(ts_ms, {step_ms}) * {step_s}, {end_s})"
         agg_map = {
             "cost": "sum(cost_usd_micros) / 1000000.0",
@@ -1706,7 +1711,7 @@ class LlmObservabilityService:
             f"FROM otel.aigw_requests WHERE {where} AND {eff_model_expr} != '' AND http_status > 0 "
             "GROUP BY bucket_s, eff_model, provider ORDER BY bucket_s ASC"
         )
-        rows, err = self._ch_query(cluster_id, api_client, sql)
+        rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
         if err or rows is None:
             return None
         if not rows:
@@ -1758,7 +1763,7 @@ class LlmObservabilityService:
         prev_start = cur_start - rng_ms
 
         def _query_window(s_ms: int, e_ms: int) -> dict[str, dict[str, float]] | None:
-            where = self._ch_where(range_, model=model, status=status, start_ms=s_ms, end_ms=e_ms)
+            where, ch_params = self._ch_where(range_, model=model, status=status, start_ms=s_ms, end_ms=e_ms)
             eff_model_expr = "if(model != '', model, if(served_model != '', served_model, ''))"
             sql = (
                 f"SELECT {eff_model_expr} AS eff_model, "
@@ -1769,7 +1774,7 @@ class LlmObservabilityService:
                 "countIf(http_status >= 200 AND http_status < 300) AS success "
                 f"FROM otel.aigw_requests WHERE {where} AND {eff_model_expr} != '' AND http_status > 0 GROUP BY eff_model"
             )
-            rows, err = self._ch_query(cluster_id, api_client, sql)
+            rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
             if err or rows is None:
                 return None
             out: dict[str, dict[str, float]] = {
@@ -1807,7 +1812,8 @@ class LlmObservabilityService:
         end: int | None,
     ) -> dict[str, Any] | None:
         end_ms = (end // 1_000_000) if end else None
-        where = self._ch_where(range_, model=model, status=status, end_ms=end_ms, content_search=content_search)
+        where, ch_params = self._ch_where(range_, model=model, status=status, end_ms=end_ms, content_search=content_search)
+        ch_params["limit_rows"] = str(int(limit))
         sql = (
             "SELECT ts_ms, request_id, tenant, org_id, team_id, principal_id, vk_id, "
             "model, provider, served_model, deployment_upstream, "
@@ -1815,9 +1821,9 @@ class LlmObservabilityService:
             "cost_usd_micros, cost_no_cache_usd_micros, finish_reason, http_status, latency_ms, "
             "`gen_ai.f5.identity_state` AS identity_state "
             f"FROM otel.aigw_requests WHERE {where} "
-            f"ORDER BY ts_ms DESC LIMIT {int(limit)}"
+            "ORDER BY ts_ms DESC LIMIT {limit_rows:UInt32}"
         )
-        ch_rows, err = self._ch_query(cluster_id, api_client, sql)
+        ch_rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
         if err or ch_rows is None:
             return None
         rows: list[dict[str, Any]] = []
@@ -1892,10 +1898,10 @@ class LlmObservabilityService:
         api_client: Any,
         range_: str,
     ) -> dict[str, Any] | None:
-        where = self._ch_where(range_)
+        where, ch_params = self._ch_where(range_)
         eff_model_expr = "if(model != '', model, if(served_model != '', served_model, ''))"
         sql = f"SELECT DISTINCT {eff_model_expr} AS eff_model, toString(http_status) AS status FROM otel.aigw_requests WHERE {where} AND {eff_model_expr} != '' AND http_status > 0"
-        rows, err = self._ch_query(cluster_id, api_client, sql)
+        rows, err = self._ch_query(cluster_id, api_client, sql, ch_params)
         if err or rows is None:
             return None
         models = sorted({str(r.get("eff_model")).strip() for r in rows if r.get("eff_model") and str(r.get("eff_model")).strip() != "unknown"})

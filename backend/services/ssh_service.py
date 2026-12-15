@@ -6,10 +6,15 @@ import io
 import logging
 
 import paramiko
-from paramiko import AutoAddPolicy, ECDSAKey, Ed25519Key, RSAKey, SSHClient
-from paramiko.ssh_exception import AuthenticationException, BadHostKeyException, NoValidConnectionsError, SSHException
+from paramiko import ECDSAKey, Ed25519Key, RSAKey, SSHClient
+from paramiko.ssh_exception import (
+    AuthenticationException,
+    BadHostKeyException,
+    NoValidConnectionsError,
+    SSHException,
+)
 
-from services.ssh.paramiko_utils import load_private_key_from_content
+from services.ssh.paramiko_utils import configure_ssh_host_key_policy, load_private_key_from_content
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +58,8 @@ class SSHService:
         password: str | None = None,
         private_key: str | None = None,
         passphrase: str | None = None,
-        timeout: int = 10
+        timeout: int = 10,
+        known_host_fingerprint: str | None = None,
     ) -> tuple[bool, str]:
         """
         Test SSH connection to a remote host
@@ -67,13 +73,14 @@ class SSHService:
             private_key: Private key content for key auth
             passphrase: Passphrase for encrypted private key
             timeout: Connection timeout in seconds
+            known_host_fingerprint: Optional pinned SSH host-key fingerprint
 
         Returns:
             tuple: (success, message)
         """
         try:
             client = SSHClient()
-            client.set_missing_host_key_policy(AutoAddPolicy())
+            configure_ssh_host_key_policy(client, known_host_fingerprint=known_host_fingerprint)
 
             if auth_type == "password":
                 if not password:
@@ -150,7 +157,8 @@ class SSHService:
         password: str | None = None,
         private_key: str | None = None,
         passphrase: str | None = None,
-        timeout: int = 30
+        timeout: int = 30,
+        known_host_fingerprint: str | None = None,
     ) -> dict:
         """
         Execute a command on a remote host via SSH
@@ -165,13 +173,14 @@ class SSHService:
             private_key: Private key content for key auth
             passphrase: Passphrase for encrypted private key
             timeout: Command timeout in seconds
+            known_host_fingerprint: Optional pinned SSH host-key fingerprint
 
         Returns:
             dict: Command execution result with stdout, stderr, exit_code
         """
         try:
             client = SSHClient()
-            client.set_missing_host_key_policy(AutoAddPolicy())
+            configure_ssh_host_key_policy(client, known_host_fingerprint=known_host_fingerprint)
 
             # Connect using appropriate auth method
             if auth_type == "password":
@@ -425,7 +434,7 @@ class SSHService:
 
             # 2. Connect with password
             client = SSHClient()
-            client.set_missing_host_key_policy(AutoAddPolicy())
+            configure_ssh_host_key_policy(client)
 
             try:
                 client.connect(
@@ -482,7 +491,7 @@ class SSHService:
 
             # 4. Verify key auth works by reconnecting with the new key
             verify_client = SSHClient()
-            verify_client.set_missing_host_key_policy(AutoAddPolicy())
+            configure_ssh_host_key_policy(verify_client)
             key_file = io.StringIO(private_key)
             pkey = Ed25519Key.from_private_key(key_file)
 

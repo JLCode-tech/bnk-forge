@@ -928,8 +928,12 @@ class RshimService:
                 jumphost_client.close()
                 raise
 
+        from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
         host_client = paramiko.SSHClient()
-        host_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_ssh_host_key_policy(
+            host_client, known_host_fingerprint=cred.get("known_host_fingerprint")
+        )
         try:
             _connect(host_client, dpu.host_node_ip, cred, sock=sock)
         except Exception:
@@ -1034,8 +1038,12 @@ def _resolve_host_credential(db: Session, dpu: Dpu) -> dict[str, Any]:
 # ─── Paramiko plumbing ──────────────────────────────────────────────────────
 
 def _connect_jumphost(jumphost_cred: dict[str, Any]) -> paramiko.SSHClient:
+    from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(
+        client, known_host_fingerprint=jumphost_cred.get("known_host_fingerprint")
+    )
     # resolve_project_jumphost_cred already decrypted — use decrypt_value only
     # if fields were stored encrypted here. The cred dict is already plaintext.
     _connect(client, jumphost_cred["host"], jumphost_cred)

@@ -216,8 +216,10 @@ def _run_dpu_pings(
             )
             return []
 
+        from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
         dpu_client = paramiko.SSHClient()
-        dpu_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_ssh_host_key_policy(dpu_client)
         try:
             dpu_client.connect(
                 os_ip, username=os_user, password=os_pw, sock=channel,

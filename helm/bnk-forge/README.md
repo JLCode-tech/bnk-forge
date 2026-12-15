@@ -2,7 +2,7 @@
 
 Deploys BNK-Forge (api, worker, beat, frontend, proxy, mcp + Postgres + Redis)
 to Kubernetes. Images are pulled from the registry configured via
-`global.imageRegistry` (default: `ghcr.io/f5devcentral`).
+`global.imageRegistry` (default: `ghcr.io/jlcode-tech`).
 
 ## Quick start
 
@@ -10,7 +10,7 @@ to Kubernetes. Images are pulled from the registry configured via
 kubectl create namespace bnk-forge
 
 # Only needed for a private registry (e.g. an internal mirror). The default
-# ghcr.io/f5devcentral images are public and need no pull secret.
+# ghcr.io/jlcode-tech images are public and need no pull secret.
 kubectl -n bnk-forge create secret docker-registry registry-pull \
   --docker-server=<your-registry> \
   --docker-username=<your-user> \

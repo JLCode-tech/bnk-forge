@@ -27,7 +27,7 @@ import paramiko
 from sqlalchemy.orm import Session
 
 from core.encryption import decrypt_value
-from services.ssh.paramiko_utils import load_private_key_from_content
+from services.ssh.paramiko_utils import configure_ssh_host_key_policy, load_private_key_from_content
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,7 @@ def resolve_project_jumphost_cred(db: Session, project_id: int) -> dict[str, Any
         "password": decrypt_value(cred.password_encrypted) if cred.password_encrypted else None,
         "private_key": decrypt_value(cred.private_key_encrypted) if cred.private_key_encrypted else None,
         "key_passphrase": decrypt_value(cred.key_passphrase_encrypted) if cred.key_passphrase_encrypted else None,
+        "known_host_fingerprint": getattr(cred, "known_host_fingerprint", None),
     }
 
 
@@ -65,7 +66,9 @@ def open_jumphost_ssh_client(jumphost_cred: dict, *, timeout: int = 15) -> param
     Caller owns the returned client and must `close()` it.
     """
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(
+        client, known_host_fingerprint=jumphost_cred.get("known_host_fingerprint")
+    )
     pkey = None
     auth_type = (jumphost_cred.get("auth_type") or "key").lower()
     if auth_type == "key" and jumphost_cred.get("private_key"):
@@ -106,7 +109,7 @@ def ssh_connect_to_bmc(
     """
     if jumphost_cred is None:
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_ssh_host_key_policy(client)
         client.connect(
             host, username=username, password=password, timeout=timeout,
             allow_agent=False, look_for_keys=False,
@@ -126,7 +129,7 @@ def ssh_connect_to_bmc(
         raise
 
     bmc = paramiko.SSHClient()
-    bmc.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(bmc)
     try:
         bmc.connect(
             host, username=username, password=password, timeout=timeout,

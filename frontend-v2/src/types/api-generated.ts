@@ -11000,21 +11000,6 @@ export interface paths {
         /**
          * Renew License Endpoint
          * @description Renew or switch a BNK license.
-         *
-         *     Default (force=false): Clean license switch via CWC /reactivate API.
-         *       - No CWC downtime, telemetry history preserved.
-         *       - Validates JWKS ConfigMap and patches if needed.
-         *       - Patches JWT into cpcl-config-cm for persistence.
-         *       - Sends JWT to CWC /reactivate endpoint.
-         *
-         *     Force (force=true): Nuclear renewal for broken CWC state.
-         *       - Deletes all CPCL state secrets (resets licensing state machine).
-         *       - Restarts CWC pod (~2 min downtime).
-         *       - Reactivates with new JWT.
-         *       - Use only when CWC is unresponsive or in a wedged state.
-         *
-         *     Use this for license renewals (eval or paid). For first-time activation
-         *     where no previous license state exists, use POST /activate instead.
          */
         post: operations["renew_license_endpoint_api_licensing__cluster_id__renew_post"];
         delete?: never;
@@ -11035,10 +11020,6 @@ export interface paths {
         /**
          * Post License Receipt Endpoint
          * @description Send a signed manifest (receipt) back to CWC.
-         *
-         *     After downloading the telemetry report (/report), sending it to
-         *     the F5 licensing server, and receiving a signed manifest back,
-         *     use this endpoint to deliver the manifest to CWC.
          */
         post: operations["post_license_receipt_endpoint_api_licensing__cluster_id__receipt_post"];
         delete?: never;
@@ -11059,13 +11040,6 @@ export interface paths {
         /**
          * Validate Jwks Endpoint
          * @description Validate and fix the JWKS ConfigMap (cpcl-key-cm) on a cluster.
-         *
-         *     The FLO Helm chart creates cpcl-key-cm with placeholder JWKS values
-         *     when license.modulus and license.x5c are not set. This causes all
-         *     licensing to fail with "illegal base64 data at input byte 0".
-         *
-         *     This endpoint checks the ConfigMap and patches it with real F5 public
-         *     keys if needed. Idempotent — safe to call repeatedly.
          */
         post: operations["validate_jwks_endpoint_api_licensing__cluster_id__validate_jwks_post"];
         delete?: never;
@@ -11124,11 +11098,6 @@ export interface paths {
         /**
          * Get Cwc Status Endpoint
          * @description Full CWC connectivity and certificate status check.
-         *
-         *     Returns: certs_mounted, cwc_service_found, cwc_reachable, setup_complete,
-         *     cert_manager_available, and the full CWC /status response if reachable.
-         *     Cached for 120 seconds (cleared by CWC setup and license changes); pass
-         *     force=true to bypass the cache.
          */
         get: operations["get_cwc_status_endpoint_api_licensing__cluster_id__cwc_status_get"];
         put?: never;
@@ -21356,6 +21325,11 @@ export interface components {
             status_code: number;
             /** Success */
             success: boolean;
+            /**
+             * Simulated
+             * @default false
+             */
+            simulated: boolean;
             /** Route Name */
             route_name: string;
             /** Listener Port */

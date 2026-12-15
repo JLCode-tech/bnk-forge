@@ -79,7 +79,7 @@ redis:
   enabled: true
   image:
     repository: redis
-    tag: "7-alpine"
+    tag: "7.4-alpine"
   service:
     port: 6379
   persistence:

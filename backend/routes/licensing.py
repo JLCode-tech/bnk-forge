@@ -23,7 +23,7 @@ from kubernetes import client as k8s_client
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from database import get_db, release_db_session
+from database import get_db, release_db_session, thread_db_scope
 from models import KubernetesCluster, User
 from routes.auth import (
     is_cluster_mutable,
@@ -192,6 +192,15 @@ class CWCAPISetupResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _lookup_connected_operator_id(db: Session, cluster_id: int) -> str | None:
+    with thread_db_scope(db) as worker_db:
+        operator = get_operator_for_cluster(worker_db, cluster_id)
+        if not operator:
+            return None
+        operator_id = str(operator.operator_id)
+    return operator_id if operator_connections.is_connected(operator_id) else None
+
+
 async def _try_operator_dispatch(
     db: Session,
     cluster_id: int,
@@ -205,19 +214,12 @@ async def _try_operator_dispatch(
 
     Returns the result dict if an operator is available and the command succeeds.
     Returns None if no operator is connected (caller should fall back to legacy).
-    Raises HTTPException if the operator IS connected but the command fails
-    with a non-recoverable error.
     """
-    operator = get_operator_for_cluster(db, cluster_id)
-    if not operator:
-        return None
-
-    operator_id = operator.operator_id
-    if not operator_connections.is_connected(operator_id):
-        return None
-
     if release_before_io:
         release_db_session(db)
+    operator_id = await asyncio.to_thread(_lookup_connected_operator_id, db, cluster_id)
+    if not operator_id:
+        return None
 
     try:
         result = await operator_connections.send_command(
@@ -227,7 +229,6 @@ async def _try_operator_dispatch(
         )
         return result
     except (ConnectionError, TimeoutError) as e:
-        # Operator was connected but command failed — log and fall back to legacy
         logger.warning(
             f"Operator dispatch failed for {action} on cluster {cluster_id}: {e}. Falling back to legacy CWC path."
         )
@@ -402,17 +403,25 @@ async def get_license_status_endpoint(
     """Get CWC license and telemetry status for a cluster."""
     from core.cache import cache
 
-    cluster_obj = db.get(KubernetesCluster, cluster_id) if isinstance(user, User) else None
-    can_mutate = bool(
-        cluster_obj is not None and isinstance(user, User) and is_cluster_mutable(user, cluster_obj, db)
-    )
+    def _check_can_mutate() -> bool:
+        if not isinstance(user, User):
+            return False
+        with thread_db_scope(db) as worker_db:
+            cluster_obj = worker_db.get(KubernetesCluster, cluster_id)
+            return bool(cluster_obj is not None and is_cluster_mutable(user, cluster_obj, worker_db))
+
+    release_db_session(db)
+    can_mutate = await asyncio.to_thread(_check_can_mutate)
     allow_create_pod = (create_client_pod or force) and can_mutate
     cache_key = f"license:status:{cluster_id}"
     if not force:
         cached = cache.get(cache_key)
         if cached is not None and not (allow_create_pod and cached.get("client_pod_running") is False):
-            release_db_session(db)
             return cached
+
+    def _sync_in_thread(payload: dict) -> None:
+        with thread_db_scope(db) as worker_db:
+            _sync_license_status_if_changed(worker_db, cluster_id, payload)
 
     # Try operator path
     result = await _try_operator_dispatch(
@@ -429,43 +438,41 @@ async def get_license_status_endpoint(
             )
         response = {**result, "operator_dispatch": True}
         cache.set(cache_key, response, ttl_seconds=120)
-        _sync_license_status_if_changed(db, cluster_id, response)
+        await asyncio.to_thread(_sync_in_thread, response)
         return response
 
-    # Legacy fallback (with passive License CR + cached DB fallback when CWC pod/creds unavailable)
-    k8s_service = KubernetesService(db)
-    try:
-        response = await asyncio.to_thread(
-            legacy_get_license_status,
-            k8s_service,
-            cluster_id,
-            force=force,
-            allow_create_pod=allow_create_pod,
-        )
-        if not response.get("success") and response.get("installed") is not False:
-            fallback = await asyncio.to_thread(_resolve_passive_license_fallback, cluster_obj, k8s_service)
-            if fallback is not None:
-                cache.set(cache_key, fallback, ttl_seconds=60)
-                release_db_session(db)
-                return fallback
-        if response.get("success") or response.get("installed") is False:
-            _sync_license_status_if_changed(db, cluster_id, response)
-        else:
-            release_db_session(db)
-        return response
-    except Exception as e:
-        fallback = await asyncio.to_thread(_resolve_passive_license_fallback, cluster_obj, k8s_service)
-        if fallback is not None:
-            cache.set(cache_key, fallback, ttl_seconds=60)
-            release_db_session(db)
-            return fallback
-        release_db_session(db)
-        if isinstance(e, QKViewError):
-            raise HTTPException(
-                status_code=e.status_code or 502,
-                detail=str(e),
-            )
-        raise
+    def _legacy_status_worker() -> dict:
+        with thread_db_scope(db) as worker_db:
+            cluster_obj = worker_db.get(KubernetesCluster, cluster_id) if isinstance(user, User) else None
+            k8s_service = KubernetesService(worker_db)
+            try:
+                resp = legacy_get_license_status(
+                    k8s_service,
+                    cluster_id,
+                    force=force,
+                    allow_create_pod=allow_create_pod,
+                )
+                if not resp.get("success") and resp.get("installed") is not False:
+                    fallback = _resolve_passive_license_fallback(cluster_obj, k8s_service)
+                    if fallback is not None:
+                        cache.set(cache_key, fallback, ttl_seconds=60)
+                        return fallback
+                if resp.get("success") or resp.get("installed") is False:
+                    _sync_license_status_if_changed(worker_db, cluster_id, resp)
+                return resp
+            except Exception as e:
+                fallback = _resolve_passive_license_fallback(cluster_obj, k8s_service)
+                if fallback is not None:
+                    cache.set(cache_key, fallback, ttl_seconds=60)
+                    return fallback
+                if isinstance(e, QKViewError):
+                    raise HTTPException(
+                        status_code=e.status_code or 502,
+                        detail=str(e),
+                    ) from e
+                raise
+
+    return await asyncio.to_thread(_legacy_status_worker)
 
 
 @router.get(
@@ -486,14 +493,13 @@ async def get_license_report_endpoint(
     """
     from core.cache import cache
 
+    release_db_session(db)
     cache_key = f"license:report:{cluster_id}"
     if not force:
         cached = cache.get(cache_key)
         if cached is not None:
-            release_db_session(db)
             return cached
 
-    # Try operator path
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -511,18 +517,18 @@ async def get_license_report_endpoint(
         cache.set(cache_key, response, ttl_seconds=60)
         return response
 
-    # Legacy fallback
+    def _legacy_report_worker() -> dict:
+        with thread_db_scope(db) as worker_db:
+            k8s_service = KubernetesService(worker_db)
+            return legacy_get_license_report(k8s_service, cluster_id, force=force)
+
     try:
-        k8s_service = KubernetesService(db)
-        res = await asyncio.to_thread(legacy_get_license_report, k8s_service, cluster_id, force=force)
-        release_db_session(db)
-        return res
+        return await asyncio.to_thread(_legacy_report_worker)
     except QKViewError as e:
-        release_db_session(db)
         raise HTTPException(
             status_code=e.status_code or 502,
             detail=str(e),
-        )
+        ) from e
 
 
 @router.post(
@@ -545,7 +551,14 @@ async def activate_license_endpoint(
     from core.cache import cache
     from services.stack_verification_service import sync_cluster_verification_to_stacks
 
-    # Try operator path
+    def _sync_verification(cwc_payload: dict, response_kind: str) -> None:
+        with thread_db_scope(db) as worker_db:
+            sync_cluster_verification_to_stacks(
+                worker_db, cluster_id, cwc_payload=cwc_payload, response_kind=response_kind
+            )
+            worker_db.commit()
+
+    release_db_session(db)
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -554,8 +567,7 @@ async def activate_license_endpoint(
     )
     if result is not None:
         if not result.get("success"):
-            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, response_kind="mutation")
-            db.commit()
+            await asyncio.to_thread(_sync_verification, result, "mutation")
             raise HTTPException(
                 status_code=502,
                 detail=result.get("error_message", "Failed to activate license"),
@@ -564,22 +576,25 @@ async def activate_license_endpoint(
         cache.delete(f"license:report:{cluster_id}")
         status_res = await _try_operator_dispatch(db, cluster_id, "cwc_license_status")
         if isinstance(status_res, dict) and status_res.get("success"):
-            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=status_res, response_kind="status")
+            await asyncio.to_thread(_sync_verification, status_res, "status")
         else:
-            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, response_kind="mutation")
-        db.commit()
+            await asyncio.to_thread(_sync_verification, result, "mutation")
         return {**result, "operator_dispatch": True}
 
-    # Legacy fallback
+    def _legacy_activate_worker() -> dict:
+        with thread_db_scope(db) as worker_db:
+            k8s_service = KubernetesService(worker_db)
+            res = legacy_activate_license(k8s_service, cluster_id, request.jwt)
+            worker_db.commit()
+            return res
+
     try:
-        k8s_service = KubernetesService(db)
-        result = await asyncio.to_thread(legacy_activate_license, k8s_service, cluster_id, request.jwt)
+        result = await asyncio.to_thread(_legacy_activate_worker)
     except QKViewError as e:
         raise HTTPException(
             status_code=e.status_code or 502,
             detail=str(e),
-        )
-    db.commit()
+        ) from e
     if not result.get("success"):
         raise HTTPException(
             status_code=502,
@@ -602,26 +617,18 @@ async def renew_license_endpoint(
 ):
     """
     Renew or switch a BNK license.
-
-    Default (force=false): Clean license switch via CWC /reactivate API.
-      - No CWC downtime, telemetry history preserved.
-      - Validates JWKS ConfigMap and patches if needed.
-      - Patches JWT into cpcl-config-cm for persistence.
-      - Sends JWT to CWC /reactivate endpoint.
-
-    Force (force=true): Nuclear renewal for broken CWC state.
-      - Deletes all CPCL state secrets (resets licensing state machine).
-      - Restarts CWC pod (~2 min downtime).
-      - Reactivates with new JWT.
-      - Use only when CWC is unresponsive or in a wedged state.
-
-    Use this for license renewals (eval or paid). For first-time activation
-    where no previous license state exists, use POST /activate instead.
     """
-    # Try operator path
     from core.cache import cache
     from services.stack_verification_service import sync_cluster_verification_to_stacks
 
+    def _sync_verification(cwc_payload: dict, response_kind: str) -> None:
+        with thread_db_scope(db) as worker_db:
+            sync_cluster_verification_to_stacks(
+                worker_db, cluster_id, cwc_payload=cwc_payload, response_kind=response_kind
+            )
+            worker_db.commit()
+
+    release_db_session(db)
     action = "cwc_license_force_renew" if request.force else "cwc_license_renew"
     timeout = 180.0 if request.force else 60.0
     result = await _try_operator_dispatch(
@@ -633,8 +640,7 @@ async def renew_license_endpoint(
     )
     if result is not None:
         if not result.get("success"):
-            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, response_kind="mutation")
-            db.commit()
+            await asyncio.to_thread(_sync_verification, result, "mutation")
             raise HTTPException(
                 status_code=502,
                 detail=result.get("error_message", "Failed to renew license"),
@@ -643,28 +649,25 @@ async def renew_license_endpoint(
         cache.delete(f"license:report:{cluster_id}")
         status_res = await _try_operator_dispatch(db, cluster_id, "cwc_license_status")
         if isinstance(status_res, dict) and status_res.get("success"):
-            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=status_res, response_kind="status")
+            await asyncio.to_thread(_sync_verification, status_res, "status")
         else:
-            sync_cluster_verification_to_stacks(db, cluster_id, cwc_payload=result, response_kind="mutation")
-        db.commit()
+            await asyncio.to_thread(_sync_verification, result, "mutation")
         return {**result, "operator_dispatch": True}
 
-    # Legacy fallback
+    def _legacy_renew_worker() -> dict:
+        with thread_db_scope(db) as worker_db:
+            k8s_service = KubernetesService(worker_db)
+            res = legacy_renew_license(k8s_service, cluster_id, request.jwt, force=request.force)
+            worker_db.commit()
+            return res
+
     try:
-        k8s_service = KubernetesService(db)
-        result = await asyncio.to_thread(
-            legacy_renew_license,
-            k8s_service,
-            cluster_id,
-            request.jwt,
-            force=request.force,
-        )
+        result = await asyncio.to_thread(_legacy_renew_worker)
     except QKViewError as e:
         raise HTTPException(
             status_code=e.status_code or 502,
             detail=str(e),
-        )
-    db.commit()
+        ) from e
     if not result.get("success"):
         raise HTTPException(
             status_code=502,
@@ -687,15 +690,18 @@ async def post_license_receipt_endpoint(
 ):
     """
     Send a signed manifest (receipt) back to CWC.
-
-    After downloading the telemetry report (/report), sending it to
-    the F5 licensing server, and receiving a signed manifest back,
-    use this endpoint to deliver the manifest to CWC.
     """
     from core.cache import cache
     from services.stack_verification_service import sync_cluster_verification_to_stacks
 
-    # Try operator path
+    def _sync_receipt(cwc_payload: dict) -> None:
+        with thread_db_scope(db) as worker_db:
+            sync_cluster_verification_to_stacks(
+                worker_db, cluster_id, cwc_payload=cwc_payload, is_receipt=True, response_kind="receipt"
+            )
+            worker_db.commit()
+
+    release_db_session(db)
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -703,10 +709,7 @@ async def post_license_receipt_endpoint(
         payload={"manifest": request.manifest},
     )
     if result is not None:
-        sync_cluster_verification_to_stacks(
-            db, cluster_id, cwc_payload=result, is_receipt=True, response_kind="receipt"
-        )
-        db.commit()
+        await asyncio.to_thread(_sync_receipt, result)
         if not result.get("success"):
             raise HTTPException(
                 status_code=502,
@@ -715,21 +718,20 @@ async def post_license_receipt_endpoint(
         cache.delete(f"license:report:{cluster_id}")
         return {**result, "operator_dispatch": True}
 
-    # Legacy fallback
+    def _legacy_receipt_worker() -> dict:
+        with thread_db_scope(db) as worker_db:
+            k8s_service = KubernetesService(worker_db)
+            res = legacy_post_license_receipt(k8s_service, cluster_id, request.manifest)
+            worker_db.commit()
+            return res
+
     try:
-        k8s_service = KubernetesService(db)
-        result = await asyncio.to_thread(
-            legacy_post_license_receipt,
-            k8s_service,
-            cluster_id,
-            request.manifest,
-        )
+        result = await asyncio.to_thread(_legacy_receipt_worker)
     except QKViewError as e:
         raise HTTPException(
             status_code=e.status_code or 502,
             detail=str(e),
-        )
-    db.commit()
+        ) from e
     if not result.get("success"):
         raise HTTPException(
             status_code=502,
@@ -750,13 +752,6 @@ def validate_jwks_endpoint(
 ):
     """
     Validate and fix the JWKS ConfigMap (cpcl-key-cm) on a cluster.
-
-    The FLO Helm chart creates cpcl-key-cm with placeholder JWKS values
-    when license.modulus and license.x5c are not set. This causes all
-    licensing to fail with "illegal base64 data at input byte 0".
-
-    This endpoint checks the ConfigMap and patches it with real F5 public
-    keys if needed. Idempotent — safe to call repeatedly.
     """
     try:
         k8s_service = KubernetesService(db)
@@ -768,7 +763,7 @@ def validate_jwks_endpoint(
         raise HTTPException(
             status_code=e.status_code or 502,
             detail=str(e),
-        )
+        ) from e
 
 
 @router.get(
@@ -781,6 +776,7 @@ async def get_cwc_setup_status_endpoint(
     db: Session = Depends(get_db),
 ):
     """Check whether shared CWC API mTLS setup has been completed."""
+    release_db_session(db)
     result = await _try_operator_dispatch(db, cluster_id, "cwc_check_status")
     if result is not None:
         return {
@@ -795,9 +791,13 @@ async def get_cwc_setup_status_endpoint(
             "operator_dispatch": True,
         }
 
-    k8s_service = KubernetesService(db)
+    def _legacy_setup_status_worker() -> dict:
+        with thread_db_scope(db) as worker_db:
+            k8s_service = KubernetesService(worker_db)
+            return legacy_check_cwc_api_setup_status(k8s_service, cluster_id)
+
     try:
-        return await asyncio.to_thread(legacy_check_cwc_api_setup_status, k8s_service, cluster_id)
+        return await asyncio.to_thread(_legacy_setup_status_worker)
     except Exception as e:
         return {
             "setup_complete": False,
@@ -819,6 +819,7 @@ async def run_cwc_setup_endpoint(
     db: Session = Depends(get_db),
 ):
     """Run one-time cert-manager setup for the shared CWC REST API mTLS certs."""
+    release_db_session(db)
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -834,8 +835,12 @@ async def run_cwc_setup_endpoint(
         invalidate_license_status(cluster_id)
         return {**result, "operator_dispatch": True}
 
-    k8s_service = KubernetesService(db)
-    return await asyncio.to_thread(legacy_setup_cwc_api_certs, k8s_service, cluster_id)
+    def _legacy_run_setup_worker() -> dict:
+        with thread_db_scope(db) as worker_db:
+            k8s_service = KubernetesService(worker_db)
+            return legacy_setup_cwc_api_certs(k8s_service, cluster_id)
+
+    return await asyncio.to_thread(_legacy_run_setup_worker)
 
 
 @router.get(
@@ -850,21 +855,16 @@ async def get_cwc_status_endpoint(
 ):
     """
     Full CWC connectivity and certificate status check.
-
-    Returns: certs_mounted, cwc_service_found, cwc_reachable, setup_complete,
-    cert_manager_available, and the full CWC /status response if reachable.
-    Cached for 120 seconds (cleared by CWC setup and license changes); pass
-    force=true to bypass the cache.
     """
     from core.cache import cache
 
+    release_db_session(db)
     cache_key = f"cwc:status:{cluster_id}"
     if not force:
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
 
-    # Try operator path
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -877,67 +877,65 @@ async def get_cwc_status_endpoint(
             cache.set(cache_key, response, ttl_seconds=120)
         return response
 
-    # Legacy fallback — check CWC availability + cert-manager via kubeconfig off the event loop
     def _legacy_cwc_status():
-        k8s_service = KubernetesService(db)
-        available = legacy_check_cwc_available(k8s_service, cluster_id)
-        cwc_found = available.get("available", False)
+        with thread_db_scope(db) as worker_db:
+            k8s_service = KubernetesService(worker_db)
+            available = legacy_check_cwc_available(k8s_service, cluster_id)
+            cwc_found = available.get("available", False)
 
-        # Also check cert-manager availability (ClusterIssuer exists)
-        cert_manager_ok = False
-        api_client = None
-        try:
-            cluster = k8s_service.get_cluster(cluster_id)
-            api_client = k8s_service.load_kubeconfig(cluster)
-            from services.qkview_service import _check_cert_manager_available
-
-            cert_manager_ok = _check_cert_manager_available(api_client)
-        except Exception:
-            pass
-
-        # Also check if the CWC licensing cert (cwc-license-certs) exists.
-        cwc_license_certs_ok = False
-        avail_msg = available.get("message", "")
-        is_read_only = bool(available.get("read_only")) or "403" in avail_msg or "forbidden" in avail_msg.lower()
-        cwc_service_found = cwc_found or "No CWC mTLS certificates found" in avail_msg
-        if (
-            api_client is not None
-            and not is_read_only
-            and (cwc_service_found or "not found in any namespace" not in avail_msg)
-        ):
+            cert_manager_ok = False
+            api_client = None
             try:
-                from services.qkview_service import (
-                    CWC_LICENSE_CERTS_SECRET,
-                    _detect_cwc_namespace,
-                    _secret_exists,
-                )
+                cluster = k8s_service.get_cluster(cluster_id)
+                api_client = k8s_service.load_kubeconfig(cluster)
+                from services.qkview_service import _check_cert_manager_available
 
-                cwc_ns = _detect_cwc_namespace(api_client)
-                cwc_license_certs_ok = _secret_exists(api_client, CWC_LICENSE_CERTS_SECRET, cwc_ns)
+                cert_manager_ok = _check_cert_manager_available(api_client)
             except Exception:
                 pass
 
-        resp = {
-            "cwc_service_found": cwc_service_found,
-            "cwc_reachable": cwc_found,
-            "certs_mounted": cwc_found or cwc_license_certs_ok,
-            "setup_complete": cwc_found,
-            "cert_manager_available": cert_manager_ok,
-            "message": avail_msg,
-        }
+            cwc_license_certs_ok = False
+            avail_msg = available.get("message", "")
+            is_read_only = bool(available.get("read_only")) or "403" in avail_msg or "forbidden" in avail_msg.lower()
+            cwc_service_found = cwc_found or "No CWC mTLS certificates found" in avail_msg
+            if (
+                api_client is not None
+                and not is_read_only
+                and (cwc_service_found or "not found in any namespace" not in avail_msg)
+            ):
+                try:
+                    from services.qkview_service import (
+                        CWC_LICENSE_CERTS_SECRET,
+                        _detect_cwc_namespace,
+                        _secret_exists,
+                    )
 
-        status_ok = True
-        if cwc_found:
-            try:
-                status_payload = legacy_get_license_status(k8s_service, cluster_id, force=force)
-                resp["status"] = status_payload
-                if status_payload.get("client_pod_running") is False or status_payload.get("read_only") is True:
-                    resp["cwc_reachable"] = False
-            except Exception as status_err:
-                status_ok = False
-                logger.debug("Could not fetch CWC /status payload: %s", status_err)
+                    cwc_ns = _detect_cwc_namespace(api_client)
+                    cwc_license_certs_ok = _secret_exists(api_client, CWC_LICENSE_CERTS_SECRET, cwc_ns)
+                except Exception:
+                    pass
 
-        return resp, cwc_service_found, status_ok
+            resp = {
+                "cwc_service_found": cwc_service_found,
+                "cwc_reachable": cwc_found,
+                "certs_mounted": cwc_found or cwc_license_certs_ok,
+                "setup_complete": cwc_found,
+                "cert_manager_available": cert_manager_ok,
+                "message": avail_msg,
+            }
+
+            status_ok = True
+            if cwc_found:
+                try:
+                    status_payload = legacy_get_license_status(k8s_service, cluster_id, force=force)
+                    resp["status"] = status_payload
+                    if status_payload.get("client_pod_running") is False or status_payload.get("read_only") is True:
+                        resp["cwc_reachable"] = False
+                except Exception as status_err:
+                    status_ok = False
+                    logger.debug("Could not fetch CWC /status payload: %s", status_err)
+
+            return resp, cwc_service_found, status_ok
 
     try:
         response, _cwc_found, status_ok = await asyncio.to_thread(_legacy_cwc_status)
