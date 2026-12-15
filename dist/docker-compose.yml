@@ -175,6 +175,8 @@ services:
   docker-socket-proxy:
     image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     container_name: bnk-forge-docker-socket-proxy
+    networks:
+      - bnk-forge-socket-proxy
     # NOT network_mode: host — under host networking the proxy would bind
     # 0.0.0.0:2375 on the server (a root-equivalent surface). Instead publish
     # ONLY to the host loopback; the host-net services reach it at
@@ -529,6 +531,15 @@ services:
 # 29.x), so declaring it here would create nothing and every artifact step would
 # die with "network not found". install.sh creates it. The DockerRunner attaches
 # steps to it by name — see CONTAINER_ARTIFACT_NETWORK.
+#
+# Conversely, docker-socket-proxy is bridge-networked and MUST attach to a
+# dedicated host-route-safe external bridge network (bnk-forge-socket-proxy),
+# separate from bnk-forge-artifacts so untrusted artifact steps cannot reach
+# :2375, while preventing Docker Compose from implicitly creating a default
+# bridge network on 172.18.0.0/16 (which collides with VPN/management routes).
+networks:
+  bnk-forge-socket-proxy:
+    external: true
 
 volumes:
   module_catalog:

@@ -51,9 +51,10 @@
 set -u
 
 ARTIFACT_NETWORK="${ARTIFACT_NETWORK:-bnk-forge-artifacts}"
-DEFAULT_CANDIDATES="10.200.0.0/24 192.168.200.0/24 10.213.37.0/24 172.31.255.0/24"
+SOCKET_PROXY_NETWORK="${SOCKET_PROXY_NETWORK:-bnk-forge-socket-proxy}"
+DEFAULT_CANDIDATES="10.200.0.0/24 10.200.1.0/24 192.168.200.0/24 192.168.201.0/24 10.213.37.0/24 172.31.255.0/24"
 
-# ---- .env (CWD) — read only the two ARTIFACT_NETWORK_* keys; never source ----
+# ---- .env (CWD) — read only the three network keys; never source ----
 # Env vars always win: only consulted when the variable isn't already set.
 _env_key() {
   key="$1"
@@ -67,6 +68,10 @@ if [ -z "${ARTIFACT_NETWORK_SUBNET+x}" ]; then
   _v="$(_env_key ARTIFACT_NETWORK_SUBNET)"
   [ -n "$_v" ] && ARTIFACT_NETWORK_SUBNET="$_v"
 fi
+if [ -z "${SOCKET_PROXY_NETWORK_SUBNET+x}" ]; then
+  _v="$(_env_key SOCKET_PROXY_NETWORK_SUBNET)"
+  [ -n "$_v" ] && SOCKET_PROXY_NETWORK_SUBNET="$_v"
+fi
 if [ -z "${ARTIFACT_NETWORK_SUBNET_CANDIDATES+x}" ]; then
   _v="$(_env_key ARTIFACT_NETWORK_SUBNET_CANDIDATES)"
   [ -n "$_v" ] && ARTIFACT_NETWORK_SUBNET_CANDIDATES="$_v"
@@ -74,6 +79,7 @@ fi
 unset _v
 
 ARTIFACT_NETWORK_SUBNET="${ARTIFACT_NETWORK_SUBNET:-}"
+SOCKET_PROXY_NETWORK_SUBNET="${SOCKET_PROXY_NETWORK_SUBNET:-}"
 ARTIFACT_NETWORK_SUBNET_CANDIDATES="${ARTIFACT_NETWORK_SUBNET_CANDIDATES:-$DEFAULT_CANDIDATES}"
 
 # ---- CIDR overlap math (pure awk, no bc/python; portable to BSD/GNU awk) ----
@@ -133,12 +139,29 @@ _candidate_is_clean() {
 _select_candidate() {
   candidates="$1"; exclude="$2"; collisions="$3"
   for cand in $candidates; do
+    # shellcheck disable=SC2086
     if _candidate_is_clean "$cand" "$exclude" $collisions; then
       echo "$cand"
       return 0
     fi
   done
   echo "auto"
+}
+
+# _select_n_candidates COUNT "CAND1 CAND2 ..." "COLLISION1 COLLISION2 ..."
+#   Prints COUNT space-separated disjoint candidates (or "auto" per exhausted
+#   slot), feeding each chosen CIDR into collisions so bnk-forge-artifacts and
+#   bnk-forge-socket-proxy never share a subnet.
+_select_n_candidates() {
+  count="$1"; candidates="$2"; collisions="$3"
+  out=""; idx=0
+  while [ "$idx" -lt "$count" ]; do
+    pick="$(_select_candidate "$candidates" "" "$collisions")"
+    out="${out:+$out }$pick"
+    [ "$pick" != "auto" ] && collisions="${collisions:+$collisions }$pick"
+    idx=$((idx + 1))
+  done
+  echo "$out"
 }
 
 self_test() {
@@ -190,6 +213,14 @@ self_test() {
   _case_select "real collision (not the excluded subnet) still skips candidate" \
     "10.200.0.0/24 192.168.200.0/24" "10.200.0.0/24" "10.200.0.128/25" \
     "192.168.200.0/24"
+
+  _case_multi() {
+    got="$(_select_n_candidates 2 "$2" "$3")"
+    if [ "$got" = "$4" ]; then ok=$((ok + 1)); echo "PASS: $1 -> $got"; else fail=$((fail + 1)); echo "FAIL: $1 -> $got, expected $4"; fi
+  }
+  _case_multi "two networks pick disjoint /24s" "$DEFAULT_CANDIDATES" "172.18.0.0/16" "10.200.0.0/24 10.200.1.0/24"
+  _case_multi "two networks skip collided /16"  "$DEFAULT_CANDIDATES" "10.200.0.0/16" "192.168.200.0/24 192.168.201.0/24"
+  _case_multi "exhausted pool yields auto"      "10.213.37.0/24"      ""              "10.213.37.0/24 auto"
 
   echo "---"
   echo "$ok passed, $fail failed"
@@ -243,98 +274,118 @@ _docker_subnets() {
 }
 
 # ---- Resolution ----
-# Prints the resolved/actual subnet CIDR, or "auto" when Docker should pick.
-# If the network already exists, prints its actual current subnet instead of
-# running detection (see header) — this keeps `resolve` consistent with what
-# `ensure` does for an existing network.
-resolve_subnet() {
-  if docker network inspect "$ARTIFACT_NETWORK" >/dev/null 2>&1; then
-    existing_subnet="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$ARTIFACT_NETWORK" 2>/dev/null)"
+# Prints the resolved/actual subnet CIDR for a target network, or "auto" when
+# Docker should pick. Existing networks keep their current subnet (see header).
+resolve_network_subnet() {
+  net_name="$1"; explicit_subnet="$2"; extra_collisions="${3:-}"
+  if docker network inspect "$net_name" >/dev/null 2>&1; then
+    existing_subnet="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$net_name" 2>/dev/null)"
     echo "${existing_subnet:-auto}"
     return 0
   fi
 
-  if [ -n "$ARTIFACT_NETWORK_SUBNET" ]; then
-    if [ "$ARTIFACT_NETWORK_SUBNET" = "auto" ]; then
+  if [ -n "$explicit_subnet" ]; then
+    if [ "$explicit_subnet" = "auto" ]; then
       echo "auto"
     else
-      echo "$ARTIFACT_NETWORK_SUBNET"
+      echo "$explicit_subnet"
     fi
     return 0
   fi
 
   routes="$(_collect_routes)"
   docker_subnets="$(_docker_subnets)"
-  _select_candidate "$ARTIFACT_NETWORK_SUBNET_CANDIDATES" "" "$routes $docker_subnets"
+  _select_candidate "$ARTIFACT_NETWORK_SUBNET_CANDIDATES" "" "$routes $docker_subnets $extra_collisions"
+}
+
+resolve_subnet() {
+  case "${1:-artifact}" in
+    socket-proxy|"$SOCKET_PROXY_NETWORK")
+      art_sub="$(resolve_network_subnet "$ARTIFACT_NETWORK" "$ARTIFACT_NETWORK_SUBNET" "")"
+      extra=""
+      [ "$art_sub" != "auto" ] && extra="$art_sub"
+      resolve_network_subnet "$SOCKET_PROXY_NETWORK" "$SOCKET_PROXY_NETWORK_SUBNET" "$extra"
+      ;;
+    *)
+      resolve_network_subnet "$ARTIFACT_NETWORK" "$ARTIFACT_NETWORK_SUBNET" ""
+      ;;
+  esac
 }
 
 _warn_no_clean_candidate() {
+  target_net="$1"
   echo "=========================================================="
   echo "  WARNING: no candidate subnet is free of host-route or"
   echo "  docker-network collisions:"
   echo "    $ARTIFACT_NETWORK_SUBNET_CANDIDATES"
-  echo "  Creating $ARTIFACT_NETWORK without --subnet (Docker will pick"
+  echo "  Creating $target_net without --subnet (Docker will pick"
   echo "  from its default pool, which may still collide)."
   echo ""
-  echo "  Recommended: set ARTIFACT_NETWORK_SUBNET=<cidr> to a subnet you"
-  echo "  know is free, or dedicate a Docker default-address-pool to this"
-  echo "  network via /etc/docker/daemon.json:"
+  echo "  Recommended: set ARTIFACT_NETWORK_SUBNET / SOCKET_PROXY_NETWORK_SUBNET"
+  echo "  to free CIDRs, or dedicate a Docker default-address-pool via"
+  echo "  /etc/docker/daemon.json:"
   echo '    { "default-address-pools": [ { "base": "192.168.200.0/20", "size": 24 } ] }'
   echo "  then restart docker."
   echo "=========================================================="
 }
 
 # Mismatch warning only makes sense against a fixed, configured expectation
-# (an explicit CIDR). Auto-detected values are never compared here — there's
-# nothing wrong to report, since detection just means "whatever's there is
-# fine" (see header for why re-detecting against an existing network is
-# actively wrong, not just unhelpful).
+# (an explicit CIDR). Auto-detected values are never compared here.
 _warn_if_mismatch_explicit() {
-  expected="$1"
-  existing_subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$ARTIFACT_NETWORK" 2>/dev/null)
+  target_net="$1"; expected="$2"
+  existing_subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$target_net" 2>/dev/null)
   if [ -n "$existing_subnet" ] && [ "$existing_subnet" != "$expected" ]; then
     echo "=========================================================="
-    echo "  WARNING: $ARTIFACT_NETWORK subnet does not match config"
+    echo "  WARNING: $target_net subnet does not match config"
     echo "  Existing subnet:   $existing_subnet"
     echo "  Configured subnet: $expected"
     echo "  This network was not recreated (containers may be attached)."
     echo "  To apply the configured subnet: stop the stack, run"
-    echo "    docker network rm $ARTIFACT_NETWORK"
+    echo "    docker network rm $target_net"
     echo "  then re-run."
     echo "=========================================================="
   fi
 }
 
-ensure_network() {
-  if docker network inspect "$ARTIFACT_NETWORK" >/dev/null 2>&1; then
-    # Already exists: nothing to resolve. Only warn if the operator pinned an
-    # explicit CIDR (not unset, not "auto") that doesn't match what's there.
-    if [ -n "$ARTIFACT_NETWORK_SUBNET" ] && [ "$ARTIFACT_NETWORK_SUBNET" != "auto" ]; then
-      _warn_if_mismatch_explicit "$ARTIFACT_NETWORK_SUBNET"
+EXTRA_COLLISIONS=""
+_ensure_single_network() {
+  target_net="$1"; explicit_subnet="$2"; label="$3"
+  if docker network inspect "$target_net" >/dev/null 2>&1; then
+    if [ -n "$explicit_subnet" ] && [ "$explicit_subnet" != "auto" ]; then
+      _warn_if_mismatch_explicit "$target_net" "$explicit_subnet"
     fi
+    existing_subnet="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$target_net" 2>/dev/null || true)"
+    [ -n "$existing_subnet" ] && EXTRA_COLLISIONS="${EXTRA_COLLISIONS:+$EXTRA_COLLISIONS }$existing_subnet"
     return 0
   fi
 
-  resolved="$(resolve_subnet)"
-  echo "=== Creating artifact runner network ($ARTIFACT_NETWORK) ==="
+  resolved="$(resolve_network_subnet "$target_net" "$explicit_subnet" "$EXTRA_COLLISIONS")"
+  echo "=== Creating $label network ($target_net) ==="
   if [ "$resolved" = "auto" ]; then
-    if [ "$ARTIFACT_NETWORK_SUBNET" = "auto" ]; then
-      echo "  ARTIFACT_NETWORK_SUBNET=auto: deferring to Docker's default-address-pools."
+    if [ "$explicit_subnet" = "auto" ]; then
+      echo "  subnet=auto: deferring to Docker's default-address-pools."
     else
-      _warn_no_clean_candidate
+      _warn_no_clean_candidate "$target_net"
     fi
-    docker network create --driver bridge "$ARTIFACT_NETWORK" >/dev/null
+    docker network create --driver bridge "$target_net" >/dev/null
   else
-    docker network create --driver bridge --subnet "$resolved" "$ARTIFACT_NETWORK" >/dev/null
+    docker network create --driver bridge --subnet "$resolved" "$target_net" >/dev/null
+    EXTRA_COLLISIONS="${EXTRA_COLLISIONS:+$EXTRA_COLLISIONS }$resolved"
   fi
+}
+
+ensure_network() {
+  EXTRA_COLLISIONS=""
+  _ensure_single_network "$ARTIFACT_NETWORK" "$ARTIFACT_NETWORK_SUBNET" "artifact runner"
+  _ensure_single_network "$SOCKET_PROXY_NETWORK" "$SOCKET_PROXY_NETWORK_SUBNET" "socket proxy"
 }
 
 case "${1:-}" in
   ensure) ensure_network ;;
-  resolve) resolve_subnet ;;
+  resolve) resolve_subnet "${2:-artifact}" ;;
   --self-test) self_test ;;
   *)
-    echo "Usage: $0 {ensure|resolve|--self-test}" >&2
+    echo "Usage: $0 {ensure|resolve [artifact|socket-proxy]|--self-test}" >&2
     exit 1
     ;;
 esac

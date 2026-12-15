@@ -248,6 +248,7 @@ if [ "$DEPLOY" = true ]; then
 
     echo "  Restarting:$SERVICES_TO_RESTART"
     $COMPOSE up -d --force-recreate $SERVICES_TO_RESTART
+    docker network rm bnk-forge_default >/dev/null 2>&1 || true
 
     echo ""
     echo "  Waiting for health checks..."

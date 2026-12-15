@@ -44,6 +44,7 @@ x-local-backend-env: &local-backend-env
   ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
 
 networks:
+  bnk-forge-socket-proxy: !reset null
   bnk-local:
     driver: bridge
 
@@ -107,7 +108,7 @@ services:
   # service name (docker-socket-proxy:2375), not the host loopback.
   docker-socket-proxy:
     network_mode: !reset null
-    networks:
+    networks: !override
       - bnk-local
 
   celery-beat:

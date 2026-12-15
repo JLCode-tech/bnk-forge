@@ -521,6 +521,17 @@ fi
 # Also remove orphans (containers from removed services)
 $COMPOSE up -d --remove-orphans 2>/dev/null || true
 
+# Self-heal hosts that previously created an implicit <project>_default bridge
+# network (e.g. 172.18.0.0/16 colliding with VPN/management routes) before
+# docker-socket-proxy(-infra) moved onto bnk-forge-socket-proxy.
+_UPGRADE_PROJECT=$(grep -E '^COMPOSE_PROJECT_NAME=' .env 2>/dev/null | head -1 | cut -d= -f2 || true)
+if [ -z "$_UPGRADE_PROJECT" ]; then
+    _UPGRADE_PROJECT=$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')
+fi
+for _stale_net in "${_UPGRADE_PROJECT}_default" "bnk-forge_default"; do
+    docker network rm "$_stale_net" >/dev/null 2>&1 || true
+done
+
 # Wait a few seconds for containers to initialize before running commands in them
 echo "  Waiting for containers to initialize..."
 sleep 5

@@ -128,6 +128,7 @@ jobs:
           DEFAULT_ADMIN_PASSWORD: e2e-Admin-Pass-1
           DEFAULT_ADMIN_MUST_CHANGE: "false"
         run: |
+          bash scripts/artifact_network.sh ensure
           docker compose up -d
           echo "Waiting for application to be healthy..."
           for i in $(seq 1 90); do
