@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
-from database import get_db, release_db_session
+from database import get_db, release_db_session, thread_db_scope
 from models import User
 from routes.auth import (
     require_cluster_explore,
@@ -182,6 +182,26 @@ class QKViewStatusResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _lookup_connected_operator_id(db: Session, cluster_id: int) -> str | None:
+    with thread_db_scope(db) as worker_db:
+        operator = get_operator_for_cluster(worker_db, cluster_id)
+        if not operator:
+            return None
+        operator_id = str(operator.operator_id)
+    return operator_id if operator_connections.is_connected(operator_id) else None
+
+
+def _run_legacy_qkview(db: Session, cluster_id: int, fn: Any, *args: Any, preload_kubeconfig: bool = True) -> Any:
+    with thread_db_scope(db) as worker_db:
+        k8s_service = KubernetesService(worker_db)
+        if preload_kubeconfig:
+            try:
+                k8s_service.load_kubeconfig(k8s_service.get_cluster(cluster_id))
+            except Exception:
+                pass
+        return fn(k8s_service, cluster_id, *args)
+
+
 async def _try_operator_dispatch(
     db: Session,
     cluster_id: int,
@@ -194,17 +214,12 @@ async def _try_operator_dispatch(
 
     Returns the result dict if an operator is available and the command succeeds.
     Returns None if no operator is connected (caller should fall back to legacy).
-    Raises HTTPException if the operator IS connected but the command fails.
     """
-    operator = get_operator_for_cluster(db, cluster_id)
-    if not operator:
-        return None
-
-    operator_id = operator.operator_id
-    if not operator_connections.is_connected(operator_id):
-        return None
-
     release_db_session(db)
+    operator_id = await asyncio.to_thread(_lookup_connected_operator_id, db, cluster_id)
+    if not operator_id:
+        return None
+
     try:
         result = await operator_connections.send_command(
             operator_id=operator_id,
@@ -213,8 +228,6 @@ async def _try_operator_dispatch(
         )
         return result
     except (ConnectionError, TimeoutError) as e:
-        # Operator was connected but command failed — don't silently fall back,
-        # log the error but return None so legacy path can be tried
         logger.warning(
             f"Operator dispatch failed for {action} on cluster {cluster_id}: {e}. Falling back to legacy QKView path."
         )
@@ -236,7 +249,7 @@ async def check_cwc(
     db: Session = Depends(get_db),
 ):
     """Check if the CWC QKView API is available on the cluster."""
-    # Try operator path
+    release_db_session(db)
     result = await _try_operator_dispatch(db, cluster_id, "cwc_check_status")
     if result is not None:
         return {
@@ -248,14 +261,7 @@ async def check_cwc(
             **{k: v for k, v in result.items() if k not in ("type", "command_id", "output_lines")},
         }
 
-    # Legacy fallback
-    k8s_service = KubernetesService(db)
-    try:
-        k8s_service.load_kubeconfig(k8s_service.get_cluster(cluster_id))
-        release_db_session(db)
-    except Exception:
-        pass
-    return await asyncio.to_thread(check_cwc_available, k8s_service, cluster_id)
+    return await asyncio.to_thread(_run_legacy_qkview, db, cluster_id, check_cwc_available)
 
 
 # Keep the original function names as module-level aliases for mock.patch targets
@@ -284,7 +290,7 @@ async def list_qkviews_endpoint(
     db: Session = Depends(get_db),
 ):
     """List all QKView jobs on the cluster."""
-    # Try operator path
+    release_db_session(db)
     result = await _try_operator_dispatch(db, cluster_id, "cwc_qkview_list")
     if result is not None:
         if result.get("success"):
@@ -292,15 +298,8 @@ async def list_qkviews_endpoint(
             return {"qkviews": items, "operator_dispatch": True}
         return {"qkviews": [], "error": result.get("error_message", "Unknown error")}
 
-    # Legacy fallback
-    k8s_service = KubernetesService(db)
     try:
-        k8s_service.load_kubeconfig(k8s_service.get_cluster(cluster_id))
-        release_db_session(db)
-    except Exception:
-        pass
-    try:
-        qkviews = await asyncio.to_thread(list_qkviews, k8s_service, cluster_id)
+        qkviews = await asyncio.to_thread(_run_legacy_qkview, db, cluster_id, list_qkviews)
         return {"qkviews": qkviews}
     except QKViewError as e:
         return {"qkviews": [], "error": str(e)}
@@ -317,7 +316,13 @@ async def create_qkview_endpoint(
     db: Session = Depends(get_db),
 ):
     """Create a new QKView diagnostic collection."""
-    require_cluster_mutable(request.cluster_id, user=user, db=db)
+    def _check_mutable() -> None:
+        with thread_db_scope(db) as worker_db:
+            require_cluster_mutable(request.cluster_id, user=user, db=worker_db)
+
+    release_db_session(db)
+    await asyncio.to_thread(_check_mutable)
+
     # Build payload for operator
     payload: dict = {}
     if request.namespace:
@@ -332,7 +337,6 @@ async def create_qkview_endpoint(
         if request.core_files_since:
             payload["core_files_since"] = request.core_files_since
 
-    # Try operator path
     result = await _try_operator_dispatch(
         db,
         request.cluster_id,
@@ -347,8 +351,6 @@ async def create_qkview_endpoint(
             )
         return {**result, "operator_dispatch": True}
 
-    # Legacy fallback — build options dict matching service expectations
-    k8s_service = KubernetesService(db)
     options: dict = {}
     if request.namespace:
         options["namespace"] = request.namespace
@@ -362,8 +364,9 @@ async def create_qkview_endpoint(
             core_opts["since"] = request.core_files_since
         options["core_files"] = core_opts
 
-    result = await asyncio.to_thread(create_qkview, k8s_service, request.cluster_id, options)
-    return result
+    return await asyncio.to_thread(
+        _run_legacy_qkview, db, request.cluster_id, create_qkview, options, preload_kubeconfig=False
+    )
 
 
 def _stream_b64(b64_data: str, chunk_size: int = 65536) -> Iterator[bytes]:
@@ -399,6 +402,7 @@ async def get_qkview_endpoint(
     db: Session = Depends(get_db),
 ):
     """Get details of a specific QKView."""
+    release_db_session(db)
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -413,13 +417,7 @@ async def get_qkview_endpoint(
             )
         return {**result, "operator_dispatch": True}
 
-    k8s_service = KubernetesService(db)
-    try:
-        k8s_service.load_kubeconfig(k8s_service.get_cluster(cluster_id))
-        release_db_session(db)
-    except Exception:
-        pass
-    return await asyncio.to_thread(get_qkview, k8s_service, cluster_id, qkview_id)
+    return await asyncio.to_thread(_run_legacy_qkview, db, cluster_id, get_qkview, qkview_id)
 
 
 @router.get(
@@ -433,6 +431,7 @@ async def get_qkview_status_endpoint(
     db: Session = Depends(get_db),
 ):
     """Get the status of a specific QKView job."""
+    release_db_session(db)
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -447,13 +446,7 @@ async def get_qkview_status_endpoint(
             )
         return {**result, "operator_dispatch": True}
 
-    k8s_service = KubernetesService(db)
-    try:
-        k8s_service.load_kubeconfig(k8s_service.get_cluster(cluster_id))
-        release_db_session(db)
-    except Exception:
-        pass
-    return await asyncio.to_thread(get_qkview_status, k8s_service, cluster_id, qkview_id)
+    return await asyncio.to_thread(_run_legacy_qkview, db, cluster_id, get_qkview_status, qkview_id)
 
 
 @router.get("/{qkview_id}/download", dependencies=[Depends(require_cluster_explore)])
@@ -463,6 +456,7 @@ async def download_qkview_endpoint(
     db: Session = Depends(get_db),
 ):
     """Download the QKView tarball (operators & admins on readable clusters only; viewers blocked)."""
+    release_db_session(db)
     filename = f"qkview-{qkview_id}.tar.gz"
     headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
 
@@ -490,13 +484,7 @@ async def download_qkview_endpoint(
             headers=headers,
         )
 
-    k8s_service = KubernetesService(db)
-    try:
-        k8s_service.load_kubeconfig(k8s_service.get_cluster(cluster_id))
-        release_db_session(db)
-    except Exception:
-        pass
-    tmp_path = await asyncio.to_thread(download_qkview_to_tempfile, k8s_service, cluster_id, qkview_id)
+    tmp_path = await asyncio.to_thread(_run_legacy_qkview, db, cluster_id, download_qkview_to_tempfile, qkview_id)
     return StreamingResponse(
         _stream_tempfile(tmp_path),
         media_type="application/gzip",
@@ -515,6 +503,7 @@ async def delete_qkview_endpoint(
     db: Session = Depends(get_db),
 ):
     """Delete a specific QKView."""
+    release_db_session(db)
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -528,14 +517,8 @@ async def delete_qkview_endpoint(
             raise HTTPException(status_code=status, detail=error or "Failed to delete QKView")
         return {**result, "operator_dispatch": True}
 
-    k8s_service = KubernetesService(db)
     try:
-        k8s_service.load_kubeconfig(k8s_service.get_cluster(cluster_id))
-        release_db_session(db)
-    except Exception:
-        pass
-    try:
-        return await asyncio.to_thread(delete_qkview, k8s_service, cluster_id, qkview_id)
+        return await asyncio.to_thread(_run_legacy_qkview, db, cluster_id, delete_qkview, qkview_id)
     except QKViewError as e:
         raise HTTPException(status_code=e.status_code or 500, detail=str(e)) from e
 
@@ -551,6 +534,7 @@ async def cancel_qkview_endpoint(
     db: Session = Depends(get_db),
 ):
     """Cancel a running QKView job."""
+    release_db_session(db)
     result = await _try_operator_dispatch(
         db,
         cluster_id,
@@ -565,14 +549,8 @@ async def cancel_qkview_endpoint(
             )
         return {**result, "operator_dispatch": True}
 
-    k8s_service = KubernetesService(db)
     try:
-        k8s_service.load_kubeconfig(k8s_service.get_cluster(cluster_id))
-        release_db_session(db)
-    except Exception:
-        pass
-    try:
-        return await asyncio.to_thread(cancel_qkview, k8s_service, cluster_id, qkview_id)
+        return await asyncio.to_thread(_run_legacy_qkview, db, cluster_id, cancel_qkview, qkview_id)
     except QKViewError as e:
         raise HTTPException(status_code=e.status_code or 500, detail=str(e)) from e
 

@@ -876,6 +876,7 @@ class GatewayInferenceTestRequest(BaseModel):
 class GatewayInferenceTestResponse(BaseModel):
     status_code: int
     success: bool
+    simulated: bool = False
     route_name: str
     listener_port: int
     tenant: str

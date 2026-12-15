@@ -96,9 +96,8 @@ ROUTE_PATTERNS = [
     (re.compile(r"^/api/system/upgrade"), "system", "upgrade", None),
     (re.compile(r"^/api/system/containers"), "container", None, None),
 
-    # Drift & Cost
+    # Drift
     (re.compile(r"^/api/drift"), "drift", None, None),
-    (re.compile(r"^/api/cost"), "cost", None, None),
 ]
 
 
@@ -177,9 +176,11 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
         duration_ms = int((time.time() - start_time) * 1000)
 
-        # Don't audit in a blocking way — fire and forget
+        # Offload synchronous DB audit write off the asyncio event loop
         try:
-            _record_audit(request, response, path, method, duration_ms)
+            from starlette.concurrency import run_in_threadpool
+
+            await run_in_threadpool(_record_audit, request, response, path, method, duration_ms)
         except Exception as e:
             logger.error(f"Audit middleware error: {e}")
 

@@ -25,7 +25,7 @@ class DriftCheck(Base):
     drift_summary = Column(Text)
     # B3: Deferred — drift_details can be 5-100KB
     drift_details = deferred(Column(JSON))
-    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True, index=True)
 
     status = Column(String(50), default=DriftCheckStatus.SCHEDULED, index=True)
     error_message = Column(Text)

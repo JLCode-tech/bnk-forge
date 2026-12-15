@@ -500,8 +500,12 @@ def _fetch_remote_kubeconfig(
                         "password nor private key"
                     )
 
+                from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
                 jumphost_client = paramiko.SSHClient()
-                jumphost_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                configure_ssh_host_key_policy(
+                    jumphost_client, known_host_fingerprint=getattr(jh_cred, "known_host_fingerprint", None)
+                )
                 jumphost_client.connect(**jh_kwargs)
                 jh_transport = jumphost_client.get_transport()
                 if jh_transport is None:
@@ -524,8 +528,10 @@ def _fetch_remote_kubeconfig(
                     project.id, project.ssh_credential_id,
                 )
 
+        from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_ssh_host_key_policy(client)
 
         try:
             client.connect(**connect_kwargs)

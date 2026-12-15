@@ -57,8 +57,8 @@ class AlertHistory(Base):
     title = Column(String(500), nullable=False)
     message = Column(Text)
 
-    project_id = Column(Integer, ForeignKey("projects.id", ondelete="SET NULL"), nullable=True)
-    cluster_id = Column(Integer, ForeignKey("kubernetes_clusters.id", ondelete="SET NULL"), nullable=True)
+    project_id = Column(Integer, ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True)
+    cluster_id = Column(Integer, ForeignKey("kubernetes_clusters.id", ondelete="SET NULL"), nullable=True, index=True)
     payload = Column(JSON)
 
     status = Column(String(20), default=AlertStatus.SENT)

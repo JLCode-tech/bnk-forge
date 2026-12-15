@@ -41,15 +41,16 @@ def require_fleet_mutation(
     """
     from routes.auth import _check_ownership
 
-    seen: set[int] = set()
-    for pid in project_ids:
-        if pid is None:
-            continue
-        if pid in seen:
-            continue
-        seen.add(pid)
+    distinct_ids = list(dict.fromkeys(pid for pid in project_ids if pid is not None))
+    if not distinct_ids:
+        return
 
-        project = db.get(Project, pid)
+    projects_by_id = {
+        p.id: p
+        for p in db.query(Project).filter(Project.id.in_(distinct_ids)).all()
+    }
+    for pid in distinct_ids:
+        project = projects_by_id.get(pid)
         if project is None:
             # Project row gone (orphan membership) — skip, same as null-owner.
             logger.debug(
@@ -85,22 +86,13 @@ def resolve_rollout_defaults(
     concurrencies: set[int] = set()
     gate_modes: set[str] = set()
 
-    seen: set[int] = set()
-    for pid in project_ids:
-        if pid is None:
-            continue
-        if pid in seen:
-            continue
-        seen.add(pid)
-
-        project = db.get(Project, pid)
-        if project is None:
-            continue
-
-        if project.fleet_default_concurrency is not None:
-            concurrencies.add(project.fleet_default_concurrency)
-        if project.fleet_default_gate_mode is not None:
-            gate_modes.add(project.fleet_default_gate_mode)
+    distinct_ids = list(dict.fromkeys(pid for pid in project_ids if pid is not None))
+    if distinct_ids:
+        for project in db.query(Project).filter(Project.id.in_(distinct_ids)).all():
+            if project.fleet_default_concurrency is not None:
+                concurrencies.add(project.fleet_default_concurrency)
+            if project.fleet_default_gate_mode is not None:
+                gate_modes.add(project.fleet_default_gate_mode)
 
     # Conflicting values → fall back to system literal (deterministic).
     concurrency = next(iter(concurrencies)) if len(concurrencies) == 1 else _SYSTEM_CONCURRENCY

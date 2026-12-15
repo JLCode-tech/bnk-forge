@@ -10,9 +10,9 @@ named :class:`ContainerRegistry` per host, and assembles ONE merged
 ``dockerconfigjson`` whose ``auths`` cover all hosts. The merged document is the
 project's ``cne_pull_secret``.
 
-:func:`mirror_image` is a pass-through hook (no mirror target yet).
-:func:`verify_signature` / :func:`verify_artifact_digest` fail closed on any
-node without an immutable ``sha256`` digest pin (cosign plugs in there later).
+:func:`has_digest_pin` / :func:`verify_artifact_digest` fail closed on any
+node without an immutable ``sha256`` digest pin (cryptographic signature
+verification such as cosign is not configured).
 
 This module does DB reads (resolving registries + referenced artifacts) but the
 pure pull-secret assembly (:func:`build_merged_dockerconfigjson`) is a free
@@ -48,26 +48,13 @@ class SupplyChainPolicyError(Exception):
     """Raised when a supply-chain policy (e.g. host allowlist) is violated."""
 
 
-# ── No-op supply-chain hooks (call sites present, pass-through today) ─────────
+# ── Digest-pin integrity checks (cryptographic cosign verification not configured) ──
 
-def mirror_image(image_ref: str) -> str:
-    """Mirror ``image_ref`` into the internal registry and return the new ref.
+def has_digest_pin(image_ref: str) -> bool:
+    """Return True iff ``image_ref`` pins an immutable ``repo@sha256:<64-hex>`` digest.
 
-    TODO(supply-chain): no mirror target is configured yet. Once an internal
-    mirror registry exists, copy ``registry/repo@sha256:...`` into it (e.g. via
-    ``skopeo copy`` / crane) and return the mirrored, digest-pinned reference.
-    Pass-through for now — the original reference is returned unchanged so the
-    call site is wired and behavior is unchanged.
-    """
-    return image_ref
-
-
-def verify_signature(image_ref: str) -> bool:
-    """Verify ``image_ref`` is an immutable ``repo@sha256:<64-hex>`` reference.
-
-    TODO(supply-chain): no cosign policy / trust root is configured yet; once one
-    exists, run ``cosign verify`` here too. Until then this is the fail-closed
-    digest-pin integrity gate -- a tag-only or malformed reference never passes.
+    Note: This checks digest pinning only — cryptographic image signature
+    verification (e.g. cosign) is not configured in this build.
     """
     return bool(_DIGEST_REF_RE.match(image_ref or ""))
 
@@ -79,7 +66,7 @@ def verify_artifact_digest(manifest: dict, label: str) -> None:
     if not _DIGEST_RE.match(digest):
         raise SupplyChainPolicyError(f"Artifact '{label}' must declare an immutable 'sha256:<64 hex>' digest.")
     image_ref = _image_ref(block)
-    if not image_ref or not verify_signature(image_ref):
+    if not image_ref or not has_digest_pin(image_ref):
         raise SupplyChainPolicyError(f"Artifact '{label}' image reference failed digest-pin verification.")
 
 
@@ -91,8 +78,8 @@ def collect_container_image_hosts(db: Session, library_module: ModuleLibrary) ->
     Walks the root module's own ``container_image`` block plus every artifact
     reachable through its persisted ``artifact_references`` graph (resolved by
     ``name@version`` against :class:`ModuleLibrary`). Returns a de-duplicated,
-    order-stable list of lowercase registry hosts (mirror + signature hooks run
-    against each node's image as a side effect).
+    order-stable list of lowercase registry hosts after enforcing digest-pin
+    checks on each node.
     """
     hosts: list[str] = []
     seen: set[str] = set()
@@ -111,9 +98,6 @@ def collect_container_image_hosts(db: Session, library_module: ModuleLibrary) ->
         if host and host not in seen:
             seen.add(host)
             hosts.append(host)
-        image_ref = _image_ref(block)
-        if image_ref:
-            mirror_image(image_ref)
 
     # Root module.
     _add_host(getattr(library_module, "pack_manifest", None), str(getattr(library_module, "name", "root")))

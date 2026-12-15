@@ -287,6 +287,25 @@ class TestGetDeployment:
 
 @pytest.mark.unit
 class TestExecuteDeployment:
+    @staticmethod
+    def _ok_step(_dep, step):
+        return {"exit_code": 0, "output": f"Step {step.name} ok", "skipped": False}
+
+    def test_unimplemented_step_dispatch_fails_closed(self, mock_db):
+        steps = [_make_mock_step(0, "flash_dpu")]
+        deployment = _make_mock_deployment(steps=steps)
+        mock_db.query.return_value.filter.return_value.first.return_value = deployment
+        mock_db.commit = MagicMock()
+
+        svc = BareMetalDeploymentService(mock_db)
+        with pytest.raises(NotImplementedError, match="Phase dispatch is not implemented"):
+            svc.execute_deployment(1)
+
+        assert deployment.status == BareMetalDeploymentStatus.FAILED
+        assert deployment.error_step_index == 0
+        assert "flash_dpu" in (deployment.error_message or "")
+        assert steps[0].status == DeploymentStepStatus.FAILED
+
     def test_execute_all_steps_success(self, mock_db):
         steps = [_make_mock_step(i, f"step_{i}") for i in range(3)]
         deployment = _make_mock_deployment(steps=steps)
@@ -294,6 +313,7 @@ class TestExecuteDeployment:
         mock_db.commit = MagicMock()
 
         svc = BareMetalDeploymentService(mock_db)
+        svc._execute_step = self._ok_step
         result = svc.execute_deployment(1)
 
         assert result["status"] == "completed"
@@ -309,7 +329,6 @@ class TestExecuteDeployment:
         mock_db.commit = MagicMock()
 
         status_seen = []
-        original_commit = mock_db.commit
 
         def track_commit():
             status_seen.append(deployment.status)
@@ -317,6 +336,7 @@ class TestExecuteDeployment:
         mock_db.commit.side_effect = track_commit
 
         svc = BareMetalDeploymentService(mock_db)
+        svc._execute_step = self._ok_step
         svc.execute_deployment(1)
 
         assert BareMetalDeploymentStatus.IN_PROGRESS in status_seen
@@ -328,6 +348,7 @@ class TestExecuteDeployment:
         mock_db.commit = MagicMock()
 
         svc = BareMetalDeploymentService(mock_db)
+        svc._execute_step = self._ok_step
         result = svc.execute_deployment(1)
 
         # Should only execute steps 3, 4
@@ -340,16 +361,13 @@ class TestExecuteDeployment:
         mock_db.commit = MagicMock()
 
         svc = BareMetalDeploymentService(mock_db)
-
-        # Make step 1 fail
-        original_execute = svc._execute_step
         call_count = [0]
 
         def failing_execute(dep, step):
             call_count[0] += 1
             if call_count[0] == 2:
                 raise RuntimeError("Installation failed")
-            return original_execute(dep, step)
+            return self._ok_step(dep, step)
 
         svc._execute_step = failing_execute
 
@@ -382,6 +400,7 @@ class TestExecuteDeployment:
         mock_db.commit = MagicMock()
 
         svc = BareMetalDeploymentService(mock_db)
+        svc._execute_step = self._ok_step
         svc.execute_deployment(1)
 
         assert deployment.started_at is not None
@@ -393,6 +412,7 @@ class TestExecuteDeployment:
         mock_db.commit = MagicMock()
 
         svc = BareMetalDeploymentService(mock_db)
+        svc._execute_step = self._ok_step
         svc.execute_deployment(1)
 
         assert deployment.completed_at is not None

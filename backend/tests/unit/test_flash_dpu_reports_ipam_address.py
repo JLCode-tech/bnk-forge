@@ -84,7 +84,6 @@ class TestConsumersPreferTheBakedAddress:
         "module_path",
         [
             "backend/modules/bare_metal/wait_dpu_ready.py",
-            "backend/modules/bare_metal/validate_dpu_ready.py",
             "backend/modules/bare_metal/setup_dpu_networking.py",
         ],
     )

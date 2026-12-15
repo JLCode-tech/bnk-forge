@@ -194,7 +194,7 @@ docker run --rm \
   -v "${PROJECT}_helm_config:/home/bnkforge/.config/helm" \
   -v "${PROJECT}_helm_charts:/app/helm_charts" \
   -v "${PROJECT}_workspace_data:/app/workspaces" \
-  alpine:latest sh -c " \
+  alpine:3.21 sh -c " \
     mkdir -p /app/projects /app/keys /app/state /app/helm_charts /app/workspaces \
       /home/bnkforge/.cache/helm /home/bnkforge/.config/helm && \
     chown -R 1000:1000 /app/projects /app/keys /app/state /app/helm_charts \
