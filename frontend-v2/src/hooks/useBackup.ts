@@ -14,13 +14,15 @@ export function useBackupStatus() {
   return useQuery({
     queryKey: queryKeys.system.backupStatus(),
     queryFn: () => backupApi.getBackupStatus(),
-    refetchInterval: 5000, // Poll every 5s when operation in progress
+    refetchInterval: (query) =>
+      query.state.data?.in_progress ? 5_000 : 60_000,
+    refetchIntervalInBackground: false,
   });
 }
 
 /**
  * Hook to check maintenance mode status
- * Polls more frequently since it affects the whole app
+ * Polls every 60s when idle (3s during active maintenance), paused in background tabs
  */
 export function useMaintenanceStatus() {
   return useQuery({
@@ -28,6 +30,7 @@ export function useMaintenanceStatus() {
     queryFn: () => backupApi.getMaintenanceStatus(),
     refetchInterval: (query) =>
       query.state.data?.maintenance_mode ? 3_000 : 60_000,
+    refetchIntervalInBackground: false,
     retry: 1, // Don't retry too much - server may be restarting
   });
 }

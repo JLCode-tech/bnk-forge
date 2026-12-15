@@ -2163,10 +2163,15 @@ function InventoryView({ fleetId }: { fleetId?: number }) {
 // ============================================================================
 
 /** Countdown display for timed_wait gate — "resumes in HH:MM:SS". */
-function TimedWaitCountdown({ resumesAt }: { resumesAt: string }) {
+const TimedWaitCountdown = memo(function TimedWaitCountdown({
+  resumesAt,
+}: {
+  resumesAt: string;
+}) {
   const [remaining, setRemaining] = useState<string>("");
 
   useEffect(() => {
+    let id: ReturnType<typeof setInterval> | null = null;
     const compute = () => {
       const diff = Math.max(0, new Date(resumesAt).getTime() - Date.now());
       const s = Math.floor(diff / 1000);
@@ -2178,10 +2183,18 @@ function TimedWaitCountdown({ resumesAt }: { resumesAt: string }) {
           ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`
           : `${m}:${String(sec).padStart(2, "0")}`,
       );
+      if (diff <= 0 && id !== null) {
+        clearInterval(id);
+        id = null;
+      }
     };
     compute();
-    const id = setInterval(compute, 1000);
-    return () => clearInterval(id);
+    if (new Date(resumesAt).getTime() > Date.now()) {
+      id = setInterval(compute, 1000);
+    }
+    return () => {
+      if (id !== null) clearInterval(id);
+    };
   }, [resumesAt]);
 
   return (
@@ -2190,7 +2203,7 @@ function TimedWaitCountdown({ resumesAt }: { resumesAt: string }) {
       resumes in {remaining || "…"}
     </span>
   );
-}
+});
 
 function WaveProgressView({ run }: { run: FleetBulkRun }) {
   const results = run.results ?? [];

@@ -210,6 +210,59 @@ beforeEach(() => {
     http.post('*/api/k8s/clusters/:clusterId/scan', () => {
       return HttpResponse.json(mockScanResult);
     }),
+    // BNK release registry — dynamic options for Adaptive Deployment Plan
+    http.get('*/api/bnk/releases', () => {
+      return HttpResponse.json({
+        releases: [
+          {
+            id: 1,
+            ga_label: 'BNK 2.4.1 GA',
+            product_line: '2.4',
+            manifest_version: null,
+            flo_version_prefix: null,
+            flo_version_min: null,
+            flo_version_max: null,
+            min_k8s: '1.32',
+            max_k8s: '1.35',
+            source_type: 'oci',
+            source_url: null,
+            notes: null,
+            is_active: true,
+          },
+          {
+            id: 2,
+            ga_label: 'BNK 2.3 GA',
+            product_line: '2.3',
+            manifest_version: null,
+            flo_version_prefix: null,
+            flo_version_min: null,
+            flo_version_max: null,
+            min_k8s: '1.29',
+            max_k8s: '1.32',
+            source_type: 'oci',
+            source_url: null,
+            notes: null,
+            is_active: true,
+          },
+          {
+            id: 3,
+            ga_label: 'BNK 2.2 GA',
+            product_line: '2.2',
+            manifest_version: null,
+            flo_version_prefix: null,
+            flo_version_min: null,
+            flo_version_max: null,
+            min_k8s: '1.28',
+            max_k8s: '1.31',
+            source_type: 'oci',
+            source_url: null,
+            notes: null,
+            is_active: true,
+          },
+        ],
+        total: 3,
+      });
+    }),
     // Adaptive module plan
     http.post('*/api/k8s/clusters/:clusterId/adaptive-modules', () => {
       return HttpResponse.json({
@@ -713,7 +766,7 @@ describe('ClusterScanResults', () => {
     expect(screen.queryByText('Node Readiness')).not.toBeInTheDocument();
   });
 
-  it('offers F5 BNK 2.4.1 and F5 BNK 2.3 alongside F5 BNK 2.2 in the deployment-plan template selector', async () => {
+  it('populates deployment-plan template selector dynamically from BNK release registry alongside BNK Demo Apps', async () => {
     const user = userEvent.setup();
     render(<ClusterScanResults clusterId={1} clusterName="dev-cluster" />);
 
@@ -722,7 +775,7 @@ describe('ClusterScanResults', () => {
 
     await user.click(screen.getByRole('combobox'));
 
-    expect(await screen.findByRole('option', { name: 'F5 BNK 2.4.1' })).toBeInTheDocument();
+    expect(await screen.findByRole('option', { name: 'F5 BNK 2.4.1 — Latest' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'F5 BNK 2.2' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'F5 BNK 2.3' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'BNK Demo Apps' })).toBeInTheDocument();

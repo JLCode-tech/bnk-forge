@@ -8,7 +8,7 @@
  * sub-sections. Legacy ?tab=targets|agents|configs deep-links still resolve
  * to the right Setup sub-section (see derivePrimaryTabState).
  */
-import { useCallback, useState } from "react";
+import { lazy, Suspense, useCallback, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
 // eslint-disable-next-line no-restricted-imports -- Vertical flush sub-sidebar requires Radix TabsList + TabsTrigger
@@ -17,6 +17,7 @@ import { ResourceViewTabs } from "@/components/layout/ResourceViewTabs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   Zap,
   GitCompare,
@@ -31,20 +32,59 @@ import {
   Play,
 } from "lucide-react";
 
-import { BenchmarkTargetsTab } from "./BenchmarkTargetsTab";
-import { BenchmarkAgentsTab } from "./BenchmarkAgentsTab";
-import { BenchmarkConfigsTab } from "./BenchmarkConfigsTab";
-import { BenchmarkRunsTab } from "./BenchmarkRunsTab";
-import { BenchmarkRunDetail } from "./BenchmarkRunDetail";
-import { BenchmarkCompareTab } from "./BenchmarkCompareTab";
-import { BenchmarkTrendsView } from "./BenchmarkTrendsView";
-import { BenchmarkRunGroupView } from "./BenchmarkRunGroupView";
-import { BenchmarkCurvesView } from "./BenchmarkCurvesView";
 import { BenchmarkOverviewTab } from "./BenchmarkOverviewTab";
-import {
-  RunBenchmarkWizard,
-  type RunBenchmarkWizardLaunchResult,
-} from "./RunBenchmarkWizard";
+import type { RunBenchmarkWizardLaunchResult } from "./RunBenchmarkWizard";
+
+const BenchmarkTargetsTab = lazy(() =>
+  import("./BenchmarkTargetsTab").then((m) => ({
+    default: m.BenchmarkTargetsTab,
+  })),
+);
+const BenchmarkAgentsTab = lazy(() =>
+  import("./BenchmarkAgentsTab").then((m) => ({
+    default: m.BenchmarkAgentsTab,
+  })),
+);
+const BenchmarkConfigsTab = lazy(() =>
+  import("./BenchmarkConfigsTab").then((m) => ({
+    default: m.BenchmarkConfigsTab,
+  })),
+);
+const BenchmarkRunsTab = lazy(() =>
+  import("./BenchmarkRunsTab").then((m) => ({
+    default: m.BenchmarkRunsTab,
+  })),
+);
+const BenchmarkRunDetail = lazy(() =>
+  import("./BenchmarkRunDetail").then((m) => ({
+    default: m.BenchmarkRunDetail,
+  })),
+);
+const BenchmarkCompareTab = lazy(() =>
+  import("./BenchmarkCompareTab").then((m) => ({
+    default: m.BenchmarkCompareTab,
+  })),
+);
+const BenchmarkTrendsView = lazy(() =>
+  import("./BenchmarkTrendsView").then((m) => ({
+    default: m.BenchmarkTrendsView,
+  })),
+);
+const BenchmarkRunGroupView = lazy(() =>
+  import("./BenchmarkRunGroupView").then((m) => ({
+    default: m.BenchmarkRunGroupView,
+  })),
+);
+const BenchmarkCurvesView = lazy(() =>
+  import("./BenchmarkCurvesView").then((m) => ({
+    default: m.BenchmarkCurvesView,
+  })),
+);
+const RunBenchmarkWizard = lazy(() =>
+  import("./RunBenchmarkWizard").then((m) => ({
+    default: m.RunBenchmarkWizard,
+  })),
+);
 import {
   deriveRunsViewState,
   derivePrimaryTabState,
@@ -600,29 +640,37 @@ export default function Benchmarks() {
             />
           </TabsContent>
           <TabsContent value="runs" className="mt-0">
-            <BenchmarkRunsSection
-              searchParams={searchParams}
-              setSearchParams={setSearchParams}
-              selectedClusterId={selectedClusterId}
-            />
+            <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+              <BenchmarkRunsSection
+                searchParams={searchParams}
+                setSearchParams={setSearchParams}
+                selectedClusterId={selectedClusterId}
+              />
+            </Suspense>
           </TabsContent>
           <TabsContent value="setup" className="mt-0">
-            <BenchmarkSetupSection
-              activeSection={setupSection}
-              onSectionChange={goToSetupSection}
-              selectedClusterId={selectedClusterId}
-            />
+            <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+              <BenchmarkSetupSection
+                activeSection={setupSection}
+                onSectionChange={goToSetupSection}
+                selectedClusterId={selectedClusterId}
+              />
+            </Suspense>
           </TabsContent>
         </div>
       </Tabs>
 
-      <RunBenchmarkWizard
-        open={wizardOpen}
-        onOpenChange={setWizardOpen}
-        onLaunched={handleWizardLaunched}
-        onGoToSetup={goToSetupSection}
-        initialReRunLast={wizardReRunLast}
-      />
+      {wizardOpen && (
+        <Suspense fallback={null}>
+          <RunBenchmarkWizard
+            open={wizardOpen}
+            onOpenChange={setWizardOpen}
+            onLaunched={handleWizardLaunched}
+            onGoToSetup={goToSetupSection}
+            initialReRunLast={wizardReRunLast}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

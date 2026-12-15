@@ -317,7 +317,7 @@ export function DpuFormDialog({ open, onOpenChange, mode, editing, projectId, on
                 id="bmc_ip"
                 value={form.bmc_ip}
                 onChange={(e) => setForm({ ...form, bmc_ip: e.target.value })}
-                placeholder="192.168.68.100"
+                placeholder="192.0.2.10"
               />
             </div>
             <div className="space-y-1">

@@ -799,7 +799,7 @@ export function BareMetalPanel({ projectId, isOwner }: BareMetalPanelProps) {
                 onChange={(e) =>
                   setNewHost((prev) => ({ ...prev, host_ip: e.target.value }))
                 }
-                placeholder="10.176.11.91"
+                placeholder="192.0.2.10"
               />
             </div>
           </div>
@@ -1231,7 +1231,7 @@ export function BareMetalPanel({ projectId, isOwner }: BareMetalPanelProps) {
                   onChange={(e) =>
                     setNewHost((prev) => ({ ...prev, bmc_ip: e.target.value }))
                   }
-                  placeholder="10.176.11.92"
+                  placeholder="192.0.2.11"
                 />
               </div>
               <div>

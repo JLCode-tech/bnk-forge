@@ -15,6 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Cloud, Lock, CheckCircle2, AlertCircle, Loader2, ExternalLink, Edit, Trash2 } from 'lucide-react';
 import type { Project } from '@/types';
 import { useUpdateProject } from '@/hooks/useProjects';
+import { useRole } from '@/hooks/useRole';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { notify, notifyError } from '@/lib/notify';
@@ -24,14 +25,18 @@ interface CloudCredentialsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   project: Project;
+  readOnly?: boolean;
 }
 
 export function CloudCredentialsDialog({
   open,
   onOpenChange,
   project,
+  readOnly = false,
 }: CloudCredentialsDialogProps) {
   const navigate = useNavigate();
+  const { canMutateProject } = useRole();
+  const isReadOnly = readOnly || !canMutateProject(project);
   const updateProjectMutation = useUpdateProject();
   const [selectedTemplateId, setSelectedTemplateId] = useState<number | undefined>(
     project.credential_template_id
@@ -47,10 +52,11 @@ export function CloudCredentialsDialog({
   // Update selected template when project changes
   useEffect(() => {
     setSelectedTemplateId(project.credential_template_id);
-    setIsEditing(!project.credential_template_id);
-  }, [project.credential_template_id]);
+    setIsEditing(!project.credential_template_id && !isReadOnly);
+  }, [project.credential_template_id, isReadOnly]);
 
   const handleSave = async () => {
+    if (isReadOnly) return;
     try {
       await updateProjectMutation.mutateAsync({
         id: project.id,
@@ -68,6 +74,7 @@ export function CloudCredentialsDialog({
   };
 
   const handleRemove = async () => {
+    if (isReadOnly) return;
     try {
       await updateProjectMutation.mutateAsync({
         id: project.id,
@@ -152,36 +159,38 @@ export function CloudCredentialsDialog({
                 </p>
               )}
 
-              <div className="flex gap-2 pt-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setIsEditing(true)}
-                  className="flex-1"
-                >
-                  <Edit className="h-4 w-4 mr-2" />
-                  Change Template
-                </Button>
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  onClick={handleRemove}
-                  disabled={updateProjectMutation.isPending}
-                  className="flex-1"
-                >
-                  {updateProjectMutation.isPending ? (
-                    <>
-                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                      Removing...
-                    </>
-                  ) : (
-                    <>
-                      <Trash2 className="h-4 w-4 mr-2" />
-                      Remove
-                    </>
-                  )}
-                </Button>
-              </div>
+              {!isReadOnly && (
+                <div className="flex gap-2 pt-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setIsEditing(true)}
+                    className="flex-1"
+                  >
+                    <Edit className="h-4 w-4 mr-2" />
+                    Change Template
+                  </Button>
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={handleRemove}
+                    disabled={updateProjectMutation.isPending}
+                    className="flex-1"
+                  >
+                    {updateProjectMutation.isPending ? (
+                      <>
+                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                        Removing...
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 className="h-4 w-4 mr-2" />
+                        Remove
+                      </>
+                    )}
+                  </Button>
+                </div>
+              )}
             </CardContent>
           </Card>
         ) : (
@@ -191,7 +200,7 @@ export function CloudCredentialsDialog({
               <Alert variant="destructive">
                 <AlertCircle className="h-4 w-4" />
                 <AlertDescription>
-                  No credentials configured. Select a template below to enable cloud deployments for this project.
+                  No credentials configured. {isReadOnly ? 'Only the workspace owner or an administrator can assign credentials.' : 'Select a template below to enable cloud deployments for this project.'}
                 </AlertDescription>
               </Alert>
             )}
@@ -214,6 +223,7 @@ export function CloudCredentialsDialog({
                     <div className="grid gap-2">
                       <Label htmlFor="credential-template">Credential Template</Label>
                       <Select
+                        disabled={isReadOnly}
                         value={selectedTemplateId?.toString() || '0'}
                         onValueChange={(value) => setSelectedTemplateId(value === '0' ? undefined : parseInt(value))}
                       >
@@ -310,35 +320,37 @@ export function CloudCredentialsDialog({
                       </Alert>
                     ) : null}
 
-                    <div className="flex gap-2 pt-4">
-                      <Button
-                        variant="outline"
-                        onClick={() => {
-                          if (currentTemplate) {
-                            setIsEditing(false);
-                          } else {
-                            onOpenChange(false);
-                          }
-                        }}
-                        disabled={updateProjectMutation.isPending}
-                      >
-                        Cancel
-                      </Button>
-                      <Button
-                        onClick={handleSave}
-                        disabled={updateProjectMutation.isPending}
-                        className="flex-1"
-                      >
-                        {updateProjectMutation.isPending ? (
-                          <>
-                            <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                            Saving...
-                          </>
-                        ) : (
-                          'Save Credentials'
-                        )}
-                      </Button>
-                    </div>
+                    {!isReadOnly && (
+                      <div className="flex gap-2 pt-4">
+                        <Button
+                          variant="outline"
+                          onClick={() => {
+                            if (currentTemplate) {
+                              setIsEditing(false);
+                            } else {
+                              onOpenChange(false);
+                            }
+                          }}
+                          disabled={updateProjectMutation.isPending}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          onClick={handleSave}
+                          disabled={updateProjectMutation.isPending}
+                          className="flex-1"
+                        >
+                          {updateProjectMutation.isPending ? (
+                            <>
+                              <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                              Saving...
+                            </>
+                          ) : (
+                            'Save Credentials'
+                          )}
+                        </Button>
+                      </div>
+                    )}
                   </>
                 )}
               </CardContent>

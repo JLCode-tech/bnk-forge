@@ -456,7 +456,6 @@ function AddEditSourceDialog({ open, onOpenChange, source, isSubmitting, onSubmi
                             <SelectContent>
                               <SelectItem value="none">None (Public Repo)</SelectItem>
                               <SelectItem value="token">Token</SelectItem>
-                              <SelectItem value="ssh" disabled>SSH Key (Coming Soon)</SelectItem>
                             </SelectContent>
                           </Select>
                           <FormMessage />

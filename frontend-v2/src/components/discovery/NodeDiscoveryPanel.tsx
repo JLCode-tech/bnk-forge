@@ -1352,7 +1352,7 @@ export function NodeDiscoveryPanel({ projectId, canTrigger = true, jumphost, pro
             <Label htmlFor="dpu-bmc-ip">BMC IP</Label>
             <Input
               id="dpu-bmc-ip"
-              placeholder="192.168.68.100"
+              placeholder="192.0.2.10"
               value={dpuRegisterBmcIp}
               onChange={(e) => setDpuRegisterBmcIp(e.target.value)}
             />

@@ -784,7 +784,7 @@ export function ClusterConfigDialog({ open, onOpenChange, projectId, cluster, pr
                       id="ssh_host_override"
                       value={formData.ssh_host_override}
                       onChange={(e) => handleChange('ssh_host_override', e.target.value)}
-                      placeholder="e.g. 192.168.68.113"
+                      placeholder="e.g. 192.0.2.10"
                     />
                     <p className="text-xs text-muted-foreground">
                       SSH to this host instead of the credential&apos;s host. The credential&apos;s key is reused.

@@ -433,7 +433,7 @@ describe("BlueprintCatalogPanel", () => {
     expect(screen.getAllByText("AWS EKS Existing Cluster")).toHaveLength(1);
     // Semver is demoted out of card face into collapsed Details
     expect(screen.queryByText(/v0\.7\.1/)).not.toBeInTheDocument();
-    expect(screen.getByText("BNK 2.4.3 GA")).toBeInTheDocument();
+    expect(screen.getByText("BNK 2.4")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /^details$/i }));
     expect(screen.getByText(/Template rev 0\.7\.1/)).toBeInTheDocument();
     expect(screen.queryByText(/0\.5\.0/)).not.toBeInTheDocument();

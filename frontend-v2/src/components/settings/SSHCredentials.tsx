@@ -382,7 +382,7 @@ export default function SSHCredentials() {
           id="host"
           value={formData.host}
           onChange={(e) => setFormData({ ...formData, host: e.target.value })}
-          placeholder="10.176.11.143 or bastion.example.com"
+          placeholder="192.0.2.10 or bastion.example.com"
         />
       </div>
 
@@ -567,7 +567,7 @@ export default function SSHCredentials() {
           id="edit-host"
           value={formData.host}
           onChange={(e) => setFormData({ ...formData, host: e.target.value })}
-          placeholder="10.176.11.143 or bastion.example.com"
+          placeholder="192.0.2.10 or bastion.example.com"
         />
       </div>
 
