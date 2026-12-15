@@ -4,6 +4,7 @@ Shared helpers, serializers, and Pydantic models used across the k8s route modul
 Extracted from the monolithic kubernetes.py to avoid duplication.
 """
 
+import base64
 import logging
 import subprocess
 from typing import Literal
@@ -12,7 +13,7 @@ import yaml
 from pydantic import BaseModel, model_validator
 
 from models import KubernetesCluster
-from services.kubernetes.auth_lifecycle import introspect_cluster_auth
+from services.kubernetes.auth_lifecycle import introspect_cluster_auth, validate_kubeconfig_security
 from services.platform_context_service import PlatformContextService
 from utils.provider_config import normalize_cloud_provider
 from utils.validators import (
@@ -182,6 +183,19 @@ def run_kubectl(cmd, timeout: int = 30):
 # Pydantic Request Models — Cluster CRUD
 # ============================================================================
 
+def _prevalidate_b64_kubeconfig_security(kubeconfig_b64: str | None) -> None:
+    """Reject forbidden `auth-provider` / `exec` shapes early at the API boundary."""
+    if not kubeconfig_b64:
+        return
+    try:
+        decoded = base64.b64decode(kubeconfig_b64).decode("utf-8")
+        parsed = yaml.safe_load(decoded)
+    except Exception:
+        return
+    if isinstance(parsed, dict):
+        validate_kubeconfig_security(parsed)
+
+
 class ClusterCreateRequest(BaseModel):
     """Request model for creating a Kubernetes cluster configuration."""
     name: str
@@ -204,6 +218,7 @@ class ClusterCreateRequest(BaseModel):
     def _validate_region(self):
         if self.steady_state_mode != "outbound_agent" and not self.kubeconfig:
             raise ValueError("kubeconfig is required unless steady_state_mode is 'outbound_agent'")
+        _prevalidate_b64_kubeconfig_security(self.kubeconfig)
         # Canonicalize provider case so "IBM" == "ibm" everywhere downstream.
         self.cloud_provider = normalize_cloud_provider(self.cloud_provider)
         if self.cloud_provider in {"aws", "eks"}:
@@ -239,6 +254,7 @@ class ClusterUpdateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_region(self):
+        _prevalidate_b64_kubeconfig_security(self.kubeconfig)
         # Canonicalize provider case so "IBM" == "ibm" everywhere downstream.
         self.cloud_provider = normalize_cloud_provider(self.cloud_provider)
         if self.cloud_provider in {"aws", "eks"}:

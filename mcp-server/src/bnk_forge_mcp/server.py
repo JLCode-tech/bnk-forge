@@ -84,6 +84,19 @@ def create_server(config: MCPConfig | None = None) -> FastMCP:
     logger.info(f"  Auth: {'token' if config.has_token else 'credentials' if config.has_credentials else 'NONE'}")
     logger.info(f"  Port: {config.port}")
 
+    fastmcp_kwargs: dict[str, Any] = {}
+    try:
+        import inspect
+
+        from mcp.server.transport_security import TransportSecuritySettings
+
+        if "transport_security" in inspect.signature(FastMCP.__init__).parameters:
+            fastmcp_kwargs["transport_security"] = TransportSecuritySettings(
+                enable_dns_rebinding_protection=False
+            )
+    except ImportError:
+        pass
+
     # Create FastMCP server — stateless HTTP for container deployment
     mcp = FastMCP(
         "BNK-Forge",
@@ -99,6 +112,7 @@ def create_server(config: MCPConfig | None = None) -> FastMCP:
         host=config.host,
         port=config.port,
         lifespan=lifespan,
+        **fastmcp_kwargs,
     )
 
     # Register all tool modules

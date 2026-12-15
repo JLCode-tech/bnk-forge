@@ -306,7 +306,6 @@ class TestConnectionManager:
 # Mirror of the patterns defined in core/auth_middleware.py
 _PUBLIC_PREFIXES = (
     "/api/auth/login",
-    "/api/system/health",
     "/ws/",
     "/api/operators/install/",
     "/api/operators/register-poll",
@@ -317,6 +316,7 @@ _OPERATOR_POLLING_PATTERNS = (
     "/results/",
     "/heartbeat",
     "/health",
+    "/llm-metrics",
 )
 
 

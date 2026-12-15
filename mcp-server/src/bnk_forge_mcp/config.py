@@ -22,10 +22,10 @@ class MCPConfig:
     # auth-probe healthcheck treats empty password as "skip auth check" (no credentials).
     api_password: str = field(default_factory=lambda: os.getenv("BNK_FORGE_PASSWORD", ""))
     api_timeout: int = field(default_factory=lambda: int(os.getenv("BNK_FORGE_API_TIMEOUT", "30")))
-    verify_ssl: bool = field(default_factory=lambda: os.getenv("BNK_FORGE_VERIFY_SSL", "false").lower() == "true")
+    verify_ssl: bool = field(default_factory=lambda: os.getenv("BNK_FORGE_VERIFY_SSL", "true").lower() == "true")
 
     # MCP server settings
-    host: str = field(default_factory=lambda: os.getenv("MCP_HOST", "0.0.0.0"))
+    host: str = field(default_factory=lambda: os.getenv("MCP_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(os.getenv("MCP_PORT", "8081")))
     log_level: str = field(default_factory=lambda: os.getenv("MCP_LOG_LEVEL", "INFO"))
 

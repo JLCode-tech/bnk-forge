@@ -12,6 +12,7 @@ import pytest
 
 from models import ConnectedOperator, OperatorCommandQueue
 from models.enums import OperatorCommandStatus, OperatorStatus
+from services.operator_registry import create_registration_token
 
 
 class TestRegisterPollOperator:
@@ -44,10 +45,12 @@ class TestPollCommands:
     @patch("routes.operator_polling._validate_operator_token")
     def test_poll_no_commands(self, mock_validate, client, db, sample_user):
         """Polling with no pending commands returns empty list."""
-        mock_validate.return_value = "bnk_reg_test"
+        tok, _ = create_registration_token(db, name="poll-tok", created_by="admin")
+        mock_validate.return_value = tok
 
         op = ConnectedOperator(
             operator_id="op-test-1",
+            registration_token_id=tok.id,
             cluster_name="test-cluster",
             is_connected=True,
             status=OperatorStatus.CONNECTED,
@@ -83,10 +86,12 @@ class TestSubmitResult:
     @patch("routes.operator_polling._notify_command_result")
     def test_submit_result_success(self, mock_notify, mock_validate, client, db, sample_user):
         """Submit a successful command result."""
-        mock_validate.return_value = "bnk_reg_test"
+        tok, _ = create_registration_token(db, name="res-tok", created_by="admin")
+        mock_validate.return_value = tok
 
         op = ConnectedOperator(
             operator_id="op-res-1",
+            registration_token_id=tok.id,
             cluster_name="res-cluster",
             is_connected=True,
             status=OperatorStatus.CONNECTED,

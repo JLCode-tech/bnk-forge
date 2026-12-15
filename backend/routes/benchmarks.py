@@ -671,7 +671,11 @@ def mint_benchmark_agent_token(
 
             payload = decode_token(token_str)
             if payload.get("role") == "agent" and payload.get("sub") == "forge-builtin-agent":
+                if not _is_builtin_agent(agent):
+                    raise ForbiddenError("Bootstrap agent token may only mint tokens for the built-in agent")
                 is_bootstrap_agent = True
+        except ForbiddenError:
+            raise
         except Exception:
             pass
 

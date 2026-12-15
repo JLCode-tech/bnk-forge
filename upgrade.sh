@@ -59,6 +59,7 @@ SKIP_DISK_CHECK=false
 ALLOW_NON_MAIN=false
 ALLOW_SAME_VERSION=false
 ALLOW_UNSUPPORTED_VERSION=false
+UPGRADE_BRANCH="${UPGRADE_BRANCH:-main}"
 
 for arg in "$@"; do
     case $arg in
@@ -149,20 +150,20 @@ else
     echo "  ⚠ Skipping dirty-tree check (--allow-dirty)"
 fi
 
-# Check branch policy (server upgrades should run from staging unless explicitly overridden)
+# Check branch policy (server upgrades run from UPGRADE_BRANCH — default main — unless overridden)
 if [ "$ALLOW_NON_MAIN" = false ]; then
     CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
-    if [ "$CURRENT_BRANCH" != "staging" ]; then
+    if [ "$CURRENT_BRANCH" != "$UPGRADE_BRANCH" ]; then
         echo ""
         echo "##PHASE:failed"
-        echo "ERROR: Upgrade must run from staging branch (current: ${CURRENT_BRANCH})."
-        echo "  Switch to staging and sync first: git checkout staging && git pull --ff-only"
+        echo "ERROR: Upgrade must run from ${UPGRADE_BRANCH} branch (current: ${CURRENT_BRANCH})."
+        echo "  Switch to ${UPGRADE_BRANCH} and sync first: git checkout ${UPGRADE_BRANCH} && git pull --ff-only"
         echo "  Or rerun with --allow-non-main (not recommended)"
         exit 6
     fi
-    echo "  ✓ Branch policy check passed (staging)"
+    echo "  ✓ Branch policy check passed (${UPGRADE_BRANCH})"
 else
-    echo "  ⚠ Skipping staging-branch check (--allow-non-main)"
+    echo "  ⚠ Skipping ${UPGRADE_BRANCH}-branch check (--allow-non-main)"
 fi
 
 # Check disk policy (critical threshold should fail)
@@ -225,30 +226,30 @@ else
 fi
 fi
 
-# Sync policy check: in --local mode, HEAD must match origin/staging unless overridden.
+# Sync policy check: in --local mode, HEAD must match origin/${UPGRADE_BRANCH} unless overridden.
 # In pull mode, enforce this after pull to ensure target commit was actually reached.
 if [ "$ALLOW_DIVERGED" = false ]; then
-    git fetch --tags origin staging >/dev/null 2>&1 || true
+    git fetch --tags origin "${UPGRADE_BRANCH}" >/dev/null 2>&1 || true
     HEAD_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
-    ORIGIN_STAGING_COMMIT=$(git rev-parse origin/staging 2>/dev/null || echo "unknown")
-    if [ "$HEAD_COMMIT" != "$ORIGIN_STAGING_COMMIT" ]; then
+    ORIGIN_TARGET_COMMIT=$(git rev-parse "origin/${UPGRADE_BRANCH}" 2>/dev/null || echo "unknown")
+    if [ "$HEAD_COMMIT" != "$ORIGIN_TARGET_COMMIT" ]; then
         echo ""
         echo "##PHASE:failed"
-        echo "ERROR: Local HEAD does not match origin/staging."
+        echo "ERROR: Local HEAD does not match origin/${UPGRADE_BRANCH}."
         echo "  HEAD:        ${HEAD_COMMIT}"
-        echo "  origin/staging: ${ORIGIN_STAGING_COMMIT}"
+        echo "  origin/${UPGRADE_BRANCH}: ${ORIGIN_TARGET_COMMIT}"
         if [ "$LOCAL_ONLY" = true ]; then
             echo "  Local mode requires repo to already be synced."
             echo "  Run: git pull --ff-only"
         else
-            echo "  Pull did not converge to origin/staging. Resolve and retry."
+            echo "  Pull did not converge to origin/${UPGRADE_BRANCH}. Resolve and retry."
         fi
         echo "  Or rerun with --allow-diverged (not recommended)"
         exit 6
     fi
-    echo "  ✓ Git HEAD aligned with origin/staging"
+    echo "  ✓ Git HEAD aligned with origin/${UPGRADE_BRANCH}"
 else
-    echo "  ⚠ Skipping origin/staging sync check (--allow-diverged)"
+    echo "  ⚠ Skipping origin/${UPGRADE_BRANCH} sync check (--allow-diverged)"
 fi
 
 NEW_VERSION=$(cat VERSION 2>/dev/null || echo "unknown")
@@ -582,7 +583,7 @@ MAX_WAIT=60
 WAITED=0
 
 while [ $WAITED -lt $MAX_WAIT ]; do
-    HEALTH_RESPONSE=$(docker exec bnk-forge-backend curl -sf http://localhost:8000/api/system/health 2>/dev/null) || true
+    HEALTH_RESPONSE=$(docker exec bnk-forge-backend curl -sf http://localhost:8000/api/health 2>/dev/null) || true
 
     if [ -n "$HEALTH_RESPONSE" ]; then
         # Check if all services report healthy
@@ -670,12 +671,12 @@ echo "  ✓ Backend log sanity gate passed"
 
 # Gate 3: health endpoint gate
 echo "  Verifying health endpoint gate..."
-HEALTH_RESPONSE=$(docker exec bnk-forge-backend curl -sf http://localhost:8000/api/system/health 2>/dev/null) || true
+HEALTH_RESPONSE=$(docker exec bnk-forge-backend curl -sf http://localhost:8000/api/health 2>/dev/null) || true
 if [ -z "$HEALTH_RESPONSE" ] || ! grep -q '"status":"healthy"' <<< "$HEALTH_RESPONSE"; then
     echo ""
     echo "##PHASE:failed"
     echo "ERROR: Health endpoint check failed after restart."
-    echo "  Check: docker exec bnk-forge-backend curl -s http://localhost:8000/api/system/health"
+    echo "  Check: docker exec bnk-forge-backend curl -s http://localhost:8000/api/health"
     exit 5
 fi
 echo "  ✓ Health endpoint gate passed"

@@ -46,11 +46,14 @@ function useDocumentVisibility(): boolean {
  */
 export function useSystemHealth() {
   const isVisible = useDocumentVisibility();
+  const user = useAuthStore((s) => s.user);
+  const isEnabled = Boolean(user);
   
   return useQuery({
     queryKey: queryKeys.system.health(),
     queryFn: () => api.getSystemHealth(),
-    refetchInterval: isVisible ? POLL_INTERVALS.VERY_SLOW : false, // disabled when tab hidden
+    enabled: isEnabled,
+    refetchInterval: isVisible && isEnabled ? POLL_INTERVALS.VERY_SLOW : false, // disabled when tab hidden
     staleTime: QUERY_STALE_TIME.SYSTEM, // PERF-014: 2 minutes
   });
 }

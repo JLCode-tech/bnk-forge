@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import BadRequestError, NotFoundError, UnauthorizedError
 from database import get_db
-from models import ConnectedOperator, OperatorCommandQueue
+from models import ConnectedOperator, OperatorCommandQueue, OperatorRegistrationToken
 from models.enums import OperatorCommandStatus, OperatorStatus
 
 logger = logging.getLogger(__name__)
@@ -37,11 +37,11 @@ router = APIRouter(prefix="/api/operators", tags=["operator-polling"])
 # Token validation helper
 # ---------------------------------------------------------------------------
 
-def _validate_operator_token(request: Request, db: Session) -> str:
+def _validate_operator_token(request: Request, db: Session) -> OperatorRegistrationToken:
     """
     Validate operator registration token from Authorization header.
 
-    Returns the token string if valid, raises UnauthorizedError otherwise.
+    Returns the OperatorRegistrationToken record if valid, raises UnauthorizedError otherwise.
     Operators use registration tokens (bnk_reg_*), not user JWTs.
     """
     auth_header = request.headers.get("authorization", "")
@@ -62,7 +62,19 @@ def _validate_operator_token(request: Request, db: Session) -> str:
     if not token_record:
         raise UnauthorizedError("Invalid or expired registration token.")
 
-    return token
+    return token_record
+
+
+def _require_owned_operator(
+    request: Request,
+    operator_id: str,
+    db: Session,
+) -> ConnectedOperator:
+    """Validate registration token AND enforce strict ownership of *operator_id*."""
+    from services.operator_registry import verify_operator_token_ownership
+
+    token_record = _validate_operator_token(request, db)
+    return verify_operator_token_ownership(db, token_record, operator_id)
 
 
 # ---------------------------------------------------------------------------
@@ -123,17 +135,9 @@ def register_poll_operator(
     This is the equivalent of the WebSocket registration handshake but via HTTP.
     The operator calls this on startup to get an operator_id.
     """
-    _validate_operator_token(request, db)
+    token_record = _validate_operator_token(request, db)
 
-    from services.operator_registry import register_operator, validate_registration_token
-
-    # Re-validate to get the token record
-    auth_header = request.headers.get("authorization", "")
-    token_str = auth_header[7:] if auth_header.startswith("Bearer ") else request.query_params.get("token", "")
-    token_record = validate_registration_token(db, token_str)
-
-    if not token_record:
-        raise UnauthorizedError("Invalid registration token")
+    from services.operator_registry import register_operator
 
     operator_record = register_operator(
         db=db,
@@ -179,15 +183,8 @@ def poll_commands(
 
     Also acts as a heartbeat — we update last_heartbeat_at.
     """
-    # Validate token
-    _validate_operator_token(request, db)
-
-    # Validate operator exists
-    op = db.query(ConnectedOperator).filter(
-        ConnectedOperator.operator_id == operator_id,
-    ).first()
-    if not op:
-        raise NotFoundError("operator", operator_id)
+    # Validate token and enforce operator_id ownership
+    op = _require_owned_operator(request, operator_id, db)
 
     # Update heartbeat (polling IS the heartbeat)
     op.last_heartbeat_at = datetime.now(UTC)
@@ -258,7 +255,7 @@ def submit_result(
 
     The operator executes the command locally and POSTs the result here.
     """
-    _validate_operator_token(request, db)
+    op = _require_owned_operator(request, operator_id, db)
 
     cmd = db.query(OperatorCommandQueue).filter(
         OperatorCommandQueue.command_id == command_id,
@@ -278,13 +275,9 @@ def submit_result(
     cmd.completed_at = datetime.now(UTC)
 
     # Update operator stats
-    op = db.query(ConnectedOperator).filter(
-        ConnectedOperator.operator_id == operator_id,
-    ).first()
-    if op:
-        op.commands_executed = (op.commands_executed or 0) + 1
-        if not body.success:
-            op.commands_failed = (op.commands_failed or 0) + 1
+    op.commands_executed = (op.commands_executed or 0) + 1
+    if not body.success:
+        op.commands_failed = (op.commands_failed or 0) + 1
 
     db.commit()
 
@@ -313,7 +306,7 @@ def submit_heartbeat(
     db: Session = Depends(get_db),
 ):
     """Submit a heartbeat from a polling-mode operator."""
-    _validate_operator_token(request, db)
+    _require_owned_operator(request, operator_id, db)
 
     from services.operator_registry import update_operator_heartbeat
 
@@ -337,7 +330,7 @@ def submit_health(
     db: Session = Depends(get_db),
 ):
     """Submit a health report from a polling-mode operator."""
-    _validate_operator_token(request, db)
+    _require_owned_operator(request, operator_id, db)
 
     from services.operator_registry import update_operator_health
 
@@ -365,7 +358,7 @@ def submit_llm_metrics(
     db: Session = Depends(get_db),
 ):
     """Submit in-cluster LLM backend metrics from a polling-mode operator."""
-    _validate_operator_token(request, db)
+    _require_owned_operator(request, operator_id, db)
 
     from services.llm_metrics_service import store_llm_metrics
 

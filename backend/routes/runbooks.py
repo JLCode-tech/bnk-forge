@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from core.errors import NotFoundError, handle_route_errors
 from database import get_db
-from routes.auth import require_viewer
+from models import KubernetesCluster, User
+from routes.auth import check_cluster_read_access, require_viewer
 from services.kubernetes_service import KubernetesService
 from services.runbook_service import execute_runbook, list_runbooks
 
@@ -40,11 +41,12 @@ def get_runbooks():
     return {"runbooks": list_runbooks()}
 
 
-@router.post("/runbooks/{runbook_id}/run", dependencies=[Depends(require_viewer)])
+@router.post("/runbooks/{runbook_id}/run")
 @handle_route_errors("execute runbook")
 def run_runbook(
     runbook_id: str,
     request: RunbookExecuteRequest,
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """
@@ -54,6 +56,11 @@ def run_runbook(
     Each step includes: name, status (pass/fail/skip), message,
     optional details, and optional resource_link for navigation.
     """
+    cluster = db.get(KubernetesCluster, request.cluster_id)
+    if cluster is None:
+        raise NotFoundError("cluster", request.cluster_id)
+    check_cluster_read_access(user, cluster, db)
+
     try:
         k8s_service = KubernetesService(db)
         result = execute_runbook(k8s_service, request.cluster_id, runbook_id)

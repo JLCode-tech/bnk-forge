@@ -155,44 +155,15 @@ class BNKForgeClient:
         return True
 
     async def _ensure_auth(self) -> None:
-        """Ensure we have a valid JWT token, logging in if needed."""
-        if _http_request_scope.get():
-            if not _request_bearer_token.get():
-                raise APIError(401, "Missing per-request Authorization: Bearer token")
-            return
-
-        if self._token:
-            return
-
-        if not self._config.has_credentials:
-            raise APIError(
-                401, "No token or credentials configured. Set BNK_FORGE_TOKEN or BNK_FORGE_USERNAME/PASSWORD."
-            )
-
-        logger.info("No token configured, logging in with credentials...")
-        resp = await self._http.post(
-            "/api/auth/login",
-            json={"username": self._config.api_username, "password": self._config.api_password},
-        )
-
-        if resp.status_code != 200:
-            raise APIError(resp.status_code, f"Login failed: {resp.text}", "/api/auth/login")
-
-        data = resp.json()
-        self._token = data.get("token", "")
-        if not self._token:
-            raise APIError(401, "Login succeeded but no token returned")
-
-        logger.info("Successfully authenticated with BNK-Forge API")
+        """Require a bound per-request caller Bearer token; never fall back to shared credentials."""
+        req_token = (_request_bearer_token.get() or "").strip()
+        if not req_token:
+            raise APIError(401, "Missing per-request Authorization: Bearer token")
 
     def _auth_headers(self) -> dict[str, str]:
-        """Return authorization headers."""
-        if _http_request_scope.get():
-            req_token = _request_bearer_token.get()
-            return {"Authorization": f"Bearer {req_token}"} if req_token else {}
-        if self._token:
-            return {"Authorization": f"Bearer {self._token}"}
-        return {}
+        """Return per-request caller authorization headers only."""
+        req_token = (_request_bearer_token.get() or "").strip()
+        return {"Authorization": f"Bearer {req_token}"} if req_token else {}
 
     @staticmethod
     def _extract_error_detail(resp: httpx.Response) -> str:
@@ -380,21 +351,10 @@ class BNKForgeClient:
             **kwargs,
         )
 
-        # Handle token expiry — re-login once and retry (non-HTTP-request-scoped callers only)
-        if resp.status_code == 401 and _http_request_scope.get():
-            req_token = _request_bearer_token.get()
+        if resp.status_code == 401:
+            req_token = (_request_bearer_token.get() or "").strip()
             if req_token:
                 self._verified_tokens.pop(self._token_digest(req_token), None)
-        elif resp.status_code == 401 and self._config.has_credentials:
-            logger.info("Token expired, re-authenticating...")
-            self._token = ""
-            await self._ensure_auth()
-            resp = await self._http.request(
-                method,
-                path,
-                headers=self._auth_headers(),
-                **kwargs,
-            )
 
         if resp.status_code >= 400:
             parsed = self._parse_error_body(resp)
@@ -445,6 +405,6 @@ class BNKForgeClient:
     # ------------------------------------------------------------------
 
     async def health_check(self) -> dict[str, Any]:
-        """Check BNK-Forge API health (does NOT require auth)."""
-        resp = await self._http.get("/api/system/health")
+        """Check BNK-Forge API liveness (does NOT require auth)."""
+        resp = await self._http.get("/api/health")
         return resp.json()

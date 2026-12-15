@@ -15,7 +15,7 @@ from sqlalchemy.pool import QueuePool
 
 from core.cache import CacheService
 from database import Base, get_db
-from models import User
+from models import KubernetesCluster, Project, User
 from services.auth_service import create_access_token, hash_password
 from services.crd_discovery_service import CrdDiscoveryService
 
@@ -87,6 +87,11 @@ def test_connectivity_watch_sse_releases_pooled_db_connection_while_streaming(tm
             must_change_password=False,
         )
         seed_db.add(viewer)
+        seed_db.flush()
+        pub_proj = Project(name="pub-sse", visibility="public", user_id=viewer.id)
+        seed_db.add(pub_proj)
+        seed_db.flush()
+        seed_db.add(KubernetesCluster(id=1, name="sse-cl", context="ctx", api_server="https://k8s.example.invalid:6443", project_id=pub_proj.id))
         seed_db.commit()
 
     def _pooled_get_db():
@@ -100,7 +105,7 @@ def test_connectivity_watch_sse_releases_pooled_db_connection_while_streaming(tm
 
     async def _fake_subscribe():
         checked_out_during_sse.append(pooled_engine.pool.checkedout())
-        yield {"target_type": "k8s_cluster", "target_id": 1, "state": "reachable"}
+        yield {"target_type": "cluster", "target_id": 1, "state": "reachable"}
 
     hdrs = {"Authorization": f"Bearer {create_access_token({'sub': 'sseviewer', 'role': 'viewer'})}"}
     prev_override = app.dependency_overrides.get(get_db)

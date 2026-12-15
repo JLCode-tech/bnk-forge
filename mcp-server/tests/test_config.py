@@ -16,7 +16,8 @@ def test_default_config() -> None:
     assert config.api_password == ""
     assert config.has_credentials is False
     assert config.port == 8081
-    assert config.host == "0.0.0.0"
+    assert config.host == "127.0.0.1"
+    assert config.verify_ssl is True
     assert config.log_level == "INFO"
 
 

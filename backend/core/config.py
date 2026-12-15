@@ -224,7 +224,7 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         """Parse ALLOWED_ORIGINS into list"""
-        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",")]
+        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
 
     # API Configuration
     API_HOST: str = "0.0.0.0"
@@ -457,7 +457,15 @@ class Settings(BaseSettings):
 
     def validate_all(self) -> None:
         """Run all validations"""
-        logger.info(f"Configuration: env={self.ENVIRONMENT}, db={self.DATABASE_URL}, cors={self.cors_origins}")
+        import re
+
+        from sqlalchemy.engine import make_url
+
+        try:
+            masked_db_url = make_url(self.DATABASE_URL).render_as_string(hide_password=True)
+        except Exception:
+            masked_db_url = re.sub(r"://([^:/@\s]+):[^@\s]+@", r"://\1:***@", self.DATABASE_URL)
+        logger.info(f"Configuration: env={self.ENVIRONMENT}, db={masked_db_url}, cors={self.cors_origins}")
 
         # SEC-006: Fail fast in production if security settings are missing
         self.validate_production()

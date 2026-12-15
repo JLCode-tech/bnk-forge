@@ -45,6 +45,7 @@ from services.kubeconfig_normalizer import (
 from services.kubernetes.auth_lifecycle import (
     bootstrap_service_account_kubeconfig,
     introspect_cluster_auth,
+    validate_kubeconfig_security,
 )
 from services.platform_context_service import PlatformContextService
 
@@ -109,6 +110,7 @@ def register_discovered_cluster(
     kubeconfig_yaml = normalize_kubeconfig(
         kubeconfig_yaml, source=NormalizationSource.CLOUD_API_GENERATED
     )
+    validate_kubeconfig_security(kubeconfig_yaml)
     is_outbound_agent = steady_state_mode == "outbound_agent"
     kubeconfig_encrypted = None if is_outbound_agent else EncryptionService.encrypt(kubeconfig_yaml)
 

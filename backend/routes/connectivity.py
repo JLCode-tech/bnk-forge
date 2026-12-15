@@ -28,9 +28,19 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from core.errors import BadRequestError, handle_route_errors
+from core.encryption import decrypt_value
+from core.errors import BadRequestError, ForbiddenError, NotFoundError, handle_route_errors
 from database import get_db, release_db_session
-from routes.auth import require_viewer
+from models import KubernetesCluster, User
+from routes.auth import (
+    ROLE_ADMIN,
+    check_cluster_read_access,
+    effective_role,
+    is_cluster_readable,
+    require_viewer,
+)
+from services.kubeconfig_normalizer import NormalizationSource, normalize_kubeconfig
+from services.kubernetes.auth_lifecycle import validate_kubeconfig_security
 from services.reachability import registry
 from services.reachability.registry import SSE_HEARTBEAT_SECONDS
 
@@ -63,13 +73,33 @@ class StateListResponse(BaseModel):
 # Routes
 # ============================================================
 
+def _filter_states_for_user(
+    states: list[dict[str, Any]],
+    user: User,
+    db: Session,
+) -> list[dict[str, Any]]:
+    if effective_role(user) == ROLE_ADMIN and getattr(user, "request_project_ids", None) is None:
+        return states
+    readable_cluster_ids = {
+        c.id for c in db.query(KubernetesCluster).all() if is_cluster_readable(user, c, db)
+    }
+    filtered: list[dict[str, Any]] = []
+    for item in states:
+        if item.get("target_type") == "cluster":
+            if item.get("target_id") in readable_cluster_ids:
+                filtered.append(item)
+    return filtered
+
+
 @router.get("/state", response_model=StateListResponse)
 @handle_route_errors("get connectivity state")
-def get_state() -> StateListResponse:
+def get_state(
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+) -> StateListResponse:
     """Return the latest known state for every target the registry has seen."""
-    return StateListResponse(
-        states=[ReachabilityStateResponse(**s) for s in registry.all_states()]
-    )
+    visible = _filter_states_for_user(registry.all_states(), user, db)
+    return StateListResponse(states=[ReachabilityStateResponse(**s) for s in visible])
 
 
 @router.post(
@@ -80,6 +110,7 @@ def get_state() -> StateListResponse:
 async def force_probe(
     target_type: str,
     target_id: int,
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ) -> ReachabilityStateResponse:
     """Run an immediate probe (bypassing the breaker) and return the new state.
@@ -87,6 +118,19 @@ async def force_probe(
     Used by the frontend "retry" button so the user gets fast feedback rather
     than waiting up to ``probe_interval_seconds`` for the next scheduled tick.
     """
+    if target_type == "cluster":
+        cluster = db.get(KubernetesCluster, target_id)
+        if cluster is None:
+            raise NotFoundError("cluster", target_id)
+        check_cluster_read_access(user, cluster, db)
+        if cluster.kubeconfig_encrypted and cluster.access_method not in ("outbound_agent", "operator"):
+            decrypted = decrypt_value(cluster.kubeconfig_encrypted)
+            if decrypted:
+                normalize_kubeconfig(decrypted, source=NormalizationSource.INTERNAL_REREAD)
+                validate_kubeconfig_security(decrypted)
+    elif effective_role(user) != ROLE_ADMIN or getattr(user, "request_project_ids", None) is not None:
+        raise ForbiddenError("Platform Admin required to force-probe non-cluster targets")
+
     release_db_session(db)
     try:
         snapshot = await registry.force_probe(target_type, target_id)
@@ -96,12 +140,24 @@ async def force_probe(
 
 
 @router.get("/watch")
-async def watch(request: Request, db: Session = Depends(get_db)) -> StreamingResponse:
+async def watch(
+    request: Request,
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
     """SSE stream of state-change events.
 
     Replays current snapshot on connect, then yields one ``data: <json>`` event
     per state transition. Heartbeats keep the connection open through proxies.
     """
+    is_unscoped_admin = (
+        effective_role(user) == ROLE_ADMIN and getattr(user, "request_project_ids", None) is None
+    )
+    readable_cluster_ids = (
+        None
+        if is_unscoped_admin
+        else {c.id for c in db.query(KubernetesCluster).all() if is_cluster_readable(user, c, db)}
+    )
     release_db_session(db)
 
     async def _event_source():
@@ -118,6 +174,9 @@ async def watch(request: Request, db: Session = Depends(get_db)) -> StreamingRes
                         iterator.__anext__(),
                         timeout=SSE_HEARTBEAT_SECONDS,
                     )
+                    if readable_cluster_ids is not None:
+                        if snapshot.get("target_type") != "cluster" or snapshot.get("target_id") not in readable_cluster_ids:
+                            continue
                     yield f"data: {json.dumps(snapshot)}\n\n"
                 except TimeoutError:
                     # Send keepalive comment, loop back to check disconnect.

@@ -75,7 +75,7 @@ class DefaultsUpdateRequest(BaseModel):
 # ============================================================
 
 
-@public_router.get("/health", response_model=SystemHealthResponse)
+@public_router.get("/health", response_model=SystemHealthResponse, dependencies=[Depends(require_viewer)])
 @handle_route_errors("system health check")
 def get_system_health(db: Session = Depends(get_db)):
     """Get comprehensive system health status."""

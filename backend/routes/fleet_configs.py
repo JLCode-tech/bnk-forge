@@ -12,8 +12,9 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
+from models.kubernetes import KubernetesCluster
 from models.system import User
-from routes.auth import require_operator, require_viewer
+from routes.auth import check_cluster_read_access, require_operator, require_viewer
 
 try:
     from schemas.fleet_config import (
@@ -65,6 +66,10 @@ def create_config(
     db: Session = Depends(get_db),
 ) -> ConfigOut:
     """Save a new fleet deployable config."""
+    if body.source_cluster_id is not None:
+        src_cluster = db.get(KubernetesCluster, body.source_cluster_id)
+        if src_cluster is not None:
+            check_cluster_read_access(current_user, src_cluster, db)
     config = create_deployable_config(
         db=db,
         name=body.name,
@@ -109,6 +114,7 @@ def update_config(
         target_namespace=body.target_namespace,
         config_yaml=body.config_yaml,
         fleet_id=body.fleet_id,
+        actor=current_user,
     )
     return ConfigOut.model_validate(config)
 
@@ -121,7 +127,7 @@ def delete_config(
     db: Session = Depends(get_db),
 ) -> None:
     """Delete a fleet deployable config."""
-    delete_deployable_config(db, config_id)
+    delete_deployable_config(db, config_id, actor=current_user)
 
 
 @router.post("/deploy", response_model=DeployFleetConfigResponse)
@@ -143,4 +149,5 @@ def deploy_config_to_fleet(
         config_id=body.config_id,
         target_namespace=body.target_namespace,
         dry_run=body.dry_run,
+        user=current_user,
     )

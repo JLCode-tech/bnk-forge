@@ -29,7 +29,8 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 
-from jinja2 import Environment, StrictUndefined, TemplateError
+from jinja2 import StrictUndefined, TemplateError
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from models.dpu import BfConfTemplate, Dpu, ProjectDpuSettings
 from models.ssh_credential import SSHCredential
@@ -104,7 +105,7 @@ class BfConfRenderError(Exception):
 
 def render_bf_conf(template: BfConfTemplate, context: RenderContext) -> str:
     """Render the Jinja2 template into a concrete bf.conf string."""
-    env = Environment(
+    env = ImmutableSandboxedEnvironment(
         autoescape=False,
         undefined=StrictUndefined,
         keep_trailing_newline=True,

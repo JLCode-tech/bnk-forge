@@ -55,7 +55,10 @@ def _try_backfill_kubeconfig_from_source_module(
     # Assert invariant — module outputs must be portable; hard-fail if not so the
     # bug surfaces loudly (kubeconfig_invariant_violation).
     try:
+        from services.kubernetes.auth_lifecycle import validate_kubeconfig_security
+
         yaml_text = normalize_kubeconfig(yaml_text, source=NormalizationSource.MODULE_OUTPUT)
+        validate_kubeconfig_security(yaml_text)
     except Exception as norm_exc:
         logger.error(
             "kubeconfig_invariant_violation: module %s outputs contain non-portable kubeconfig "
@@ -189,6 +192,9 @@ def _write_kubeconfig(cluster: KubernetesCluster, db: Session) -> str:
     kubeconfig_content = normalize_kubeconfig(
         kubeconfig_content, source=NormalizationSource.INTERNAL_REREAD
     )
+    from services.kubernetes.auth_lifecycle import validate_kubeconfig_security
+
+    validate_kubeconfig_security(kubeconfig_content)
 
     # Check if project uses SSH credential template — open tunnel if so
     tunnel_port = _maybe_open_ssh_tunnel(cluster)
