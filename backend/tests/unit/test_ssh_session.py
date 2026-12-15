@@ -124,35 +124,61 @@ class TestSSHSessionConnection:
         assert kwargs["timeout"] == 30
 
     @patch("services.bare_metal.ssh_session.paramiko.SSHClient")
-    def test_connect_sets_pinned_or_tofu_host_key_policy(self, mock_ssh_cls):
-        """set_missing_host_key_policy uses PinnedOrTofuHostKeyPolicy with optional pinned fingerprint."""
+    @patch("services.bare_metal.ssh_session.paramiko.Transport")
+    def test_connect_sets_pinned_or_tofu_and_allows_shared_tmfifo_ip_across_tunnels(
+        self, mock_transport_cls, mock_ssh_cls
+    ):
+        """Enforces pinned known_host_fingerprint and allows distinct DPU keys on shared 192.168.100.2 tmfifo IP."""
         from services.ssh.paramiko_utils import (
             PinnedOrTofuHostKeyPolicy,
-            clear_tofu_host_fingerprint,
             compute_ssh_key_fingerprint,
         )
 
-        mock_client = mock_ssh_cls.return_value
-        session = SSHSession(host="10.0.0.1", username="root", known_host_fingerprint="SHA256:expected")
-        session._connect()
+        key_dpu_a = paramiko.RSAKey.generate(1024)
+        key_dpu_b = paramiko.RSAKey.generate(1024)
+        fp_a = compute_ssh_key_fingerprint(key_dpu_a)
 
-        mock_client.set_missing_host_key_policy.assert_called_once()
-        policy_arg = mock_client.set_missing_host_key_policy.call_args[0][0]
-        assert isinstance(policy_arg, PinnedOrTofuHostKeyPolicy)
-        assert policy_arg.known_host_fingerprint == "SHA256:expected"
-
-        key1 = paramiko.RSAKey.generate(1024)
-        key2 = paramiko.RSAKey.generate(1024)
-        fp1 = compute_ssh_key_fingerprint(key1)
-        PinnedOrTofuHostKeyPolicy(known_host_fingerprint=fp1).missing_host_key(MagicMock(), "10.0.0.1", key1)
+        # Pinned fingerprint enforces exact match and rejects mismatch
+        PinnedOrTofuHostKeyPolicy(known_host_fingerprint=fp_a).missing_host_key(MagicMock(), "10.0.0.1", key_dpu_a)
         with pytest.raises(paramiko.SSHException, match="SSH host-key verification failed"):
-            PinnedOrTofuHostKeyPolicy(known_host_fingerprint=fp1).missing_host_key(MagicMock(), "10.0.0.1", key2)
+            PinnedOrTofuHostKeyPolicy(known_host_fingerprint=fp_a).missing_host_key(MagicMock(), "10.0.0.1", key_dpu_b)
 
-        clear_tofu_host_fingerprint("10.0.0.99")
-        PinnedOrTofuHostKeyPolicy().missing_host_key(MagicMock(), "10.0.0.99", key1)
-        with pytest.raises(paramiko.SSHException, match="SSH TOFU host-key mismatch"):
-            PinnedOrTofuHostKeyPolicy().missing_host_key(MagicMock(), "10.0.0.99", key2)
-        clear_tofu_host_fingerprint("10.0.0.99")
+        # E2E-style flow: two tunneled SSHSession connects to shared tmfifo IP 192.168.100.2
+        # via two different bare-metal hosts presenting different DPU host keys both succeed.
+        dpu_keys = iter([key_dpu_a, key_dpu_b])
+        recorded_fps: list[str] = []
+
+        def _make_client():
+            c = paramiko.SSHClient()
+            real_set_policy = c.set_missing_host_key_policy
+            holder: dict[str, paramiko.MissingHostKeyPolicy] = {}
+
+            def _capture_policy(pol):
+                holder["policy"] = pol
+                real_set_policy(pol)
+
+            def _fake_connect(hostname, **_kwargs):
+                key = next(dpu_keys)
+                holder["policy"].missing_host_key(c, hostname, key)
+                recorded_fps.append(compute_ssh_key_fingerprint(key))
+
+            c.set_missing_host_key_policy = _capture_policy  # type: ignore[method-assign]
+            c.connect = _fake_connect  # type: ignore[method-assign]
+            return c
+
+        mock_ssh_cls.side_effect = [_make_client(), _make_client()]
+        mock_transport_cls.side_effect = [MagicMock(), MagicMock()]
+
+        for host_ip in ("10.0.1.10", "10.0.1.11"):
+            sess = SSHSession(
+                host="192.168.100.2",
+                username="ubuntu",
+                password="secret",
+                jumphost_chain=[{"host": host_ip, "username": "ubuntu", "password": "pw"}],
+            )
+            sess._connect()
+
+        assert len(recorded_fps) == 2 and recorded_fps[0] != recorded_fps[1]
 
     @patch("services.bare_metal.ssh_session.paramiko.SSHClient")
     @patch("services.bare_metal.ssh_session.paramiko.Transport")

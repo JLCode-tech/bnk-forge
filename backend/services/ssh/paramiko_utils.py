@@ -14,7 +14,6 @@ import hashlib
 import hmac
 import io
 import logging
-import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,9 +24,6 @@ if TYPE_CHECKING:
     from models.ssh_credential import SSHCredential
 
 logger = logging.getLogger(__name__)
-
-_TOFU_LOCK = threading.Lock()
-_TOFU_HOST_FINGERPRINTS: dict[str, str] = {}
 
 
 def compute_ssh_key_fingerprint(key: paramiko.PKey) -> str:
@@ -60,17 +56,13 @@ def _matches_pinned_fingerprint(key: paramiko.PKey, expected: str) -> bool:
     return any(hmac.compare_digest(raw, cand) for cand in candidates)
 
 
-def clear_tofu_host_fingerprint(hostname: str | None = None) -> None:
-    """Clear cached TOFU SSH host fingerprint(s) (e.g. after intentional DPU reflash or in tests)."""
-    with _TOFU_LOCK:
-        if hostname is None:
-            _TOFU_HOST_FINGERPRINTS.clear()
-        else:
-            _TOFU_HOST_FINGERPRINTS.pop(hostname.strip().lower(), None)
-
-
 class PinnedOrTofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
-    """Enforce pinned SSH host-key fingerprint when present, else Trust-On-First-Use (TOFU)."""
+    """Enforce pinned SSH host-key fingerprint when present; accept & log TOFU fingerprint otherwise.
+
+    Avoids process-global hostname-only caching because multiple DPUs share the
+    host-local ``192.168.100.2`` tmfifo IP across distinct host SSH tunnels and
+    rotate host keys across BFB reflashes / factory resets.
+    """
 
     def __init__(
         self,
@@ -82,7 +74,6 @@ class PinnedOrTofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
 
     def missing_host_key(self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey) -> None:
         actual_fp = compute_ssh_key_fingerprint(key)
-        norm_host = (hostname or "").strip().lower()
 
         if self.known_host_fingerprint:
             if not _matches_pinned_fingerprint(key, self.known_host_fingerprint):
@@ -90,20 +81,14 @@ class PinnedOrTofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
                     f"SSH host-key verification failed for {hostname}: "
                     f"expected {self.known_host_fingerprint}, got {actual_fp}"
                 )
-        elif norm_host:
-            with _TOFU_LOCK:
-                recorded = _TOFU_HOST_FINGERPRINTS.get(norm_host)
-                if recorded is None:
-                    _TOFU_HOST_FINGERPRINTS[norm_host] = actual_fp
-                    first_use = True
-                else:
-                    first_use = False
-            if not first_use and not hmac.compare_digest(recorded, actual_fp):
-                raise paramiko.SSHException(
-                    f"SSH TOFU host-key mismatch for {hostname}: "
-                    f"previously trusted {recorded}, got {actual_fp}"
-                )
-            if first_use and self.on_tofu_fingerprint is not None:
+        else:
+            logger.debug(
+                "SSH TOFU accepting unpinned host key for %s (%s %s)",
+                hostname,
+                key.get_name(),
+                actual_fp,
+            )
+            if self.on_tofu_fingerprint is not None:
                 self.on_tofu_fingerprint(hostname, actual_fp)
 
         host_keys = getattr(client, "_host_keys", None)
