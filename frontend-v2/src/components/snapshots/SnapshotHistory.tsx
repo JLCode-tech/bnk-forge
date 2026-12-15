@@ -75,6 +75,7 @@ import {
 
 interface SnapshotHistoryProps {
   projectId: number;
+  readOnly?: boolean;
 }
 
 // ============================================================================
@@ -280,6 +281,7 @@ const TRIGGER_DOT_CLASS: Record<
 function SnapshotEntry({
   snapshot,
   isExpanded,
+  readOnly = false,
   onToggle,
   onViewConfig,
   onRestore,
@@ -291,6 +293,7 @@ function SnapshotEntry({
 }: {
   snapshot: ConfigSnapshotSummary;
   isExpanded: boolean;
+  readOnly?: boolean;
   onToggle: () => void;
   onViewConfig: () => void;
   onRestore: () => void;
@@ -380,10 +383,12 @@ function SnapshotEntry({
         {/* Expanded actions */}
         {isExpanded && !compareMode && (
           <div className="px-4 py-3 border-t border-border flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={onRestore}>
-              <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
-              Restore
-            </Button>
+            {!readOnly && (
+              <Button variant="outline" size="sm" onClick={onRestore}>
+                <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
+                Restore
+              </Button>
+            )}
             <Button variant="outline" size="sm" onClick={onViewConfig}>
               <Eye className="h-3.5 w-3.5 mr-1.5" />
               View Config
@@ -393,15 +398,17 @@ function SnapshotEntry({
               Compare
             </Button>
             <div className="flex-1" />
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-destructive hover:text-destructive hover:bg-destructive/10"
-              onClick={onDelete}
-            >
-              <Trash2 className="h-3.5 w-3.5 mr-1.5" />
-              Delete
-            </Button>
+            {!readOnly && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-destructive hover:text-destructive hover:bg-destructive/10"
+                onClick={onDelete}
+              >
+                <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+                Delete
+              </Button>
+            )}
           </div>
         )}
       </Card>
@@ -413,7 +420,10 @@ function SnapshotEntry({
 // Main Component
 // ============================================================================
 
-export function SnapshotHistory({ projectId }: SnapshotHistoryProps) {
+export function SnapshotHistory({
+  projectId,
+  readOnly = false,
+}: SnapshotHistoryProps) {
   // Data
   const { data, isLoading, isError, error, refetch } = useSnapshots(projectId);
   const createMutation = useCreateSnapshot();
@@ -554,45 +564,46 @@ export function SnapshotHistory({ projectId }: SnapshotHistoryProps) {
             </div>
           )}
 
-          {showLabelInput ? (
-            <div className="flex items-center gap-2">
-              <Input
-                value={newLabel}
-                onChange={(e) => setNewLabel(e.target.value)}
-                placeholder="Label (optional)"
-                className="h-9 w-48"
-                onKeyDown={(e) => e.key === "Enter" && handleCreateSnapshot()}
-                autoFocus
-              />
+          {!readOnly &&
+            (showLabelInput ? (
+              <div className="flex items-center gap-2">
+                <Input
+                  value={newLabel}
+                  onChange={(e) => setNewLabel(e.target.value)}
+                  placeholder="Label (optional)"
+                  className="h-9 w-48"
+                  onKeyDown={(e) => e.key === "Enter" && handleCreateSnapshot()}
+                  autoFocus
+                />
+                <Button
+                  size="sm"
+                  onClick={handleCreateSnapshot}
+                  disabled={createMutation.isPending}
+                >
+                  <Camera className="h-3.5 w-3.5 mr-1.5" />
+                  {createMutation.isPending ? "Saving..." : "Save"}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setShowLabelInput(false);
+                    setNewLabel("");
+                  }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            ) : (
               <Button
                 size="sm"
-                onClick={handleCreateSnapshot}
+                onClick={() => setShowLabelInput(true)}
                 disabled={createMutation.isPending}
               >
-                <Camera className="h-3.5 w-3.5 mr-1.5" />
-                {createMutation.isPending ? "Saving..." : "Save"}
+                <Plus className="h-3.5 w-3.5 mr-1.5" />
+                Create Snapshot
               </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setShowLabelInput(false);
-                  setNewLabel("");
-                }}
-              >
-                <X className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          ) : (
-            <Button
-              size="sm"
-              onClick={() => setShowLabelInput(true)}
-              disabled={createMutation.isPending}
-            >
-              <Plus className="h-3.5 w-3.5 mr-1.5" />
-              Create Snapshot
-            </Button>
-          )}
+            ))}
         </div>
       </div>
 
@@ -630,14 +641,16 @@ export function SnapshotHistory({ projectId }: SnapshotHistoryProps) {
           <p className="text-sm mb-4">
             Snapshots are created automatically before deployments and upgrades.
           </p>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setShowLabelInput(true)}
-          >
-            <Plus className="h-3.5 w-3.5 mr-1.5" />
-            Create First Snapshot
-          </Button>
+          {!readOnly && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setShowLabelInput(true)}
+            >
+              <Plus className="h-3.5 w-3.5 mr-1.5" />
+              Create First Snapshot
+            </Button>
+          )}
         </div>
       )}
 
@@ -648,6 +661,7 @@ export function SnapshotHistory({ projectId }: SnapshotHistoryProps) {
             <SnapshotEntry
               key={snap.id}
               snapshot={snap}
+              readOnly={readOnly}
               isExpanded={expandedId === snap.id}
               onToggle={() =>
                 setExpandedId(expandedId === snap.id ? null : snap.id)

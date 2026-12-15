@@ -16,9 +16,9 @@ import pytest
 class TestSystemRoutes:
     """Route-level integration tests for /api/system."""
 
-    def test_health_no_auth(self, client, db):
-        """GET /api/system/health works without authentication (public endpoint)."""
-        # Mock the SystemService.get_health to avoid Redis/Celery dependencies
+    def test_health_requires_viewer_auth(self, client, db, viewer_headers, sample_viewer_user):
+        """GET /api/system/health requires viewer+ authentication."""
+        assert client.get("/api/system/health").status_code == 401
         mock_health = {
             "services": {
                 "backend": {"status": "healthy", "response_time_ms": 1.0},
@@ -28,7 +28,7 @@ class TestSystemRoutes:
         }
         with patch("routes.system.SystemService") as MockService:
             MockService.return_value.get_health.return_value = mock_health
-            response = client.get("/api/system/health")
+            response = client.get("/api/system/health", headers=viewer_headers)
 
         assert response.status_code == 200, f"Expected 200, got {response.status_code}: {response.text}"
 

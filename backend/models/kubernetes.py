@@ -73,16 +73,24 @@ class KubernetesCluster(Base):
     ssh_remote_k8s_host = Column(String(255), default='localhost', nullable=True)
     ssh_remote_k8s_port = Column(Integer, default=6443, nullable=True)
     # Per-cluster SSH credential — first-class SSH access (orthogonal to cloud_provider)
-    ssh_credential_id = Column(Integer, ForeignKey("ssh_credentials.id", ondelete="SET NULL"), nullable=True)
+    ssh_credential_id = Column(
+        Integer, ForeignKey("ssh_credentials.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     # Optional: override the SSH endpoint host/port from the credential (e.g. kind on a different
     # node that shares the same SSH key as the stored credential).
     ssh_host_override = Column(String(255), nullable=True)
     # Legacy: kept for backward compatibility during migration
-    ssh_credential_template_id = Column(Integer, ForeignKey("cloud_credential_templates.id"), nullable=True)
+    ssh_credential_template_id = Column(
+        Integer, ForeignKey("cloud_credential_templates.id"), nullable=True, index=True
+    )
     # ADR-478 P1b: BNK release this cluster was built with (stamped at Phase-2 link seam).
-    deployable_release_id = Column(Integer, ForeignKey("bnk_deployable_release.id", ondelete="SET NULL"), nullable=True)
+    deployable_release_id = Column(
+        Integer, ForeignKey("bnk_deployable_release.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     # ADR-494 Phase B: BNK release line currently running on this cluster (set by discovery/scan).
-    running_release_id = Column(Integer, ForeignKey("bnk_releases.id", ondelete="SET NULL"), nullable=True)
+    running_release_id = Column(
+        Integer, ForeignKey("bnk_releases.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

@@ -8,7 +8,15 @@
  * - f5bnk-parts/resource-registry — maps resource.kind → components/actions/icons
  */
 
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import {
+  lazy,
+  Suspense,
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -50,35 +58,111 @@ import { useAllClusters } from "@/hooks/useK8sClusters";
 import { useBnkConsumption } from "@/hooks/useSystem";
 import { useProjects } from "@/hooks/useProjects";
 import { parseApiError } from "@/lib/error-handler";
+import { Skeleton } from "@/components/ui/skeleton";
 import { SkeletonTable } from "@/components/ui/skeleton-table";
 import { EmptyState } from "@/components/ui/empty-state";
 import { useDebounce } from "@/hooks/useDebounce";
 import { useAutoSelectProjectCluster } from "@/hooks/useAutoSelectProjectCluster";
 import { useLinkedClusterProject } from "@/hooks/useLinkedClusterProject";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
-import { ResourceDescribeViewer } from "@/components/k8s/ResourceDescribeViewer";
-import { ResourceDeleteDialog } from "@/components/k8s/ResourceDeleteDialog";
-import { ResourceEditDialog } from "@/components/k8s/ResourceEditDialog";
-import { ResourceCreateDialog } from "@/components/k8s/ResourceCreateDialog";
-import { F5iRuleViewer } from "@/components/k8s/F5iRuleViewer";
-import { BackendsCollection } from "@/components/k8s/BackendsCollection";
-import { PolicyBuilder } from "@/components/k8s/PolicyBuilder";
-import { ConfigBuilder } from "@/components/k8s/ConfigBuilder";
 import { BNKHealthDashboard } from "@/components/k8s/BNKHealthDashboard";
-import { BNKUpgradePanel } from "@/components/k8s/BNKUpgradePanel";
-import { BNKReleaseRegistry } from "@/components/k8s/BNKReleaseRegistry";
-import { TrafficFlowOverview } from "@/components/k8s/TrafficFlowOverview";
-import {
-  F5BNKTopologyViewer,
-  type TopologyResourceSelection,
-} from "@/components/k8s/F5BNKTopologyViewer";
-import { F5BNKCanvasView } from "@/components/k8s/bnk-canvas/F5BNKCanvasView";
-import { F5BNKPolicyViewer } from "@/components/k8s/F5BNKPolicyViewer";
-import { RunbookWizard } from "@/components/runbooks/RunbookWizard";
-import { QKViewPanel } from "@/components/k8s/QKViewPanel";
-import { LicensingPanel } from "@/components/k8s/LicensingPanel";
-import { TMMDebugPanel } from "@/components/k8s/TMMDebugPanel";
-import { RecoveryPanel } from "@/components/k8s/RecoveryPanel";
+import type { TopologyResourceSelection } from "@/components/k8s/F5BNKTopologyViewer";
+
+const ResourceDescribeViewer = lazy(() =>
+  import("@/components/k8s/ResourceDescribeViewer").then((m) => ({
+    default: m.ResourceDescribeViewer,
+  })),
+);
+const ResourceDeleteDialog = lazy(() =>
+  import("@/components/k8s/ResourceDeleteDialog").then((m) => ({
+    default: m.ResourceDeleteDialog,
+  })),
+);
+const ResourceEditDialog = lazy(() =>
+  import("@/components/k8s/ResourceEditDialog").then((m) => ({
+    default: m.ResourceEditDialog,
+  })),
+);
+const ResourceCreateDialog = lazy(() =>
+  import("@/components/k8s/ResourceCreateDialog").then((m) => ({
+    default: m.ResourceCreateDialog,
+  })),
+);
+const F5iRuleViewer = lazy(() =>
+  import("@/components/k8s/F5iRuleViewer").then((m) => ({
+    default: m.F5iRuleViewer,
+  })),
+);
+const BackendsCollection = lazy(() =>
+  import("@/components/k8s/BackendsCollection").then((m) => ({
+    default: m.BackendsCollection,
+  })),
+);
+const PolicyBuilder = lazy(() =>
+  import("@/components/k8s/PolicyBuilder").then((m) => ({
+    default: m.PolicyBuilder,
+  })),
+);
+const ConfigBuilder = lazy(() =>
+  import("@/components/k8s/ConfigBuilder").then((m) => ({
+    default: m.ConfigBuilder,
+  })),
+);
+const BNKUpgradePanel = lazy(() =>
+  import("@/components/k8s/BNKUpgradePanel").then((m) => ({
+    default: m.BNKUpgradePanel,
+  })),
+);
+const BNKReleaseRegistry = lazy(() =>
+  import("@/components/k8s/BNKReleaseRegistry").then((m) => ({
+    default: m.BNKReleaseRegistry,
+  })),
+);
+const TrafficFlowOverview = lazy(() =>
+  import("@/components/k8s/TrafficFlowOverview").then((m) => ({
+    default: m.TrafficFlowOverview,
+  })),
+);
+const F5BNKTopologyViewer = lazy(() =>
+  import("@/components/k8s/F5BNKTopologyViewer").then((m) => ({
+    default: m.F5BNKTopologyViewer,
+  })),
+);
+const F5BNKCanvasView = lazy(() =>
+  import("@/components/k8s/bnk-canvas/F5BNKCanvasView").then((m) => ({
+    default: m.F5BNKCanvasView,
+  })),
+);
+const F5BNKPolicyViewer = lazy(() =>
+  import("@/components/k8s/F5BNKPolicyViewer").then((m) => ({
+    default: m.F5BNKPolicyViewer,
+  })),
+);
+const RunbookWizard = lazy(() =>
+  import("@/components/runbooks/RunbookWizard").then((m) => ({
+    default: m.RunbookWizard,
+  })),
+);
+const QKViewPanel = lazy(() =>
+  import("@/components/k8s/QKViewPanel").then((m) => ({
+    default: m.QKViewPanel,
+  })),
+);
+const LicensingPanel = lazy(() =>
+  import("@/components/k8s/LicensingPanel").then((m) => ({
+    default: m.LicensingPanel,
+  })),
+);
+const TMMDebugPanel = lazy(() =>
+  import("@/components/k8s/TMMDebugPanel").then((m) => ({
+    default: m.TMMDebugPanel,
+  })),
+);
+const RecoveryPanel = lazy(() =>
+  import("@/components/k8s/RecoveryPanel").then((m) => ({
+    default: m.RecoveryPanel,
+  })),
+);
 // DPFInfrastructurePanel moved to Fleet page (/fleet?tab=dpf)
 import { DEBOUNCE_MS } from "@/lib/constants";
 import { notify } from "@/lib/notify";
@@ -201,11 +285,13 @@ function DiagnosticsView({
         </div>
 
         {/* Tab Content */}
-        {activeTab === "licensing" && <LicensingPanel clusterId={clusterId} />}
-        {activeTab === "tmm-debug" && <TMMDebugPanel clusterId={clusterId} />}
-        {activeTab === "qkview" && <QKViewPanel clusterId={clusterId} />}
-        {activeTab === "runbooks" && <RunbookWizard clusterId={clusterId} />}
-        {activeTab === "recovery" && <RecoveryPanel clusterId={clusterId} />}
+        <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+          {activeTab === "licensing" && <LicensingPanel clusterId={clusterId} />}
+          {activeTab === "tmm-debug" && <TMMDebugPanel clusterId={clusterId} />}
+          {activeTab === "qkview" && <QKViewPanel clusterId={clusterId} />}
+          {activeTab === "runbooks" && <RunbookWizard clusterId={clusterId} />}
+          {activeTab === "recovery" && <RecoveryPanel clusterId={clusterId} />}
+        </Suspense>
       </div>
     </div>
   );
@@ -1483,8 +1569,9 @@ export default function F5BNK() {
                     ?.name,
                 }}
               >
-                {isSpecialView(selectedResourceType)
-                  ? renderSpecialView(selectedResourceType, {
+                {isSpecialView(selectedResourceType) ? (
+                  <Suspense fallback={<Skeleton className="m-6 h-64 w-full" />}>
+                    {renderSpecialView(selectedResourceType, {
                       clusterId: selectedCluster,
                       namespace: resolvedNamespace,
                       searchQuery: debouncedSearch,
@@ -1492,8 +1579,11 @@ export default function F5BNK() {
                       onTopologySelect: handleTopologySelect,
                       onNavigateView: handleNavigateView,
                       onRedirectToFleetDpf: redirectToFleetDpf,
-                    })
-                  : renderResourceListContent()}
+                    })}
+                  </Suspense>
+                ) : (
+                  renderResourceListContent()
+                )}
               </ConnectivityGate>
             </ResourceExplorerLayout.Content>
 
@@ -1557,56 +1647,60 @@ export default function F5BNK() {
 
       {/* Dialogs */}
       {selectedCluster && (
-        <>
-          <ResourceDescribeViewer
-            open={describeDialogOpen}
-            onOpenChange={setDescribeDialogOpen}
-            resource={resourceToDescribe}
-            clusterId={selectedCluster}
-            namespace={resourceToDescribe?.metadata?.namespace}
-            resourceType={
-              resourceToDescribe
-                ? getResourceTypeKey(resourceToDescribe)
-                : undefined
-            }
-          />
-
-          <ResourceDeleteDialog
-            open={deleteDialogOpen}
-            onOpenChange={setDeleteDialogOpen}
-            resource={resourceToDelete}
-            onConfirm={async () => {
-              if (resourceToDelete && selectedCluster) {
-                try {
-                  await api.deleteK8sResource(
-                    selectedCluster,
-                    getResourceTypeKey(resourceToDelete),
-                    resourceToDelete.metadata.name,
-                    { namespace: resourceToDelete.metadata.namespace },
-                  );
-                  notify.success(
-                    `${resourceToDelete.kind} deleted successfully`,
-                    undefined,
-                    { category: "cluster" },
-                  );
-                  setDeleteDialogOpen(false);
-                  setResourceToDelete(null);
-                  setSelectedResource(null);
-                  queryClient.invalidateQueries({
-                    queryKey: ["bnk-resources"],
-                  });
-                  refreshBnkData(queryClient, selectedCluster);
-                } catch (error: unknown) {
-                  const parsed = parseApiError(error);
-                  notify.error(parsed.title, parsed.message, {
-                    category: "cluster",
-                  });
-                }
+        <Suspense fallback={null}>
+          {describeDialogOpen && (
+            <ResourceDescribeViewer
+              open={describeDialogOpen}
+              onOpenChange={setDescribeDialogOpen}
+              resource={resourceToDescribe}
+              clusterId={selectedCluster}
+              namespace={resourceToDescribe?.metadata?.namespace}
+              resourceType={
+                resourceToDescribe
+                  ? getResourceTypeKey(resourceToDescribe)
+                  : undefined
               }
-            }}
-          />
+            />
+          )}
 
-          {resourceToEdit && (
+          {deleteDialogOpen && (
+            <ResourceDeleteDialog
+              open={deleteDialogOpen}
+              onOpenChange={setDeleteDialogOpen}
+              resource={resourceToDelete}
+              onConfirm={async () => {
+                if (resourceToDelete && selectedCluster) {
+                  try {
+                    await api.deleteK8sResource(
+                      selectedCluster,
+                      getResourceTypeKey(resourceToDelete),
+                      resourceToDelete.metadata.name,
+                      { namespace: resourceToDelete.metadata.namespace },
+                    );
+                    notify.success(
+                      `${resourceToDelete.kind} deleted successfully`,
+                      undefined,
+                      { category: "cluster" },
+                    );
+                    setDeleteDialogOpen(false);
+                    setResourceToDelete(null);
+                    setSelectedResource(null);
+                    queryClient.invalidateQueries({
+                      queryKey: ["bnk-resources"],
+                    });
+                    refreshBnkData(queryClient, selectedCluster);
+                  } catch (error: unknown) {
+                    const parsed = parseApiError(error);
+                    notify.error(parsed.title, parsed.message, {
+                      category: "cluster",
+                    });
+                  }
+                }
+              }}
+            />
+          )}
+
+          {resourceToEdit && editDialogOpen && (
             <ResourceEditDialog
               open={editDialogOpen}
               onOpenChange={setEditDialogOpen}
@@ -1647,7 +1741,7 @@ export default function F5BNK() {
             />
           )}
 
-          {iRuleResource && (
+          {iRuleResource && iRuleViewerOpen && (
             <F5iRuleViewer
               open={iRuleViewerOpen}
               onOpenChange={setIRuleViewerOpen}
@@ -1655,49 +1749,51 @@ export default function F5BNK() {
             />
           )}
 
-          <ResourceCreateDialog
-            open={createDialogOpen}
-            onOpenChange={setCreateDialogOpen}
-            resourceType={selectedResourceType}
-            namespace={
-              selectedNamespace === "all" ? "default" : selectedNamespace
-            }
-            onSubmit={async (resourceYaml, dryRun) => {
-              try {
-                await api.createK8sResource(
-                  selectedCluster,
-                  selectedResourceType,
-                  {
-                    resource_yaml: resourceYaml,
-                    namespace:
-                      selectedNamespace === "all"
-                        ? "default"
-                        : selectedNamespace,
-                    dry_run: dryRun,
-                  },
-                );
-                if (dryRun) {
-                  notify.success(
-                    "Dry run successful - no changes applied",
-                    undefined,
-                    { category: "cluster" },
-                  );
-                } else {
-                  setCreateDialogOpen(false);
-                  queryClient.invalidateQueries({
-                    queryKey: ["bnk-resources"],
-                  });
-                  refreshBnkData(queryClient, selectedCluster);
-                }
-              } catch (error: unknown) {
-                const parsed = parseApiError(error);
-                notify.error(parsed.title, parsed.message, {
-                  category: "cluster",
-                });
+          {createDialogOpen && (
+            <ResourceCreateDialog
+              open={createDialogOpen}
+              onOpenChange={setCreateDialogOpen}
+              resourceType={selectedResourceType}
+              namespace={
+                selectedNamespace === "all" ? "default" : selectedNamespace
               }
-            }}
-          />
-        </>
+              onSubmit={async (resourceYaml, dryRun) => {
+                try {
+                  await api.createK8sResource(
+                    selectedCluster,
+                    selectedResourceType,
+                    {
+                      resource_yaml: resourceYaml,
+                      namespace:
+                        selectedNamespace === "all"
+                          ? "default"
+                          : selectedNamespace,
+                      dry_run: dryRun,
+                    },
+                  );
+                  if (dryRun) {
+                    notify.success(
+                      "Dry run successful - no changes applied",
+                      undefined,
+                      { category: "cluster" },
+                    );
+                  } else {
+                    setCreateDialogOpen(false);
+                    queryClient.invalidateQueries({
+                      queryKey: ["bnk-resources"],
+                    });
+                    refreshBnkData(queryClient, selectedCluster);
+                  }
+                } catch (error: unknown) {
+                  const parsed = parseApiError(error);
+                  notify.error(parsed.title, parsed.message, {
+                    category: "cluster",
+                  });
+                }
+              }}
+            />
+          )}
+        </Suspense>
       )}
     </ResourceExplorerLayout>
   );

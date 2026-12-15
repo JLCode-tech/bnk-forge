@@ -23,7 +23,7 @@ class ConfigSnapshot(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     project_id = Column(Integer, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
-    cluster_id = Column(Integer, ForeignKey("kubernetes_clusters.id", ondelete="SET NULL"), nullable=True)
+    cluster_id = Column(Integer, ForeignKey("kubernetes_clusters.id", ondelete="SET NULL"), nullable=True, index=True)
 
     # Snapshot metadata
     trigger = Column(String(50), nullable=False)  # 'manual', 'auto-before-apply', 'auto-before-upgrade'

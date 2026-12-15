@@ -814,6 +814,10 @@ export function ClusterResourcePicker({
                           type="button"
                           variant="ghost"
                           size="sm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectResource(item);
+                          }}
                           className="h-6 text-2xs px-2 text-primary hover:text-primary hover:bg-primary/10"
                         >
                           Select

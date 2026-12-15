@@ -357,7 +357,7 @@ docker compose up -d
 
 # 9. Wait for backend health then drop a ready marker
 for _ in $(seq 1 60); do
-  curl -sf http://localhost:8000/api/system/health >/dev/null 2>&1 && break || sleep 5
+  curl -sf http://localhost:8000/api/health >/dev/null 2>&1 && break || sleep 5
 done
 touch /opt/bnk-forge/.bnk-forge-ready
 echo "=== bnk-forge cloud-init install finished: $(date -u) ==="
@@ -387,10 +387,10 @@ if [ "${COMPOSE_EMBED:-0}" = "1" ] || grep -q '__COMPOSE__' "${UD}"; then
   EMB="$(mktemp)"; trap 'rm -f "${UD}" "${EMB}"' EXIT
   cat > "${EMB}" <<'YAML'
 x-backend-env: &backend-env
-  DATABASE_URL: postgresql://bnkforge:${POSTGRES_PASSWORD:-bnkforge_dev_password}@localhost:5432/bnkforge
-  REDIS_URL: redis://:${REDIS_PASSWORD:-bnkforge_redis_dev}@localhost:6379/0
-  CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-bnkforge_redis_dev}@localhost:6379/0
-  CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-bnkforge_redis_dev}@localhost:6379/0
+  DATABASE_URL: postgresql://bnkforge:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@localhost:5432/bnkforge
+  REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@localhost:6379/0
+  CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@localhost:6379/0
+  CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@localhost:6379/0
   # Artifact (container-image) engine reaches the Docker daemon through the
   # scoped socket proxy below (loopback-published), never the raw host socket.
   DOCKER_HOST: ${DOCKER_HOST:-tcp://127.0.0.1:2375}
@@ -428,7 +428,7 @@ x-backend-env: &backend-env
   # volume. Set real values in .env for production.
   JWT_SECRET_KEY:
   ENCRYPTION_KEY:
-  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
 
 x-worker-volumes: &worker-volumes
   - module_catalog:/tmp/bnk-forge-modules
@@ -453,9 +453,10 @@ services:
     container_name: bnk-forge-postgres
     network_mode: host
     logging: *default-logging
+    command: postgres -c listen_addresses=127.0.0.1
     environment:
       POSTGRES_USER: bnkforge
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bnkforge_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       POSTGRES_DB: bnkforge
       PGDATA: /var/lib/postgresql/data/pgdata
     volumes:
@@ -473,8 +474,8 @@ services:
     network_mode: host
     logging: *default-logging
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-bnkforge_redis_dev}
-    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-bnkforge_redis_dev}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    command: redis-server --bind 127.0.0.1 --maxmemory 512mb --maxmemory-policy volatile-lru --appendonly yes --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
     volumes:
       - redis_data:/data
     restart: unless-stopped
@@ -514,6 +515,7 @@ services:
     container_name: bnk-forge-backend
     network_mode: host
     logging: *default-logging
+    command: ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=127.0.0.1"]
     environment:
       <<: *backend-env
       BNK_FORGE_DEPLOY_MODE: ${BNK_FORGE_DEPLOY_MODE:-server}
@@ -536,7 +538,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/system/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -547,7 +549,7 @@ services:
     container_name: bnk-forge-celery-worker
     network_mode: host
     logging: *default-logging
-    command: celery -A celery_app worker --loglevel=info --concurrency=4 --queues=default,opentofu,orchestrator
+    command: celery -A celery_app worker -n worker1@%h --loglevel=info --concurrency=4 --queues=default,opentofu,orchestrator,cli
     environment:
       <<: *backend-env
     volumes: *worker-volumes
@@ -559,13 +561,19 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"from core.worker_heartbeat import heartbeat; import socket, sys; sys.exit(0 if heartbeat.redis and heartbeat.redis.exists(f'worker:heartbeat:worker1@{socket.gethostname()}') else 1)\""]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   celery-worker-2:
     image: ${BNK_FORGE_REGISTRY:-ghcr.io/jlcode-tech}/bnk-forge-worker:${BNK_FORGE_VERSION:-4.7.0}
     container_name: bnk-forge-celery-worker-2
     network_mode: host
     logging: *default-logging
-    command: celery -A celery_app worker --loglevel=info --concurrency=4 --queues=default,opentofu
+    command: celery -A celery_app worker -n worker2@%h --loglevel=info --concurrency=4 --queues=default,opentofu,cli
     environment:
       <<: *backend-env
     volumes: *worker-volumes
@@ -577,6 +585,12 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"from core.worker_heartbeat import heartbeat; import socket, sys; sys.exit(0 if heartbeat.redis and heartbeat.redis.exists(f'worker:heartbeat:worker2@{socket.gethostname()}') else 1)\""]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   celery-beat:
     image: ${BNK_FORGE_REGISTRY:-ghcr.io/jlcode-tech}/bnk-forge-beat:${BNK_FORGE_VERSION:-4.7.0}
@@ -633,6 +647,7 @@ services:
       # bonnyr-f5 #193 B1: PASSWORD aliased from legacy MCP_PASSWORD; USERNAME is not.
       BNK_FORGE_USERNAME: ${MCP_SERVICE_USERNAME:-mcp}
       BNK_FORGE_PASSWORD: ${MCP_SERVICE_PASSWORD:-${MCP_PASSWORD:-}}
+      MCP_HOST: "127.0.0.1"
       MCP_PORT: "8081"
       MCP_LOG_LEVEL: INFO
     depends_on:
@@ -748,7 +763,7 @@ URL="https://${FIP}"
 log "Installing bnk-forge on the VSI (this can take 5–10 minutes)..."
 READY=0
 for _ in $(seq 1 90); do
-  CODE="$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 5 "${URL}/api/system/health" 2>/dev/null || true)"
+  CODE="$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 5 "${URL}/api/health" 2>/dev/null || true)"
   if [ "${CODE}" = "200" ]; then READY=1; break; fi
   sleep 10
 done

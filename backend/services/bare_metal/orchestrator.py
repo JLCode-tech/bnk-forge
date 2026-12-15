@@ -620,28 +620,23 @@ class BareMetalDeploymentService:
             # Already handled in the step loop — just re-raise
             raise
 
-    def _execute_step(self, deployment: BareMetalDeployment, step: DeploymentStep) -> dict:  # noqa: ARG002
+    def _execute_step(self, deployment: BareMetalDeployment, step: DeploymentStep) -> dict:
         """Execute a single deployment step.
 
-        Dispatches to the appropriate phase service based on step name.
-        Phase services are plugged in as they're implemented.
-
-        Returns dict with keys: exit_code, output, skipped
+        Fails closed when phase-service dispatch is not implemented so a
+        deployment can never report fake completion on placeholder steps.
         """
-        # Phase service dispatch — to be filled in as phase services are built
-        logger.info("Executing step %d: %s (%s)", step.step_index, step.name, step.description)
-
-        # TODO: Dispatch to phase services:
-        # - Phase 1 steps → Phase1DpuService
-        # - Phase 2 steps → Phase2K8sService
-        # - Phase 3 steps → Phase3JoinService
-        # - Phase 4 steps → Phase4PlatformService
-
-        return {
-            "exit_code": 0,
-            "output": f"Step {step.name} executed (placeholder)",
-            "skipped": False,
-        }
+        logger.error(
+            "Deployment %d step %d (%s, phase=%s) cannot execute: phase dispatch is not implemented",
+            deployment.id,
+            step.step_index,
+            step.name,
+            step.phase,
+        )
+        raise NotImplementedError(
+            f"Phase dispatch is not implemented for step '{step.name}' "
+            f"(phase '{step.phase}', index {step.step_index}); refusing to mark deployment completed."
+        )
 
     # --- Resume/Cancel ---
 

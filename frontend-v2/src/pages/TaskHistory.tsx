@@ -7,7 +7,7 @@
  * accent border for failed / in-progress rows.
  */
 
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, memo } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -165,6 +165,37 @@ function StatusPill({ status }: { status: string }) {
   );
 }
 
+function formatDuration(seconds?: number) {
+  if (seconds === undefined || seconds === null) return "—";
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  const remainingSeconds = Math.round(seconds % 60);
+  return `${minutes}m ${remainingSeconds}s`;
+}
+
+const LiveElapsedDuration = memo(function LiveElapsedDuration({
+  startedAt,
+}: {
+  startedAt: string;
+}) {
+  const [elapsedSeconds, setElapsedSeconds] = useState(() =>
+    Math.max(0, (Date.now() - new Date(startedAt).getTime()) / 1000),
+  );
+
+  useEffect(() => {
+    const compute = () => {
+      setElapsedSeconds(
+        Math.max(0, (Date.now() - new Date(startedAt).getTime()) / 1000),
+      );
+    };
+    compute();
+    const id = setInterval(compute, 1000);
+    return () => clearInterval(id);
+  }, [startedAt]);
+
+  return <>{formatDuration(elapsedSeconds)}</>;
+});
+
 export interface TaskHistoryProps {
   projectId?: number;
   embedded?: boolean;
@@ -229,16 +260,6 @@ export default function TaskHistory({
     selectedTaskId || 0,
     showFullLogs ? { log_tail: undefined } : undefined,
   );
-
-  // Live wall-clock tick to compute the running duration for in-flight tasks
-  // while the detail dialog is open.
-  const [, setNowTick] = useState(0);
-  const taskIsOngoing = !!taskDetails && !taskDetails.completed_at;
-  useEffect(() => {
-    if (!taskDetails || !taskIsOngoing) return;
-    const id = setInterval(() => setNowTick((n) => n + 1), 1000);
-    return () => clearInterval(id);
-  }, [taskDetails, taskIsOngoing]);
 
   const filteredTasks = useMemo(() => {
     return (tasksData?.tasks || []).filter((task) => {
@@ -336,14 +357,6 @@ export default function TaskHistory({
 
   const confirmPending =
     deleteTask.isPending || bulkDeleteTasks.isPending || cleanupTasks.isPending;
-
-  const formatDuration = (seconds?: number) => {
-    if (seconds === undefined || seconds === null) return "—";
-    if (seconds < 60) return `${Math.round(seconds)}s`;
-    const minutes = Math.floor(seconds / 60);
-    const remainingSeconds = Math.round(seconds % 60);
-    return `${minutes}m ${remainingSeconds}s`;
-  };
 
   const formatTimestamp = (timestamp?: string) => {
     if (!timestamp) return "N/A";
@@ -957,20 +970,15 @@ export default function TaskHistory({
                           Duration
                         </span>
                         <span className="text-foreground/80 tabular-nums">
-                          {taskDetails.completed_at
-                            ? formatDuration(taskDetails.duration_seconds)
-                            : taskDetails.started_at
-                              ? formatDuration(
-                                  Math.max(
-                                    0,
-                                    (Date.now() -
-                                      new Date(
-                                        taskDetails.started_at,
-                                      ).getTime()) /
-                                      1000,
-                                  ),
-                                )
-                              : "—"}
+                          {taskDetails.completed_at ? (
+                            formatDuration(taskDetails.duration_seconds)
+                          ) : taskDetails.started_at ? (
+                            <LiveElapsedDuration
+                              startedAt={taskDetails.started_at}
+                            />
+                          ) : (
+                            "—"
+                          )}
                         </span>
                       </div>
                     )}

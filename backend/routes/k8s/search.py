@@ -22,7 +22,8 @@ from core.errors import handle_route_errors
 from database import SessionLocal, get_db
 from models.kubernetes import KubernetesCluster
 from models.project import Project, ProjectModule
-from routes.auth import require_viewer
+from models.system import User
+from routes.auth import effective_role, is_cluster_readable, is_project_readable, require_viewer
 from services.kubernetes import KubernetesService
 from services.reachability import ReachabilityState, registry
 
@@ -377,12 +378,12 @@ def _scan_cluster_for_query(
 @router.get(
     "/search",
     response_model=GlobalSearchResultResponse,
-    dependencies=[Depends(require_viewer)],
 )
 @handle_route_errors("global k8s search")
 def global_search(
     q: str = Query(..., min_length=3, description="Search query string (FQDN, hostname, IP, cluster, project)"),
     limit: int = Query(default=25, ge=1, le=100),
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """
@@ -405,7 +406,13 @@ def global_search(
             timed_out_clusters=[],
         )
 
-    cache_key = f"k8s:search:{clean_q_lower}:{limit}"
+    resolved_user = user if isinstance(user, User) else None
+    if resolved_user is not None:
+        scoped_ids = getattr(resolved_user, "request_project_ids", None)
+        scope_tag = ",".join(str(pid) for pid in sorted(scoped_ids)) if scoped_ids is not None else "all"
+        cache_key = f"k8s:search:u{resolved_user.id}:{effective_role(resolved_user)}:{scope_tag}:{clean_q_lower}:{limit}"
+    else:
+        cache_key = f"k8s:search:direct:{clean_q_lower}:{limit}"
     cached = cache.get(cache_key)
     if cached and isinstance(cached, dict):
         try:
@@ -413,8 +420,12 @@ def global_search(
         except Exception:
             pass
 
-    # 1. DB Search: Clusters
-    all_db_clusters = db.query(KubernetesCluster).all()
+    # 1. DB Search: Clusters (filtered strictly to readable clusters for caller)
+    all_db_clusters = [
+        c
+        for c in db.query(KubernetesCluster).all()
+        if resolved_user is None or is_cluster_readable(resolved_user, c, db)
+    ]
     matching_clusters: list[ClusterSearchResult] = []
     active_clusters_to_scan: list[KubernetesCluster] = []
 
@@ -451,12 +462,16 @@ def global_search(
             continue
         active_clusters_to_scan.append(c)
 
-    # 2. DB Search: Projects & OpenTofu Modules
-    all_db_projects = (
-        db.query(Project)
-        .options(selectinload(Project.project_modules).selectinload(ProjectModule.library_module))
-        .all()
-    )
+    # 2. DB Search: Projects & OpenTofu Modules (filtered strictly to readable projects)
+    all_db_projects = [
+        p
+        for p in (
+            db.query(Project)
+            .options(selectinload(Project.project_modules).selectinload(ProjectModule.library_module))
+            .all()
+        )
+        if resolved_user is None or is_project_readable(resolved_user, p)
+    ]
     matching_projects: list[ProjectSearchResult] = []
     for p in all_db_projects:
         matched = (

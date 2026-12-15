@@ -20,7 +20,16 @@ from sqlalchemy.orm import Session
 
 from core.errors import BadRequestError, InternalError, NotFoundError, handle_route_errors
 from database import get_db
-from routes.auth import require_operator, require_viewer
+from models.system import User
+from routes.auth import (
+    ROLE_ADMIN,
+    check_cluster_mutable,
+    check_cluster_read_access,
+    effective_role,
+    is_cluster_readable,
+    require_operator,
+    require_viewer,
+)
 from services.config_export_service import (
     _flatten_resources,
     diff_configs,
@@ -82,7 +91,9 @@ def _get_user(request: Request) -> str:
     """Extract username from request."""
     user = getattr(request.state, "user", None)
     if user:
-        return user.get("username", "system")
+        if isinstance(user, dict):
+            return user.get("username", "system")
+        return getattr(user, "username", None) or "system"
     return "system"
 
 
@@ -294,11 +305,12 @@ def _apply_delta_to_target(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/promote", dependencies=[Depends(require_operator)])
+@router.post("/promote")
 @handle_route_errors("promote config")
 def promote_config(
     body: PromoteRequest,
     request: Request,
+    user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
     """
@@ -332,6 +344,9 @@ def promote_config(
     ).first()
     if not target_cluster:
         raise NotFoundError("cluster", body.target_cluster_id)
+
+    check_cluster_read_access(user, source_cluster, db)
+    check_cluster_mutable(user, target_cluster, db)
 
     # Export both configs
     try:
@@ -411,23 +426,36 @@ def promote_config(
     }
 
 
-@router.get("/promotions", dependencies=[Depends(require_viewer)])
+@router.get("/promotions")
 def list_promotions(
     limit: int = 20,
     offset: int = 0,
+    user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ):
     """List promotion history, newest first."""
+    from models import KubernetesCluster
     from models.config_promotion import ConfigPromotion
 
-    total = db.query(ConfigPromotion).count()
-    promotions = (
+    all_rows = (
         db.query(ConfigPromotion)
         .order_by(ConfigPromotion.applied_at.desc())
-        .offset(offset)
-        .limit(limit)
         .all()
     )
+    if effective_role(user) != ROLE_ADMIN or getattr(user, "request_project_ids", None) is not None:
+        clusters_by_id = {c.id: c for c in db.query(KubernetesCluster).all()}
+        visible_rows = []
+        for p in all_rows:
+            src = clusters_by_id.get(p.source_cluster_id) if p.source_cluster_id else None
+            tgt = clusters_by_id.get(p.target_cluster_id) if p.target_cluster_id else None
+            if (src is None or is_cluster_readable(user, src, db)) and (
+                tgt is None or is_cluster_readable(user, tgt, db)
+            ):
+                visible_rows.append(p)
+        all_rows = visible_rows
+
+    total = len(all_rows)
+    promotions = all_rows[offset : offset + limit]
 
     return {
         "total": total,

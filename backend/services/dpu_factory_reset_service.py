@@ -424,8 +424,10 @@ def _host_from_url(url: str) -> str:
 def _paramiko_exec(host: str, user: str, password: str, command: str) -> str:
     import paramiko
 
+    from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(client)
     try:
         client.connect(
             host, username=user, password=password, timeout=20,

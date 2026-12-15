@@ -945,8 +945,10 @@ def _reset_dpu_os_via_tmfifo(db, dpu: Dpu, host_client) -> tuple[int, str, str]:
     except Exception as exc:  # noqa: BLE001
         return 1, "", f"Could not open tmfifo channel to {os_ip}: {exc}"
 
+    from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
     dpu_client = paramiko.SSHClient()
-    dpu_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(dpu_client)
     try:
         dpu_client.connect(
             os_ip, username=os_user, password=os_pw, sock=chan,

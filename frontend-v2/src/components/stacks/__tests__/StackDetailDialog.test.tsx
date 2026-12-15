@@ -11,7 +11,6 @@ import userEvent from "@testing-library/user-event";
 import { render, screen, waitFor } from "@/test/test-utils";
 import { StackDetailDialog } from "../StackDetailDialog";
 import { api } from "@/lib/api";
-import { notify } from "@/lib/notify";
 import * as useBareMetalHooks from "@/hooks/useBareMetal";
 import type { Project } from "@/types";
 
@@ -847,7 +846,7 @@ describe("StackDetailDialog existing project selection", () => {
 //
 // These tests assert that auto-detected user_ip is treated as a real value by
 // validation and ends up in the deploy payload — without the user ever typing.
-describe("StackDetailDialog auto-detect user_ip submit (PR #92 regression)", () => {
+describe("StackDetailDialog third-party IP hygiene (SEC-03)", () => {
   beforeAll(() => {
     if (!HTMLElement.prototype.hasPointerCapture) {
       HTMLElement.prototype.hasPointerCapture = () => false;
@@ -883,23 +882,14 @@ describe("StackDetailDialog auto-detect user_ip submit (PR #92 regression)", () 
       ],
     };
 
-    // checkip.amazonaws.com auto-detect
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (typeof url === "string" && url.includes("checkip.amazonaws.com")) {
-          return new Response("203.0.113.5\n", { status: 200 });
-        }
-        return new Response("", { status: 404 });
-      }),
-    );
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 404 })));
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it('does not raise "Missing required inputs" when user_ip is only auto-detected', async () => {
+  it("never leaks operator IP to checkip.amazonaws.com on dialog open", async () => {
     vi.mocked(api.getStackRequiredInputs).mockResolvedValue({
       all_inputs: [
         {
@@ -935,14 +925,7 @@ describe("StackDetailDialog auto-detect user_ip submit (PR #92 regression)", () 
       { id: 1, name: "AWS Prod", provider: "aws" },
     ] as never);
     vi.mocked(api.getProjects).mockResolvedValue([]);
-    vi.mocked(api.createProject).mockResolvedValue({
-      project_id: 999,
-      name: "AWS EKS Cluster - Demo Test",
-    } as never);
-    vi.mocked(api.createStackInstance).mockResolvedValue({ id: 1 } as never);
-    vi.mocked(api.deployStack).mockResolvedValue({} as never);
 
-    const user = userEvent.setup();
     render(
       <StackDetailDialog
         slug="aws-eks-cluster-demo"
@@ -951,31 +934,12 @@ describe("StackDetailDialog auto-detect user_ip submit (PR #92 regression)", () 
       />,
     );
 
-    // Wait for the auto-detect fetch (checkip.amazonaws.com) to resolve.
-    // userPublicIpCidr state is set inside the resolved promise; once fetch
-    // has been called and has resolved, the next click will see the value.
-    await waitFor(() => {
-      expect(globalThis.fetch).toHaveBeenCalled();
-    });
-    // Flush microtasks so the .then() handler that calls setUserPublicIpCidr runs.
-    await Promise.resolve();
-    await Promise.resolve();
-
-    const deployButton = await screen.findByRole("button", {
-      name: /Deploy Blueprint/i,
-    });
-    await user.click(deployButton);
-
-    // Validation must NOT report user_ip as missing — the regression we're guarding against.
-    await waitFor(() => {
-      // Either submission proceeded (createStackInstance called) or no missing-inputs error fired.
-      const errorCalls = vi.mocked(notify.error).mock.calls;
-      const sawMissing = errorCalls.some(
-        ([title]) =>
-          typeof title === "string" && /Missing required inputs/i.test(title),
-      );
-      expect(sawMissing).toBe(false);
-    });
+    await screen.findByRole("button", { name: /Deploy Blueprint/i });
+    const fetchCalls = vi.mocked(globalThis.fetch).mock.calls;
+    const leakedCalls = fetchCalls.filter(
+      ([url]) => typeof url === "string" && url.includes("checkip.amazonaws.com"),
+    );
+    expect(leakedCalls).toHaveLength(0);
   });
 });
 

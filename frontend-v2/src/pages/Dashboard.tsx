@@ -90,7 +90,8 @@ export default function Dashboard() {
   const { refresh, isRefreshing } = usePageRefresh();
 
   // --- Data fetching ---
-  const { data: recentDeployments } = useRecentDeployments(10);
+  const { data: recentDeployments, isError: deploymentsError } =
+    useRecentDeployments(10);
   const {
     data: projects,
     isLoading: projectsLoading,
@@ -98,14 +99,29 @@ export default function Dashboard() {
     error: projectsErrorData,
     refetch: refetchProjects,
   } = useProjects();
-  const { data: recentDrifted } = useRecentDrifted(6);
+  const { data: recentDrifted, isError: driftedError } = useRecentDrifted(6);
   const driftCount = useGlobalDriftCount();
   const projectDriftCounts = useProjectDriftCounts(20);
-  const { data: tasksData } = useTasks({ limit: 10 });
-  const { data: clustersData, isLoading: clustersLoading } = useAllClusters();
+  const { data: tasksData, isError: tasksError } = useTasks({ limit: 10 });
+  const {
+    data: clustersData,
+    isLoading: clustersLoading,
+    isError: clustersError,
+  } = useAllClusters();
   const { states: connectivityStates } = useConnectivity();
-  const { data: fleetHealth } = useFleetHealth();
-  const { data: fleetTargets, isLoading: fleetsLoading } = useFleetTargets();
+  const { data: fleetHealth, isError: fleetHealthError } = useFleetHealth();
+  const {
+    data: fleetTargets,
+    isLoading: fleetsLoading,
+    isError: fleetTargetsError,
+  } = useFleetTargets();
+  const hasTelemetryError =
+    deploymentsError ||
+    driftedError ||
+    tasksError ||
+    clustersError ||
+    fleetHealthError ||
+    fleetTargetsError;
   const fleetTargetIds = useMemo(
     () => fleetTargets?.map((t) => t.id) ?? [],
     [fleetTargets],
@@ -644,8 +660,28 @@ export default function Dashboard() {
             </SectionCard>
           )}
 
+          {/* Degraded telemetry warning when any health source fails */}
+          {hasTelemetryError && (
+            <SectionCard className="border-warning/40 bg-warning/5">
+              <div className="flex items-center gap-2 mb-2">
+                <AlertTriangle className="h-4 w-4 text-warning" />
+                <span className="text-xs font-semibold uppercase tracking-wider text-warning">
+                  Telemetry Degraded
+                </span>
+              </div>
+              <p className="text-sm font-medium text-foreground">
+                Incomplete Multi-Cloud Health Telemetry
+              </p>
+              <p className="text-xs text-muted-foreground mt-1">
+                One or more fleet, cluster, drift, deployment, or task feeds
+                failed to respond. Operational alerts may be incomplete.
+              </p>
+            </SectionCard>
+          )}
+
           {/* Fallback when all systems nominal */}
-          {totalAttentionCount === 0 &&
+          {!hasTelemetryError &&
+            totalAttentionCount === 0 &&
             activeOps.length === 0 &&
             (!fleetTargets || fleetTargets.length === 0) && (
               <SectionCard className="border-border">

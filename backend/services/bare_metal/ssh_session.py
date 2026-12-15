@@ -8,7 +8,11 @@ from dataclasses import dataclass
 
 import paramiko
 
-from services.ssh.paramiko_utils import load_private_key_from_content, load_private_key_from_file
+from services.ssh.paramiko_utils import (
+    configure_ssh_host_key_policy,
+    load_private_key_from_content,
+    load_private_key_from_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +48,7 @@ class SSHSession:
         jumphost_chain: list[dict] | None = None,
         control_path: str | None = None,  # Accepted but unused — ControlMaster is subprocess-only
         connect_timeout: int = 15,
+        known_host_fingerprint: str | None = None,
     ):
         self.host = host
         self.username = username
@@ -54,6 +59,7 @@ class SSHSession:
         self.jumphost_chain = jumphost_chain or []
         self.control_path = control_path  # Stored for interface compatibility; ignored by paramiko
         self.connect_timeout = connect_timeout
+        self.known_host_fingerprint = known_host_fingerprint
         self._transports: list[paramiko.Transport] = []
         # Track temp files created by build_ssh_session_from_credential for cleanup
         self._temp_key_files: list[str] = []
@@ -150,7 +156,7 @@ class SSHSession:
                 sock = transport.open_channel("direct-tcpip", (next_host, next_port), ("", 0))
 
             client = paramiko.SSHClient()
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            configure_ssh_host_key_policy(client, known_host_fingerprint=self.known_host_fingerprint)
 
             connect_kwargs: dict = dict(
                 hostname=self.host,

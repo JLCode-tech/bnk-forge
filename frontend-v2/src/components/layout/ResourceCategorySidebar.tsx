@@ -144,8 +144,8 @@ interface ResourceCategorySidebarProps {
   groups: ResourceCategoryGroup[];
   selectedKey: string | null;
   onSelect: (key: string) => void;
-  expandedCategories: string[];
-  onToggleCategory: (category: string) => void;
+  expandedCategories?: string[];
+  onToggleCategory?: (category: string) => void;
   /** Optional content rendered above the category list (e.g. a hint card). */
   header?: ReactNode;
   /**
@@ -165,7 +165,7 @@ export function ResourceCategorySidebar({
   groups,
   selectedKey,
   onSelect,
-  expandedCategories,
+  expandedCategories = [],
   onToggleCategory,
   header,
   hideGroupHeaders = false,
@@ -277,7 +277,7 @@ export function ResourceCategorySidebar({
               <button
                 type="button"
                 data-sidebar-category-toggle="true"
-                onClick={() => onToggleCategory(group.category)}
+                onClick={() => onToggleCategory?.(group.category)}
                 aria-expanded={expanded}
                 aria-controls={`rcs-group-${slug}`}
                 className={cn(

@@ -17,14 +17,13 @@ from services.execution import supply_chain as sc
 
 
 @pytest.mark.unit
-class TestNoOpHooks:
-    def test_mirror_image_is_passthrough(self):
-        ref = "ghcr.io/jgruberf5/tools@sha256:" + "a" * 64
-        assert sc.mirror_image(ref) == ref
-
-    def test_verify_signature_passes(self):
+class TestDigestPinCheck:
+    def test_has_digest_pin_passes_on_immutable_digest(self):
         ref = "ghcr.io/jgruberf5/tools@sha256:" + "b" * 64
-        assert sc.verify_signature(ref) is True
+        assert sc.has_digest_pin(ref) is True
+
+    def test_has_digest_pin_rejects_tag_only_ref(self):
+        assert sc.has_digest_pin("ghcr.io/jgruberf5/tools:latest") is False
 
 
 @pytest.mark.unit

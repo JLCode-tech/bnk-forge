@@ -11,7 +11,6 @@
 #
 # Build args:
 #   BUILD_DEV=true          Include pytest/factory-boy (for docker-compose.dev.yml)
-#   INSTALL_INFRACOST=true  Include Infracost binary (deprecated in v2)
 #
 # Layer hierarchy:
 #   python:3.11-slim → base (system deps + user)
@@ -236,25 +235,6 @@ RUN EXPECTED=$(eval echo \$ORAS_SHA256_${TARGETARCH}) \
     && mv /tmp/oras /usr/local/bin/ && chmod +x /usr/local/bin/oras \
     && rm /tmp/oras.tar.gz
 
-# Infracost (OPTIONAL — deprecated in v2)
-ARG INSTALL_INFRACOST=false
-ENV INFRACOST_VERSION=0.10.43
-ENV INFRACOST_SHA256_amd64=ea21bbc939530243a526b22e2f63ae3842b8ba6141ab0c0995bc49a0ad9ef2f4
-ENV INFRACOST_SHA256_arm64=c79e4e822b6e241aa2548e9b860b77ce86e99acbc79d8954e2b14f174c55bd62
-RUN if [ "$INSTALL_INFRACOST" = "true" ]; then \
-      curl --retry 3 --retry-delay 2 --retry-connrefused -fsSL -o /tmp/infracost.tar.gz \
-        "https://github.com/infracost/infracost/releases/download/v${INFRACOST_VERSION}/infracost-linux-${TARGETARCH}.tar.gz" \
-      && EXPECTED=$(eval echo \$INFRACOST_SHA256_${TARGETARCH}) \
-      && echo "${EXPECTED}  /tmp/infracost.tar.gz" | sha256sum -c - \
-      && tar -xzf /tmp/infracost.tar.gz -C /tmp \
-      && mv /tmp/infracost-linux-${TARGETARCH} /usr/local/bin/infracost \
-      && chmod +x /usr/local/bin/infracost \
-      && rm /tmp/infracost.tar.gz \
-      || echo "Infracost installation failed - cost estimation will be disabled"; \
-    else \
-      echo "Skipping Infracost (opt-in via --build-arg INSTALL_INFRACOST=true)"; \
-    fi
-
 # Clean up build-only packages
 RUN apt-get purge -y --auto-remove unzip && rm -rf /var/lib/apt/lists/*
 
@@ -288,10 +268,9 @@ RUN mkdir -p /home/bnkforge/.cache/helm /home/bnkforge/.config/helm && \
 EXPOSE 8000
 USER bnkforge
 ENV UVICORN_WORKERS=4
-# --proxy-headers: Trust X-Forwarded-* headers from reverse proxy
-# --forwarded-allow-ips=*: Allow forwarded headers from any IP (proxy is trusted)
+# --proxy-headers: Trust X-Forwarded-* headers from local reverse proxy only
 # Multi-worker count (${UVICORN_WORKERS:-4}) is appended by /entrypoint.sh after one-shot init.
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
+CMD ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=127.0.0.1"]
 
 
 # =============================================================================

@@ -1,7 +1,7 @@
 """
 Unit tests for bare-metal SSH module definitions.
 
-Tests all 18 SSHModule subclasses for:
+Tests all 17 SSHModule subclasses for:
 - Instantiation and class attributes
 - apply_commands() returns non-empty lists with variable substitution
 - parse_apply_output() extracts expected keys from sample output
@@ -29,11 +29,10 @@ from modules.bare_metal.reboot_host import RebootHostModule
 from modules.bare_metal.set_nic_mode import SetNicModeModule
 from modules.bare_metal.setup_dpu_networking import SetupDPUNetworkingModule
 from modules.bare_metal.taint_dpu_node import TaintDPUNodeModule
-from modules.bare_metal.validate_dpu_ready import ValidateDPUReadyModule
 from modules.bare_metal.wait_dpu_ready import WaitDPUReadyModule
 from modules.base import SSHModule
 
-# All 18 modules in dependency order
+# All 17 modules in dependency order
 ALL_MODULE_CLASSES = [
     ProbeDPUModule,
     SetNicModeModule,
@@ -52,7 +51,6 @@ ALL_MODULE_CLASSES = [
     InstallStorageModule,
     LabelDPUNodeModule,
     TaintDPUNodeModule,
-    ValidateDPUReadyModule,
 ]
 
 # Map path → class for dependency resolution
@@ -175,7 +173,6 @@ class TestApplyCommands:
         InstallCNIModule, InstallMultusModule, InstallGatewayAPIModule,
         InstallSRIOVModule, InstallStorageModule, SetupDPUNetworkingModule,
         SetNicModeModule, LabelDPUNodeModule, TaintDPUNodeModule,
-        ValidateDPUReadyModule,
     }
 
     @pytest.mark.parametrize(
@@ -186,7 +183,6 @@ class TestApplyCommands:
             InstallCNIModule, InstallMultusModule, InstallGatewayAPIModule,
             InstallSRIOVModule, InstallStorageModule, SetupDPUNetworkingModule,
             SetNicModeModule, LabelDPUNodeModule, TaintDPUNodeModule,
-            ValidateDPUReadyModule,
         }],
         ids=lambda c: c.path,
     )
@@ -373,24 +369,6 @@ class TestApplyCommands:
         assert type(mod).execute is not SSHModule.execute, (
             "SetupDPUNetworkingModule must override execute() to use the Python path"
         )
-
-    def test_validate_dpu_ready_uses_python_execute_path(self):
-        """ValidateDPUReadyModule overrides execute() — apply_commands() returns [] by design."""
-        mod = ValidateDPUReadyModule()
-        assert mod.apply_commands(SAMPLE_VARIABLES) == []
-        assert type(mod).execute is not SSHModule.execute, (
-            "ValidateDPUReadyModule must override execute() to use the Python path"
-        )
-
-    def test_validate_dpu_ready_parse_apply_output_is_empty_stub(self):
-        mod = ValidateDPUReadyModule()
-        assert mod.parse_apply_output("validation done", SAMPLE_VARIABLES) == {}
-
-    def test_validate_dpu_ready_depends_on_install_dpu_prereqs(self):
-        assert "bare-metal/install-dpu-prereqs" in ValidateDPUReadyModule.dependencies
-
-    def test_validate_dpu_ready_target_is_host(self):
-        assert ValidateDPUReadyModule.target == "host"
 
 
 # ── parse_apply_output() ──────────────────────────────────────────────

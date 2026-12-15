@@ -16,8 +16,6 @@ import type {
   ExecutionPlan,
   DeployAllResponse,
   RunProgress,
-  ParallelExecutionStatus,
-  ParallelExecutionSummary
 } from '@/types';
 import { useAppMutation } from '@/hooks/lib/useAppMutation';
 
@@ -131,61 +129,5 @@ export function useActiveRunHandle() {
     hasActiveRun: activeRunHandle !== null,
     setActiveRunHandle,
     clearActiveRunHandle,
-  };
-}
-
-/**
- * Fetch real-time status of a parallel execution
- */
-export function useParallelExecutionStatus(
-  projectId: number,
-  executionId: number | null,
-  options?: {
-    enabled?: boolean;
-    refetchInterval?: number | false;
-  }
-) {
-  return useQuery<ParallelExecutionStatus>({
-    queryKey: ['parallel-execution-status', projectId, executionId],
-    queryFn: () => api.fetchParallelExecutionStatus(projectId, executionId!),
-    enabled: options?.enabled !== false && executionId !== null,
-    refetchInterval: (query) => {
-      // Poll every 2 seconds if execution is in progress
-      if (query.state.data?.status === 'in_progress') {
-        return options?.refetchInterval ?? 2000;
-      }
-      // Stop polling if completed/failed
-      return false;
-    },
-    staleTime: 1000, // 1 second
-  });
-}
-
-/**
- * Fetch recent parallel execution history for a project
- */
-export function useParallelExecutions(projectId: number, limit: number = 10) {
-  return useQuery<ParallelExecutionSummary[]>({
-    queryKey: ['parallel-executions', projectId, limit],
-    queryFn: () => api.fetchParallelExecutions(projectId, limit),
-    staleTime: 30 * 1000, // 30 seconds
-  });
-}
-
-/**
- * Hook to track active parallel execution for a project
- *
- * Returns the most recent in-progress execution, or null if none active
- */
-export function useActiveParallelExecution(projectId: number) {
-  const { data: executions } = useParallelExecutions(projectId, 5);
-
-  // Find most recent in-progress execution
-  const activeExecution = executions?.find((ex) => ex.status === 'in_progress');
-
-  return {
-    hasActiveExecution: !!activeExecution,
-    activeExecutionId: activeExecution?.id ?? null,
-    activeExecution,
   };
 }

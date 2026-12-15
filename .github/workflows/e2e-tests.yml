@@ -131,7 +131,7 @@ jobs:
           docker compose up -d
           echo "Waiting for application to be healthy..."
           for i in $(seq 1 90); do
-            if curl -sf http://localhost:8000/api/system/health > /dev/null 2>&1; then
+            if curl -sf http://localhost:8000/api/health > /dev/null 2>&1; then
               echo "✅ Application healthy after ${i}s"
               exit 0
             fi

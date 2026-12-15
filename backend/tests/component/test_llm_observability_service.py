@@ -748,3 +748,13 @@ class TestFleetFanOut:
 
         out = svc.stats(cluster_id=None, range_="1h")
         assert out["errors"]["cluster-1"] == "kubeconfig"
+
+    def test_clickhouse_query_uses_bound_http_params(self):
+        svc, _ = _make_service(lambda s, q, p: _instant(_vector(1)))
+        injection = "gpt-4o' OR 1=1 --"
+        where, ch_params = svc._ch_where("1h", model=injection, status="500'", content_search="x'y")
+        assert "1=1" not in where
+        assert "{model:String}" in where and "{status:String}" in where and "{content_search:String}" in where
+        assert ch_params["model"] == injection
+        assert ch_params["status"] == "500'"
+        assert ch_params["content_search"] == "x'y"

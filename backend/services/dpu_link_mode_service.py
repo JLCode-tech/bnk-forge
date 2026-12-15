@@ -296,8 +296,10 @@ def _run_mlxconfig_then_reset(
 
 
 def _connect_dpu_os(host: str, username: str, password: str) -> paramiko.SSHClient:
+    from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(client)
     client.connect(
         host, username=username, password=password,
         timeout=15, allow_agent=False, look_for_keys=False,

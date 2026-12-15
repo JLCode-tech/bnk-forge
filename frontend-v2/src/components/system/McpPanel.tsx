@@ -22,7 +22,6 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip';
 import {
-  Activity,
   Bot,
   Box,
   Check,
@@ -411,13 +410,6 @@ export function McpPanel() {
         <SetupGuides baseUrl={baseUrl} />
         {data?.tool_catalog && <ToolCatalog catalog={data.tool_catalog} />}
       </div>
-
-      {/* Activity icon stays referenced through the rest of the page (legend
-          for the catalog header — keeps the import alive in case future
-          versions re-introduce a section heading icon). */}
-      <span className="hidden">
-        <Activity />
-      </span>
     </div>
   );
 }

@@ -13,10 +13,11 @@ import pytest
 
 
 class TestSystemHealth:
-    """GET /api/system/health — public endpoint."""
+    """GET /api/system/health — viewer-gated endpoint."""
 
-    def test_health_no_auth(self, client, db):
-        """Health endpoint works without authentication."""
+    def test_health_requires_viewer_auth(self, client, db, viewer_headers, sample_viewer_user):
+        """Detailed system health endpoint requires viewer+ authentication."""
+        assert client.get("/api/system/health").status_code == 401
         mock_health = {
             "services": {
                 "backend": {"status": "healthy", "response_time_ms": 1.0},
@@ -26,7 +27,7 @@ class TestSystemHealth:
         }
         with patch("routes.system.SystemService") as MockService:
             MockService.return_value.get_health.return_value = mock_health
-            response = client.get("/api/system/health")
+            response = client.get("/api/system/health", headers=viewer_headers)
 
         assert response.status_code == 200
         data = response.json()

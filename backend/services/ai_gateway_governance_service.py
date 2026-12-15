@@ -27,6 +27,8 @@ inside BNK-Forge:
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import json
 import logging
 import secrets
@@ -2385,6 +2387,7 @@ class AiGatewayGovernanceService:
 
         token = secrets.token_hex(16)
         raw_key = f"f5vk_{token}"
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
         masked = f"f5vk_{token[:4]}••••••••••••{token[-4:]}"
         key_id = f"vk-{secrets.token_hex(4)}-{cid}"
 
@@ -2392,6 +2395,7 @@ class AiGatewayGovernanceService:
             "id": key_id,
             "name": req.name,
             "masked_key": masked,
+            "key_hash": key_hash,
             "raw_key": None,
             "principal_id": req.principal_id,
             "principal_name": prin_name,
@@ -2430,6 +2434,7 @@ class AiGatewayGovernanceService:
                 if vk["id"] == key_id:
                     token = secrets.token_hex(16)
                     raw_key = f"f5vk_{token}"
+                    vk["key_hash"] = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
                     vk["masked_key"] = f"f5vk_{token[:4]}••••••••••••{token[-4:]}"
                     vk["status"] = "active"
                     vk["created_at"] = _now_iso()
@@ -2563,7 +2568,7 @@ class AiGatewayGovernanceService:
         )
 
     def test_gateway_request(self, req: GatewayInferenceTestRequest) -> GatewayInferenceTestResponse:
-        """Simulate & validate live inference traffic through BNK 2.4.1 AI Gateway (Step 8: Test and Monitor)."""
+        """Policy dry-run evaluator for BNK 2.4.1 AI Gateway governance rules (simulated, zero spend/audit mutation)."""
         targets = self._target_clusters(cluster_id=req.cluster_id)
         cid, cname = targets[0]
         state = _ensure_cluster_seed(cid, cname, db=self.db)
@@ -2574,12 +2579,16 @@ class AiGatewayGovernanceService:
             return GatewayInferenceTestResponse(
                 status_code=503,
                 success=False,
+                simulated=True,
                 route_name=req.route_name,
                 listener_port=8080,
                 tenant="default",
                 model=req.model,
                 troubleshooting_hint="No AIGatewayProfile / HTTPRoute is configured on this cluster.",
-                response_body={"error": {"message": "No AI Gateway route configured", "type": "gateway_error"}},
+                response_body={
+                    "simulated": True,
+                    "error": {"message": "No AI Gateway route configured", "type": "gateway_error"},
+                },
             )
 
         tenant = route.get("tenant", "default")
@@ -2591,6 +2600,7 @@ class AiGatewayGovernanceService:
             return GatewayInferenceTestResponse(
                 status_code=404,
                 success=False,
+                simulated=True,
                 route_name=route["name"],
                 listener_port=listener_port,
                 tenant=tenant,
@@ -2599,7 +2609,10 @@ class AiGatewayGovernanceService:
                     f"Gateway is working, but request path '{path}' omitted '{route.get('path_prefix', '/v1')}'. "
                     "Use /v1/models or /v1/chat/completions."
                 ),
-                response_body={"error": {"message": f"No HTTPRoute match for path '{path}'", "code": 404}},
+                response_body={
+                    "simulated": True,
+                    "error": {"message": f"No HTTPRoute match for path '{path}'", "code": 404},
+                },
             )
 
         # Check 2: Stuck AIGatewayProfile / DNS / Egress readiness
@@ -2607,6 +2620,7 @@ class AiGatewayGovernanceService:
             return GatewayInferenceTestResponse(
                 status_code=503,
                 success=False,
+                simulated=True,
                 route_name=route["name"],
                 listener_port=listener_port,
                 tenant=tenant,
@@ -2615,22 +2629,20 @@ class AiGatewayGovernanceService:
                     "AIGatewayProfile reports Programmed=False ('AI profile is not prepared yet'). "
                     "Use 'Restart f5-cne-controller & Reconcile' in Gateway Diagnostics."
                 ),
-                response_body={"error": {"message": "AI profile is not prepared yet", "code": 503}},
+                response_body={"simulated": True, "error": {"message": "AI profile is not prepared yet", "code": 503}},
             )
 
         # Check 3: Virtual Key Auth & Governance ACL/Budgets
         matched_vk: dict[str, Any] | None = None
         if route.get("virtual_keys_enabled", True):
             vk_token = (req.virtual_key or "").strip()
+            vk_digest = hashlib.sha256(vk_token.encode("utf-8")).hexdigest() if vk_token else ""
             active_keys = [vk for vk in state.get("virtual_keys", []) if vk.get("status") == "active"]
             matched_vk = next(
                 (
                     vk
                     for vk in active_keys
-                    if vk["id"] == vk_token
-                    or vk["name"] == vk_token
-                    or vk["masked_key"] == vk_token
-                    or (vk_token.startswith("f5vk_") and len(vk_token) > 8)
+                    if vk_token and bool(vk.get("key_hash")) and hmac.compare_digest(str(vk["key_hash"]), vk_digest)
                 ),
                 None,
             )
@@ -2638,6 +2650,7 @@ class AiGatewayGovernanceService:
                 return GatewayInferenceTestResponse(
                     status_code=401,
                     success=False,
+                    simulated=True,
                     route_name=route["name"],
                     listener_port=listener_port,
                     tenant=tenant,
@@ -2646,13 +2659,17 @@ class AiGatewayGovernanceService:
                         "Virtual Key authentication is enabled on AIGatewayProfile, but no active f5vk_... "
                         "Bearer token was supplied or the key was revoked."
                     ),
-                    response_body={"error": {"message": "Invalid or revoked DSSM Virtual Key", "code": 401}},
+                    response_body={
+                        "simulated": True,
+                        "error": {"message": "Invalid or revoked DSSM Virtual Key", "code": 401},
+                    },
                 )
 
             if float(matched_vk.get("spend_usd", 0.0)) >= float(matched_vk.get("monthly_budget_usd", 50.0)):
                 return GatewayInferenceTestResponse(
                     status_code=429,
                     success=False,
+                    simulated=True,
                     route_name=route["name"],
                     listener_port=listener_port,
                     tenant=tenant,
@@ -2665,7 +2682,10 @@ class AiGatewayGovernanceService:
                         f"(${matched_vk.get('spend_usd', 0):.2f} / ${matched_vk.get('monthly_budget_usd', 0):.2f}). "
                         "DSSM rate/budget limiter rejected with HTTP 429."
                     ),
-                    response_body={"error": {"message": "DSSM monthly budget exceeded", "code": 429}},
+                    response_body={
+                        "simulated": True,
+                        "error": {"message": "DSSM monthly budget exceeded", "code": 429},
+                    },
                 )
 
         # Handle GET /v1/models
@@ -2678,15 +2698,17 @@ class AiGatewayGovernanceService:
             return GatewayInferenceTestResponse(
                 status_code=200,
                 success=True,
+                simulated=True,
                 route_name=route["name"],
                 listener_port=listener_port,
                 tenant=tenant,
                 model=req.model,
-                latency_ms=6.4,
+                latency_ms=0.0,
                 principal_name=matched_vk.get("principal_name") if matched_vk else None,
                 team_name=matched_vk.get("team_name") if matched_vk else None,
                 org_name=matched_vk.get("org_name") if matched_vk else None,
                 response_body={
+                    "simulated": True,
                     "object": "list",
                     "data": [
                         {
@@ -2705,6 +2727,7 @@ class AiGatewayGovernanceService:
                 return GatewayInferenceTestResponse(
                     status_code=403,
                     success=False,
+                    simulated=True,
                     route_name=route["name"],
                     listener_port=listener_port,
                     tenant=tenant,
@@ -2717,7 +2740,8 @@ class AiGatewayGovernanceService:
                         f"allowed_models ({', '.join(matched_vk['allowed_models'])})."
                     ),
                     response_body={
-                        "error": {"message": f"Model '{req.model}' forbidden by Virtual Key ACL", "code": 403}
+                        "simulated": True,
+                        "error": {"message": f"Model '{req.model}' forbidden by Virtual Key ACL", "code": 403},
                     },
                 )
 
@@ -2734,6 +2758,7 @@ class AiGatewayGovernanceService:
             return GatewayInferenceTestResponse(
                 status_code=404,
                 success=False,
+                simulated=True,
                 route_name=route["name"],
                 listener_port=listener_port,
                 tenant=tenant,
@@ -2743,16 +2768,13 @@ class AiGatewayGovernanceService:
                     "Remember: the Gateway listener chooses the AITenant, and AIModel.spec.tenantRef must match."
                 ),
                 response_body={
-                    "error": {"message": f"Model '{req.model}' not found in tenant '{tenant}'", "code": 404}
+                    "simulated": True,
+                    "error": {"message": f"Model '{req.model}' not found in tenant '{tenant}'", "code": 404},
                 },
             )
 
         deployments = model_obj.get("deployments") or []
-        selected_dep = (
-            deployments[0]
-            if deployments
-            else {"provider": "openai-primary", "input_per_mtok": 2500000, "output_per_mtok": 10000000}
-        )
+        selected_dep = deployments[0] if deployments else {"provider": "openai-primary"}
         failover_triggered = False
         if req.simulate_primary_failure and route.get("failover_enabled", True) and len(deployments) > 1:
             selected_dep = deployments[1]
@@ -2760,69 +2782,20 @@ class AiGatewayGovernanceService:
 
         provider_name = selected_dep.get("provider") or selected_dep.get("provider_ref") or "openai-primary"
 
-        # Semantic Cache check
+        # Ephemeral dry-run Semantic Cache check (never persisted to DB spend/audit state)
         cache_key = f"{tenant}:{req.model}:{req.prompt.strip().lower()}"
         cache_map = state.setdefault("prompt_cache_entries", {})
         if route.get("prompt_cache_enabled") and cache_key in cache_map and not req.simulate_primary_failure:
             cache_status = "HIT"
-            latency_ms = 3.9
-            prompt_tokens = max(12, len(req.prompt.split()) * 2)
-            completion_tokens = 64
-            cost_usd = 0.0
         else:
             cache_status = "MISS" if route.get("prompt_cache_enabled") else "BYPASS"
             if route.get("prompt_cache_enabled"):
                 cache_map[cache_key] = _now_iso()
-            latency_ms = 612.0 if failover_triggered else 348.0
-            prompt_tokens = max(12, len(req.prompt.split()) * 2)
-            completion_tokens = 96
-            in_rate = float(selected_dep.get("input_per_mtok", 2500000))
-            out_rate = float(selected_dep.get("output_per_mtok", 10000000))
-            cost_usd = round(
-                (prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000_000_000,
-                6,
-            )
-
-        total_tokens = prompt_tokens + completion_tokens
-
-        if matched_vk and cost_usd > 0:
-            matched_vk["spend_usd"] = round(float(matched_vk.get("spend_usd", 0.0)) + cost_usd, 6)
-            matched_vk["last_used_at"] = _now_iso()
-            for o in state.get("orgs", []):
-                if o.get("tenant") == tenant:
-                    o["current_spend_usd"] = round(float(o.get("current_spend_usd", 0.0)) + cost_usd, 6)
-
-        audit_dict = {
-            "request_id": f"req-aigw-{cid}-{secrets.token_hex(3)}",
-            "timestamp": _now_iso(),
-            "cluster_id": cid,
-            "cluster_name": cname,
-            "tenant": tenant,
-            "org_name": matched_vk.get("org_name", "") if matched_vk else "",
-            "team_name": matched_vk.get("team_name", "") if matched_vk else "",
-            "principal_name": matched_vk.get("principal_name", "anonymous") if matched_vk else "anonymous",
-            "virtual_key_id": matched_vk.get("id", "") if matched_vk else "",
-            "virtual_key_name": matched_vk.get("name", "") if matched_vk else "",
-            "method": "POST",
-            "path": path,
-            "model": req.model,
-            "provider": provider_name,
-            "status_code": 200,
-            "latency_ms": latency_ms,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "cost_usd": cost_usd,
-            "cache_status": cache_status,
-            "failover_used": failover_triggered,
-            "error_reason": None,
-        }
-        state.setdefault("request_audit_logs", []).insert(0, audit_dict)
-        _save_cluster_state(cid, state, db=self.db)
 
         return GatewayInferenceTestResponse(
             status_code=200,
             success=True,
+            simulated=True,
             route_name=route["name"],
             listener_port=listener_port,
             tenant=tenant,
@@ -2830,17 +2803,17 @@ class AiGatewayGovernanceService:
             selected_provider=provider_name,
             failover_triggered=failover_triggered,
             cache_status=cache_status,
-            latency_ms=latency_ms,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-            cost_usd=cost_usd,
+            latency_ms=0.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            cost_usd=0.0,
             principal_name=matched_vk.get("principal_name") if matched_vk else None,
             team_name=matched_vk.get("team_name") if matched_vk else None,
             org_name=matched_vk.get("org_name") if matched_vk else None,
             response_body={
-                "id": audit_dict["request_id"],
-                "object": "chat.completion",
+                "simulated": True,
+                "object": "policy.dry_run",
                 "model": req.model,
                 "provider": provider_name,
                 "cache_status": cache_status,
@@ -2851,19 +2824,14 @@ class AiGatewayGovernanceService:
                         "message": {
                             "role": "assistant",
                             "content": (
-                                f"[AI Gateway -> {provider_name} ({cache_status})] "
-                                f"Routed via Gateway listener :{listener_port} (AITenant '{tenant}')."
+                                f"[Policy Dry-Run (simulated) -> {provider_name} ({cache_status})] "
+                                f"Validated via Gateway listener :{listener_port} (AITenant '{tenant}'); "
+                                "no live gateway endpoint probed and no spend/audit state mutated."
                             ),
                         },
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": total_tokens,
-                    "estimated_cost_usd": cost_usd,
-                },
             },
-            audit_record=ClickHouseRequestAuditItem(**audit_dict),
+            audit_record=None,
         )

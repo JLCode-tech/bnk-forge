@@ -679,8 +679,10 @@ class SSHTunnelManager:
             if jumphost.get("key_passphrase_encrypted") else None
         )
 
+        from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        configure_ssh_host_key_policy(client, known_host_fingerprint=jumphost.get("known_host_fingerprint"))
         connect_kwargs: dict = {
             "hostname": jh_host,
             "port": jh_port,

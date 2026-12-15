@@ -175,17 +175,19 @@ class TestHealthAndHeartbeat:
 
 class TestListAndDelete:
     def test_list_all_operators(self, db):
-        token_record, _ = create_registration_token(db, name="List", created_by="admin")
-        register_operator(db, token_record, cluster_name="a-cluster")
-        register_operator(db, token_record, cluster_name="b-cluster")
+        tok_a, _ = create_registration_token(db, name="ListA", created_by="admin")
+        tok_b, _ = create_registration_token(db, name="ListB", created_by="admin")
+        register_operator(db, tok_a, cluster_name="a-cluster")
+        register_operator(db, tok_b, cluster_name="b-cluster")
 
         ops = list_operators(db)
         assert len(ops) >= 2
 
     def test_list_connected_only(self, db):
-        token_record, _ = create_registration_token(db, name="ConnOnly", created_by="admin")
-        op1 = register_operator(db, token_record, cluster_name="connected-c")
-        op2 = register_operator(db, token_record, cluster_name="disconnected-c")
+        tok_a, _ = create_registration_token(db, name="ConnOnlyA", created_by="admin")
+        tok_b, _ = create_registration_token(db, name="ConnOnlyB", created_by="admin")
+        register_operator(db, tok_a, cluster_name="connected-c")
+        op2 = register_operator(db, tok_b, cluster_name="disconnected-c")
         mark_operator_disconnected(db, op2.operator_id)
         db.flush()
 

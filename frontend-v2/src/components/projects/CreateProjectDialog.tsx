@@ -623,7 +623,7 @@ export function CreateProjectDialog({ open, onOpenChange }: CreateProjectDialogP
                             <Input
                               value={newSshCred.host}
                               onChange={(e) => setNewSshCred(prev => ({ ...prev, host: e.target.value }))}
-                              placeholder="10.176.11.91"
+                              placeholder="192.0.2.10"
                               className="h-9 text-sm mt-1"
                             />
                           </div>

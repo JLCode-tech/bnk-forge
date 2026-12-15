@@ -16,6 +16,7 @@ import tempfile
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -80,21 +81,49 @@ def _download_archive(url: str, *, auth_header: dict[str, str] | None = None) ->
     """Download a tarball or zip from a fully-resolved URL.
 
     Terraform-style `git::` URLs are normalized to plain https for fetching.
+    Never forwards `Authorization` headers across cross-host or scheme-downgrade redirects.
     """
     if url.startswith("git::"):
         url = url[len("git::"):]
     if "?" in url and url.split("?", 1)[1].startswith("ref="):
         # Registries return git URLs with `?ref=tag`; honor that as the git ref.
         repo_url, qs = url.split("?", 1)
-        ref = qs.split("=", 1)[1]
+        ref = qs.split("=", 1)[1].split("&", 1)[0]
         return _git_archive(repo_url, ref, subpath=None)
 
+    origin = urlparse(url)
+    if origin.scheme not in ("https", "http"):
+        raise ModuleFetchError(f"Unsupported archive URL scheme: {origin.scheme!r}")
+    if auth_header and origin.scheme != "https":
+        raise ModuleFetchError("Refusing to send Authorization header over non-HTTPS URL")
+
+    current_url = url
+    max_redirects = 5
     with _http_session() as session:
-        if auth_header:
-            session.headers.update(auth_header)
-        resp = session.get(url, timeout=DEFAULT_TIMEOUT, allow_redirects=True)
-        resp.raise_for_status()
-        return resp.content
+        for _ in range(max_redirects + 1):
+            cur_parsed = urlparse(current_url)
+            same_origin = (
+                cur_parsed.scheme == origin.scheme
+                and cur_parsed.hostname == origin.hostname
+                and cur_parsed.port == origin.port
+            )
+            req_headers = auth_header if (auth_header and same_origin) else None
+            resp = session.get(
+                current_url,
+                headers=req_headers,
+                timeout=DEFAULT_TIMEOUT,
+                allow_redirects=False,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308) and "Location" in resp.headers:
+                next_url = urljoin(current_url, resp.headers["Location"])
+                next_parsed = urlparse(next_url)
+                if next_parsed.scheme not in ("https", "http"):
+                    raise ModuleFetchError(f"Redirect to unsupported scheme: {next_parsed.scheme!r}")
+                current_url = next_url
+                continue
+            resp.raise_for_status()
+            return resp.content
+    raise ModuleFetchError(f"Too many redirects fetching {url}")
 
 
 def _git_archive(url: str, ref: str, subpath: str | None) -> bytes:
@@ -105,14 +134,30 @@ def _git_archive(url: str, ref: str, subpath: str | None) -> bytes:
     """
     from services.git_auth_service import GitAuthService
 
-    git_env = GitAuthService.build_git_env()
+    cleaned_url = (url or "").strip()
+    cleaned_ref = (ref or "").strip()
+    if not cleaned_url or cleaned_url.startswith("-") or any(c in cleaned_url for c in ("\x00", "\n", "\r")):
+        raise ModuleFetchError(f"Invalid git URL: {url!r}")
+    if not cleaned_ref or cleaned_ref.startswith("-") or any(c in cleaned_ref for c in ("\x00", "\n", "\r")):
+        raise ModuleFetchError(f"Invalid git ref: {ref!r}")
+    parsed_git = urlparse(cleaned_url)
+    if parsed_git.scheme and parsed_git.scheme.lower() not in ("https", "ssh"):
+        raise ModuleFetchError(
+            f"Disallowed git URL protocol {parsed_git.scheme!r}; only https and ssh are allowed"
+        )
+    if subpath is not None:
+        cleaned_subpath = subpath.strip()
+        if cleaned_subpath.startswith("-") or "\x00" in subpath:
+            raise ModuleFetchError(f"Invalid module subpath: {subpath!r}")
+
+    git_env = {**GitAuthService.build_git_env(), "GIT_ALLOW_PROTOCOL": "https:ssh"}
     with tempfile.TemporaryDirectory(prefix="bnk-forge-git-") as tmp:
         clone_dir = Path(tmp) / "repo"
         try:
             subprocess.run(
                 [
-                    "git", "clone", "--depth", "1", "--branch", ref, "--single-branch",
-                    url, str(clone_dir),
+                    "git", "clone", "--depth", "1", "--branch", cleaned_ref, "--single-branch",
+                    "--", cleaned_url, str(clone_dir),
                 ],
                 check=True,
                 capture_output=True,
@@ -132,14 +177,14 @@ def _git_archive(url: str, ref: str, subpath: str | None) -> bytes:
                     timeout=15,
                 )
                 subprocess.run(
-                    ["git", "-C", str(clone_dir), "remote", "add", "origin", url],
+                    ["git", "-C", str(clone_dir), "remote", "add", "--", "origin", cleaned_url],
                     check=True,
                     capture_output=True,
                     env=git_env,
                     timeout=15,
                 )
                 subprocess.run(
-                    ["git", "-C", str(clone_dir), "fetch", "--depth", "1", "origin", ref],
+                    ["git", "-C", str(clone_dir), "fetch", "--depth", "1", "origin", "--", cleaned_ref],
                     check=True,
                     capture_output=True,
                     env=git_env,
@@ -154,19 +199,30 @@ def _git_archive(url: str, ref: str, subpath: str | None) -> bytes:
                 )
             except subprocess.CalledProcessError as exc2:
                 raise ModuleFetchError(
-                    f"git clone {url}@{ref} failed: {exc2.stderr.decode(errors='replace')}"
+                    f"git clone {cleaned_url}@{cleaned_ref} failed: {exc2.stderr.decode(errors='replace')}"
                 ) from exc
 
-        target_dir = clone_dir if not subpath else (clone_dir / subpath)
-        if not target_dir.is_dir():
-            raise ModuleFetchError(f"subpath {subpath!r} does not exist in {url}@{ref}")
-
-        # Strip .git so it doesn't bloat the tarball.
+        # Strip .git before resolving subpath so `.git` can never be archived.
         shutil.rmtree(clone_dir / ".git", ignore_errors=True)
+
+        clone_root = clone_dir.resolve()
+        target_dir = clone_root if not subpath else (clone_root / subpath).resolve()
+        try:
+            target_dir.relative_to(clone_root)
+        except ValueError as exc:
+            raise ModuleFetchError(f"subpath {subpath!r} escapes repository root") from exc
+
+        if not target_dir.is_dir():
+            raise ModuleFetchError(f"subpath {subpath!r} does not exist in {cleaned_url}@{cleaned_ref}")
+
+        def _safe_tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            if tarinfo.issym() or tarinfo.islnk():
+                return None
+            return tarinfo
 
         buf = BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-            tar.add(target_dir, arcname=".", recursive=True)
+            tar.add(target_dir, arcname=".", recursive=True, filter=_safe_tar_filter)
         return buf.getvalue()
 
 

@@ -55,8 +55,7 @@ export type ApiUserCreateRequest = Schemas['UserCreateRequest'];
 export type ApiUserUpdateRequest = Schemas['UserUpdateRequest'];
 
 // ── Projects ────────────────────────────────────────────────────────────────
-// NOTE: target_platform_profile added to backend schema but api-generated.ts not yet regenerated
-export type ApiProjectCreate = Schemas['ProjectCreate'] & { target_platform_profile?: string | null };
+export type ApiProjectCreate = Schemas['ProjectCreate'];
 export type ApiProjectUpdate = Schemas['ProjectUpdate'];
 export type ApiTransferOwnershipRequest = Schemas['TransferOwnershipRequest'];
 export type ApiVariableDefaultsUpdate = Schemas['VariableDefaultsUpdate'];

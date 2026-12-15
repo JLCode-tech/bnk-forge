@@ -38,11 +38,15 @@ class BareMetalHost(Base):
 
     # Host SSH access
     host_ip = Column(String(255), nullable=False)
-    ssh_credential_id = Column(Integer, ForeignKey("ssh_credentials.id", ondelete="SET NULL"), nullable=True)
+    ssh_credential_id = Column(
+        Integer, ForeignKey("ssh_credentials.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     ssh_port = Column(Integer, default=22)
 
     # DPU SSH access (rshim / management IP)
-    dpu_credential_id = Column(Integer, ForeignKey("ssh_credentials.id", ondelete="SET NULL"), nullable=True)
+    dpu_credential_id = Column(
+        Integer, ForeignKey("ssh_credentials.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     # Jumphost chain (optional) — JSON array of SSHCredential IDs in order
     jumphost_chain = Column(JSON, nullable=True)  # [{"ssh_credential_id": 1}, {"ssh_credential_id": 2}]
@@ -71,7 +75,9 @@ class BareMetalHost(Base):
     dpu_mgmt_ip = Column(String(255), nullable=True)   # CIDR notation (optional)
 
     # Target BNK release (pre-fill anchor; column name kept stable per ADR-478 Option A)
-    version_profile_id = Column(Integer, ForeignKey("bnk_deployable_release.id", ondelete="SET NULL"), nullable=True)
+    version_profile_id = Column(
+        Integer, ForeignKey("bnk_deployable_release.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     # Hardware discovery cache (updated by discovery)
     os_info = Column(JSON, nullable=True)        # {os_type, os_version, kernel, arch}
@@ -109,7 +115,7 @@ class BareMetalHost(Base):
 
     # Resulting K8s cluster (linked after Phase 2 completes)
     kubernetes_cluster_id = Column(
-        Integer, ForeignKey("kubernetes_clusters.id", ondelete="SET NULL"), nullable=True
+        Integer, ForeignKey("kubernetes_clusters.id", ondelete="SET NULL"), nullable=True, index=True
     )
     is_control_plane = Column(Boolean, default=False, nullable=False, server_default="false")
 
@@ -162,7 +168,7 @@ class BareMetalDeployment(Base):
 
     # Deployable release selected for this deployment (nullable — legacy rows pre-ADR-478 have NULL)
     deployable_release_id = Column(
-        Integer, ForeignKey("bnk_deployable_release.id", ondelete="SET NULL"), nullable=True
+        Integer, ForeignKey("bnk_deployable_release.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
     # State machine

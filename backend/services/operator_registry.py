@@ -127,29 +127,78 @@ def register_operator(
     cluster_name: str,
     operator_version: str | None = None,
     extra_labels: dict[str, str] | None = None,
+    cluster_id: int | None = None,
 ) -> ConnectedOperator:
     """
-    Register a new operator, or re-register an existing one with the same cluster_name.
+    Register a new operator, or re-register an existing one with the SAME bound token.
 
-    Increments token use_count. Merges labels from token + operator.
+    Binds each registration token to a single operator_id/cluster_id and rejects
+    re-registration of an existing cluster under a different token.
     """
-    operator_id = str(uuid.uuid4())
+    from core.errors import ForbiddenError
 
-    # Merge labels: token labels + operator-reported labels
-    merged_labels = dict(token.labels or {})
-    if extra_labels:
-        merged_labels.update(extra_labels)
+    token_labels = dict(token.labels or {})
+    bound_operator_id = token_labels.get("operator_id")
+    bound_cluster_name = token_labels.get("cluster_name")
+    raw_bound_cluster_id = token_labels.get("cluster_id")
+    bound_cluster_id = int(raw_bound_cluster_id) if str(raw_bound_cluster_id or "").isdigit() else None
 
-    # Check if operator already exists for this cluster_name (reconnection)
+    if bound_cluster_name and bound_cluster_name != cluster_name:
+        raise ForbiddenError(
+            f"Registration token is bound to cluster '{bound_cluster_name}', not '{cluster_name}'"
+        )
+    if cluster_id is not None and bound_cluster_id is not None and cluster_id != bound_cluster_id:
+        raise ForbiddenError("Registration token is bound to a different cluster_id")
+
+    token_existing_op = db.query(ConnectedOperator).filter(
+        ConnectedOperator.registration_token_id == token.id,
+    ).first()
+    if token_existing_op and token_existing_op.cluster_name != cluster_name:
+        raise ForbiddenError(
+            f"Registration token is already bound to operator '{token_existing_op.operator_id}'"
+        )
+
+    # Check if operator already exists for this cluster_name (or cluster_id)
     existing = db.query(ConnectedOperator).filter(
         ConnectedOperator.cluster_name == cluster_name,
     ).first()
+    effective_cluster_id = cluster_id if cluster_id is not None else bound_cluster_id
+    if existing is None and effective_cluster_id is not None:
+        existing = db.query(ConnectedOperator).filter(
+            ConnectedOperator.cluster_id == effective_cluster_id,
+        ).first()
+
+    if effective_cluster_id is None and not existing:
+        try:
+            from models import KubernetesCluster
+
+            matches = db.query(KubernetesCluster).filter(KubernetesCluster.name == cluster_name).limit(2).all()
+            if len(matches) == 1:
+                effective_cluster_id = matches[0].id
+        except Exception:
+            pass
 
     now = datetime.now(UTC)
 
+    # Merge labels: client labels cannot overwrite server-owned identity bindings
+    merged_labels: dict[str, Any] = {}
+    if extra_labels:
+        merged_labels.update(
+            {k: v for k, v in extra_labels.items() if k not in ("operator_id", "cluster_id", "cluster_name")}
+        )
+    merged_labels.update(token_labels)
+
     if existing:
-        # Re-registration: update existing record
-        existing.registration_token_id = token.id
+        if existing.registration_token_id != token.id:
+            raise ForbiddenError(
+                f"Cluster '{cluster_name}' is already registered under a different operator token"
+            )
+        if bound_operator_id and existing.operator_id != bound_operator_id:
+            raise ForbiddenError("Registration token is bound to a different operator_id")
+        if existing.cluster_id is not None and effective_cluster_id is not None and existing.cluster_id != effective_cluster_id:
+            raise ForbiddenError("Cluster ID mismatch for registered operator")
+        if existing.cluster_id is None and effective_cluster_id is not None:
+            existing.cluster_id = effective_cluster_id
         existing.labels = merged_labels
         existing.operator_version = operator_version
         existing.is_connected = True
@@ -159,11 +208,12 @@ def register_operator(
         operator_record = existing
         logger.info(f"Re-registered operator for cluster '{cluster_name}' (operator_id={existing.operator_id})")
     else:
-        # New registration
+        operator_id = str(bound_operator_id) if bound_operator_id else str(uuid.uuid4())
         operator_record = ConnectedOperator(
             operator_id=operator_id,
             registration_token_id=token.id,
             cluster_name=cluster_name,
+            cluster_id=effective_cluster_id,
             labels=merged_labels,
             is_connected=True,
             last_connected_at=now,
@@ -173,6 +223,14 @@ def register_operator(
         db.add(operator_record)
         logger.info(f"Registered new operator for cluster '{cluster_name}' (operator_id={operator_id})")
 
+    # Persist strict token -> operator_id / cluster_id / cluster_name binding
+    updated_token_labels = dict(token_labels)
+    updated_token_labels["operator_id"] = operator_record.operator_id
+    updated_token_labels["cluster_name"] = operator_record.cluster_name
+    if operator_record.cluster_id is not None:
+        updated_token_labels["cluster_id"] = operator_record.cluster_id
+    token.labels = updated_token_labels
+
     # Increment token usage
     token.use_count += 1
     token.last_used_at = now
@@ -180,6 +238,38 @@ def register_operator(
     db.flush()
     db.refresh(operator_record)
     return operator_record
+
+
+def verify_operator_token_ownership(
+    db: Session,
+    token: OperatorRegistrationToken,
+    operator_id: str,
+) -> ConnectedOperator:
+    """Verify *token* is the bound owner of *operator_id*, raising 404/403 on mismatch."""
+    from core.errors import ForbiddenError, NotFoundError
+
+    op = db.query(ConnectedOperator).filter(
+        ConnectedOperator.operator_id == operator_id,
+    ).first()
+    if not op:
+        raise NotFoundError("operator", operator_id)
+
+    token_labels = token.labels if isinstance(token.labels, dict) else {}
+    bound_operator_id = token_labels.get("operator_id")
+    bound_cluster_id = token_labels.get("cluster_id")
+
+    if op.registration_token_id is None or op.registration_token_id != token.id:
+        raise ForbiddenError("Registration token does not own this operator")
+    if bound_operator_id and str(bound_operator_id) != op.operator_id:
+        raise ForbiddenError("Registration token is bound to a different operator_id")
+    if (
+        bound_cluster_id is not None
+        and op.cluster_id is not None
+        and str(bound_cluster_id).isdigit()
+        and int(bound_cluster_id) != op.cluster_id
+    ):
+        raise ForbiddenError("Registration token is bound to a different cluster_id")
+    return op
 
 
 def mark_operator_disconnected(db: Session, operator_id: str, reason: str = "connection_closed"):
@@ -589,6 +679,12 @@ class OperatorConnectionManager:
           - error: Error report
         """
         msg_type = message.get("type")
+
+        if msg_type in ("output", "result", "error"):
+            cmd_id = message.get("command_id")
+            if not isinstance(cmd_id, str) or not cmd_id.startswith(f"{operator_id}:"):
+                logger.warning("Operator %s sent mismatched command_id %r — ignored", operator_id, cmd_id)
+                return
 
         if msg_type == "output":
             cmd_id = message.get("command_id")

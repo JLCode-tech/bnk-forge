@@ -50,7 +50,7 @@ import {
   CircuitBoard,
   Cable,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   useClusterScan,
@@ -59,6 +59,8 @@ import {
   useDeployHugePages,
   useProbeNodeReadiness,
 } from "@/hooks/useK8s";
+import { useBnkReleases } from "@/hooks/useK8sBnk";
+import { compareBlueprintVersions } from "@/components/catalog/blueprintVersionUtils";
 import { useAuthStore } from "@/stores/authStore";
 import { useRole } from "@/hooks/useRole";
 import { queryKeys } from "@/lib/queryKeys";
@@ -1799,10 +1801,58 @@ const confidenceConfig: Record<ConfidenceLevel, { color: string }> = {
 
 function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
   const planMutation = useAdaptiveModulePlan();
-  const [selectedTemplate, setSelectedTemplate] =
-    useState<string>("f5-bnk-2.4");
+  const { data: bnkReleasesData } = useBnkReleases(true);
+  const [selectedTemplate, setSelectedTemplate] = useState<string>("");
   const [showVariables, setShowVariables] = useState(false);
   const [labSizing, setLabSizing] = useState(false);
+
+  const templateOptions = useMemo(() => {
+    const releases = bnkReleasesData?.releases ?? [];
+    const seen = new Set<string>();
+    const parsedVersions: Array<{
+      value: string;
+      label: string;
+      sortVer: string;
+    }> = [];
+    for (const rel of releases) {
+      const rawVer = (rel.ga_label || rel.product_line || "")
+        .replace(/^(?:f5\s+)?bnk\s+/i, "")
+        .replace(/\s+ga$/i, "")
+        .trim();
+      if (!rawVer) continue;
+      const slug = `f5-bnk-${rawVer}`;
+      if (seen.has(slug)) continue;
+      seen.add(slug);
+      parsedVersions.push({
+        value: slug,
+        label: `F5 BNK ${rawVer}`,
+        sortVer: rawVer,
+      });
+    }
+    parsedVersions.sort((a, b) =>
+      compareBlueprintVersions(b.sortVer, a.sortVer),
+    );
+    if (parsedVersions.length > 0) {
+      parsedVersions[0] = {
+        ...parsedVersions[0],
+        label: `${parsedVersions[0].label} — Latest`,
+      };
+      return [
+        ...parsedVersions.map(({ value, label }) => ({ value, label })),
+        { value: "bnk-demo-apps", label: "BNK Demo Apps" },
+      ];
+    }
+    return [
+      { value: "f5-bnk-latest", label: "F5 BNK (Latest Active)" },
+      { value: "bnk-demo-apps", label: "BNK Demo Apps" },
+    ];
+  }, [bnkReleasesData?.releases]);
+
+  const activeTemplate =
+    selectedTemplate &&
+    templateOptions.some((o) => o.value === selectedTemplate)
+      ? selectedTemplate
+      : (templateOptions[0]?.value ?? "f5-bnk-latest");
 
   const planData = planMutation.data;
   const isLoading = planMutation.isPending;
@@ -1810,7 +1860,7 @@ function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
   const handleGeneratePlan = () => {
     planMutation.mutate({
       clusterId,
-      templateSlug: selectedTemplate,
+      templateSlug: activeTemplate,
       sizingProfile: labSizing ? "lab" : undefined,
     });
   };
@@ -1823,18 +1873,16 @@ function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
           Step 2 · Adaptive Deployment Plan
         </h3>
         <div className="flex items-center gap-2">
-          <Select value={selectedTemplate} onValueChange={setSelectedTemplate}>
+          <Select value={activeTemplate} onValueChange={setSelectedTemplate}>
             <SelectTrigger className="h-8 text-xs w-[190px]">
               <SelectValue placeholder="Select template" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="f5-bnk-2.4">
-                F5 BNK 2.4.3 GA — Latest
-              </SelectItem>
-              <SelectItem value="f5-bnk-2.4.1">F5 BNK 2.4.1</SelectItem>
-              <SelectItem value="f5-bnk-2.3">F5 BNK 2.3</SelectItem>
-              <SelectItem value="f5-bnk-2.2">F5 BNK 2.2</SelectItem>
-              <SelectItem value="bnk-demo-apps">BNK Demo Apps</SelectItem>
+              {templateOptions.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
           <Button

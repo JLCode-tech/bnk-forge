@@ -95,6 +95,31 @@ def get_db_context():
         db.close()
 
 
+@contextmanager
+def thread_db_scope(request_db: Any = None) -> Generator[Any, None, None]:
+    """Yield an isolated per-thread SQLAlchemy Session for worker-thread offloading.
+
+    Prevents sharing a request-scoped ``Session`` across the asyncio event loop
+    and worker threads. Preserves non-Session test doubles (e.g. MagicMock) in
+    direct unit tests, and expires SQLite test-fixture identity maps after the
+    isolated worker session closes so shared-connection tests see fresh state.
+    """
+    if request_db is not None and not isinstance(request_db, Session):
+        yield request_db
+        return
+    try:
+        with get_db_context() as worker_db:
+            yield worker_db
+    finally:
+        if isinstance(request_db, Session):
+            dialect = getattr(getattr(request_db, "bind", None), "dialect", None)
+            if getattr(dialect, "name", None) == "sqlite":
+                try:
+                    request_db.expire_all()
+                except Exception:
+                    pass
+
+
 def release_db_session(db: Any) -> None:
     """Return a read-only route's PostgreSQL Session connection before blocking remote I/O.
 

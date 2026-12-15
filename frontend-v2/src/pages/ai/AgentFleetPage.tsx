@@ -63,13 +63,7 @@ interface FleetAgent {
   targetPool: string;
   eppName: string;
   tokenizer: string;
-  blockSize: number;
-  cacheHitRate: number;
-  ttftMs: number;
   authMethod: string;
-  monthlyBudget: number;
-  currentSpend: number;
-  sessionPersistence: string;
   description: string;
   cardJson: Record<string, unknown>;
 }
@@ -151,10 +145,11 @@ export default function AgentFleetPage() {
     return clusters.map((c) => c.id);
   }, [selectedClusterId, clusters]);
 
+  const shouldProbe = selectedClusterId !== null;
   const agentQueries = useQueries({
     queries: targetClusterIds.map((cid) => ({
-      queryKey: queryKeys.k8s.clusters.a2aAgents(cid, { probe: true }),
-      queryFn: () => api.getA2AAgents(cid, { probe: true }),
+      queryKey: queryKeys.k8s.clusters.a2aAgents(cid, { probe: shouldProbe }),
+      queryFn: () => api.getA2AAgents(cid, { probe: shouldProbe }),
       enabled: !!cid && activeTab === "fleet",
     })),
   });
@@ -191,17 +186,11 @@ export default function AgentFleetPage() {
           tokenizer: a.agentCard?.version
             ? `A2A v${a.agentCard.version}`
             : "A2A JSON-RPC",
-          blockSize: 0,
-          cacheHitRate: 0,
-          ttftMs: 0,
           authMethod:
             a.agentCard?.securitySchemes &&
             Object.keys(a.agentCard.securitySchemes).length > 0
               ? Object.keys(a.agentCard.securitySchemes).join(", ")
               : "mTLS / Token",
-          monthlyBudget: 0,
-          currentSpend: 0,
-          sessionPersistence: "None configured",
           description:
             a.agentCard?.description ||
             `Discovered A2A/MCP service behind ${a.routeRefs.length} HTTPRoute(s)`,
@@ -495,9 +484,6 @@ export default function AgentFleetPage() {
                         Auth Enforcement
                       </TableHead>
                       <TableHead className="text-xs font-semibold">
-                        Session Policy
-                      </TableHead>
-                      <TableHead className="text-xs font-semibold">
                         Status
                       </TableHead>
                       <TableHead className="text-xs font-semibold text-right">
@@ -509,7 +495,7 @@ export default function AgentFleetPage() {
                     {filteredAgents.length === 0 ? (
                       <TableRow>
                         <TableCell
-                          colSpan={7}
+                          colSpan={6}
                           className="h-32 text-center text-xs text-muted-foreground"
                         >
                           <div className="flex flex-col items-center justify-center gap-2 py-4">
@@ -569,7 +555,7 @@ export default function AgentFleetPage() {
                                 {agent.targetPool}
                               </div>
                               <div className="text-xs text-muted-foreground tabular-nums">
-                                {agent.eppName} (Block {agent.blockSize})
+                                {agent.eppName}
                               </div>
                             </TableCell>
                             <TableCell>
@@ -579,11 +565,6 @@ export default function AgentFleetPage() {
                               >
                                 {agent.authMethod}
                               </Badge>
-                            </TableCell>
-                            <TableCell>
-                              <span className="text-xs tabular-nums text-muted-foreground">
-                                {agent.sessionPersistence}
-                              </span>
                             </TableCell>
                             <TableCell>
                               <Badge

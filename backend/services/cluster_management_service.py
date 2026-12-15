@@ -40,7 +40,9 @@ from services.kubeconfig_normalizer import (
 from services.kubernetes.auth_lifecycle import (
     bootstrap_service_account_kubeconfig,
     introspect_cluster_auth,
+    is_service_account_kubeconfig,
     rotate_service_account_kubeconfig,
+    validate_kubeconfig_security,
 )
 from services.platform_context_service import PlatformContextService
 
@@ -365,6 +367,7 @@ class ClusterManagementService(BaseService):
             kubeconfig_yaml = normalize_kubeconfig(
                 kubeconfig_yaml, source=NormalizationSource.MANUAL_UPLOAD
             )
+            validate_kubeconfig_security(kubeconfig_yaml)
             if requested_mode != "outbound_agent":
                 kubeconfig_encrypted = EncryptionService.encrypt(kubeconfig_yaml)
 
@@ -607,6 +610,18 @@ class ClusterManagementService(BaseService):
         from routes.k8s._shared import serialize_cluster
         cluster = self._get_cluster(cluster_id)
 
+        prior_meta = dict(cluster.meta_data) if isinstance(cluster.meta_data, dict) else {}
+        prior_auth_mode, _ = introspect_cluster_auth(cluster)
+        prior_had_sa = (
+            bool(prior_meta.get("sa_bootstrapped"))
+            or prior_meta.get("steady_state_mode") == "service_account"
+            or prior_auth_mode == "service_account"
+        )
+        prior_encrypted_kc = cluster.kubeconfig_encrypted
+        prior_context = cluster.context
+        incoming_kubeconfig_yaml: str | None = None
+        incoming_is_sa = False
+
         requested_ssh_remote_host = cluster_data.ssh_remote_k8s_host
         requested_ssh_remote_port = cluster_data.ssh_remote_k8s_port
         requested_ssh_tunnel_enabled = cluster_data.ssh_tunnel_enabled
@@ -630,6 +645,11 @@ class ClusterManagementService(BaseService):
             # Validate and normalize portability (raises KubeconfigUnportableError → 422)
             kubeconfig_yaml = normalize_kubeconfig(
                 kubeconfig_yaml, source=NormalizationSource.MANUAL_UPLOAD
+            )
+            validate_kubeconfig_security(kubeconfig_yaml)
+            incoming_kubeconfig_yaml = kubeconfig_yaml
+            incoming_is_sa = is_service_account_kubeconfig(
+                kubeconfig_yaml, cluster_data.context or cluster.context
             )
             cluster.kubeconfig_encrypted = encrypt_value(kubeconfig_yaml)
             try:
@@ -712,7 +732,11 @@ class ClusterManagementService(BaseService):
         PlatformContextService.apply_cluster_context(cluster)
 
         requested_mode = getattr(cluster_data, "steady_state_mode", None)
-        if requested_mode == "keep_kubeconfig":
+        effective_mode = requested_mode
+        if effective_mode is None and incoming_kubeconfig_yaml is not None and (prior_had_sa or incoming_is_sa):
+            effective_mode = "service_account"
+
+        if effective_mode == "keep_kubeconfig":
             if cluster.access_method == "outbound_agent":
                 cluster.access_method = "ssh_tunnel" if cluster.ssh_tunnel_enabled else "kubeconfig"
             if cluster_data.kubeconfig is not None and isinstance(cluster.meta_data, dict):
@@ -722,8 +746,38 @@ class ClusterManagementService(BaseService):
                 updated_meta["steady_state_mode"] = "keep_kubeconfig"
                 cluster.meta_data = updated_meta
                 flag_modified(cluster, "meta_data")
-        elif requested_mode in ("outbound_agent", "service_account"):
-            self._apply_steady_state_handoff(cluster, requested_mode)
+        elif effective_mode == "outbound_agent":
+            self._apply_steady_state_handoff(cluster, "outbound_agent")
+        elif effective_mode == "service_account":
+            if incoming_kubeconfig_yaml is not None and incoming_is_sa:
+                if cluster.access_method in ("outbound_agent", "operator", None):
+                    cluster.access_method = "ssh_tunnel" if cluster.ssh_tunnel_enabled else "kubeconfig"
+                updated_meta = dict(cluster.meta_data or {}) if isinstance(cluster.meta_data, dict) else {}
+                updated_meta["steady_state_mode"] = "service_account"
+                updated_meta["sa_bootstrapped"] = True
+                updated_meta.pop("auth_handoff_warning", None)
+                cluster.meta_data = updated_meta
+                flag_modified(cluster, "meta_data")
+            else:
+                warning = self._apply_steady_state_handoff(
+                    cluster,
+                    "service_account",
+                    bootstrap_kubeconfig_yaml=incoming_kubeconfig_yaml,
+                )
+                if warning and requested_mode is None and prior_had_sa and prior_encrypted_kc:
+                    cluster.kubeconfig_encrypted = prior_encrypted_kc
+                    if cluster_data.context is None:
+                        cluster.context = prior_context
+                    updated_meta = dict(cluster.meta_data or {}) if isinstance(cluster.meta_data, dict) else {}
+                    updated_meta["steady_state_mode"] = "service_account"
+                    if prior_meta.get("sa_bootstrapped") or prior_auth_mode == "service_account":
+                        updated_meta["sa_bootstrapped"] = True
+                    updated_meta["auth_handoff_warning"] = (
+                        "Automatic 24/7 ServiceAccount refresh could not complete; "
+                        "preserved existing 24/7 ServiceAccount credential."
+                    )
+                    cluster.meta_data = updated_meta
+                    flag_modified(cluster, "meta_data")
         elif cluster_data.kubeconfig is not None and isinstance(cluster.meta_data, dict):
             updated_meta = dict(cluster.meta_data)
             updated_meta.pop("sa_bootstrapped", None)
@@ -836,6 +890,7 @@ class ClusterManagementService(BaseService):
                 kubeconfig_yaml = normalize_kubeconfig(
                     kubeconfig_yaml, source=NormalizationSource.CLOUD_API_GENERATED
                 )
+                validate_kubeconfig_security(kubeconfig_yaml)
             except Exception as norm_exc:
                 logger.error(
                     "kubeconfig_invariant_violation: EKS CLI produced non-portable kubeconfig "
@@ -890,6 +945,7 @@ class ClusterManagementService(BaseService):
         kubeconfig_yaml = normalize_kubeconfig(
             kubeconfig_yaml, source=NormalizationSource.SSH_DISCOVERY
         )
+        validate_kubeconfig_security(kubeconfig_yaml)
         cluster.kubeconfig_encrypted = encrypt_value(kubeconfig_yaml)
         cluster.updated_at = func.now()
 
@@ -1005,6 +1061,7 @@ class ClusterManagementService(BaseService):
 
         # Assert invariant — the refreshed kubeconfig must stay portable.
         refreshed = normalize_kubeconfig(refreshed, source=NormalizationSource.CLOUD_API_GENERATED)
+        validate_kubeconfig_security(refreshed)
 
         cluster.kubeconfig_encrypted = encrypt_value(refreshed)
         cluster.updated_at = func.now()

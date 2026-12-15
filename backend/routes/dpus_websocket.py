@@ -9,8 +9,7 @@ Three modes, all sharing the same client protocol:
 
   • /ws/projects/{id}/dpus/{id}/ssh-bmc
       Plain SSH shell into the DPU BMC (OpenBMC on the ARMv7 secondary core).
-      Reuses per-DPU BMC creds or project defaults, with Nvidia `0penBmc`
-      fallback — same lookup as the serial console.
+      Reuses per-DPU BMC creds or project defaults (no hardcoded factory fallback).
 
   • /ws/projects/{id}/dpus/{id}/ssh-os
       Plain SSH shell into the DPU OS (the Ubuntu Linux on the main ARM
@@ -40,9 +39,6 @@ from routes.auth import is_project_mutable
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ws", tags=["dpu-websocket"])
-
-# Nvidia default password fallback — matches probe + reset behaviour.
-_NVIDIA_DEFAULT_BMC_PASSWORD = "0penBmc"
 
 
 def _check_ws_project_mutable(ws_user, project_id: int) -> bool:
@@ -190,7 +186,6 @@ async def dpu_ssh_bmc(
             user=user,
             password=pw,
             label=f"BMC {bmc_ip}",
-            allow_nvidia_default=True,
             jumphost_cred=jumphost_cred,
         )
     except WebSocketDisconnect:
@@ -268,7 +263,6 @@ async def dpu_ssh_os(
             password=pw,
             label=f"DPU OS {os_ip}",
             jumphost_cred=jumphost_cred,
-            allow_nvidia_default=False,
         )
     except WebSocketDisconnect:
         logger.info("DPU %s ssh-os: client disconnected", dpu_id)
@@ -399,13 +393,12 @@ async def _run_ssh_shell(
     user: str,
     password: str,
     label: str,
-    allow_nvidia_default: bool,
     jumphost_cred: dict | None = None,
 ) -> None:
     """Open a paramiko interactive-shell PTY on `host` and bridge bytes to
-    the WebSocket. `allow_nvidia_default` adds the `0penBmc` fallback used
-    by the BMC path (the DPU OS side has no such default). When the
-    project has a jumphost configured the SSH session tunnels through it.
+    the WebSocket using configured credentials only (no factory-default
+    password fallback). When the project has a jumphost configured the SSH
+    session tunnels through it.
     """
     import paramiko
 
@@ -422,19 +415,9 @@ async def _run_ssh_shell(
     try:
         client: paramiko.SSHClient = await loop.run_in_executor(None, _connect, password)
     except paramiko.ssh_exception.AuthenticationException:
-        if not allow_nvidia_default or password == _NVIDIA_DEFAULT_BMC_PASSWORD:
-            await websocket.send_json({"type": "error", "message": f"SSH authentication failed for {label}."})
-            await websocket.close()
-            return
-        try:
-            client = await loop.run_in_executor(None, _connect, _NVIDIA_DEFAULT_BMC_PASSWORD)
-        except Exception as exc:
-            await websocket.send_json({
-                "type": "error",
-                "message": f"SSH auth failed for {label} (and Nvidia default password also rejected): {exc}",
-            })
-            await websocket.close()
-            return
+        await websocket.send_json({"type": "error", "message": f"SSH authentication failed for {label}."})
+        await websocket.close()
+        return
     except Exception as exc:
         await websocket.send_json({
             "type": "error",
@@ -523,19 +506,9 @@ async def _run_serial_console(
     try:
         client: paramiko.SSHClient = await loop.run_in_executor(None, _connect, password)
     except paramiko.ssh_exception.AuthenticationException:
-        if password == _NVIDIA_DEFAULT_BMC_PASSWORD:
-            await websocket.send_json({"type": "error", "message": "BMC SSH authentication failed."})
-            await websocket.close()
-            return
-        try:
-            client = await loop.run_in_executor(None, _connect, _NVIDIA_DEFAULT_BMC_PASSWORD)
-        except Exception as exc:
-            await websocket.send_json({
-                "type": "error",
-                "message": f"BMC SSH auth failed (and Nvidia default password also rejected): {exc}",
-            })
-            await websocket.close()
-            return
+        await websocket.send_json({"type": "error", "message": "BMC SSH authentication failed."})
+        await websocket.close()
+        return
     except Exception as exc:
         await websocket.send_json({
             "type": "error",
@@ -757,8 +730,10 @@ async def _run_ssh_os_inband(
                 host_client.close()
                 raise
 
+            from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
             dpu_client = paramiko.SSHClient()
-            dpu_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            configure_ssh_host_key_policy(dpu_client)
             try:
                 dpu_client.connect(
                     os_ip, username=os_user, password=os_pw,

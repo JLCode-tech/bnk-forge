@@ -55,11 +55,15 @@ class Project(Base):
     cloud_credentials_encrypted = Column(Text)  # Encrypted JSON credentials (legacy)
 
     # Credential template (cloud providers: AWS, GCP, Azure)
-    credential_template_id = Column(Integer, ForeignKey("cloud_credential_templates.id"), nullable=True)
+    credential_template_id = Column(
+        Integer, ForeignKey("cloud_credential_templates.id"), nullable=True, index=True
+    )
     credential_template = relationship("CloudCredentialTemplate", back_populates="projects")
 
     # SSH credential — first-class SSH access, orthogonal to cloud provider
-    ssh_credential_id = Column(Integer, ForeignKey("ssh_credentials.id", ondelete="SET NULL"), nullable=True)
+    ssh_credential_id = Column(
+        Integer, ForeignKey("ssh_credentials.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     ssh_credential = relationship("SSHCredential", back_populates="projects", foreign_keys=[ssh_credential_id])
 
     # Terraform backend settings
@@ -237,6 +241,7 @@ class ModuleStateTransition(Base):
         Integer,
         ForeignKey("tasks.id", ondelete="SET NULL"),
         nullable=True,
+        index=True,
     )
     fence_token = Column(BigInteger, nullable=True)
     reason = Column(String(500), nullable=True)

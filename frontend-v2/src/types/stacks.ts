@@ -83,6 +83,8 @@ export interface StackTemplate {
   family_id?: string | null;
   family_name?: string | null;
   deployment_pattern?: string | null;
+  requires_existing_project?: boolean;
+  requires_existing_cluster?: boolean;
   variant_key?: string | null;
   variant_label?: string | null;
   is_recommended?: boolean;
@@ -132,6 +134,8 @@ export interface StackTemplateList {
   family_id?: string | null;
   family_name?: string | null;
   deployment_pattern?: string | null;
+  requires_existing_project?: boolean;
+  requires_existing_cluster?: boolean;
   variant_key?: string | null;
   variant_label?: string | null;
   is_recommended?: boolean;

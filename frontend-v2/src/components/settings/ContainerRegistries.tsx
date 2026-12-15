@@ -550,7 +550,7 @@ export default function ContainerRegistries() {
         if (result.not_implemented) {
           notify.warning(
             result.message ||
-              "Connectivity test not yet implemented for this type.",
+              "Direct connectivity check is unavailable for this registry type.",
           );
         } else if (result.success) {
           notify.success(
@@ -853,18 +853,21 @@ export default function ContainerRegistries() {
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
-                            <DropdownMenuItem
-                              onClick={() => runTest(registry.id)}
-                              disabled={testMutation.isPending}
-                              title="Test registry connectivity"
-                            >
-                              {isRowTesting ? (
-                                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                              ) : (
-                                <TestTube2 className="h-4 w-4 mr-2" />
-                              )}
-                              Test connection
-                            </DropdownMenuItem>
+                            {registry.last_test_status !==
+                              "not_implemented" && (
+                              <DropdownMenuItem
+                                onClick={() => runTest(registry.id)}
+                                disabled={testMutation.isPending}
+                                title="Test registry connectivity"
+                              >
+                                {isRowTesting ? (
+                                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                                ) : (
+                                  <TestTube2 className="h-4 w-4 mr-2" />
+                                )}
+                                Test connection
+                              </DropdownMenuItem>
+                            )}
                             <DropdownMenuItem
                               onClick={() => handleEdit(registry)}
                             >
@@ -1014,7 +1017,7 @@ function RegistryStatusIcon({
         : effective === "failed"
           ? `Failed — ${ageLabel}${message ? `\n${message}` : ""}`
           : effective === "not_implemented"
-            ? `Test not yet implemented — ${ageLabel}`
+            ? `Connectivity check unavailable — ${ageLabel}`
             : `Not tested yet — ${ageLabel}`;
   const colour =
     effective === "running"
@@ -1023,9 +1026,7 @@ function RegistryStatusIcon({
         ? "text-success"
         : effective === "failed"
           ? "text-destructive"
-          : effective === "not_implemented"
-            ? "text-warning"
-            : "text-muted-foreground";
+          : "text-muted-foreground";
   return (
     <span
       className={`inline-flex items-center ${colour}`}

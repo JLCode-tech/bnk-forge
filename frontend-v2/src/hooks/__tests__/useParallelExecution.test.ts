@@ -18,7 +18,6 @@ import {
   useExecutionPlan,
   useDeployAllModules,
   useDestroyAllModules,
-  useParallelExecutions,
   useRunProgress,
   useActiveRunHandle,
 } from '@/hooks/useParallelExecution';
@@ -105,29 +104,6 @@ const mockDestroyResponse = {
   total_layers: 3,
 };
 
-const mockParallelExecutionsList = [
-  {
-    id: 1,
-    status: 'completed',
-    action: 'apply',
-    current_layer: 3,
-    total_layers: 3,
-    successful_modules: [1, 2],
-    failed_modules: [],
-    skipped_modules: [],
-  },
-  {
-    id: 2,
-    status: 'in_progress',
-    action: 'destroy',
-    current_layer: 1,
-    total_layers: 2,
-    successful_modules: [],
-    failed_modules: [],
-    skipped_modules: [],
-  },
-];
-
 // ============================================================================
 // Handlers
 // ============================================================================
@@ -143,10 +119,6 @@ const parallelHandlers = [
 
   http.post('*/api/projects/:projectId/destroy-all', () => {
     return HttpResponse.json(mockDestroyResponse);
-  }),
-
-  http.get('*/api/projects/:projectId/parallel-executions', () => {
-    return HttpResponse.json(mockParallelExecutionsList);
   }),
 
   http.get('*/api/projects/:projectId/orchestration/:runHandle', () => {
@@ -324,48 +296,6 @@ describe('useDestroyAllModules', () => {
     expect(capturedBody).toMatchObject({ parallel: true });
     expect(capturedBody).not.toHaveProperty('project_id');
     expect(capturedBody).not.toHaveProperty('action');
-  });
-});
-
-describe('useParallelExecutions', () => {
-  beforeEach(() => {
-    server.use(...parallelHandlers);
-  });
-
-  it('fetches parallel execution history', async () => {
-    const { result } = renderHook(() => useParallelExecutions(1), {
-      wrapper: createWrapper(),
-    });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(Array.isArray(result.current.data)).toBe(true);
-    expect(result.current.data).toHaveLength(2);
-    expect(result.current.data![0].status).toBe('completed');
-    expect(result.current.data![1].status).toBe('in_progress');
-  });
-
-  it('passes limit parameter', async () => {
-    let capturedUrl: URL | null = null;
-    server.use(
-      http.get('*/api/projects/:projectId/parallel-executions', ({ request }) => {
-        capturedUrl = new URL(request.url);
-        return HttpResponse.json(mockParallelExecutionsList);
-      })
-    );
-
-    const { result } = renderHook(() => useParallelExecutions(1, 5), {
-      wrapper: createWrapper(),
-    });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(capturedUrl).not.toBeNull();
-    expect(capturedUrl!.searchParams.get('limit')).toBe('5');
   });
 });
 

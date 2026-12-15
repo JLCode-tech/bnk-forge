@@ -1397,8 +1397,10 @@ def _ssh_connect(
     key_passphrase: str | None = None,
     sock: paramiko.Channel | None = None,
 ) -> paramiko.SSHClient:
+    from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(client)
 
     if auth_type == "password":
         if not password:
@@ -2348,10 +2350,10 @@ def _open_jumphost_ssh(jumphost_cred: dict, *, timeout: int = 10):
     `_ssh_connect` used by the main discovery path."""
     import paramiko
 
-    from services.ssh.paramiko_utils import load_private_key_from_content
+    from services.ssh.paramiko_utils import configure_ssh_host_key_policy, load_private_key_from_content
 
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(client, known_host_fingerprint=jumphost_cred.get("known_host_fingerprint"))
     pkey = None
     auth_type = jumphost_cred.get("auth_type") or "key"
     if auth_type == "key" and jumphost_cred.get("private_key"):

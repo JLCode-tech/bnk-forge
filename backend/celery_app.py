@@ -84,6 +84,7 @@ celery_app.conf.update(
         Queue("default", Exchange("default"), routing_key="default"),
         Queue("opentofu", Exchange("opentofu"), routing_key="opentofu"),
         Queue("orchestrator", Exchange("orchestrator"), routing_key="orchestrator"),
+        Queue("cli", Exchange("cli"), routing_key="cli"),
     ),
 
     # Route tasks to specific queues
@@ -96,6 +97,7 @@ celery_app.conf.update(
         "tasks.kubernetes_tasks.*": {"queue": "opentofu"},
         "tasks.container_tasks.*": {"queue": "opentofu"},
         "tasks.ansible_tasks.*": {"queue": "opentofu"},
+        "tasks.cli_tasks.*": {"queue": "cli"},
         "tasks.drift_tasks.*": {"queue": "default"},
         "tasks.stack_tasks.*": {"queue": "default"},
         "tasks.parallel_tasks.*": {"queue": "opentofu"},
@@ -178,7 +180,13 @@ def init_worker_process(**kwargs):
     # Import here to avoid circular imports
     from sqlalchemy import text
 
-    from database import SessionLocal
+    from database import SessionLocal, engine
+
+    # Dispose any inherited parent connection pool sockets across fork boundaries
+    try:
+        engine.dispose()
+    except Exception as dispose_err:
+        _logger.warning(f"Worker engine.dispose() on fork failed: {dispose_err}")
 
     # Test database connection
     try:

@@ -229,8 +229,10 @@ class DpuOsProbeService:
                 self._record_success(dpu, os_ip, None, os_info)
                 return
 
+            from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
             dpu_client = paramiko.SSHClient()
-            dpu_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            configure_ssh_host_key_policy(dpu_client)
             try:
                 dpu_client.connect(
                     os_ip,
@@ -1150,8 +1152,10 @@ def _paramiko_runner(host: str, user: str, password: str, command: str) -> str:
     """Default SSH runner using paramiko — one-shot connect, run, close."""
     import paramiko
 
+    from services.ssh.paramiko_utils import configure_ssh_host_key_policy
+
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    configure_ssh_host_key_policy(client)
     try:
         client.connect(
             host, username=user, password=password, timeout=15,

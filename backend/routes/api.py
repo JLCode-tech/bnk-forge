@@ -7,13 +7,14 @@ import logging
 import os
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.errors import ForbiddenError, NotFoundError, handle_route_errors
 from database import get_db
-from routes.auth import require_admin, require_viewer
+from routes.auth import get_current_user, require_admin, require_viewer
 from schemas.system import (
     AWSAuthMethodRequest,
     SettingsBatchUpdate,
@@ -46,10 +47,19 @@ def health_check(db: Session = Depends(get_db)):
     return _build_health_response(db)
 
 
-@router.get("/api/health", dependencies=[Depends(require_viewer)])
-def health_check_api(db: Session = Depends(get_db)):
+@router.get("/api/health")
+def health_check_api(request: Request, db: Session = Depends(get_db)):
     """Health check endpoint with component status and warnings (PLAT-REL-004)."""
-    return _build_health_response(db)
+    if request.headers.get("Authorization"):
+        require_viewer(get_current_user(request, db))
+        return _build_health_response(db)
+    from sqlalchemy import text
+
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "unhealthy"})
+    return {"status": "healthy", "timestamp": datetime.now(UTC).isoformat()}
 
 
 def _build_health_response(db: Session) -> dict:

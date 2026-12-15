@@ -80,6 +80,7 @@ interface K8sClusterListProps {
   cloudProvider?: string;
   targetPlatformProfile?: PlatformProfile | null;
   projectSshCredentialId?: number;
+  readOnly?: boolean;
 }
 
 const formatRelativeTime = (timestamp: string) => {
@@ -102,6 +103,7 @@ export function K8sClusterList({
   cloudProvider,
   targetPlatformProfile,
   projectSshCredentialId,
+  readOnly = false,
 }: K8sClusterListProps) {
   const isManagedCloudProject = shouldShowDetectManagedClustersFromContext(
     targetPlatformProfile,
@@ -302,7 +304,7 @@ export function K8sClusterList({
             />
             {isConnectivityLoading ? "Checking..." : "Refresh"}
           </Button>
-          {isManagedCloudProject && (
+          {!readOnly && isManagedCloudProject && (
             <Button
               variant="outline"
               onClick={() => setDetectConfirmOpen(true)}
@@ -321,7 +323,7 @@ export function K8sClusterList({
               )}
             </Button>
           )}
-          {!!projectSshCredentialId && (
+          {!readOnly && !!projectSshCredentialId && (
             <Button
               variant="outline"
               onClick={handleDetectSSHClusters}
@@ -340,10 +342,12 @@ export function K8sClusterList({
               )}
             </Button>
           )}
-          <Button onClick={handleAddCluster}>
-            <Plus className="mr-2 h-4 w-4" />
-            Add Cluster
-          </Button>
+          {!readOnly && (
+            <Button onClick={handleAddCluster}>
+              <Plus className="mr-2 h-4 w-4" />
+              Add Cluster
+            </Button>
+          )}
         </div>
       </div>
 
@@ -355,59 +359,63 @@ export function K8sClusterList({
             <div>
               <h4 className="font-semibold">No clusters configured</h4>
               <p className="text-sm text-muted-foreground mt-1">
-                {projectSshCredentialId
-                  ? "Click below to auto-discover clusters via SSH"
-                  : "Add a Kubernetes cluster to monitor deployed resources"}
+                {readOnly
+                  ? "No Kubernetes clusters are registered in this workspace"
+                  : projectSshCredentialId
+                    ? "Click below to auto-discover clusters via SSH"
+                    : "Add a Kubernetes cluster to monitor deployed resources"}
               </p>
             </div>
-            <div className="flex gap-2">
-              {projectSshCredentialId && (
+            {!readOnly && (
+              <div className="flex gap-2">
+                {projectSshCredentialId && (
+                  <Button
+                    onClick={handleDetectSSHClusters}
+                    disabled={isDetectingSSH}
+                  >
+                    {isDetectingSSH ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Discovering...
+                      </>
+                    ) : (
+                      <>
+                        <Terminal className="mr-2 h-4 w-4" />
+                        Discover Clusters via SSH
+                      </>
+                    )}
+                  </Button>
+                )}
+                {isManagedCloudProject && (
+                  <Button
+                    variant="outline"
+                    onClick={() => setDetectConfirmOpen(true)}
+                    disabled={detectEKSMutation.isPending}
+                  >
+                    {detectEKSMutation.isPending ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Discovering...
+                      </>
+                    ) : (
+                      <>
+                        <Search className="mr-2 h-4 w-4" />
+                        Discover Cloud Clusters
+                      </>
+                    )}
+                  </Button>
+                )}
                 <Button
-                  onClick={handleDetectSSHClusters}
-                  disabled={isDetectingSSH}
+                  variant={projectSshCredentialId ? "outline" : "default"}
+                  onClick={handleAddCluster}
                 >
-                  {isDetectingSSH ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Discovering...
-                    </>
-                  ) : (
-                    <>
-                      <Terminal className="mr-2 h-4 w-4" />
-                      Discover Clusters via SSH
-                    </>
-                  )}
+                  <Plus className="mr-2 h-4 w-4" />
+                  {projectSshCredentialId
+                    ? "Add Manually"
+                    : "Add Your First Cluster"}
                 </Button>
-              )}
-              {isManagedCloudProject && (
-                <Button
-                  variant="outline"
-                  onClick={() => setDetectConfirmOpen(true)}
-                  disabled={detectEKSMutation.isPending}
-                >
-                  {detectEKSMutation.isPending ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Discovering...
-                    </>
-                  ) : (
-                    <>
-                      <Search className="mr-2 h-4 w-4" />
-                      Discover Cloud Clusters
-                    </>
-                  )}
-                </Button>
-              )}
-              <Button
-                variant={projectSshCredentialId ? "outline" : "default"}
-                onClick={handleAddCluster}
-              >
-                <Plus className="mr-2 h-4 w-4" />
-                {projectSshCredentialId
-                  ? "Add Manually"
-                  : "Add Your First Cluster"}
-              </Button>
-            </div>
+              </div>
+            )}
           </div>
         </Card>
       ) : (
@@ -448,37 +456,41 @@ export function K8sClusterList({
                       <TestTube2 className="mr-2 h-4 w-4" />
                       Test Connection
                     </DropdownMenuItem>
-                    <TooltipProvider>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <DropdownMenuItem
-                            onClick={() => handleRefreshKubeconfig(cluster)}
-                          >
-                            <RefreshCw className="mr-2 h-4 w-4" />
-                            Refresh Kubeconfig
-                          </DropdownMenuItem>
-                        </TooltipTrigger>
-                        <TooltipContent side="left" className="max-w-xs">
-                          <p>
-                            {cluster.cloud_provider === "aws" ||
-                            cluster.cloud_provider === "eks"
-                              ? "Regenerate kubeconfig using current AWS credentials from Cloud Provider settings"
-                              : cluster.cloud_provider === "ibm" ||
-                                  cluster.cloud_provider === "roks"
-                                ? "IBM-managed clusters use provider-based access; refresh is not typically required"
-                                : cluster.ssh_tunnel_enabled
-                                  ? "Re-fetch kubeconfig from the remote host via SSH"
-                                  : "Re-fetch or regenerate the kubeconfig for this cluster"}
-                          </p>
-                        </TooltipContent>
-                      </Tooltip>
-                    </TooltipProvider>
-                    <DropdownMenuItem
-                      onClick={() => handleEditCluster(cluster)}
-                    >
-                      <Edit className="mr-2 h-4 w-4" />
-                      Edit
-                    </DropdownMenuItem>
+                    {!readOnly && (
+                      <>
+                        <TooltipProvider>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <DropdownMenuItem
+                                onClick={() => handleRefreshKubeconfig(cluster)}
+                              >
+                                <RefreshCw className="mr-2 h-4 w-4" />
+                                Refresh Kubeconfig
+                              </DropdownMenuItem>
+                            </TooltipTrigger>
+                            <TooltipContent side="left" className="max-w-xs">
+                              <p>
+                                {cluster.cloud_provider === "aws" ||
+                                cluster.cloud_provider === "eks"
+                                  ? "Regenerate kubeconfig using current AWS credentials from Cloud Provider settings"
+                                  : cluster.cloud_provider === "ibm" ||
+                                      cluster.cloud_provider === "roks"
+                                    ? "IBM-managed clusters use provider-based access; refresh is not typically required"
+                                    : cluster.ssh_tunnel_enabled
+                                      ? "Re-fetch kubeconfig from the remote host via SSH"
+                                      : "Re-fetch or regenerate the kubeconfig for this cluster"}
+                              </p>
+                            </TooltipContent>
+                          </Tooltip>
+                        </TooltipProvider>
+                        <DropdownMenuItem
+                          onClick={() => handleEditCluster(cluster)}
+                        >
+                          <Edit className="mr-2 h-4 w-4" />
+                          Edit
+                        </DropdownMenuItem>
+                      </>
+                    )}
                     <DropdownMenuItem
                       onClick={() => {
                         setPrereqCluster(cluster);
@@ -488,37 +500,42 @@ export function K8sClusterList({
                       <Settings className="mr-2 h-4 w-4" />
                       Prerequisite checks
                     </DropdownMenuItem>
-                    {(![
-                      "aws",
-                      "eks",
-                      "azure",
-                      "aks",
-                      "gcp",
-                      "gke",
-                      "ibm",
-                      "roks",
-                    ].includes((cluster.cloud_provider || "").toLowerCase()) ||
-                      Boolean(
-                        cluster.bnk_config?.host_ids?.length ||
-                        cluster.bnk_config?.dpu_ids?.length,
-                      )) && (
+                    {!readOnly &&
+                      (![
+                        "aws",
+                        "eks",
+                        "azure",
+                        "aks",
+                        "gcp",
+                        "gke",
+                        "ibm",
+                        "roks",
+                      ].includes(
+                        (cluster.cloud_provider || "").toLowerCase(),
+                      ) ||
+                        Boolean(
+                          cluster.bnk_config?.host_ids?.length ||
+                            cluster.bnk_config?.dpu_ids?.length,
+                        )) && (
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setBnkClusterTarget(cluster);
+                            setBnkMemberDialogOpen(true);
+                          }}
+                        >
+                          <Network className="mr-2 h-4 w-4 text-primary" />
+                          Multi-Host & DPU Topology
+                        </DropdownMenuItem>
+                      )}
+                    {!readOnly && (
                       <DropdownMenuItem
-                        onClick={() => {
-                          setBnkClusterTarget(cluster);
-                          setBnkMemberDialogOpen(true);
-                        }}
+                        onClick={() => handleDeleteClick(cluster)}
+                        className="text-destructive"
                       >
-                        <Network className="mr-2 h-4 w-4 text-primary" />
-                        Multi-Host & DPU Topology
+                        <Trash2 className="mr-2 h-4 w-4" />
+                        Delete
                       </DropdownMenuItem>
                     )}
-                    <DropdownMenuItem
-                      onClick={() => handleDeleteClick(cluster)}
-                      className="text-destructive"
-                    >
-                      <Trash2 className="mr-2 h-4 w-4" />
-                      Delete
-                    </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -526,7 +543,10 @@ export function K8sClusterList({
               {/* Status + Connectivity */}
               <div className="flex items-center gap-2 flex-wrap">
                 <ClusterStatusBadge cluster={cluster} />
-                <ClusterAuthModeBadge cluster={cluster} showActions />
+                <ClusterAuthModeBadge
+                  cluster={cluster}
+                  showActions={!readOnly}
+                />
                 {cluster.version && (
                   <Badge variant="secondary" className="text-xs">
                     v{cluster.version}
@@ -651,39 +671,41 @@ export function K8sClusterList({
                             {tunnel ? ` :${tunnel.local_port}` : ""}
                           </span>
                         </div>
-                        <TooltipProvider>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-6 w-6 p-0"
-                                disabled={isTunnelLoading}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (isActive) {
-                                    closeTunnelMutation.mutate(cluster.id);
-                                  } else {
-                                    openTunnelMutation.mutate(cluster.id);
-                                  }
-                                }}
-                              >
-                                {isTunnelLoading ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : isActive ? (
-                                  <Unplug className="h-3.5 w-3.5 text-muted-foreground hover:text-destructive" />
-                                ) : (
-                                  <Plug className="h-3.5 w-3.5 text-muted-foreground hover:text-success" />
-                                )}
-                              </Button>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              {isActive
-                                ? "Disconnect SSH tunnel"
-                                : "Connect SSH tunnel"}
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
+                        {!readOnly && (
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-6 w-6 p-0"
+                                  disabled={isTunnelLoading}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (isActive) {
+                                      closeTunnelMutation.mutate(cluster.id);
+                                    } else {
+                                      openTunnelMutation.mutate(cluster.id);
+                                    }
+                                  }}
+                                >
+                                  {isTunnelLoading ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : isActive ? (
+                                    <Unplug className="h-3.5 w-3.5 text-muted-foreground hover:text-destructive" />
+                                  ) : (
+                                    <Plug className="h-3.5 w-3.5 text-muted-foreground hover:text-success" />
+                                  )}
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {isActive
+                                  ? "Disconnect SSH tunnel"
+                                  : "Connect SSH tunnel"}
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        )}
                       </div>
                     );
                   })()}

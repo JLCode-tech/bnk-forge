@@ -96,9 +96,8 @@ ROUTE_PATTERNS = [
     (re.compile(r"^/api/system/upgrade"), "system", "upgrade", None),
     (re.compile(r"^/api/system/containers"), "container", None, None),
 
-    # Drift & Cost
+    # Drift
     (re.compile(r"^/api/drift"), "drift", None, None),
-    (re.compile(r"^/api/cost"), "cost", None, None),
 ]
 
 
@@ -177,9 +176,11 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
         duration_ms = int((time.time() - start_time) * 1000)
 
-        # Don't audit in a blocking way — fire and forget
+        # Offload synchronous DB audit write off the asyncio event loop
         try:
-            _record_audit(request, response, path, method, duration_ms)
+            from starlette.concurrency import run_in_threadpool
+
+            await run_in_threadpool(_record_audit, request, response, path, method, duration_ms)
         except Exception as e:
             logger.error(f"Audit middleware error: {e}")
 
@@ -223,10 +224,13 @@ def _record_audit(request: Request, response: Response, path: str, method: str, 
         # so we'll just mark it as "auth_attempt"
         username = "auth_attempt"
 
-    # Get client IP
+    # Get client IP (prefer unspoofable X-Real-IP set by local reverse proxy over X-Forwarded-For)
     ip_address: str | None = None
+    real_ip = request.headers.get("X-Real-IP")
     forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
+    if real_ip and real_ip.strip():
+        ip_address = real_ip.strip()
+    elif forwarded:
         ip_address = forwarded.split(",")[0].strip()
     elif request.client:
         ip_address = request.client.host
