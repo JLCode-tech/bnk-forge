@@ -9,6 +9,7 @@ Frontend uses a shared React Query cache key so switching tabs doesn't
 re-fetch from the cluster.
 """
 
+import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -135,10 +136,26 @@ def _build_bnk_context(cluster: KubernetesCluster, db: Session) -> dict[str, Any
         "unreachable": "Kubernetes API is unreachable",
     }.get(connectivity_status, "Connectivity status is unknown")
 
+    checked_at = _dt_to_str(cluster.last_synced_at)
+    reach_snap = cache.get(f"reachability:state:cluster:{cluster.id}")
+    if isinstance(reach_snap, str):
+        try:
+            reach_snap = json.loads(reach_snap)
+        except Exception:
+            reach_snap = None
+    if isinstance(reach_snap, dict) and reach_snap.get("state") == "unreachable":
+        connectivity_status = "unreachable"
+        err_ctx = reach_snap.get("error_context")
+        connectivity_message = (
+            (err_ctx.get("suggested_action") if isinstance(err_ctx, dict) else None)
+            or "Kubernetes API is unreachable"
+        )
+        checked_at = reach_snap.get("checked_at") or checked_at
+
     connectivity = {
         "status": connectivity_status,
         "message": connectivity_message,
-        "checkedAt": _dt_to_str(cluster.last_synced_at),
+        "checkedAt": checked_at,
     }
 
     linked_op = (
@@ -241,6 +258,9 @@ def get_bnk_data(
             raw_stats = fetch_tmm_traffic_stats(
                 api_client, data.get("classified_pods", {}), cluster_id=cluster_id, force=force
             )
+        elif data.get("connectivity", {}).get("status") == "unreachable":
+            release_db_session(db)
+            raw_stats = None
         else:
             api_client = k8s_service.load_kubeconfig(cluster)
             release_db_session(db)

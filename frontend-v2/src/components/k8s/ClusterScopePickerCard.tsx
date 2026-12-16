@@ -13,6 +13,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useConnectivity } from "@/hooks/useConnectivity";
+import { reachabilityKey } from "@/lib/api/connectivity";
 import { getPlatformProfileLabel } from "@/lib/platform-context";
 import { cn } from "@/lib/utils";
 import type { K8sCluster } from "@/types/kubernetes";
@@ -58,6 +60,7 @@ export function ClusterScopePickerCard({
   colSpan,
 }: ClusterScopePickerCardProps) {
   const navigate = useNavigate();
+  const { states: connectivityStates } = useConnectivity();
   const resolvedSubtitle = description ?? subtitle;
   const resolvedColSpan =
     colSpan ?? (showStatusColumn ? 4 : 3) + extraColumnCount;
@@ -167,19 +170,26 @@ export function ClusterScopePickerCard({
                       </>
                     )}
                     <TableCell>
-                      <Badge
-                        variant="outline"
-                        className={cn(
-                          "text-2xs",
-                          cluster.status === "active"
-                            ? "bg-success/10 text-success border-success/30"
-                            : "bg-muted/50 text-muted-foreground",
-                        )}
-                      >
-                        {cluster.status === "active"
-                          ? "Reachable"
-                          : cluster.status}
-                      </Badge>
+                      {connectivityStates[reachabilityKey("cluster", cluster.id)]
+                        ?.state === "unreachable" ? (
+                        <Badge variant="destructive" className="text-2xs">
+                          Offline
+                        </Badge>
+                      ) : (
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "text-2xs",
+                            cluster.status === "active"
+                              ? "bg-success/10 text-success border-success/30"
+                              : "bg-muted/50 text-muted-foreground",
+                          )}
+                        >
+                          {cluster.status === "active"
+                            ? "Reachable"
+                            : cluster.status}
+                        </Badge>
+                      )}
                     </TableCell>
                     {renderExtraCells?.(cluster)}
                     <TableCell className="text-right">
