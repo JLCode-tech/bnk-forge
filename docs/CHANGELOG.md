@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.9.0 (2026-12-16) — minor bump
+
+- Merge pull request #59 from JLCode-tech/staging
+- feat(security): add dedicated SECURITY sidebar plane and DOCA Argus containment API (#58)
+
 ## v4.8.2 (2026-12-16) — patch bump
 
 - Merge pull request #57 from JLCode-tech/staging
