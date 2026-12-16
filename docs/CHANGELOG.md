@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.8.2 (2026-12-16) — patch bump
+
+- Merge pull request #57 from JLCode-tech/staging
+- fix(bnk): report offline cluster reachability honestly on /bnk and /f5bnk (#56)
+
 ## v4.8.1 (2026-12-15) — patch bump
 
 - Merge pull request #55 from JLCode-tech/staging
