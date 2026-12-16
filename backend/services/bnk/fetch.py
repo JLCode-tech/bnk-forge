@@ -203,6 +203,27 @@ def fetch_all_bnk_data(
     cache_key = _bnk_data_cache_key(cluster_id, namespace, include_nodes)
     last_good_key = _bnk_last_good_key(cluster_id, namespace, include_nodes)
     if not force:
+        reach_snap = cache.get(f"reachability:state:cluster:{cluster_id}")
+        if isinstance(reach_snap, str):
+            try:
+                reach_snap = json.loads(reach_snap)
+            except Exception:
+                reach_snap = None
+        if isinstance(reach_snap, dict) and reach_snap.get("state") == "unreachable":
+            last_good = _load_last_good(last_good_key)
+            if isinstance(last_good, dict):
+                return {**last_good, "partial": True, "stale": True}
+            return {
+                "resources": {rt: [] for rt in BNK_RESOURCE_TYPES},
+                "absent_types": [],
+                "pods": {"tenant": [], "utils": []},
+                "classified_pods": classify_f5_pods([], []),
+                "crd_installer_job": None,
+                "nodes": {},
+                "cluster_id": cluster_id,
+                "namespace": namespace,
+                "partial": True,
+            }
         cached = cache.get(cache_key)
         if cached is not None:
             return cached

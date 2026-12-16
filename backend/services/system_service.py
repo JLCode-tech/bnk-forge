@@ -209,11 +209,15 @@ class SystemService:
             dpf_summary: dict[str, Any] | None = None
             reachable = True
 
-            try:
-                bnk_data = fetch_all_bnk_data(thread_k8s_svc, cluster_id, include_nodes=True)
-            except Exception as exc:
-                logger.warning(f"BNK consumption: cluster {cluster_name} (id={cluster_id}) unreachable: {exc}")
+            reach_snap = cache.get(f"reachability:state:cluster:{cluster_id}")
+            if isinstance(reach_snap, dict) and reach_snap.get("state") == "unreachable":
                 reachable = False
+            else:
+                try:
+                    bnk_data = fetch_all_bnk_data(thread_k8s_svc, cluster_id, include_nodes=True)
+                except Exception as exc:
+                    logger.warning(f"BNK consumption: cluster {cluster_name} (id={cluster_id}) unreachable: {exc}")
+                    reachable = False
 
             if reachable and bnk_data is not None:
                 discovered_nodes = bnk_data.get("nodes") or {}

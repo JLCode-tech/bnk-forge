@@ -337,6 +337,19 @@ class TestGetBnkHealth:
         assert data["counts"]["gateways"] == 1
         assert data["counts"]["tmm_pods"] == 1
 
+    def test_unreachable_cluster_short_circuits_and_reports_offline(
+        self, client, viewer_headers, all_test_users, sample_project, make_k8s_cluster,
+    ):
+        cluster = make_k8s_cluster(project=sample_project, name="offline-bnk-cluster")
+        snap = {"state": "unreachable", "checked_at": "2026-12-16T00:00:00Z", "error_context": {"suggested_action": "Check VPN"}}
+        with patch("services.bnk.fetch.cache.get", side_effect=lambda k: snap if k == f"reachability:state:cluster:{cluster.id}" else None):
+            resp = client.get(f"/api/k8s/clusters/{cluster.id}/f5bnk/data", headers=viewer_headers)
+        assert resp.status_code == 200
+        health = resp.json()["health"]
+        assert health["partial"] is True
+        assert health["connectivity"] == {"status": "unreachable", "message": "Check VPN", "checkedAt": "2026-12-16T00:00:00Z"}
+        assert health["integration"]["status"] == "warning"
+
 
 class TestGetGatewayTopology:
     """GET /api/k8s/clusters/{cluster_id}/f5bnk/gateway-topology."""
