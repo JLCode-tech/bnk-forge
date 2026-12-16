@@ -27,6 +27,7 @@ const LlmDashboard = lazy(() => import("@/pages/observability/LlmDashboard"));
 const LlmLogs = lazy(() => import("@/pages/observability/LlmLogs"));
 const AgentFleetPage = lazy(() => import("@/pages/ai/AgentFleetPage"));
 const SmartLlmRouterPage = lazy(() => import("@/pages/ai/SmartLlmRouterPage"));
+const SecurityPlane = lazy(() => import("@/pages/SecurityPlane"));
 
 export interface RouteBreadcrumb {
   label: string;
@@ -98,6 +99,26 @@ export const ROUTE_HANDLES: Record<string, RouteHandle> = {
   "/cnf": {
     title: "F5 CNF",
     breadcrumbs: [{ label: "Clusters" }],
+  },
+  "/security": {
+    title: "AI Agent Security",
+    breadcrumbs: [{ label: "Security" }],
+  },
+  "/security/agents": {
+    title: "AI Agent Security",
+    breadcrumbs: [{ label: "Security" }],
+  },
+  "/security/network": {
+    title: "L2–L4 Network & Firewall",
+    breadcrumbs: [{ label: "Security" }],
+  },
+  "/security/runtime": {
+    title: "DPU & Runtime (Argus)",
+    breadcrumbs: [{ label: "Security" }],
+  },
+  "/security/audit": {
+    title: "Security Audit & Blocks",
+    breadcrumbs: [{ label: "Security" }],
   },
   "/ai/agents": {
     title: "Agent Fleet",
@@ -338,6 +359,31 @@ export const router = createBrowserRouter(
           path: "benchmarks",
           element: <Benchmarks />,
           handle: ROUTE_HANDLES["/benchmarks"],
+        },
+        {
+          path: "security",
+          element: <Navigate to="/security/agents" replace />,
+          handle: ROUTE_HANDLES["/security"],
+        },
+        {
+          path: "security/agents",
+          element: <SecurityPlane view="agents" />,
+          handle: ROUTE_HANDLES["/security/agents"],
+        },
+        {
+          path: "security/network",
+          element: <SecurityPlane view="network" />,
+          handle: ROUTE_HANDLES["/security/network"],
+        },
+        {
+          path: "security/runtime",
+          element: <SecurityPlane view="runtime" />,
+          handle: ROUTE_HANDLES["/security/runtime"],
+        },
+        {
+          path: "security/audit",
+          element: <SecurityPlane view="audit" />,
+          handle: ROUTE_HANDLES["/security/audit"],
         },
         {
           path: "ai/agents",

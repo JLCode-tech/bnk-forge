@@ -14,6 +14,10 @@ import {
   HardDrive,
   Box,
   Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Network,
+  FileSearch,
   Cpu,
   Server,
 } from "lucide-react";
@@ -131,6 +135,46 @@ export const navigationSections: NavSection[] = [
         href: "/benchmarks",
         description: "Cluster network & data-plane performance benchmarks",
         icon: BarChart3,
+      },
+    ],
+  },
+  {
+    label: "Security",
+    icon: ShieldCheck,
+    minRole: "viewer",
+    items: [
+      {
+        name: "AI Agent Security",
+        href: "/security/agents",
+        matchPaths: ["/security/agents"],
+        description:
+          "L2–L7 AI agent guardrails, MCP JSON-RPC RBAC, loop protection & DLP",
+        icon: ShieldCheck,
+        minRole: "viewer",
+      },
+      {
+        name: "L2–L4 Network & Firewall",
+        href: "/security/network",
+        description:
+          "Cross-cluster Multus VF isolation, VLANs, F5BigFwPolicy, DDoS & SNAT",
+        icon: Network,
+        minRole: "viewer",
+      },
+      {
+        name: "DPU & Runtime (Argus)",
+        href: "/security/runtime",
+        description:
+          "NVIDIA DOCA Argus out-of-band BlueField-3 detection & BNK pool quarantine",
+        icon: ShieldAlert,
+        minRole: "viewer",
+      },
+      {
+        name: "Security Audit & Blocks",
+        href: "/security/audit",
+        description:
+          "APPI / ISMAP security enforcement forensics & redacted block log",
+        icon: FileSearch,
+        minRole: "viewer",
       },
     ],
   },

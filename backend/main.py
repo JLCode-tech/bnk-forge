@@ -109,6 +109,7 @@ from routes.qkview import router as qkview_router
 from routes.registry import router as registry_router
 from routes.release_sources import router as release_sources_router
 from routes.runbooks import router as runbooks_router
+from routes.security import router as security_router
 from routes.snapshots import router as snapshots_router
 from routes.ssh_credentials import router as ssh_credentials_router
 from routes.stacks import router as stacks_router
@@ -465,6 +466,7 @@ app.include_router(benchmarks_router)  # AI Performance Benchmarks — Phase 2 d
 app.include_router(connectivity_router)  # Reachability state + SSE stream + force-probe
 app.include_router(fleet_router)  # Fleet members — D-022 host-inclusive fleet inventory
 app.include_router(fleet_configs_router)  # Fleet deployable configs — reusable configs across fleet clusters
+app.include_router(security_router)  # Security plane & NVIDIA DOCA Argus runtime containment (v4.9.0)
 
 
 # Health check for quick verification
