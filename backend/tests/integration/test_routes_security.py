@@ -98,6 +98,7 @@ def test_security_posture_argus_containment_and_three_role_rbac(
             if usr.role != "admin":
                 assert cl_priv.id not in c_by_id
             assert body["summary"]["active_guardrails_count"] >= 5
+            assert len(body["agent_guardrails"]) >= 4
             assert body["summary"]["blocked_calls_24h"] == 2
             assert body["summary"]["loop_throttles_24h"] == 1
             raw_dump = str(body["recent_decisions"])
@@ -123,13 +124,45 @@ def test_security_posture_argus_containment_and_three_role_rbac(
         assert client.post("/api/security/argus/events", json={**sim_payload, "cluster_id": None}, headers=_hdr(operator)).status_code == 403
         assert client.post("/api/security/argus/events", json={**sim_payload, "cluster_id": cl_protected.id}, headers=_hdr(operator)).status_code == 403
 
-        # 3. Operator webhook API token on mutable cluster -> 200 (simulated vs live step honesty)
+        # 2b. Runtime Containment Policies CRUD + RBAC + cluster mutability + event correlation
+        assert client.get("/api/security/runtime/policies", headers=_hdr(viewer)).json()["policies"] == []
+        pol_req = {
+            "name": "quarantine-ai-pool",
+            "cluster_id": cl_live.id,
+            "sensor_type": "nvidia_doca_argus",
+            "severity_threshold": "high",
+            "action": "quarantine_bnk_pool",
+            "target_namespace": "ai",
+            "target_pool": "mcp-pool",
+            "enabled": True,
+        }
+        assert client.post("/api/security/runtime/policies", json=pol_req, headers=_hdr(viewer)).status_code == 403
+        assert client.post("/api/security/runtime/policies", json={**pol_req, "cluster_id": None}, headers=_hdr(operator)).status_code == 403
+        assert client.post("/api/security/runtime/policies", json={**pol_req, "cluster_id": cl_protected.id}, headers=_hdr(operator)).status_code == 403
+        assert client.post("/api/security/runtime/policies", json={**pol_req, "cluster_id": cl_priv.id}, headers=_hdr(operator)).status_code == 403
+        assert client.post("/api/security/runtime/policies", json={**pol_req, "sensor_type": "invalid"}, headers=_hdr(operator)).status_code == 422
+
+        p_live = client.post("/api/security/runtime/policies", json=pol_req, headers=_hdr(operator))
+        assert p_live.status_code == 200 and p_live.json()["cluster_name"] == cl_live.name
+        p_priv = client.post("/api/security/runtime/policies", json={**pol_req, "cluster_id": cl_priv.id}, headers=_hdr(other_op))
+        assert p_priv.status_code == 200
+        assert [p["id"] for p in client.get("/api/security/runtime/policies", headers=_hdr(viewer)).json()["policies"]] == [p_live.json()["id"]]
+        assert client.delete(f"/api/security/runtime/policies/{p_live.json()['id']}", headers=_hdr(viewer)).status_code == 403
+        assert client.delete(f"/api/security/runtime/policies/{p_priv.json()['id']}", headers=_hdr(operator)).status_code == 403
+
+        # 3. Operator webhook API token on mutable cluster -> 200 (correlates policy + simulated vs live step honesty)
         op_api_tok = ApiTokenService(db).create(user=operator, name="argus-webhook", role="operator").plaintext
         ev_sim = client.post("/api/security/argus/events", json=sim_payload, headers={"Authorization": f"Bearer {op_api_tok}"})
         assert ev_sim.status_code == 200
         assert ev_sim.json()["cluster_name"] == cl_live.name
+        assert ev_sim.json()["matched_policy_id"] == p_live.json()["id"]
+        assert ev_sim.json()["pool_name"] == "mcp-pool"
         assert [s["status"] for s in ev_sim.json()["steps"]] == ["simulated"] * 4
         assert "leaked-tok" not in ev_sim.json()["process_cmd"]
+
+        assert client.delete(f"/api/security/runtime/policies/{p_live.json()['id']}", headers=_hdr(operator)).status_code == 200
+        assert client.delete(f"/api/security/runtime/policies/{p_priv.json()['id']}", headers=_hdr(admin)).status_code == 200
+        assert client.get("/api/security/runtime/policies", headers=_hdr(admin)).json()["policies"] == []
 
         ev_real = client.post("/api/security/argus/events", json={**sim_payload, "pod_name": "agent-live-02", "simulation": False}, headers=_hdr(operator))
         assert ev_real.status_code == 200

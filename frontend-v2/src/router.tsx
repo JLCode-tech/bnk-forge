@@ -113,11 +113,11 @@ export const ROUTE_HANDLES: Record<string, RouteHandle> = {
     breadcrumbs: [{ label: "Security" }],
   },
   "/security/runtime": {
-    title: "DPU & Runtime (Argus)",
+    title: "DPU & Runtime",
     breadcrumbs: [{ label: "Security" }],
   },
   "/security/audit": {
-    title: "Security Audit & Blocks",
+    title: "Security Audit",
     breadcrumbs: [{ label: "Security" }],
   },
   "/ai/agents": {

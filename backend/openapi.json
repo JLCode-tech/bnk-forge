@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.8.1"
+    "version": "4.9.0"
   },
   "paths": {
     "/": {
@@ -35025,7 +35025,7 @@
           "security"
         ],
         "summary": "Get Security Posture",
-        "description": "Return L2\u2013L7 security posture, DPU trust mode, and redacted enforcement decisions.",
+        "description": "Return L2\u2013L7 security posture, discovered agent guardrails, DPU inventory, and audit decisions.",
         "operationId": "get_security_posture_api_security_posture_get",
         "parameters": [
           {
@@ -35071,13 +35071,146 @@
         }
       }
     },
+    "/api/security/runtime/policies": {
+      "get": {
+        "tags": [
+          "security"
+        ],
+        "summary": "List Runtime Policies",
+        "description": "List persisted runtime containment policies visible to the caller.",
+        "operationId": "list_runtime_policies_api_security_runtime_policies_get",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimePolicyListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "security"
+        ],
+        "summary": "Create Runtime Policy",
+        "description": "Create and persist a runtime containment policy with strict cluster mutability RBAC.",
+        "operationId": "create_runtime_policy_api_security_runtime_policies_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRuntimePolicyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeContainmentPolicy"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/security/runtime/policies/{policy_id}": {
+      "delete": {
+        "tags": [
+          "security"
+        ],
+        "summary": "Delete Runtime Policy",
+        "description": "Delete a persisted runtime containment policy after verifying cluster mutability.",
+        "operationId": "delete_runtime_policy_api_security_runtime_policies__policy_id__delete",
+        "parameters": [
+          {
+            "name": "policy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Policy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteRuntimePolicyResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/security/argus/status": {
       "get": {
         "tags": [
           "security"
         ],
         "summary": "Get Argus Status",
-        "description": "Return NVIDIA DOCA Argus runtime integration status, active quarantines, and timeline.",
+        "description": "Return runtime receiver status, active quarantines, and timeline.",
         "operationId": "get_argus_status_api_security_argus_status_get",
         "parameters": [
           {
@@ -35127,7 +35260,7 @@
           "security"
         ],
         "summary": "Ingest Argus Event",
-        "description": "Ingest an NVIDIA DOCA Argus out-of-band DPU alert and record 4-step containment state.",
+        "description": "Ingest an authenticated runtime alert and correlate against configured containment policies.",
         "operationId": "ingest_argus_event_api_security_argus_events_post",
         "requestBody": {
           "content": {
@@ -35762,6 +35895,54 @@
           "url"
         ],
         "title": "AddRepositoryRequest"
+      },
+      "AgentGuardrailEntity": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "cluster_id": {
+            "type": "integer",
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "namespace": {
+            "type": "string",
+            "title": "Namespace"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "target": {
+            "type": "string",
+            "title": "Target"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "cluster_id",
+          "cluster_name",
+          "namespace",
+          "name",
+          "kind",
+          "target",
+          "status"
+        ],
+        "title": "AgentGuardrailEntity"
       },
       "AgentHostCandidate": {
         "properties": {
@@ -37732,6 +37913,44 @@
             "type": "boolean",
             "title": "Simulation",
             "default": false
+          },
+          "matched_policy_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matched Policy Id"
+          },
+          "matched_policy_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matched Policy Name"
+          },
+          "matched_action": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "quarantine_bnk_pool",
+                  "fw_policy_drop_rst",
+                  "audit_only"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matched Action"
           },
           "triggered_by": {
             "type": "string",
@@ -48806,6 +49025,11 @@
             "title": "Ddos Enabled",
             "default": false
           },
+          "ddos_profiles_count": {
+            "type": "integer",
+            "title": "Ddos Profiles Count",
+            "default": 0
+          },
           "egress_snat_count": {
             "type": "integer",
             "title": "Egress Snat Count",
@@ -51359,6 +51583,81 @@
         ],
         "title": "CreatePolicyRequest"
       },
+      "CreateRuntimePolicyRequest": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "sensor_type": {
+            "type": "string",
+            "enum": [
+              "nvidia_doca_argus",
+              "ebpf_tetragon",
+              "generic_webhook"
+            ],
+            "title": "Sensor Type",
+            "default": "nvidia_doca_argus"
+          },
+          "severity_threshold": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "all"
+            ],
+            "title": "Severity Threshold",
+            "default": "high"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "quarantine_bnk_pool",
+              "fw_policy_drop_rst",
+              "audit_only"
+            ],
+            "title": "Action",
+            "default": "quarantine_bnk_pool"
+          },
+          "target_namespace": {
+            "type": "string",
+            "maxLength": 253,
+            "minLength": 1,
+            "title": "Target Namespace",
+            "default": "default"
+          },
+          "target_pool": {
+            "type": "string",
+            "maxLength": 253,
+            "title": "Target Pool",
+            "default": ""
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "CreateRuntimePolicyRequest"
+      },
       "CreateSnapshotRequest": {
         "properties": {
           "label": {
@@ -53361,6 +53660,24 @@
         ],
         "title": "DefaultsUpdateRequest"
       },
+      "DeleteRuntimePolicyResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean",
+            "title": "Deleted",
+            "default": true
+          },
+          "policy_id": {
+            "type": "string",
+            "title": "Policy Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "policy_id"
+        ],
+        "title": "DeleteRuntimePolicyResponse"
+      },
       "DeployAllRequest": {
         "properties": {
           "parallel": {
@@ -54319,6 +54636,49 @@
         ],
         "title": "DiscoverTargetsResponse",
         "description": "Response from POST /api/benchmarks/discover-targets."
+      },
+      "DiscoveredDpuNode": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "cluster_id": {
+            "type": "integer",
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "identifier": {
+            "type": "string",
+            "title": "Identifier"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "cluster_id",
+          "cluster_name",
+          "name",
+          "identifier",
+          "mode",
+          "status"
+        ],
+        "title": "DiscoveredDpuNode"
       },
       "DiscoveredLLMServiceItem": {
         "properties": {
@@ -71339,6 +71699,121 @@
         ],
         "title": "RunbookExecuteRequest"
       },
+      "RuntimeContainmentPolicy": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "sensor_type": {
+            "type": "string",
+            "enum": [
+              "nvidia_doca_argus",
+              "ebpf_tetragon",
+              "generic_webhook"
+            ],
+            "title": "Sensor Type"
+          },
+          "severity_threshold": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "all"
+            ],
+            "title": "Severity Threshold"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "quarantine_bnk_pool",
+              "fw_policy_drop_rst",
+              "audit_only"
+            ],
+            "title": "Action"
+          },
+          "target_namespace": {
+            "type": "string",
+            "title": "Target Namespace"
+          },
+          "target_pool": {
+            "type": "string",
+            "title": "Target Pool",
+            "default": ""
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "created_by": {
+            "type": "string",
+            "title": "Created By"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "cluster_name",
+          "sensor_type",
+          "severity_threshold",
+          "action",
+          "target_namespace",
+          "created_by",
+          "created_at"
+        ],
+        "title": "RuntimeContainmentPolicy"
+      },
+      "RuntimePolicyListResponse": {
+        "properties": {
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/RuntimeContainmentPolicy"
+            },
+            "type": "array",
+            "title": "Policies"
+          },
+          "webhook_endpoint": {
+            "type": "string",
+            "title": "Webhook Endpoint",
+            "default": "POST /api/security/argus/events"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "updated_at"
+        ],
+        "title": "RuntimePolicyListResponse"
+      },
       "SSHConfigureRequest": {
         "properties": {
           "project_id": {
@@ -72428,6 +72903,20 @@
             },
             "type": "array",
             "title": "Clusters"
+          },
+          "agent_guardrails": {
+            "items": {
+              "$ref": "#/components/schemas/AgentGuardrailEntity"
+            },
+            "type": "array",
+            "title": "Agent Guardrails"
+          },
+          "dpu_nodes": {
+            "items": {
+              "$ref": "#/components/schemas/DiscoveredDpuNode"
+            },
+            "type": "array",
+            "title": "Dpu Nodes"
           },
           "recent_decisions": {
             "items": {
