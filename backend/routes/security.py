@@ -38,7 +38,10 @@ from models import (
     User,
 )
 from routes.auth import (
-    check_cluster_read_access,
+    ROLE_ADMIN,
+    check_cluster_mutable,
+    effective_role,
+    is_cluster_mutable,
     is_cluster_readable,
     require_operator,
     require_viewer,
@@ -158,7 +161,7 @@ class ArgusContainmentStep(BaseModel):
     key: Literal["step1_detect", "step2_correlate", "step3_quarantine", "step4_sever"]
     title: str
     detail: str
-    status: Literal["completed", "active"] = "completed"
+    status: Literal["completed", "pending", "simulated"] = "completed"
     timestamp: str
 
 
@@ -282,6 +285,10 @@ def _save_argus_state(state: dict[str, Any]) -> None:
     cache.delete_pattern("security:posture:*")
 
 
+def _is_global_admin(user: User) -> bool:
+    return effective_role(user) == ROLE_ADMIN and getattr(user, "request_project_ids", None) is None
+
+
 def _filter_argus_for_clusters(
     state: dict[str, Any],
     readable_cluster_ids: set[int],
@@ -293,7 +300,7 @@ def _filter_argus_for_clusters(
         if filter_cluster_id is not None and cid != filter_cluster_id:
             return False
         if cid is None:
-            return True
+            return is_global_admin
         if is_global_admin:
             return True
         return int(cid) in readable_cluster_ids
@@ -514,7 +521,8 @@ def _inspect_single_cluster(cluster_snap: dict[str, Any]) -> tuple[ClusterSecuri
     if isinstance(bnk_data, dict) and resources:
         try:
             topo = analyze_topology(bnk_data)
-            discovered_agents = len(discover_a2a_agents(bnk_data, topo, probe=False))
+            gw_list = topo.get("gateways", []) if isinstance(topo, dict) else (topo if isinstance(topo, list) else [])
+            discovered_agents = len(discover_a2a_agents(bnk_data, gw_list, probe=False))
         except Exception:
             discovered_agents = 0
 
@@ -769,7 +777,7 @@ async def get_security_posture(
 
     cids = [c.id for c in readable]
     readable_id_set = set(cids)
-    is_global_admin = user.role == "admin" and getattr(user, "request_project_ids", None) is None
+    is_global_admin = _is_global_admin(user)
 
     dpu_counts: dict[int, int] = {}
     dpu_vlans: dict[int, int] = {}
@@ -879,7 +887,10 @@ async def get_security_posture(
     base = await asyncio.to_thread(_compute_base)
     argus_state = _load_argus_state()
     quarantines, _ = _filter_argus_for_clusters(
-        argus_state, readable_id_set, is_global_admin, filter_cluster_id=cluster_id
+        argus_state,
+        readable_id_set,
+        is_global_admin,
+        filter_cluster_id=cluster_id,
     )
 
     argus_decisions = [_argus_record_to_decision(q) for q in quarantines]
@@ -911,12 +922,15 @@ async def get_argus_status(
     """Return NVIDIA DOCA Argus runtime integration status, active quarantines, and timeline."""
     all_clusters = db.query(KubernetesCluster).all()
     readable_ids = {c.id for c in all_clusters if is_cluster_readable(user, c, db)}
-    is_global_admin = user.role == "admin" and getattr(user, "request_project_ids", None) is None
+    is_global_admin = _is_global_admin(user)
     release_db_session(db)
 
     state = _load_argus_state()
     quarantines, timeline = _filter_argus_for_clusters(
-        state, readable_ids, is_global_admin, filter_cluster_id=cluster_id
+        state,
+        readable_ids,
+        is_global_admin,
+        filter_cluster_id=cluster_id,
     )
     active = len(quarantines) > 0
     return ArgusStatusResponse(
@@ -936,17 +950,21 @@ async def ingest_argus_event(
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ) -> ArgusQuarantineRecord:
-    """Ingest an NVIDIA DOCA Argus out-of-band DPU alert and execute 4-step containment."""
-    resolved_cluster_name = (req.cluster_name or "").strip()
+    """Ingest an NVIDIA DOCA Argus out-of-band DPU alert and record 4-step containment state."""
+    is_global_admin = _is_global_admin(user)
     if req.cluster_id is not None:
         cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == req.cluster_id).first()
         if not cluster:
             raise NotFoundError("cluster", req.cluster_id)
-        check_cluster_read_access(user, cluster, db)
-        if not resolved_cluster_name:
-            resolved_cluster_name = cluster.name
-    if not resolved_cluster_name:
-        resolved_cluster_name = f"cluster-{req.cluster_id}" if req.cluster_id is not None else "bf3-dpu-fabric"
+        check_cluster_mutable(user, cluster, db)
+        resolved_cluster_name = cluster.name
+    else:
+        if not is_global_admin:
+            release_db_session(db)
+            raise ForbiddenError(
+                "Platform Admin required for cluster-unscoped DOCA Argus events; specify a mutable cluster_id"
+            )
+        resolved_cluster_name = _scrub_str((req.cluster_name or "").strip()) or "platform-dpu-fabric"
     release_db_session(db)
 
     ts = _now_iso()
@@ -957,50 +975,95 @@ async def ingest_argus_event(
     dpu = (req.dpu_id or "bf3-dpu-0000:03:00").strip()
     pool = (req.pool_name or f"{ns}-mcp-agent-pool").strip()
     proc = _scrub_str((req.process_cmd or "/bin/sh -c unexpected-child-spawn").strip())
-    sessions_reset = req.active_sessions_reset if req.active_sessions_reset > 0 else 3
 
-    steps = [
-        ArgusContainmentStep(
-            key="step1_detect",
-            title="1. DOCA Argus Out-of-Band Detect on BlueField-3 ARM",
-            detail=(
-                f"NVIDIA DOCA Argus on {dpu} ({node}) detected {req.detection_type} "
-                f"in {ns}/{pod} ({proc}) at 0 host CPU overhead."
+    if req.simulation:
+        sessions_reset = req.active_sessions_reset if req.active_sessions_reset > 0 else 3
+        steps = [
+            ArgusContainmentStep(
+                key="step1_detect",
+                title="1. DOCA Argus Out-of-Band Detect on BlueField-3 ARM",
+                detail=(
+                    f"[Dry-Run Simulation] NVIDIA DOCA Argus on {dpu} ({node}) modeled "
+                    f"{req.detection_type} in {ns}/{pod} ({proc}) at 0 host CPU overhead."
+                ),
+                status="simulated",
+                timestamp=ts,
             ),
-            status="completed",
-            timestamp=ts,
-        ),
-        ArgusContainmentStep(
-            key="step2_correlate",
-            title="2. BNK Forge Signal Correlation",
-            detail=(
-                f"Correlated runtime telemetry for {ns}/{pod} on {resolved_cluster_name} "
-                f"to active North-South Gateway VIP & backend pool '{pool}'."
+            ArgusContainmentStep(
+                key="step2_correlate",
+                title="2. BNK Forge Signal Correlation",
+                detail=(
+                    f"[Dry-Run Simulation] Correlated alert for {ns}/{pod} on {resolved_cluster_name} "
+                    f"to candidate Gateway VIP & backend pool '{pool}'."
+                ),
+                status="simulated",
+                timestamp=ts,
             ),
-            status="completed",
-            timestamp=ts,
-        ),
-        ArgusContainmentStep(
-            key="step3_quarantine",
-            title="3. F5 BNK TMM Pool Quarantine & Egress Block",
-            detail=(
-                f"Removed compromised endpoint {ns}/{pod} from '{pool}' and applied "
-                f"outbound egress quarantine while peer pods remain in service."
+            ArgusContainmentStep(
+                key="step3_quarantine",
+                title="3. F5 BNK TMM Pool Quarantine & Egress Block",
+                detail=(
+                    f"[Dry-Run Simulation] Modeled isolation of {ns}/{pod} from '{pool}' and outbound "
+                    f"egress quarantine (safe dry-run; no live TMM pool modified)."
+                ),
+                status="simulated",
+                timestamp=ts,
             ),
-            status="completed",
-            timestamp=ts,
-        ),
-        ArgusContainmentStep(
-            key="step4_sever",
-            title="4. Active TCP RST Session Severing",
-            detail=(
-                f"Transmitted immediate L4 TCP RST across {sessions_reset} in-flight MCP/HTTP "
-                f"session(s) bound to {pod}; healthy peer pods continue serving 100% traffic."
+            ArgusContainmentStep(
+                key="step4_sever",
+                title="4. Active TCP RST Session Severing",
+                detail=(
+                    f"[Dry-Run Simulation] Modeled L4 TCP RST across {sessions_reset} session(s) for "
+                    f"{pod} while peer pods continue 100% (no live sockets severed)."
+                ),
+                status="simulated",
+                timestamp=ts,
             ),
-            status="completed",
-            timestamp=ts,
-        ),
-    ]
+        ]
+    else:
+        sessions_reset = req.active_sessions_reset
+        steps = [
+            ArgusContainmentStep(
+                key="step1_detect",
+                title="1. DOCA Argus Out-of-Band Detect on BlueField-3 ARM",
+                detail=(
+                    f"Recorded NVIDIA DOCA Argus telemetry from {dpu} ({node}) for {req.detection_type} "
+                    f"in {ns}/{pod} ({proc})."
+                ),
+                status="completed",
+                timestamp=ts,
+            ),
+            ArgusContainmentStep(
+                key="step2_correlate",
+                title="2. BNK Forge Signal Correlation",
+                detail=(
+                    f"Correlated runtime alert for {ns}/{pod} on {resolved_cluster_name} "
+                    f"to candidate backend pool '{pool}'."
+                ),
+                status="completed",
+                timestamp=ts,
+            ),
+            ArgusContainmentStep(
+                key="step3_quarantine",
+                title="3. F5 BNK TMM Pool Quarantine & Egress Block",
+                detail=(
+                    f"Containment directive recorded for '{pool}'; apply F5BigFwPolicy / SecPolicy or "
+                    f"pool drain on {resolved_cluster_name} to enforce live TMM isolation."
+                ),
+                status="pending",
+                timestamp=ts,
+            ),
+            ArgusContainmentStep(
+                key="step4_sever",
+                title="4. Active TCP RST Session Severing",
+                detail=(
+                    f"L4 TCP RST severing ({sessions_reset} reported session(s)) pending live TMM "
+                    f"pool quarantine enforcement on {resolved_cluster_name}."
+                ),
+                status="pending",
+                timestamp=ts,
+            ),
+        ]
 
     record = ArgusQuarantineRecord(
         event_id=event_id,
@@ -1039,16 +1102,20 @@ async def reset_argus_state(
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ) -> ArgusStatusResponse:
-    """Clear active quarantined workloads and restore nominal pool posture."""
+    """Clear active quarantined workloads within mutable scope and restore nominal posture."""
     all_clusters = db.query(KubernetesCluster).all()
     readable_ids = {c.id for c in all_clusters if is_cluster_readable(user, c, db)}
-    is_global_admin = user.role == "admin" and getattr(user, "request_project_ids", None) is None
+    mutable_ids = {c.id for c in all_clusters if is_cluster_mutable(user, c, db)}
+    is_global_admin = _is_global_admin(user)
 
     if req and req.cluster_id is not None:
         cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == req.cluster_id).first()
         if not cluster:
             raise NotFoundError("cluster", req.cluster_id)
-        check_cluster_read_access(user, cluster, db)
+        check_cluster_mutable(user, cluster, db)
+    elif not is_global_admin and not mutable_ids:
+        release_db_session(db)
+        raise ForbiddenError("No mutable clusters in scope to reset DOCA Argus state")
     release_db_session(db)
 
     state = _load_argus_state()
@@ -1063,15 +1130,13 @@ async def reset_argus_state(
                 k: v
                 for k, v in quarantines.items()
                 if isinstance(v, dict)
-                and v.get("cluster_id") is not None
-                and int(v["cluster_id"]) not in readable_ids
+                and (v.get("cluster_id") is None or int(v["cluster_id"]) not in mutable_ids)
             }
             state["timeline"] = [
                 v
                 for v in (state.get("timeline") or [])
                 if isinstance(v, dict)
-                and v.get("cluster_id") is not None
-                and int(v["cluster_id"]) not in readable_ids
+                and (v.get("cluster_id") is None or int(v["cluster_id"]) not in mutable_ids)
             ]
     else:
         kept: dict[str, Any] = {}
@@ -1080,7 +1145,9 @@ async def reset_argus_state(
                 continue
             match_cluster = req.cluster_id is None or v.get("cluster_id") == req.cluster_id
             match_pod = not req.pod_name or v.get("pod_name") == req.pod_name
-            can_touch = is_global_admin or v.get("cluster_id") is None or int(v["cluster_id"]) in readable_ids
+            can_touch = is_global_admin or (
+                v.get("cluster_id") is not None and int(v["cluster_id"]) in mutable_ids
+            )
             if match_cluster and match_pod and can_touch:
                 continue
             kept[k] = v

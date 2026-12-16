@@ -250,9 +250,18 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
     },
     onSuccess: (rec) => {
       setActionBanner(
-        `Containment executed (${rec.event_id}): ${rec.namespace}/${rec.pod_name} quarantined from ${rec.pool_name} and ${rec.active_sessions_reset} active sessions severed via TCP RST.`,
+        rec.simulation
+          ? `Dry-run simulation recorded (${rec.event_id}): modeled quarantine of ${rec.namespace}/${rec.pod_name} on ${rec.pool_name} (${rec.active_sessions_reset} simulated TCP RST; no live pool modified).`
+          : `Argus alert recorded (${rec.event_id}): correlated ${rec.namespace}/${rec.pod_name} to ${rec.pool_name}; TMM quarantine pending enforcement.`,
       );
       void queryClient.invalidateQueries({ queryKey: ["security"] });
+    },
+    onError: (err: unknown) => {
+      const msg =
+        (err as { response?: { data?: { error?: { message?: string } } } })
+          ?.response?.data?.error?.message ??
+        "Mutable cluster access or Platform Admin role is required to trigger DOCA Argus events.";
+      setActionBanner(`Action restricted: ${msg}`);
     },
   });
 
@@ -263,9 +272,16 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
       ),
     onSuccess: () => {
       setActionBanner(
-        "Active DOCA Argus quarantine cleared — agent pool membership and egress posture restored to nominal.",
+        "Active DOCA Argus containment state cleared — nominal posture restored.",
       );
       void queryClient.invalidateQueries({ queryKey: ["security"] });
+    },
+    onError: (err: unknown) => {
+      const msg =
+        (err as { response?: { data?: { error?: { message?: string } } } })
+          ?.response?.data?.error?.message ??
+        "Mutable cluster access or Platform Admin role is required to reset DOCA Argus state.";
+      setActionBanner(`Reset restricted: ${msg}`);
     },
   });
 
@@ -1143,8 +1159,13 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                           key={st.key}
                           className="text-2xs rounded border border-border bg-muted/25 px-2.5 py-1.5"
                         >
-                          <div className="font-semibold text-foreground">
-                            {st.title}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-foreground">
+                              {st.title}
+                            </span>
+                            <Badge variant="outline" className="text-2xs uppercase">
+                              {st.status}
+                            </Badge>
                           </div>
                           <div className="text-muted-foreground mt-0.5">
                             {st.detail}

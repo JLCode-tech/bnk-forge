@@ -67,7 +67,7 @@ export interface ArgusContainmentStep {
   key: "step1_detect" | "step2_correlate" | "step3_quarantine" | "step4_sever";
   title: string;
   detail: string;
-  status: "completed" | "active";
+  status: "completed" | "pending" | "simulated";
   timestamp: string;
 }
 

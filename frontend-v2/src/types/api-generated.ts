@@ -13441,7 +13441,7 @@ export interface paths {
         put?: never;
         /**
          * Ingest Argus Event
-         * @description Ingest an NVIDIA DOCA Argus out-of-band DPU alert and execute 4-step containment.
+         * @description Ingest an NVIDIA DOCA Argus out-of-band DPU alert and record 4-step containment state.
          */
         post: operations["ingest_argus_event_api_security_argus_events_post"];
         delete?: never;
@@ -13461,7 +13461,7 @@ export interface paths {
         put?: never;
         /**
          * Reset Argus State
-         * @description Clear active quarantined workloads and restore nominal pool posture.
+         * @description Clear active quarantined workloads within mutable scope and restore nominal posture.
          */
         post: operations["reset_argus_state_api_security_argus_reset_post"];
         delete?: never;
@@ -14542,7 +14542,7 @@ export interface components {
              * @default completed
              * @enum {string}
              */
-            status: "completed" | "active";
+            status: "completed" | "pending" | "simulated";
             /** Timestamp */
             timestamp: string;
         };

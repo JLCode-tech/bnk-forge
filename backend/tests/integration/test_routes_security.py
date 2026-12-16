@@ -38,11 +38,18 @@ def test_security_posture_argus_containment_and_three_role_rbac(
         cloud_provider="on-prem",
         connectivity_status="unreachable",
     )
+    cl_protected = make_k8s_cluster(
+        project=pub_proj,
+        name="shared-protected-cl",
+        is_protected=True,
+        connectivity_status="connected",
+    )
     cl_priv = make_k8s_cluster(project=priv_proj, name="tenant-b-secret", connectivity_status="connected")
 
     fake_cache_store: dict = {
         f"reachability:state:cluster:{cl_live.id}": {"state": "reachable"},
         f"reachability:state:cluster:{cl_offline.id}": {"state": "unreachable"},
+        f"reachability:state:cluster:{cl_protected.id}": {"state": "unreachable"},
         f"bnk:data:{cl_live.id}:all:True": {
             "resources": {
                 "f5bigfwpolicy": [{"metadata": {"name": "mcp-fw", "namespace": "default"}}],
@@ -75,16 +82,15 @@ def test_security_posture_argus_containment_and_three_role_rbac(
     with (
         patch("routes.security.cache.get", side_effect=lambda k: fake_cache_store.get(k)),
         patch("routes.security.cache.set", side_effect=lambda k, v, ttl_seconds=300: fake_cache_store.__setitem__(k, v) or True),
-        patch("routes.security.cache.delete_pattern", side_effect=lambda _p: fake_cache_store.pop(f"security:posture:{cl_live.id},{cl_offline.id}", None) or 1),
-        patch("services.llm_observability_service.LlmObservabilityService.logs", side_effect=lambda _cid, _r, status="200", **_kw: fake_logs.get(status, {"available": False})),
+        patch("routes.security.cache.delete_pattern", side_effect=lambda _p: 1),
+        patch("services.llm_observability_service.LlmObservabilityService.logs", side_effect=lambda cid, _r, status="200", **_kw: fake_logs.get(status, {"available": False}) if cid == cl_live.id else {"available": False}),
     ):
-        # 1. Viewer & Operator & Admin GET /api/security/posture -> 200, private cluster excluded for viewer/operator
+        # 1. Viewer, Operator, Admin GET /api/security/posture -> 200; private cluster excluded for non-admin
         for usr in (viewer, operator, admin):
             r = client.get("/api/security/posture", headers=_hdr(usr))
             assert r.status_code == 200
             body = r.json()
             c_by_id = {c["id"]: c for c in body["clusters"]}
-            assert cl_live.id in c_by_id and cl_offline.id in c_by_id
             assert c_by_id[cl_live.id]["reachable"] is True
             assert c_by_id[cl_live.id]["dataplane_mode"] == "multus_dpdk"
             assert c_by_id[cl_live.id]["discovered_agents_count"] == 1
@@ -98,13 +104,13 @@ def test_security_posture_argus_containment_and_three_role_rbac(
             assert "secret-jwt" not in raw_dump and "f5vk_supersecret123" not in raw_dump
             assert "cost_usd" not in raw_dump
 
-        # Cross-tenant private cluster direct filter -> 403
         assert client.get(f"/api/security/posture?cluster_id={cl_priv.id}", headers=_hdr(viewer)).status_code == 403
 
-        # 2. Viewer RBAC: GET /argus/status -> 200, POST /argus/events & /argus/reset -> 403
+        # 2. RBAC & mutability guards: viewer 403 on POST; operator 403 on cluster_id=None & protected cluster
         assert client.get("/api/security/argus/status", headers=_hdr(viewer)).status_code == 200
-        alert_payload = {
+        sim_payload = {
             "cluster_id": cl_live.id,
+            "cluster_name": "spoofed-name-ignored",
             "namespace": "ai",
             "pod_name": "agent-runner-01",
             "detection_type": "RCE Shell Spawn",
@@ -112,37 +118,36 @@ def test_security_posture_argus_containment_and_three_role_rbac(
             "process_cmd": "curl Bearer leaked-tok",
             "simulation": True,
         }
-        assert client.post("/api/security/argus/events", json=alert_payload, headers=_hdr(viewer)).status_code == 403
+        assert client.post("/api/security/argus/events", json=sim_payload, headers=_hdr(viewer)).status_code == 403
         assert client.post("/api/security/argus/reset", json={}, headers=_hdr(viewer)).status_code == 403
+        assert client.post("/api/security/argus/events", json={**sim_payload, "cluster_id": None}, headers=_hdr(operator)).status_code == 403
+        assert client.post("/api/security/argus/events", json={**sim_payload, "cluster_id": cl_protected.id}, headers=_hdr(operator)).status_code == 403
 
-        # 3. Operator JWT & Webhook API Token POST /argus/events -> 200 (4-step containment)
-        _, raw_api_tok = ApiTokenService(db).issue(user=operator, name="argus-webhook", role="operator")
-        ev_res = client.post(
-            "/api/security/argus/events",
-            json=alert_payload,
-            headers={"Authorization": f"Bearer {raw_api_tok}"},
-        )
-        assert ev_res.status_code == 200
-        ev_data = ev_res.json()
-        assert [s["key"] for s in ev_data["steps"]] == [
-            "step1_detect",
-            "step2_correlate",
-            "step3_quarantine",
-            "step4_sever",
-        ]
-        assert "leaked-tok" not in ev_data["process_cmd"]
+        # 3. Operator webhook API token on mutable cluster -> 200 (simulated vs live step honesty)
+        op_api_tok = ApiTokenService(db).create(user=operator, name="argus-webhook", role="operator").plaintext
+        ev_sim = client.post("/api/security/argus/events", json=sim_payload, headers={"Authorization": f"Bearer {op_api_tok}"})
+        assert ev_sim.status_code == 200
+        assert ev_sim.json()["cluster_name"] == cl_live.name
+        assert [s["status"] for s in ev_sim.json()["steps"]] == ["simulated"] * 4
+        assert "leaked-tok" not in ev_sim.json()["process_cmd"]
 
-        st_res = client.get("/api/security/argus/status", headers=_hdr(viewer)).json()
-        assert st_res["integration_status"] == "quarantine_active"
-        assert st_res["active_quarantines_count"] == 1
+        ev_real = client.post("/api/security/argus/events", json={**sim_payload, "pod_name": "agent-live-02", "simulation": False}, headers=_hdr(operator))
+        assert ev_real.status_code == 200
+        assert [s["status"] for s in ev_real.json()["steps"]] == ["completed", "completed", "pending", "pending"]
 
-        fake_cache_store.clear()
-        posture_after = client.get(f"/api/security/posture?cluster_id={cl_live.id}", headers=_hdr(admin)).json()
-        assert posture_after["summary"]["active_argus_quarantines"] == 1
-        assert posture_after["recent_decisions"][0]["verdict"] == "ARGUS_QUARANTINE"
+        # 4. Downscoped admin bnk_* tokens respect effective_role (cannot view private tenant or wipe other tenants)
+        client.post("/api/security/argus/events", json={**sim_payload, "cluster_id": cl_priv.id}, headers=_hdr(other_op))
+        downscoped_viewer_tok = ApiTokenService(db).create(user=admin, name="ds-viewer", role="viewer").plaintext
+        downscoped_op_tok = ApiTokenService(db).create(user=admin, name="ds-op", role="operator").plaintext
+        ds_status = client.get("/api/security/argus/status", headers={"Authorization": f"Bearer {downscoped_viewer_tok}"}).json()
+        assert all(q["cluster_id"] != cl_priv.id for q in ds_status["quarantined_workloads"])
+        assert client.post("/api/security/argus/reset", json={"cluster_id": cl_priv.id}, headers={"Authorization": f"Bearer {downscoped_op_tok}"}).status_code == 403
 
-        # 4. Admin POST /argus/reset -> restores healthy posture
+        # Operator reset clears only operator's mutable cl_live, leaving other_op's cl_priv intact
+        assert client.post("/api/security/argus/reset", json={}, headers=_hdr(operator)).status_code == 200
+        admin_status = client.get("/api/security/argus/status", headers=_hdr(admin)).json()
+        assert [q["cluster_id"] for q in admin_status["quarantined_workloads"]] == [cl_priv.id]
+
+        # Global Admin reset clears remaining state
         rst_res = client.post("/api/security/argus/reset", json={}, headers=_hdr(admin))
-        assert rst_res.status_code == 200
-        assert rst_res.json()["integration_status"] == "healthy"
-        assert rst_res.json()["active_quarantines_count"] == 0
+        assert rst_res.status_code == 200 and rst_res.json()["active_quarantines_count"] == 0

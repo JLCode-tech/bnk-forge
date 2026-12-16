@@ -35127,7 +35127,7 @@
           "security"
         ],
         "summary": "Ingest Argus Event",
-        "description": "Ingest an NVIDIA DOCA Argus out-of-band DPU alert and execute 4-step containment.",
+        "description": "Ingest an NVIDIA DOCA Argus out-of-band DPU alert and record 4-step containment state.",
         "operationId": "ingest_argus_event_api_security_argus_events_post",
         "requestBody": {
           "content": {
@@ -35169,7 +35169,7 @@
           "security"
         ],
         "summary": "Reset Argus State",
-        "description": "Clear active quarantined workloads and restore nominal pool posture.",
+        "description": "Clear active quarantined workloads within mutable scope and restore nominal posture.",
         "operationId": "reset_argus_state_api_security_argus_reset_post",
         "requestBody": {
           "content": {
@@ -37641,7 +37641,8 @@
             "type": "string",
             "enum": [
               "completed",
-              "active"
+              "pending",
+              "simulated"
             ],
             "title": "Status",
             "default": "completed"
