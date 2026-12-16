@@ -1,9 +1,9 @@
 """
-Dedicated Security Plane & NVIDIA DOCA Argus Runtime Containment API (v4.9.0).
+Security Plane & Runtime Containment Policy API (v4.9.1).
 
-Provides real-data-backed L2–L7 security posture across user-readable clusters
-without blocking on offline/unreachable clusters, plus an authenticated
-4-step closed-loop NVIDIA DOCA Argus runtime containment webhook and status API.
+Provides real-data-backed L2–L7 security posture, discovered agent guardrails,
+BlueField DPU inventory, persisted runtime containment policy CRUD, and an
+authenticated runtime telemetry webhook receiver without dummy/mock data.
 """
 
 from __future__ import annotations
@@ -26,9 +26,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from core.cache import cache
-from core.errors import ForbiddenError, NotFoundError, handle_route_errors
+from core.errors import AppError, ForbiddenError, NotFoundError, handle_route_errors
 from database import get_db, release_db_session
 from models import (
+    ApplicationSetting,
     BnkClusterConfig,
     Dpu,
     EgressConfiguration,
@@ -49,7 +50,7 @@ from routes.auth import (
 from services.bnk.a2a_discovery import discover_a2a_agents
 from services.bnk.fetch import fetch_all_bnk_data
 from services.bnk.topology import analyze_topology
-from services.dpf import detect_dpf
+from services.dpf import detect_dpf, fetch_all_dpf_data
 from services.kubernetes._resources import resolve_resource_type
 from services.kubernetes_service import KubernetesService
 from services.llm_observability_service import LlmObservabilityService
@@ -59,13 +60,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/security", tags=["security"])
 
 _ARGUS_REDIS_KEY = "security:argus:state:v1"
+_RUNTIME_POLICIES_SETTING_KEY = "security.runtime.policies.v1"
+_RUNTIME_POLICIES_REDIS_KEY = "security:runtime:policies:v1"
 _ARGUS_TTL_SECONDS = 86400
 _POSTURE_CACHE_TTL_SEC = 20
 _CLUSTER_INSPECT_TIMEOUT_SEC = 5.0
 _MAX_TIMELINE_EVENTS = 50
 _MAX_RECENT_DECISIONS = 60
+_MAX_RUNTIME_POLICIES = 200
 
 _ARGUS_LOCK = threading.Lock()
+_POLICIES_LOCK = threading.Lock()
 _ARGUS_MEM_STATE: dict[str, Any] = {
     "expires_mono": 0.0,
     "quarantines": {},
@@ -101,6 +106,17 @@ SecurityVerdict = Literal[
     "200_GOVERNED",
 ]
 ArgusSeverity = Literal["critical", "high", "warning"]
+RuntimeSensorType = Literal["nvidia_doca_argus", "ebpf_tetragon", "generic_webhook"]
+RuntimeContainmentAction = Literal["quarantine_bnk_pool", "fw_policy_drop_rst", "audit_only"]
+RuntimeSeverityThreshold = Literal["critical", "high", "medium", "all"]
+
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 3,
+    "high": 2,
+    "warning": 1,
+    "medium": 1,
+    "all": 0,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -132,8 +148,30 @@ class ClusterSecurityPosture(BaseModel):
     persistence_profiles: int = 0
     mcp_persistence_profiles: int = 0
     ddos_enabled: bool = False
+    ddos_profiles_count: int = 0
     egress_snat_count: int = 0
     discovered_agents_count: int = 0
+
+
+class AgentGuardrailEntity(BaseModel):
+    id: str
+    cluster_id: int
+    cluster_name: str
+    namespace: str
+    name: str
+    kind: str
+    target: str
+    status: str
+
+
+class DiscoveredDpuNode(BaseModel):
+    id: str
+    cluster_id: int
+    cluster_name: str
+    name: str
+    identifier: str
+    mode: str
+    status: str
 
 
 class SecurityDecisionEvent(BaseModel):
@@ -153,8 +191,47 @@ class SecurityDecisionEvent(BaseModel):
 class SecurityPostureResponse(BaseModel):
     summary: SecurityPostureSummary
     clusters: list[ClusterSecurityPosture]
+    agent_guardrails: list[AgentGuardrailEntity] = Field(default_factory=list)
+    dpu_nodes: list[DiscoveredDpuNode] = Field(default_factory=list)
     recent_decisions: list[SecurityDecisionEvent]
     updated_at: str
+
+
+class RuntimeContainmentPolicy(BaseModel):
+    id: str
+    name: str
+    cluster_id: int | None = None
+    cluster_name: str
+    sensor_type: RuntimeSensorType
+    severity_threshold: RuntimeSeverityThreshold
+    action: RuntimeContainmentAction
+    target_namespace: str
+    target_pool: str = ""
+    enabled: bool = True
+    created_by: str
+    created_at: str
+
+
+class RuntimePolicyListResponse(BaseModel):
+    policies: list[RuntimeContainmentPolicy] = Field(default_factory=list)
+    webhook_endpoint: str = "POST /api/security/argus/events"
+    updated_at: str
+
+
+class CreateRuntimePolicyRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    cluster_id: int | None = None
+    sensor_type: RuntimeSensorType = "nvidia_doca_argus"
+    severity_threshold: RuntimeSeverityThreshold = "high"
+    action: RuntimeContainmentAction = "quarantine_bnk_pool"
+    target_namespace: str = Field(default="default", min_length=1, max_length=253)
+    target_pool: str = Field(default="", max_length=253)
+    enabled: bool = True
+
+
+class DeleteRuntimePolicyResponse(BaseModel):
+    deleted: bool = True
+    policy_id: str
 
 
 class ArgusContainmentStep(BaseModel):
@@ -180,6 +257,9 @@ class ArgusQuarantineRecord(BaseModel):
     pool_name: str
     active_sessions_reset: int = 0
     simulation: bool = False
+    matched_policy_id: str | None = None
+    matched_policy_name: str | None = None
+    matched_action: RuntimeContainmentAction | None = None
     triggered_by: str
     steps: list[ArgusContainmentStep]
 
@@ -217,12 +297,16 @@ class ArgusResetRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Redaction & State Helpers
+# Helpers: RBAC, Redaction, Policy Persistence & Runtime State
 # ---------------------------------------------------------------------------
 
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _is_global_admin(user: User) -> bool:
+    return effective_role(user) == ROLE_ADMIN and getattr(user, "request_project_ids", None) is None
 
 
 def _scrub_str(val: str) -> str:
@@ -248,6 +332,93 @@ def _redact_payload(obj: Any, _depth: int = 0) -> Any:
     if isinstance(obj, str):
         return _scrub_str(obj)
     return obj
+
+
+def _load_runtime_policies_db(db: Session) -> list[dict[str, Any]]:
+    row = (
+        db.query(ApplicationSetting)
+        .filter(ApplicationSetting.key == _RUNTIME_POLICIES_SETTING_KEY)
+        .first()
+    )
+    if not row or not row.value:
+        return []
+    try:
+        parsed = json.loads(row.value)
+        if isinstance(parsed, list):
+            return [p for p in parsed if isinstance(p, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _save_runtime_policies_db(db: Session, policies: list[dict[str, Any]]) -> None:
+    serialized = json.dumps(policies, default=str)
+    row = (
+        db.query(ApplicationSetting)
+        .filter(ApplicationSetting.key == _RUNTIME_POLICIES_SETTING_KEY)
+        .first()
+    )
+    if row is None:
+        row = ApplicationSetting(
+            key=_RUNTIME_POLICIES_SETTING_KEY,
+            value=serialized,
+            value_type="json",
+            category="security",
+            description="Persisted runtime containment policies (v4.9.1)",
+        )
+        db.add(row)
+    else:
+        row.value = serialized
+    db.commit()
+    cache.set(_RUNTIME_POLICIES_REDIS_KEY, policies, ttl_seconds=_ARGUS_TTL_SECONDS)
+
+
+def _filter_policies_for_user(
+    raw_policies: list[dict[str, Any]],
+    readable_ids: set[int],
+    is_global_admin: bool,
+    filter_cluster_id: int | None = None,
+) -> list[RuntimeContainmentPolicy]:
+    out: list[RuntimeContainmentPolicy] = []
+    for item in raw_policies:
+        cid = item.get("cluster_id")
+        if filter_cluster_id is not None and cid != filter_cluster_id:
+            continue
+        if cid is None:
+            if not is_global_admin:
+                continue
+        elif not is_global_admin and int(cid) not in readable_ids:
+            continue
+        try:
+            out.append(RuntimeContainmentPolicy.model_validate(item))
+        except Exception:
+            continue
+    out.sort(key=lambda p: p.created_at, reverse=True)
+    return out
+
+
+def _match_runtime_policy(
+    raw_policies: list[dict[str, Any]],
+    cluster_id: int | None,
+    namespace: str,
+    severity: ArgusSeverity,
+) -> RuntimeContainmentPolicy | None:
+    sev_val = _SEVERITY_RANK.get(severity, 1)
+    for item in raw_policies:
+        try:
+            pol = RuntimeContainmentPolicy.model_validate(item)
+        except Exception:
+            continue
+        if not pol.enabled:
+            continue
+        if pol.cluster_id is not None and pol.cluster_id != cluster_id:
+            continue
+        if pol.target_namespace not in ("*", "all", "", namespace):
+            continue
+        if sev_val < _SEVERITY_RANK.get(pol.severity_threshold, 0):
+            continue
+        return pol
+    return None
 
 
 def _load_argus_state() -> dict[str, Any]:
@@ -285,10 +456,6 @@ def _save_argus_state(state: dict[str, Any]) -> None:
     cache.delete_pattern("security:posture:*")
 
 
-def _is_global_admin(user: User) -> bool:
-    return effective_role(user) == ROLE_ADMIN and getattr(user, "request_project_ids", None) is None
-
-
 def _filter_argus_for_clusters(
     state: dict[str, Any],
     readable_cluster_ids: set[int],
@@ -322,7 +489,7 @@ def _filter_argus_for_clusters(
 
 
 # ---------------------------------------------------------------------------
-# Cluster Posture & Observability Collection
+# Cluster Posture, Entity Extraction & Observability Collection
 # ---------------------------------------------------------------------------
 
 
@@ -333,7 +500,6 @@ def _is_mcp_persistence(res: dict[str, Any]) -> bool:
 
 
 def _is_cluster_reachable_fast(cluster_snap: dict[str, Any]) -> tuple[bool, bool]:
-    """Return (is_reachable, has_definitive_snapshot) without blocking."""
     cid = cluster_snap["id"]
     reach_snap = cache.get(f"reachability:state:cluster:{cid}")
     if isinstance(reach_snap, dict) and reach_snap.get("state"):
@@ -417,9 +583,141 @@ def _fetch_optional_crd_list(k8s_service: KubernetesService, api_client: Any, ci
         return []
 
 
-def _inspect_single_cluster(cluster_snap: dict[str, Any]) -> tuple[ClusterSecurityPosture, int]:
-    """Inspect a single cluster's L2–L7 security posture; returns (posture, guardrail_contribution)."""
+def _extract_agent_guardrails(
+    cid: int,
+    cname: str,
+    resources: dict[str, Any],
+    candidates: list[dict[str, Any]],
+) -> list[AgentGuardrailEntity]:
+    entities: list[AgentGuardrailEntity] = []
+    for ag in candidates:
+        ns = str(ag.get("namespace") or "default")
+        name = str(ag.get("name") or "service")
+        gws = ", ".join(ag.get("gateways") or []) or "HTTPRoute"
+        entities.append(
+            AgentGuardrailEntity(
+                id=f"{cid}:agent:{ns}/{name}",
+                cluster_id=cid,
+                cluster_name=cname,
+                namespace=ns,
+                name=name,
+                kind="A2A / MCP Service",
+                target=gws,
+                status="Discovered",
+            )
+        )
+    for key, kind_label in (
+        ("f5bigpersistenceprofile", "F5BigPersistenceProfile (MCP)"),
+        ("f5bigcneirule", "F5BigCneIrule"),
+        ("secpolicy", "SecPolicy"),
+        ("bnksecpolicy", "BNKSecPolicy"),
+    ):
+        for item in resources.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            if key == "f5bigpersistenceprofile" and not _is_mcp_persistence(item):
+                continue
+            meta = item.get("metadata") or {}
+            ns = str(meta.get("namespace") or "default")
+            name = str(meta.get("name") or "")
+            if not name:
+                continue
+            spec = item.get("spec") or {}
+            t_ref = spec.get("targetRef") or spec.get("targetRefs") or {}
+            if isinstance(t_ref, list) and t_ref and isinstance(t_ref[0], dict):
+                target = str(t_ref[0].get("name") or kind_label)
+            elif isinstance(t_ref, dict) and t_ref.get("name"):
+                target = str(t_ref.get("name"))
+            else:
+                target = "Gateway / Listener"
+            entities.append(
+                AgentGuardrailEntity(
+                    id=f"{cid}:{key}:{ns}/{name}",
+                    cluster_id=cid,
+                    cluster_name=cname,
+                    namespace=ns,
+                    name=name,
+                    kind=kind_label,
+                    target=target,
+                    status="Active",
+                )
+            )
+    return entities
+
+
+def _extract_dpu_nodes(
+    cluster_snap: dict[str, Any],
+    dpf_data: dict[str, Any] | None,
+    nodes_map: dict[str, Any],
+) -> list[DiscoveredDpuNode]:
     cid = cluster_snap["id"]
+    cname = cluster_snap["name"]
+    nodes_out: list[DiscoveredDpuNode] = []
+    seen: set[str] = set()
+
+    for db_dpu in cluster_snap.get("db_dpus") or []:
+        key = f"db:{db_dpu['id']}"
+        seen.add(key)
+        nodes_out.append(
+            DiscoveredDpuNode(
+                id=f"{cid}:{key}",
+                cluster_id=cid,
+                cluster_name=cname,
+                name=db_dpu["name"],
+                identifier=db_dpu["identifier"],
+                mode="BlueField DPU (Zero-Trust)",
+                status="Registered",
+            )
+        )
+
+    dpf_res = ((dpf_data or {}).get("resources") or {}) if isinstance(dpf_data, dict) else {}
+    for dev in dpf_res.get("dpudevice") or []:
+        if not isinstance(dev, dict):
+            continue
+        meta = dev.get("metadata") or {}
+        d_name = str(meta.get("name") or "")
+        if not d_name or d_name in seen:
+            continue
+        seen.add(d_name)
+        serial = str((dev.get("status") or {}).get("serialNumber") or (dev.get("spec") or {}).get("serialNumber") or "DPF DPUDevice")
+        nodes_out.append(
+            DiscoveredDpuNode(
+                id=f"{cid}:dpf:{d_name}",
+                cluster_id=cid,
+                cluster_name=cname,
+                name=d_name,
+                identifier=serial,
+                mode="NVIDIA DPF DPUDevice",
+                status="Detected",
+            )
+        )
+
+    for node_name, node_info in (nodes_map or {}).items():
+        labels = (node_info or {}).get("labels") or {}
+        label_keys = " ".join(f"{k}={v}".lower() for k, v in labels.items())
+        if any(tok in label_keys for tok in ("dpu.nvidia.com", "dpf.nvidia.com", "bluefield", "doca")):
+            if node_name in seen:
+                continue
+            seen.add(node_name)
+            nodes_out.append(
+                DiscoveredDpuNode(
+                    id=f"{cid}:node:{node_name}",
+                    cluster_id=cid,
+                    cluster_name=cname,
+                    name=str(node_name),
+                    identifier=str((node_info or {}).get("instance_type") or "BlueField Node"),
+                    mode="DPU-Labeled Node",
+                    status="Ready",
+                )
+            )
+    return nodes_out
+
+
+def _inspect_single_cluster(
+    cluster_snap: dict[str, Any],
+) -> tuple[ClusterSecurityPosture, int, list[AgentGuardrailEntity], list[DiscoveredDpuNode]]:
+    cid = cluster_snap["id"]
+    cname = cluster_snap["name"]
     provider = (
         cluster_snap.get("cloud_provider")
         or cluster_snap.get("detected_platform_provider")
@@ -429,8 +727,10 @@ def _inspect_single_cluster(cluster_snap: dict[str, Any]) -> tuple[ClusterSecuri
 
     cached_bnk = cache.get(f"bnk:data:{cid}:all:True") or cache.get(f"bnk:data:{cid}:all:False")
     cached_dpf = cache.get(f"dpf:detect:{cid}")
+    cached_dpf_full = cache.get(f"dpf:data:{cid}")
     bnk_data: dict[str, Any] | None = cached_bnk if isinstance(cached_bnk, dict) else None
     dpf_info: dict[str, Any] | None = cached_dpf if isinstance(cached_dpf, dict) else None
+    dpf_full: dict[str, Any] | None = cached_dpf_full if isinstance(cached_dpf_full, dict) else None
     ddos_items: list[dict] = []
     nad_items: list[dict] = []
 
@@ -455,6 +755,11 @@ def _inspect_single_cluster(cluster_snap: dict[str, Any]) -> tuple[ClusterSecuri
                             dpf_info = detect_dpf(k8s_svc, cid)
                         except Exception:
                             dpf_info = None
+                    if dpf_full is None and isinstance(dpf_info, dict) and dpf_info.get("detected"):
+                        try:
+                            dpf_full = fetch_all_dpf_data(k8s_svc, cid)
+                        except Exception:
+                            dpf_full = None
                     try:
                         cluster_obj = k8s_svc.get_cluster(cid)
                         api_client = k8s_svc.load_kubeconfig(cluster_obj)
@@ -517,18 +822,25 @@ def _inspect_single_cluster(cluster_snap: dict[str, Any]) -> tuple[ClusterSecuri
     )
     egress_snat_count = (egress_gw + snat_pools + gs_egress) or int(cluster_snap.get("db_egress_snat_count") or 0)
 
-    discovered_agents = 0
+    candidates: list[dict[str, Any]] = []
     if isinstance(bnk_data, dict) and resources:
         try:
             topo = analyze_topology(bnk_data)
             gw_list = topo.get("gateways", []) if isinstance(topo, dict) else (topo if isinstance(topo, list) else [])
-            discovered_agents = len(discover_a2a_agents(bnk_data, gw_list, probe=False))
+            candidates = discover_a2a_agents(bnk_data, gw_list, probe=False)
         except Exception:
-            discovered_agents = 0
+            candidates = []
+
+    agent_entities = _extract_agent_guardrails(cid, cname, resources, candidates) if reachable else []
+    dpu_entities = _extract_dpu_nodes(cluster_snap, dpf_full, nodes_map)
 
     dpf_detected = bool((dpf_info or {}).get("detected"))
     dpf_zero_trust = bool(
-        dpf_detected and (((dpf_info or {}).get("dpuclusters") or 0) > 0 or ((dpf_info or {}).get("operator") or {}).get("configured"))
+        dpf_detected
+        and (
+            ((dpf_info or {}).get("dpuclusters") or 0) > 0
+            or ((dpf_info or {}).get("operator") or {}).get("configured")
+        )
     )
     dp_mode = _detect_dataplane_mode(
         cluster_snap=cluster_snap,
@@ -544,7 +856,7 @@ def _inspect_single_cluster(cluster_snap: dict[str, Any]) -> tuple[ClusterSecuri
     return (
         ClusterSecurityPosture(
             id=cid,
-            name=cluster_snap["name"],
+            name=cname,
             provider=provider,
             reachable=reachable,
             dataplane_mode=dp_mode,
@@ -557,10 +869,13 @@ def _inspect_single_cluster(cluster_snap: dict[str, Any]) -> tuple[ClusterSecuri
             persistence_profiles=pers_total,
             mcp_persistence_profiles=mcp_pers,
             ddos_enabled=ddos_enabled,
+            ddos_profiles_count=ddos_count,
             egress_snat_count=egress_snat_count,
-            discovered_agents_count=discovered_agents,
+            discovered_agents_count=len(candidates),
         ),
         guardrail_total,
+        agent_entities,
+        dpu_entities,
     )
 
 
@@ -588,20 +903,20 @@ def _classify_log_row(row: dict[str, Any]) -> SecurityDecisionEvent | None:
 
     if http_status == 401:
         verdict: SecurityVerdict = "401_UNAUTH"
-        layer = "L7 Inbound Auth · Virtual Key / JWT"
+        layer = "Inbound Auth"
     elif http_status == 403:
         if any(tok in combined_lower for tok in ("dlp", "egress", "outbound", "snat", "pii", "exfil")):
             verdict = "403_EGRESS_DLP"
-            layer = "L7 Governed Egress · OAuth & DLP"
+            layer = "Egress DLP"
         else:
             verdict = "403_TOOL_RBAC"
-            layer = "L7 MCP JSON-RPC · Tool RBAC"
+            layer = "MCP / Route RBAC"
     elif http_status == 429:
         verdict = "429_LOOP_GUARD"
-        layer = "L4–L7 Multi-ENI dSSM · Loop Guard"
+        layer = "Rate / Loop Throttle"
     elif 200 <= http_status < 300:
         verdict = "200_GOVERNED"
-        layer = "L7 Governed AI & MCP Plane"
+        layer = "AI / MCP Gateway"
     else:
         return None
 
@@ -609,12 +924,12 @@ def _classify_log_row(row: dict[str, Any]) -> SecurityDecisionEvent | None:
         req_dict.get("principal_id")
         or req_dict.get("tenant")
         or req_dict.get("org_id")
-        or "governed-client"
+        or "client"
     )
-    if caller == "governed-client" and msg.startswith("[") and "]" in msg:
+    if caller == "client" and msg.startswith("[") and "]" in msg:
         caller = msg[1 : msg.index("]")]
 
-    target = str(row.get("model") or req_dict.get("model") or resp_dict.get("served_model") or "ai-gateway")
+    target = str(row.get("model") or req_dict.get("model") or resp_dict.get("served_model") or "gateway")
     session_id = str(req_dict.get("request_id") or f"obs-{row.get('ts_ns') or int(time.time() * 1000)}")
     ts = str(row.get("ts") or _now_iso())
     cid = row.get("cluster_id")
@@ -729,19 +1044,21 @@ def _argus_record_to_decision(rec: ArgusQuarantineRecord) -> SecurityDecisionEve
         cluster_name=rec.cluster_name,
         verdict="ARGUS_QUARANTINE",
         http_status=503,
-        layer="DPU Runtime · DOCA Argus + BNK TCP RST",
+        layer="DPU / Runtime Containment",
         caller_identity=f"{rec.namespace}/{rec.pod_name}",
         target=rec.pool_name,
         session_id=rec.event_id,
         raw_payload=_redact_payload(
             {
-                "detector": "NVIDIA DOCA Argus (BlueField-3 ARM Out-of-Band)",
                 "detection_type": rec.detection_type,
                 "severity": rec.severity,
                 "dpu_id": rec.dpu_id,
                 "node_name": rec.node_name,
                 "process_cmd": rec.process_cmd,
-                "pool_quarantined": rec.pool_name,
+                "pool_name": rec.pool_name,
+                "matched_policy_id": rec.matched_policy_id,
+                "matched_policy_name": rec.matched_policy_name,
+                "matched_action": rec.matched_action,
                 "active_sessions_reset": rec.active_sessions_reset,
                 "simulation": rec.simulation,
                 "containment_steps": [s.model_dump() for s in rec.steps],
@@ -762,7 +1079,7 @@ async def get_security_posture(
     user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ) -> SecurityPostureResponse:
-    """Return L2–L7 security posture, DPU trust mode, and redacted enforcement decisions."""
+    """Return L2–L7 security posture, discovered agent guardrails, DPU inventory, and audit decisions."""
     all_clusters = db.query(KubernetesCluster).order_by(KubernetesCluster.id).all()
     readable = [c for c in all_clusters if is_cluster_readable(user, c, db)]
 
@@ -781,6 +1098,7 @@ async def get_security_posture(
 
     dpu_counts: dict[int, int] = {}
     dpu_vlans: dict[int, int] = {}
+    db_dpus_by_cluster: dict[int, list[dict[str, Any]]] = {}
     bnk_cfg_ids: set[int] = set()
     fw_counts: dict[int, int] = {}
     egress_counts: dict[int, int] = {}
@@ -788,11 +1106,21 @@ async def get_security_posture(
     if cids:
         for dpu in db.query(Dpu).filter(Dpu.kubernetes_cluster_id.in_(cids)).all():
             if dpu.kubernetes_cluster_id:
-                dpu_counts[dpu.kubernetes_cluster_id] = dpu_counts.get(dpu.kubernetes_cluster_id, 0) + 1
-                v_cnt = int(bool(dpu.external_vlan_id)) + int(bool(dpu.internal_vlan_id)) + len(
-                    dpu.extra_vlan_interfaces or []
+                cid_val = dpu.kubernetes_cluster_id
+                dpu_counts[cid_val] = dpu_counts.get(cid_val, 0) + 1
+                v_cnt = (
+                    int(bool(dpu.external_vlan_id))
+                    + int(bool(dpu.internal_vlan_id))
+                    + len(dpu.extra_vlan_interfaces or [])
                 )
-                dpu_vlans[dpu.kubernetes_cluster_id] = max(dpu_vlans.get(dpu.kubernetes_cluster_id, 0), v_cnt)
+                dpu_vlans[cid_val] = max(dpu_vlans.get(cid_val, 0), v_cnt)
+                db_dpus_by_cluster.setdefault(cid_val, []).append(
+                    {
+                        "id": dpu.id,
+                        "name": dpu.name or dpu.host_hostname or f"dpu-{dpu.id}",
+                        "identifier": dpu.serial_number or dpu.pci_address or dpu.bmc_ip or dpu.access_mode,
+                    }
+                )
         for cfg in db.query(BnkClusterConfig).filter(BnkClusterConfig.cluster_id.in_(cids)).all():
             bnk_cfg_ids.add(cfg.cluster_id)
         for fw in db.query(FirewallPolicy).filter(FirewallPolicy.cluster_id.in_(cids)).all():
@@ -815,6 +1143,7 @@ async def get_security_posture(
             "api_server": c.api_server,
             "has_kubeconfig": bool(c.kubeconfig_encrypted),
             "dpu_count": dpu_counts.get(c.id, 0),
+            "db_dpus": db_dpus_by_cluster.get(c.id, []),
             "has_bnk_dpu_config": c.id in bnk_cfg_ids,
             "db_vlan_count": dpu_vlans.get(c.id, 0),
             "db_fw_count": fw_counts.get(c.id, 0),
@@ -825,7 +1154,7 @@ async def get_security_posture(
     release_db_session(db)
 
     scope_sig = ",".join(str(cid) for cid in cids) or "empty"
-    posture_cache_key = f"security:posture:{scope_sig}"
+    posture_cache_key = f"security:posture:v2:{scope_sig}"
 
     def _compute_base() -> dict[str, Any]:
         cached_base = cache.get(posture_cache_key)
@@ -833,7 +1162,10 @@ async def get_security_posture(
             return cached_base
 
         clusters_out: list[ClusterSecurityPosture] = []
+        agent_guardrails_out: list[AgentGuardrailEntity] = []
+        dpu_nodes_out: list[DiscoveredDpuNode] = []
         total_guardrails = 0
+
         if cluster_snaps:
             with ThreadPoolExecutor(
                 max_workers=min(len(cluster_snaps), 6), thread_name_prefix="sec-posture-"
@@ -842,7 +1174,10 @@ async def get_security_posture(
                 done, not_done = wait(fut_map.keys(), timeout=_CLUSTER_INSPECT_TIMEOUT_SEC)
                 for fut in not_done:
                     fut.cancel()
-                results_by_id: dict[int, tuple[ClusterSecurityPosture, int]] = {}
+                results_by_id: dict[
+                    int,
+                    tuple[ClusterSecurityPosture, int, list[AgentGuardrailEntity], list[DiscoveredDpuNode]],
+                ] = {}
                 for fut, snap in fut_map.items():
                     if fut in done:
                         try:
@@ -859,17 +1194,23 @@ async def get_security_posture(
                             dataplane_mode="standard",
                         ),
                         0,
+                        [],
+                        [],
                     )
                 for snap in cluster_snaps:
-                    cp, gr = results_by_id[snap["id"]]
+                    cp, gr, ag_list, dpu_list = results_by_id[snap["id"]]
                     clusters_out.append(cp)
                     total_guardrails += gr
+                    agent_guardrails_out.extend(ag_list)
+                    dpu_nodes_out.extend(dpu_list)
 
         reachable_list = [c for c in clusters_out if c.reachable]
         blocked_24h, throttled_24h, obs_decisions = _collect_observability_security(reachable_list)
 
         base_payload = {
             "clusters": [c.model_dump() for c in clusters_out],
+            "agent_guardrails": [a.model_dump() for a in agent_guardrails_out],
+            "dpu_nodes": [d.model_dump() for d in dpu_nodes_out],
             "protected_agents_count": sum(c.discovered_agents_count for c in clusters_out),
             "active_guardrails_count": total_guardrails,
             "isolated_clusters_count": sum(
@@ -895,7 +1236,9 @@ async def get_security_posture(
 
     argus_decisions = [_argus_record_to_decision(q) for q in quarantines]
     obs_decisions = [SecurityDecisionEvent.model_validate(d) for d in (base.get("obs_decisions") or [])]
-    combined_decisions = (argus_decisions + obs_decisions)[:_MAX_RECENT_DECISIONS]
+    combined_decisions = argus_decisions + obs_decisions
+    combined_decisions.sort(key=lambda e: e.timestamp, reverse=True)
+    combined_decisions = combined_decisions[:_MAX_RECENT_DECISIONS]
 
     return SecurityPostureResponse(
         summary=SecurityPostureSummary(
@@ -907,19 +1250,154 @@ async def get_security_posture(
             active_argus_quarantines=len(quarantines),
         ),
         clusters=[ClusterSecurityPosture.model_validate(c) for c in (base.get("clusters") or [])],
+        agent_guardrails=[AgentGuardrailEntity.model_validate(a) for a in (base.get("agent_guardrails") or [])],
+        dpu_nodes=[DiscoveredDpuNode.model_validate(d) for d in (base.get("dpu_nodes") or [])],
         recent_decisions=combined_decisions,
         updated_at=_now_iso(),
     )
 
 
+# ---------------------------------------------------------------------------
+# Runtime Containment Policies CRUD (/api/security/runtime/policies)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/runtime/policies", response_model=RuntimePolicyListResponse)
+@handle_route_errors("list runtime containment policies")
+async def list_runtime_policies(
+    cluster_id: int | None = Query(default=None),
+    user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+) -> RuntimePolicyListResponse:
+    """List persisted runtime containment policies visible to the caller."""
+    all_clusters = db.query(KubernetesCluster).all()
+    readable_ids = {c.id for c in all_clusters if is_cluster_readable(user, c, db)}
+    is_global_admin = _is_global_admin(user)
+
+    if cluster_id is not None and not is_global_admin and cluster_id not in readable_ids:
+        exists = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+        release_db_session(db)
+        if not exists:
+            raise NotFoundError("cluster", cluster_id)
+        raise ForbiddenError("You do not have permission to view this cluster")
+
+    raw_policies = _load_runtime_policies_db(db)
+    release_db_session(db)
+
+    visible = _filter_policies_for_user(
+        raw_policies,
+        readable_ids=readable_ids,
+        is_global_admin=is_global_admin,
+        filter_cluster_id=cluster_id,
+    )
+    return RuntimePolicyListResponse(
+        policies=visible,
+        updated_at=_now_iso(),
+    )
+
+
+@router.post("/runtime/policies", response_model=RuntimeContainmentPolicy)
+@handle_route_errors("create runtime containment policy")
+async def create_runtime_policy(
+    req: CreateRuntimePolicyRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> RuntimeContainmentPolicy:
+    """Create and persist a runtime containment policy with strict cluster mutability RBAC."""
+    is_global_admin = _is_global_admin(user)
+    if req.cluster_id is not None:
+        cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == req.cluster_id).first()
+        if not cluster:
+            release_db_session(db)
+            raise NotFoundError("cluster", req.cluster_id)
+        check_cluster_mutable(user, cluster, db)
+        resolved_cluster_name = cluster.name
+    else:
+        if not is_global_admin:
+            release_db_session(db)
+            raise ForbiddenError(
+                "Platform Admin required for fleet-wide runtime containment policies; specify a mutable cluster_id"
+            )
+        resolved_cluster_name = "All Clusters"
+
+    policy = RuntimeContainmentPolicy(
+        id=f"rcp-{uuid.uuid4().hex[:10]}",
+        name=_scrub_str(req.name.strip()),
+        cluster_id=req.cluster_id,
+        cluster_name=resolved_cluster_name,
+        sensor_type=req.sensor_type,
+        severity_threshold=req.severity_threshold,
+        action=req.action,
+        target_namespace=_scrub_str(req.target_namespace.strip() or "default"),
+        target_pool=_scrub_str(req.target_pool.strip()),
+        enabled=req.enabled,
+        created_by=user.username,
+        created_at=_now_iso(),
+    )
+
+    with _POLICIES_LOCK:
+        existing = _load_runtime_policies_db(db)
+        if len(existing) >= _MAX_RUNTIME_POLICIES:
+            release_db_session(db)
+            raise AppError(
+                code="POLICY_LIMIT_REACHED",
+                message=f"Maximum runtime containment policy count ({_MAX_RUNTIME_POLICIES}) reached",
+                status_code=400,
+            )
+        existing.insert(0, policy.model_dump())
+        _save_runtime_policies_db(db, existing)
+    release_db_session(db)
+    return policy
+
+
+@router.delete("/runtime/policies/{policy_id}", response_model=DeleteRuntimePolicyResponse)
+@handle_route_errors("delete runtime containment policy")
+async def delete_runtime_policy(
+    policy_id: str,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> DeleteRuntimePolicyResponse:
+    """Delete a persisted runtime containment policy after verifying cluster mutability."""
+    is_global_admin = _is_global_admin(user)
+    with _POLICIES_LOCK:
+        existing = _load_runtime_policies_db(db)
+        target = next((p for p in existing if p.get("id") == policy_id), None)
+        if target is None:
+            release_db_session(db)
+            raise NotFoundError("runtime containment policy", policy_id)
+
+        cid = target.get("cluster_id")
+        if cid is None:
+            if not is_global_admin:
+                release_db_session(db)
+                raise ForbiddenError("Platform Admin required to delete fleet-wide runtime containment policy")
+        else:
+            cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == int(cid)).first()
+            if cluster is not None:
+                check_cluster_mutable(user, cluster, db)
+            elif not is_global_admin:
+                release_db_session(db)
+                raise ForbiddenError("Platform Admin required to delete orphaned runtime containment policy")
+
+        updated = [p for p in existing if p.get("id") != policy_id]
+        _save_runtime_policies_db(db, updated)
+    release_db_session(db)
+    return DeleteRuntimePolicyResponse(deleted=True, policy_id=policy_id)
+
+
+# ---------------------------------------------------------------------------
+# Runtime Telemetry Receiver & Status (/api/security/argus/*)
+# ---------------------------------------------------------------------------
+
+
 @router.get("/argus/status", response_model=ArgusStatusResponse)
-@handle_route_errors("get DOCA Argus containment status")
+@handle_route_errors("get runtime containment status")
 async def get_argus_status(
     cluster_id: int | None = Query(default=None),
     user: User = Depends(require_viewer),
     db: Session = Depends(get_db),
 ) -> ArgusStatusResponse:
-    """Return NVIDIA DOCA Argus runtime integration status, active quarantines, and timeline."""
+    """Return runtime receiver status, active quarantines, and timeline."""
     all_clusters = db.query(KubernetesCluster).all()
     readable_ids = {c.id for c in all_clusters if is_cluster_readable(user, c, db)}
     is_global_admin = _is_global_admin(user)
@@ -944,17 +1422,18 @@ async def get_argus_status(
 
 
 @router.post("/argus/events", response_model=ArgusQuarantineRecord)
-@handle_route_errors("record DOCA Argus containment event")
+@handle_route_errors("record runtime containment event")
 async def ingest_argus_event(
     req: ArgusAlertRequest,
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ) -> ArgusQuarantineRecord:
-    """Ingest an NVIDIA DOCA Argus out-of-band DPU alert and record 4-step containment state."""
+    """Ingest an authenticated runtime alert and correlate against configured containment policies."""
     is_global_admin = _is_global_admin(user)
     if req.cluster_id is not None:
         cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == req.cluster_id).first()
         if not cluster:
+            release_db_session(db)
             raise NotFoundError("cluster", req.cluster_id)
         check_cluster_mutable(user, cluster, db)
         resolved_cluster_name = cluster.name
@@ -962,60 +1441,60 @@ async def ingest_argus_event(
         if not is_global_admin:
             release_db_session(db)
             raise ForbiddenError(
-                "Platform Admin required for cluster-unscoped DOCA Argus events; specify a mutable cluster_id"
+                "Platform Admin required for cluster-unscoped runtime events; specify a mutable cluster_id"
             )
         resolved_cluster_name = _scrub_str((req.cluster_name or "").strip()) or "platform-dpu-fabric"
+
+    raw_policies = _load_runtime_policies_db(db)
     release_db_session(db)
 
     ts = _now_iso()
-    event_id = f"argus-{uuid.uuid4().hex[:10]}"
+    event_id = f"rt-{uuid.uuid4().hex[:10]}"
     ns = (req.namespace or "default").strip() or "default"
     pod = req.pod_name.strip()
-    node = (req.node_name or "bf3-worker-01").strip()
-    dpu = (req.dpu_id or "bf3-dpu-0000:03:00").strip()
-    pool = (req.pool_name or f"{ns}-mcp-agent-pool").strip()
-    proc = _scrub_str((req.process_cmd or "/bin/sh -c unexpected-child-spawn").strip())
+    node = (req.node_name or "dpu-worker").strip()
+    dpu = (req.dpu_id or "dpu-sensor").strip()
+    matched_pol = _match_runtime_policy(raw_policies, req.cluster_id, ns, req.severity)
+    pool = (
+        (req.pool_name or "").strip()
+        or (matched_pol.target_pool if matched_pol and matched_pol.target_pool else f"{ns}-pool")
+    )
+    proc = _scrub_str((req.process_cmd or "execve(untrusted_child_process)").strip())
+
+    policy_note = (
+        f"matched policy '{matched_pol.name}' (action={matched_pol.action})"
+        if matched_pol
+        else "no matching containment policy configured (recorded for audit)"
+    )
 
     if req.simulation:
         sessions_reset = req.active_sessions_reset if req.active_sessions_reset > 0 else 3
         steps = [
             ArgusContainmentStep(
                 key="step1_detect",
-                title="1. DOCA Argus Out-of-Band Detect on BlueField-3 ARM",
-                detail=(
-                    f"[Dry-Run Simulation] NVIDIA DOCA Argus on {dpu} ({node}) modeled "
-                    f"{req.detection_type} in {ns}/{pod} ({proc}) at 0 host CPU overhead."
-                ),
+                title="1. Runtime Sensor Telemetry",
+                detail=f"[Simulated] Sensor {dpu} ({node}) reported {req.detection_type} in {ns}/{pod} ({proc}).",
                 status="simulated",
                 timestamp=ts,
             ),
             ArgusContainmentStep(
                 key="step2_correlate",
-                title="2. BNK Forge Signal Correlation",
-                detail=(
-                    f"[Dry-Run Simulation] Correlated alert for {ns}/{pod} on {resolved_cluster_name} "
-                    f"to candidate Gateway VIP & backend pool '{pool}'."
-                ),
+                title="2. Policy Correlation",
+                detail=f"[Simulated] Correlated {ns}/{pod} on {resolved_cluster_name} ({policy_note}).",
                 status="simulated",
                 timestamp=ts,
             ),
             ArgusContainmentStep(
                 key="step3_quarantine",
-                title="3. F5 BNK TMM Pool Quarantine & Egress Block",
-                detail=(
-                    f"[Dry-Run Simulation] Modeled isolation of {ns}/{pod} from '{pool}' and outbound "
-                    f"egress quarantine (safe dry-run; no live TMM pool modified)."
-                ),
+                title="3. Pool / Firewall Quarantine",
+                detail=f"[Simulated] Modeled quarantine for '{pool}' (no live TMM pool modified).",
                 status="simulated",
                 timestamp=ts,
             ),
             ArgusContainmentStep(
                 key="step4_sever",
-                title="4. Active TCP RST Session Severing",
-                detail=(
-                    f"[Dry-Run Simulation] Modeled L4 TCP RST across {sessions_reset} session(s) for "
-                    f"{pod} while peer pods continue 100% (no live sockets severed)."
-                ),
+                title="4. Session Reset",
+                detail=f"[Simulated] Modeled TCP RST across {sessions_reset} session(s) (no live sockets severed).",
                 status="simulated",
                 timestamp=ts,
             ),
@@ -1025,41 +1504,29 @@ async def ingest_argus_event(
         steps = [
             ArgusContainmentStep(
                 key="step1_detect",
-                title="1. DOCA Argus Out-of-Band Detect on BlueField-3 ARM",
-                detail=(
-                    f"Recorded NVIDIA DOCA Argus telemetry from {dpu} ({node}) for {req.detection_type} "
-                    f"in {ns}/{pod} ({proc})."
-                ),
+                title="1. Runtime Sensor Telemetry",
+                detail=f"Recorded telemetry from {dpu} ({node}) for {req.detection_type} in {ns}/{pod} ({proc}).",
                 status="completed",
                 timestamp=ts,
             ),
             ArgusContainmentStep(
                 key="step2_correlate",
-                title="2. BNK Forge Signal Correlation",
-                detail=(
-                    f"Correlated runtime alert for {ns}/{pod} on {resolved_cluster_name} "
-                    f"to candidate backend pool '{pool}'."
-                ),
+                title="2. Policy Correlation",
+                detail=f"Correlated {ns}/{pod} on {resolved_cluster_name} to '{pool}' ({policy_note}).",
                 status="completed",
                 timestamp=ts,
             ),
             ArgusContainmentStep(
                 key="step3_quarantine",
-                title="3. F5 BNK TMM Pool Quarantine & Egress Block",
-                detail=(
-                    f"Containment directive recorded for '{pool}'; apply F5BigFwPolicy / SecPolicy or "
-                    f"pool drain on {resolved_cluster_name} to enforce live TMM isolation."
-                ),
+                title="3. Pool / Firewall Quarantine",
+                detail=f"Containment directive recorded for '{pool}' on {resolved_cluster_name}; pending TMM enforcement.",
                 status="pending",
                 timestamp=ts,
             ),
             ArgusContainmentStep(
                 key="step4_sever",
-                title="4. Active TCP RST Session Severing",
-                detail=(
-                    f"L4 TCP RST severing ({sessions_reset} reported session(s)) pending live TMM "
-                    f"pool quarantine enforcement on {resolved_cluster_name}."
-                ),
+                title="4. Session Reset",
+                detail=f"TCP RST severing ({sessions_reset} reported session(s)) pending TMM quarantine enforcement.",
                 status="pending",
                 timestamp=ts,
             ),
@@ -1080,15 +1547,18 @@ async def ingest_argus_event(
         pool_name=pool,
         active_sessions_reset=sessions_reset,
         simulation=req.simulation,
+        matched_policy_id=matched_pol.id if matched_pol else None,
+        matched_policy_name=matched_pol.name if matched_pol else None,
+        matched_action=matched_pol.action if matched_pol else None,
         triggered_by=user.username,
         steps=steps,
     )
 
     state = _load_argus_state()
-    q_key = f"{req.cluster_id or 0}:{ns}/{pod}"
-    rec_dump = record.model_dump()
-    state.setdefault("quarantines", {})[q_key] = rec_dump
-    timeline = [rec_dump] + list(state.get("timeline") or [])
+    if matched_pol is None or matched_pol.action != "audit_only":
+        q_key = f"{req.cluster_id or 0}:{ns}/{pod}"
+        state.setdefault("quarantines", {})[q_key] = record.model_dump()
+    timeline = [record.model_dump()] + list(state.get("timeline") or [])
     state["timeline"] = timeline[:_MAX_TIMELINE_EVENTS]
     _save_argus_state(state)
 
@@ -1096,7 +1566,7 @@ async def ingest_argus_event(
 
 
 @router.post("/argus/reset", response_model=ArgusStatusResponse)
-@handle_route_errors("reset DOCA Argus containment state")
+@handle_route_errors("reset runtime containment state")
 async def reset_argus_state(
     req: ArgusResetRequest | None = Body(default=None),
     user: User = Depends(require_operator),
@@ -1111,11 +1581,12 @@ async def reset_argus_state(
     if req and req.cluster_id is not None:
         cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == req.cluster_id).first()
         if not cluster:
+            release_db_session(db)
             raise NotFoundError("cluster", req.cluster_id)
         check_cluster_mutable(user, cluster, db)
     elif not is_global_admin and not mutable_ids:
         release_db_session(db)
-        raise ForbiddenError("No mutable clusters in scope to reset DOCA Argus state")
+        raise ForbiddenError("No mutable clusters in scope to release quarantine")
     release_db_session(db)
 
     state = _load_argus_state()

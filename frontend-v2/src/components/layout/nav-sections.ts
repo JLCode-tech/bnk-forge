@@ -148,7 +148,7 @@ export const navigationSections: NavSection[] = [
         href: "/security/agents",
         matchPaths: ["/security/agents"],
         description:
-          "L2–L7 AI agent guardrails, MCP JSON-RPC RBAC, loop protection & DLP",
+          "Discovered AI agents, MCP persistence profiles, guardrail iRules & security policies",
         icon: ShieldCheck,
         minRole: "viewer",
       },
@@ -156,23 +156,23 @@ export const navigationSections: NavSection[] = [
         name: "L2–L4 Network & Firewall",
         href: "/security/network",
         description:
-          "Cross-cluster Multus VF isolation, VLANs, F5BigFwPolicy, DDoS & SNAT",
+          "Firewall policies, DDoS profiles, Multus NADs, VLANs & SNAT egress",
         icon: Network,
         minRole: "viewer",
       },
       {
-        name: "DPU & Runtime (Argus)",
+        name: "DPU & Runtime",
         href: "/security/runtime",
         description:
-          "NVIDIA DOCA Argus out-of-band BlueField-3 detection & BNK pool quarantine",
+          "Runtime containment policies, BlueField DPU inventory & quarantine receiver",
         icon: ShieldAlert,
         minRole: "viewer",
       },
       {
-        name: "Security Audit & Blocks",
+        name: "Security Audit",
         href: "/security/audit",
         description:
-          "APPI / ISMAP security enforcement forensics & redacted block log",
+          "Security enforcement log across HTTP status blocks and runtime quarantines",
         icon: FileSearch,
         minRole: "viewer",
       },
