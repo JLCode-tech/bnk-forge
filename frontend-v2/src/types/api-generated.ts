@@ -13390,6 +13390,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/security/posture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Security Posture
+         * @description Return L2–L7 security posture, DPU trust mode, and redacted enforcement decisions.
+         */
+        get: operations["get_security_posture_api_security_posture_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/security/argus/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Argus Status
+         * @description Return NVIDIA DOCA Argus runtime integration status, active quarantines, and timeline.
+         */
+        get: operations["get_argus_status_api_security_argus_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/security/argus/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ingest Argus Event
+         * @description Ingest an NVIDIA DOCA Argus out-of-band DPU alert and record 4-step containment state.
+         */
+        post: operations["ingest_argus_event_api_security_argus_events_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/security/argus/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reset Argus State
+         * @description Clear active quarantined workloads within mutable scope and restore nominal posture.
+         */
+        post: operations["reset_argus_state_api_security_argus_reset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ping": {
         parameters: {
             query?: never;
@@ -14405,6 +14485,156 @@ export interface components {
             role?: string | null;
             /** Expires In Days */
             expires_in_days?: number | null;
+        };
+        /** ArgusAlertRequest */
+        ArgusAlertRequest: {
+            /** Cluster Id */
+            cluster_id?: number | null;
+            /** Cluster Name */
+            cluster_name?: string | null;
+            /**
+             * Namespace
+             * @default default
+             */
+            namespace: string;
+            /** Pod Name */
+            pod_name: string;
+            /** Node Name */
+            node_name?: string | null;
+            /** Dpu Id */
+            dpu_id?: string | null;
+            /** Detection Type */
+            detection_type: string;
+            /**
+             * Severity
+             * @default critical
+             * @enum {string}
+             */
+            severity: "critical" | "high" | "warning";
+            /** Process Cmd */
+            process_cmd?: string | null;
+            /** Pool Name */
+            pool_name?: string | null;
+            /**
+             * Active Sessions Reset
+             * @default 0
+             */
+            active_sessions_reset: number;
+            /**
+             * Simulation
+             * @default false
+             */
+            simulation: boolean;
+        };
+        /** ArgusContainmentStep */
+        ArgusContainmentStep: {
+            /**
+             * Key
+             * @enum {string}
+             */
+            key: "step1_detect" | "step2_correlate" | "step3_quarantine" | "step4_sever";
+            /** Title */
+            title: string;
+            /** Detail */
+            detail: string;
+            /**
+             * Status
+             * @default completed
+             * @enum {string}
+             */
+            status: "completed" | "pending" | "simulated";
+            /** Timestamp */
+            timestamp: string;
+        };
+        /** ArgusQuarantineRecord */
+        ArgusQuarantineRecord: {
+            /** Event Id */
+            event_id: string;
+            /** Timestamp */
+            timestamp: string;
+            /** Cluster Id */
+            cluster_id?: number | null;
+            /** Cluster Name */
+            cluster_name: string;
+            /** Namespace */
+            namespace: string;
+            /** Pod Name */
+            pod_name: string;
+            /** Node Name */
+            node_name: string;
+            /** Dpu Id */
+            dpu_id: string;
+            /** Detection Type */
+            detection_type: string;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "critical" | "high" | "warning";
+            /** Process Cmd */
+            process_cmd: string;
+            /** Pool Name */
+            pool_name: string;
+            /**
+             * Active Sessions Reset
+             * @default 0
+             */
+            active_sessions_reset: number;
+            /**
+             * Simulation
+             * @default false
+             */
+            simulation: boolean;
+            /** Triggered By */
+            triggered_by: string;
+            /** Steps */
+            steps: components["schemas"]["ArgusContainmentStep"][];
+        };
+        /** ArgusResetRequest */
+        ArgusResetRequest: {
+            /** Cluster Id */
+            cluster_id?: number | null;
+            /** Pod Name */
+            pod_name?: string | null;
+        };
+        /** ArgusStatusResponse */
+        ArgusStatusResponse: {
+            /**
+             * Integration Status
+             * @enum {string}
+             */
+            integration_status: "healthy" | "quarantine_active";
+            /**
+             * Posture
+             * @enum {string}
+             */
+            posture: "nominal" | "containment_active";
+            /**
+             * Webhook Endpoint
+             * @default POST /api/security/argus/events
+             */
+            webhook_endpoint: string;
+            /**
+             * Webhook Auth
+             * @default Bearer <operator-or-admin-jwt | bnk_api_token>
+             */
+            webhook_auth: string;
+            /**
+             * Ttl Seconds
+             * @default 86400
+             */
+            ttl_seconds: number;
+            /**
+             * Active Quarantines Count
+             * @default 0
+             */
+            active_quarantines_count: number;
+            /** Quarantined Workloads */
+            quarantined_workloads?: components["schemas"]["ArgusQuarantineRecord"][];
+            /** Timeline Events */
+            timeline_events?: components["schemas"]["ArgusQuarantineRecord"][];
+            /** Updated At */
+            updated_at: string;
         };
         /** AssignedLabelsRequest */
         AssignedLabelsRequest: {
@@ -18123,6 +18353,74 @@ export interface components {
             node_count?: number | null;
             /** Detected Platform Profile */
             detected_platform_profile?: string | null;
+        };
+        /** ClusterSecurityPosture */
+        ClusterSecurityPosture: {
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+            /** Provider */
+            provider: string;
+            /** Reachable */
+            reachable: boolean;
+            /**
+             * Dataplane Mode
+             * @enum {string}
+             */
+            dataplane_mode: "dpu_bf3_zerotrust" | "dpu_bf3_trusted" | "multus_dpdk" | "standard";
+            /**
+             * Multus Nads
+             * @default 0
+             */
+            multus_nads: number;
+            /** Multus Nad Names */
+            multus_nad_names?: string[];
+            /**
+             * Vlans Count
+             * @default 0
+             */
+            vlans_count: number;
+            /**
+             * Fw Policies
+             * @default 0
+             */
+            fw_policies: number;
+            /**
+             * Net Policies
+             * @default 0
+             */
+            net_policies: number;
+            /**
+             * Irules
+             * @default 0
+             */
+            irules: number;
+            /**
+             * Persistence Profiles
+             * @default 0
+             */
+            persistence_profiles: number;
+            /**
+             * Mcp Persistence Profiles
+             * @default 0
+             */
+            mcp_persistence_profiles: number;
+            /**
+             * Ddos Enabled
+             * @default false
+             */
+            ddos_enabled: boolean;
+            /**
+             * Egress Snat Count
+             * @default 0
+             */
+            egress_snat_count: number;
+            /**
+             * Discovered Agents Count
+             * @default 0
+             */
+            discovered_agents_count: number;
         };
         /**
          * ClusterSummary
@@ -26548,6 +26846,79 @@ export interface components {
             dispatched_runs: number;
             /** Message */
             message: string;
+        };
+        /** SecurityDecisionEvent */
+        SecurityDecisionEvent: {
+            /** Id */
+            id: string;
+            /** Timestamp */
+            timestamp: string;
+            /** Cluster Id */
+            cluster_id?: number | null;
+            /** Cluster Name */
+            cluster_name: string;
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "403_TOOL_RBAC" | "403_EGRESS_DLP" | "429_LOOP_GUARD" | "401_UNAUTH" | "ARGUS_QUARANTINE" | "200_GOVERNED";
+            /** Http Status */
+            http_status: number;
+            /** Layer */
+            layer: string;
+            /** Caller Identity */
+            caller_identity: string;
+            /** Target */
+            target: string;
+            /** Session Id */
+            session_id: string;
+            /** Raw Payload */
+            raw_payload?: {
+                [key: string]: unknown;
+            };
+        };
+        /** SecurityPostureResponse */
+        SecurityPostureResponse: {
+            summary: components["schemas"]["SecurityPostureSummary"];
+            /** Clusters */
+            clusters: components["schemas"]["ClusterSecurityPosture"][];
+            /** Recent Decisions */
+            recent_decisions: components["schemas"]["SecurityDecisionEvent"][];
+            /** Updated At */
+            updated_at: string;
+        };
+        /** SecurityPostureSummary */
+        SecurityPostureSummary: {
+            /**
+             * Protected Agents Count
+             * @default 0
+             */
+            protected_agents_count: number;
+            /**
+             * Active Guardrails Count
+             * @default 0
+             */
+            active_guardrails_count: number;
+            /**
+             * Blocked Calls 24H
+             * @default 0
+             */
+            blocked_calls_24h: number;
+            /**
+             * Loop Throttles 24H
+             * @default 0
+             */
+            loop_throttles_24h: number;
+            /**
+             * Isolated Clusters Count
+             * @default 0
+             */
+            isolated_clusters_count: number;
+            /**
+             * Active Argus Quarantines
+             * @default 0
+             */
+            active_argus_quarantines: number;
         };
         /** SendCommandRequest */
         SendCommandRequest: {
@@ -51561,6 +51932,135 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeployFleetConfigResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_security_posture_api_security_posture_get: {
+        parameters: {
+            query?: {
+                /** @description Optional cluster ID filter */
+                cluster_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityPostureResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_argus_status_api_security_argus_status_get: {
+        parameters: {
+            query?: {
+                cluster_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArgusStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ingest_argus_event_api_security_argus_events_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArgusAlertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArgusQuarantineRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reset_argus_state_api_security_argus_reset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ArgusResetRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArgusStatusResponse"];
                 };
             };
             /** @description Validation Error */

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.7.0"
+    "version": "4.8.1"
   },
   "paths": {
     "/": {
@@ -35019,6 +35019,199 @@
         }
       }
     },
+    "/api/security/posture": {
+      "get": {
+        "tags": [
+          "security"
+        ],
+        "summary": "Get Security Posture",
+        "description": "Return L2\u2013L7 security posture, DPU trust mode, and redacted enforcement decisions.",
+        "operationId": "get_security_posture_api_security_posture_get",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional cluster ID filter",
+              "title": "Cluster Id"
+            },
+            "description": "Optional cluster ID filter"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityPostureResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/security/argus/status": {
+      "get": {
+        "tags": [
+          "security"
+        ],
+        "summary": "Get Argus Status",
+        "description": "Return NVIDIA DOCA Argus runtime integration status, active quarantines, and timeline.",
+        "operationId": "get_argus_status_api_security_argus_status_get",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArgusStatusResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/security/argus/events": {
+      "post": {
+        "tags": [
+          "security"
+        ],
+        "summary": "Ingest Argus Event",
+        "description": "Ingest an NVIDIA DOCA Argus out-of-band DPU alert and record 4-step containment state.",
+        "operationId": "ingest_argus_event_api_security_argus_events_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArgusAlertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArgusQuarantineRecord"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/security/argus/reset": {
+      "post": {
+        "tags": [
+          "security"
+        ],
+        "summary": "Reset Argus State",
+        "description": "Clear active quarantined workloads within mutable scope and restore nominal posture.",
+        "operationId": "reset_argus_state_api_security_argus_reset_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ArgusResetRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArgusStatusResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/ping": {
       "get": {
         "summary": "Ping",
@@ -37302,6 +37495,366 @@
           "name"
         ],
         "title": "ApiTokenCreateRequest"
+      },
+      "ArgusAlertRequest": {
+        "properties": {
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Name"
+          },
+          "namespace": {
+            "type": "string",
+            "maxLength": 253,
+            "title": "Namespace",
+            "default": "default"
+          },
+          "pod_name": {
+            "type": "string",
+            "maxLength": 253,
+            "minLength": 1,
+            "title": "Pod Name"
+          },
+          "node_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 253
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Name"
+          },
+          "dpu_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dpu Id"
+          },
+          "detection_type": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Detection Type"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "warning"
+            ],
+            "title": "Severity",
+            "default": "critical"
+          },
+          "process_cmd": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Process Cmd"
+          },
+          "pool_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 253
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pool Name"
+          },
+          "active_sessions_reset": {
+            "type": "integer",
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "title": "Active Sessions Reset",
+            "default": 0
+          },
+          "simulation": {
+            "type": "boolean",
+            "title": "Simulation",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "pod_name",
+          "detection_type"
+        ],
+        "title": "ArgusAlertRequest"
+      },
+      "ArgusContainmentStep": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": [
+              "step1_detect",
+              "step2_correlate",
+              "step3_quarantine",
+              "step4_sever"
+            ],
+            "title": "Key"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "pending",
+              "simulated"
+            ],
+            "title": "Status",
+            "default": "completed"
+          },
+          "timestamp": {
+            "type": "string",
+            "title": "Timestamp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "title",
+          "detail",
+          "timestamp"
+        ],
+        "title": "ArgusContainmentStep"
+      },
+      "ArgusQuarantineRecord": {
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "timestamp": {
+            "type": "string",
+            "title": "Timestamp"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "namespace": {
+            "type": "string",
+            "title": "Namespace"
+          },
+          "pod_name": {
+            "type": "string",
+            "title": "Pod Name"
+          },
+          "node_name": {
+            "type": "string",
+            "title": "Node Name"
+          },
+          "dpu_id": {
+            "type": "string",
+            "title": "Dpu Id"
+          },
+          "detection_type": {
+            "type": "string",
+            "title": "Detection Type"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "warning"
+            ],
+            "title": "Severity"
+          },
+          "process_cmd": {
+            "type": "string",
+            "title": "Process Cmd"
+          },
+          "pool_name": {
+            "type": "string",
+            "title": "Pool Name"
+          },
+          "active_sessions_reset": {
+            "type": "integer",
+            "title": "Active Sessions Reset",
+            "default": 0
+          },
+          "simulation": {
+            "type": "boolean",
+            "title": "Simulation",
+            "default": false
+          },
+          "triggered_by": {
+            "type": "string",
+            "title": "Triggered By"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ArgusContainmentStep"
+            },
+            "type": "array",
+            "title": "Steps"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "timestamp",
+          "cluster_name",
+          "namespace",
+          "pod_name",
+          "node_name",
+          "dpu_id",
+          "detection_type",
+          "severity",
+          "process_cmd",
+          "pool_name",
+          "triggered_by",
+          "steps"
+        ],
+        "title": "ArgusQuarantineRecord"
+      },
+      "ArgusResetRequest": {
+        "properties": {
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "pod_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pod Name"
+          }
+        },
+        "type": "object",
+        "title": "ArgusResetRequest"
+      },
+      "ArgusStatusResponse": {
+        "properties": {
+          "integration_status": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "quarantine_active"
+            ],
+            "title": "Integration Status"
+          },
+          "posture": {
+            "type": "string",
+            "enum": [
+              "nominal",
+              "containment_active"
+            ],
+            "title": "Posture"
+          },
+          "webhook_endpoint": {
+            "type": "string",
+            "title": "Webhook Endpoint",
+            "default": "POST /api/security/argus/events"
+          },
+          "webhook_auth": {
+            "type": "string",
+            "title": "Webhook Auth",
+            "default": "Bearer <operator-or-admin-jwt | bnk_api_token>"
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "title": "Ttl Seconds",
+            "default": 86400
+          },
+          "active_quarantines_count": {
+            "type": "integer",
+            "title": "Active Quarantines Count",
+            "default": 0
+          },
+          "quarantined_workloads": {
+            "items": {
+              "$ref": "#/components/schemas/ArgusQuarantineRecord"
+            },
+            "type": "array",
+            "title": "Quarantined Workloads"
+          },
+          "timeline_events": {
+            "items": {
+              "$ref": "#/components/schemas/ArgusQuarantineRecord"
+            },
+            "type": "array",
+            "title": "Timeline Events"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "integration_status",
+          "posture",
+          "updated_at"
+        ],
+        "title": "ArgusStatusResponse"
       },
       "AssignedLabelsRequest": {
         "properties": {
@@ -48177,6 +48730,102 @@
           "status"
         ],
         "title": "ClusterSearchResult"
+      },
+      "ClusterSecurityPosture": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "reachable": {
+            "type": "boolean",
+            "title": "Reachable"
+          },
+          "dataplane_mode": {
+            "type": "string",
+            "enum": [
+              "dpu_bf3_zerotrust",
+              "dpu_bf3_trusted",
+              "multus_dpdk",
+              "standard"
+            ],
+            "title": "Dataplane Mode"
+          },
+          "multus_nads": {
+            "type": "integer",
+            "title": "Multus Nads",
+            "default": 0
+          },
+          "multus_nad_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Multus Nad Names"
+          },
+          "vlans_count": {
+            "type": "integer",
+            "title": "Vlans Count",
+            "default": 0
+          },
+          "fw_policies": {
+            "type": "integer",
+            "title": "Fw Policies",
+            "default": 0
+          },
+          "net_policies": {
+            "type": "integer",
+            "title": "Net Policies",
+            "default": 0
+          },
+          "irules": {
+            "type": "integer",
+            "title": "Irules",
+            "default": 0
+          },
+          "persistence_profiles": {
+            "type": "integer",
+            "title": "Persistence Profiles",
+            "default": 0
+          },
+          "mcp_persistence_profiles": {
+            "type": "integer",
+            "title": "Mcp Persistence Profiles",
+            "default": 0
+          },
+          "ddos_enabled": {
+            "type": "boolean",
+            "title": "Ddos Enabled",
+            "default": false
+          },
+          "egress_snat_count": {
+            "type": "integer",
+            "title": "Egress Snat Count",
+            "default": 0
+          },
+          "discovered_agents_count": {
+            "type": "integer",
+            "title": "Discovered Agents Count",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "provider",
+          "reachable",
+          "dataplane_mode"
+        ],
+        "title": "ClusterSecurityPosture"
       },
       "ClusterSummary": {
         "properties": {
@@ -71690,6 +72339,152 @@
         ],
         "title": "ScenarioRunResponse",
         "description": "Response from triggering a scenario run."
+      },
+      "SecurityDecisionEvent": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "timestamp": {
+            "type": "string",
+            "title": "Timestamp"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "403_TOOL_RBAC",
+              "403_EGRESS_DLP",
+              "429_LOOP_GUARD",
+              "401_UNAUTH",
+              "ARGUS_QUARANTINE",
+              "200_GOVERNED"
+            ],
+            "title": "Verdict"
+          },
+          "http_status": {
+            "type": "integer",
+            "title": "Http Status"
+          },
+          "layer": {
+            "type": "string",
+            "title": "Layer"
+          },
+          "caller_identity": {
+            "type": "string",
+            "title": "Caller Identity"
+          },
+          "target": {
+            "type": "string",
+            "title": "Target"
+          },
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "raw_payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Raw Payload"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "timestamp",
+          "cluster_name",
+          "verdict",
+          "http_status",
+          "layer",
+          "caller_identity",
+          "target",
+          "session_id"
+        ],
+        "title": "SecurityDecisionEvent"
+      },
+      "SecurityPostureResponse": {
+        "properties": {
+          "summary": {
+            "$ref": "#/components/schemas/SecurityPostureSummary"
+          },
+          "clusters": {
+            "items": {
+              "$ref": "#/components/schemas/ClusterSecurityPosture"
+            },
+            "type": "array",
+            "title": "Clusters"
+          },
+          "recent_decisions": {
+            "items": {
+              "$ref": "#/components/schemas/SecurityDecisionEvent"
+            },
+            "type": "array",
+            "title": "Recent Decisions"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "summary",
+          "clusters",
+          "recent_decisions",
+          "updated_at"
+        ],
+        "title": "SecurityPostureResponse"
+      },
+      "SecurityPostureSummary": {
+        "properties": {
+          "protected_agents_count": {
+            "type": "integer",
+            "title": "Protected Agents Count",
+            "default": 0
+          },
+          "active_guardrails_count": {
+            "type": "integer",
+            "title": "Active Guardrails Count",
+            "default": 0
+          },
+          "blocked_calls_24h": {
+            "type": "integer",
+            "title": "Blocked Calls 24H",
+            "default": 0
+          },
+          "loop_throttles_24h": {
+            "type": "integer",
+            "title": "Loop Throttles 24H",
+            "default": 0
+          },
+          "isolated_clusters_count": {
+            "type": "integer",
+            "title": "Isolated Clusters Count",
+            "default": 0
+          },
+          "active_argus_quarantines": {
+            "type": "integer",
+            "title": "Active Argus Quarantines",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "SecurityPostureSummary"
       },
       "SendCommandRequest": {
         "properties": {
