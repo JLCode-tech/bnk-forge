@@ -168,7 +168,8 @@ import { DEBOUNCE_MS } from "@/lib/constants";
 import { notify } from "@/lib/notify";
 import { STORAGE_KEYS } from "@/lib/storage-keys";
 import { ConnectivityGate } from "@/components/ConnectivityGate";
-import { useClusterReachable } from "@/hooks/useConnectivity";
+import { useClusterReachable, useConnectivity } from "@/hooks/useConnectivity";
+import { reachabilityKey } from "@/lib/api/connectivity";
 import type { K8sResource, K8sCluster } from "@/types/kubernetes";
 
 const EMPTY_CLUSTERS: K8sCluster[] = [];
@@ -681,6 +682,14 @@ export default function F5BNK() {
     () =>
       new Map((bnkConsumption?.clusters ?? []).map((c) => [c.cluster_id, c])),
     [bnkConsumption],
+  );
+  const { states: connectivityStates } = useConnectivity();
+  const isClusterOffline = useCallback(
+    (clusterId: number) =>
+      bnkByCluster.get(clusterId)?.reachable === false ||
+      connectivityStates[reachabilityKey("cluster", clusterId)]?.state ===
+        "unreachable",
+    [bnkByCluster, connectivityStates],
   );
 
   // Auto-resolve project from cluster (e.g. navigating from Fleet with only cluster ID)
@@ -1494,11 +1503,21 @@ export default function F5BNK() {
               clusters={visibleClusters}
               onSelectCluster={(id) => setSelectedCluster(id)}
               actionLabel="Open BNK"
-              badgeText={
-                bnkConsumption
-                  ? `BNK on ${visibleClusters.filter((c) => bnkByCluster.get(c.id)?.bnk_installed).length} of ${visibleClusters.length}`
-                  : undefined
-              }
+              badgeText={(() => {
+                if (!bnkConsumption) return undefined;
+                const total = visibleClusters.length;
+                const offlineCount = visibleClusters.filter((c) =>
+                  isClusterOffline(c.id),
+                ).length;
+                const installedCount = visibleClusters.filter(
+                  (c) =>
+                    !isClusterOffline(c.id) &&
+                    bnkByCluster.get(c.id)?.bnk_installed === true,
+                ).length;
+                return offlineCount > 0
+                  ? `BNK on ${installedCount} of ${total - offlineCount} reachable · ${offlineCount} offline`
+                  : `BNK on ${installedCount} of ${total}`;
+              })()}
               extraColumnCount={3}
               extraHeaders={
                 <>
@@ -1513,11 +1532,16 @@ export default function F5BNK() {
               }
               renderExtraCells={(cluster) => {
                 const bnk = bnkByCluster.get(cluster.id);
+                const offline = isClusterOffline(cluster.id);
                 const pending = bnkConsumptionLoading ? "…" : "—";
                 return (
                   <>
                     <TableCell className="text-xs">
-                      {!bnk ? (
+                      {offline ? (
+                        <Badge variant="destructive" className="text-2xs">
+                          Offline
+                        </Badge>
+                      ) : !bnk ? (
                         <span className="text-muted-foreground">{pending}</span>
                       ) : bnk.bnk_installed ? (
                         <Badge
@@ -1535,7 +1559,7 @@ export default function F5BNK() {
                       )}
                     </TableCell>
                     <TableCell className="text-xs text-right tabular-nums">
-                      {bnk?.bnk_installed
+                      {!offline && bnk?.bnk_installed
                         ? `${bnk.control_plane.count} / ${bnk.data_plane.count}`
                         : pending}
                     </TableCell>
