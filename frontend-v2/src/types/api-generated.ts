@@ -13399,12 +13399,56 @@ export interface paths {
         };
         /**
          * Get Security Posture
-         * @description Return L2–L7 security posture, DPU trust mode, and redacted enforcement decisions.
+         * @description Return L2–L7 security posture, discovered agent guardrails, DPU inventory, and audit decisions.
          */
         get: operations["get_security_posture_api_security_posture_get"];
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/security/runtime/policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Runtime Policies
+         * @description List persisted runtime containment policies visible to the caller.
+         */
+        get: operations["list_runtime_policies_api_security_runtime_policies_get"];
+        put?: never;
+        /**
+         * Create Runtime Policy
+         * @description Create and persist a runtime containment policy with strict cluster mutability RBAC.
+         */
+        post: operations["create_runtime_policy_api_security_runtime_policies_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/security/runtime/policies/{policy_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Runtime Policy
+         * @description Delete a persisted runtime containment policy after verifying cluster mutability.
+         */
+        delete: operations["delete_runtime_policy_api_security_runtime_policies__policy_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -13419,7 +13463,7 @@ export interface paths {
         };
         /**
          * Get Argus Status
-         * @description Return NVIDIA DOCA Argus runtime integration status, active quarantines, and timeline.
+         * @description Return runtime receiver status, active quarantines, and timeline.
          */
         get: operations["get_argus_status_api_security_argus_status_get"];
         put?: never;
@@ -13441,7 +13485,7 @@ export interface paths {
         put?: never;
         /**
          * Ingest Argus Event
-         * @description Ingest an NVIDIA DOCA Argus out-of-band DPU alert and record 4-step containment state.
+         * @description Ingest an authenticated runtime alert and correlate against configured containment policies.
          */
         post: operations["ingest_argus_event_api_security_argus_events_post"];
         delete?: never;
@@ -13718,6 +13762,25 @@ export interface components {
              * @description Authentication password
              */
             password?: string | null;
+        };
+        /** AgentGuardrailEntity */
+        AgentGuardrailEntity: {
+            /** Id */
+            id: string;
+            /** Cluster Id */
+            cluster_id: number;
+            /** Cluster Name */
+            cluster_name: string;
+            /** Namespace */
+            namespace: string;
+            /** Name */
+            name: string;
+            /** Kind */
+            kind: string;
+            /** Target */
+            target: string;
+            /** Status */
+            status: string;
         };
         /**
          * AgentHostCandidate
@@ -14585,6 +14648,12 @@ export interface components {
              * @default false
              */
             simulation: boolean;
+            /** Matched Policy Id */
+            matched_policy_id?: string | null;
+            /** Matched Policy Name */
+            matched_policy_name?: string | null;
+            /** Matched Action */
+            matched_action?: ("quarantine_bnk_pool" | "fw_policy_drop_rst" | "audit_only") | null;
             /** Triggered By */
             triggered_by: string;
             /** Steps */
@@ -18412,6 +18481,11 @@ export interface components {
              */
             ddos_enabled: boolean;
             /**
+             * Ddos Profiles Count
+             * @default 0
+             */
+            ddos_profiles_count: number;
+            /**
              * Egress Snat Count
              * @default 0
              */
@@ -19387,6 +19461,46 @@ export interface components {
             /** Project Id */
             project_id?: number | null;
         };
+        /** CreateRuntimePolicyRequest */
+        CreateRuntimePolicyRequest: {
+            /** Name */
+            name: string;
+            /** Cluster Id */
+            cluster_id?: number | null;
+            /**
+             * Sensor Type
+             * @default nvidia_doca_argus
+             * @enum {string}
+             */
+            sensor_type: "nvidia_doca_argus" | "ebpf_tetragon" | "generic_webhook";
+            /**
+             * Severity Threshold
+             * @default high
+             * @enum {string}
+             */
+            severity_threshold: "critical" | "high" | "medium" | "all";
+            /**
+             * Action
+             * @default quarantine_bnk_pool
+             * @enum {string}
+             */
+            action: "quarantine_bnk_pool" | "fw_policy_drop_rst" | "audit_only";
+            /**
+             * Target Namespace
+             * @default default
+             */
+            target_namespace: string;
+            /**
+             * Target Pool
+             * @default
+             */
+            target_pool: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+        };
         /** CreateSnapshotRequest */
         CreateSnapshotRequest: {
             /** Label */
@@ -19888,6 +20002,16 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /** DeleteRuntimePolicyResponse */
+        DeleteRuntimePolicyResponse: {
+            /**
+             * Deleted
+             * @default true
+             */
+            deleted: boolean;
+            /** Policy Id */
+            policy_id: string;
+        };
         /**
          * DeployAllRequest
          * @description Request body for POST /api/projects/{id}/deploy-all.
@@ -20268,6 +20392,23 @@ export interface components {
             proxy_results?: components["schemas"]["TargetProxyDiscoveryResult"][];
             /** Created Configs */
             created_configs?: components["schemas"]["CreatedConfigItem"][];
+        };
+        /** DiscoveredDpuNode */
+        DiscoveredDpuNode: {
+            /** Id */
+            id: string;
+            /** Cluster Id */
+            cluster_id: number;
+            /** Cluster Name */
+            cluster_name: string;
+            /** Name */
+            name: string;
+            /** Identifier */
+            identifier: string;
+            /** Mode */
+            mode: string;
+            /** Status */
+            status: string;
         };
         /**
          * DiscoveredLLMServiceItem
@@ -26493,6 +26634,60 @@ export interface components {
             /** Cluster Id */
             cluster_id: number;
         };
+        /** RuntimeContainmentPolicy */
+        RuntimeContainmentPolicy: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Cluster Id */
+            cluster_id?: number | null;
+            /** Cluster Name */
+            cluster_name: string;
+            /**
+             * Sensor Type
+             * @enum {string}
+             */
+            sensor_type: "nvidia_doca_argus" | "ebpf_tetragon" | "generic_webhook";
+            /**
+             * Severity Threshold
+             * @enum {string}
+             */
+            severity_threshold: "critical" | "high" | "medium" | "all";
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "quarantine_bnk_pool" | "fw_policy_drop_rst" | "audit_only";
+            /** Target Namespace */
+            target_namespace: string;
+            /**
+             * Target Pool
+             * @default
+             */
+            target_pool: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Created By */
+            created_by: string;
+            /** Created At */
+            created_at: string;
+        };
+        /** RuntimePolicyListResponse */
+        RuntimePolicyListResponse: {
+            /** Policies */
+            policies?: components["schemas"]["RuntimeContainmentPolicy"][];
+            /**
+             * Webhook Endpoint
+             * @default POST /api/security/argus/events
+             */
+            webhook_endpoint: string;
+            /** Updated At */
+            updated_at: string;
+        };
         /**
          * SSHConfigureRequest
          * @description Request model for configuring SSH credentials
@@ -26882,6 +27077,10 @@ export interface components {
             summary: components["schemas"]["SecurityPostureSummary"];
             /** Clusters */
             clusters: components["schemas"]["ClusterSecurityPosture"][];
+            /** Agent Guardrails */
+            agent_guardrails?: components["schemas"]["AgentGuardrailEntity"][];
+            /** Dpu Nodes */
+            dpu_nodes?: components["schemas"]["DiscoveredDpuNode"][];
             /** Recent Decisions */
             recent_decisions: components["schemas"]["SecurityDecisionEvent"][];
             /** Updated At */
@@ -51964,6 +52163,101 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SecurityPostureResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_runtime_policies_api_security_runtime_policies_get: {
+        parameters: {
+            query?: {
+                cluster_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimePolicyListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_runtime_policy_api_security_runtime_policies_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRuntimePolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeContainmentPolicy"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_runtime_policy_api_security_runtime_policies__policy_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                policy_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteRuntimePolicyResponse"];
                 };
             };
             /** @description Validation Error */

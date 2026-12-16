@@ -14,6 +14,18 @@ export type SecurityVerdict =
   | "ARGUS_QUARANTINE"
   | "200_GOVERNED";
 
+export type RuntimeSensorType =
+  | "nvidia_doca_argus"
+  | "ebpf_tetragon"
+  | "generic_webhook";
+
+export type RuntimeContainmentAction =
+  | "quarantine_bnk_pool"
+  | "fw_policy_drop_rst"
+  | "audit_only";
+
+export type RuntimeSeverityThreshold = "critical" | "high" | "medium" | "all";
+
 export interface SecurityPostureSummary {
   protected_agents_count: number;
   active_guardrails_count: number;
@@ -38,8 +50,30 @@ export interface ClusterSecurityPosture {
   persistence_profiles: number;
   mcp_persistence_profiles: number;
   ddos_enabled: boolean;
+  ddos_profiles_count: number;
   egress_snat_count: number;
   discovered_agents_count: number;
+}
+
+export interface AgentGuardrailEntity {
+  id: string;
+  cluster_id: number;
+  cluster_name: string;
+  namespace: string;
+  name: string;
+  kind: string;
+  target: string;
+  status: string;
+}
+
+export interface DiscoveredDpuNode {
+  id: string;
+  cluster_id: number;
+  cluster_name: string;
+  name: string;
+  identifier: string;
+  mode: string;
+  status: string;
 }
 
 export interface SecurityDecisionEvent {
@@ -59,8 +93,47 @@ export interface SecurityDecisionEvent {
 export interface SecurityPostureResponse {
   summary: SecurityPostureSummary;
   clusters: ClusterSecurityPosture[];
+  agent_guardrails: AgentGuardrailEntity[];
+  dpu_nodes: DiscoveredDpuNode[];
   recent_decisions: SecurityDecisionEvent[];
   updated_at: string;
+}
+
+export interface RuntimeContainmentPolicy {
+  id: string;
+  name: string;
+  cluster_id: number | null;
+  cluster_name: string;
+  sensor_type: RuntimeSensorType;
+  severity_threshold: RuntimeSeverityThreshold;
+  action: RuntimeContainmentAction;
+  target_namespace: string;
+  target_pool: string;
+  enabled: boolean;
+  created_by: string;
+  created_at: string;
+}
+
+export interface RuntimePolicyListResponse {
+  policies: RuntimeContainmentPolicy[];
+  webhook_endpoint: string;
+  updated_at: string;
+}
+
+export interface CreateRuntimePolicyRequest {
+  name: string;
+  cluster_id?: number | null;
+  sensor_type: RuntimeSensorType;
+  severity_threshold: RuntimeSeverityThreshold;
+  action: RuntimeContainmentAction;
+  target_namespace: string;
+  target_pool?: string;
+  enabled?: boolean;
+}
+
+export interface DeleteRuntimePolicyResponse {
+  deleted: boolean;
+  policy_id: string;
 }
 
 export interface ArgusContainmentStep {
@@ -86,6 +159,9 @@ export interface ArgusQuarantineRecord {
   pool_name: string;
   active_sessions_reset: number;
   simulation: boolean;
+  matched_policy_id?: string | null;
+  matched_policy_name?: string | null;
+  matched_action?: RuntimeContainmentAction | null;
   triggered_by: string;
   steps: ArgusContainmentStep[];
 }
@@ -123,6 +199,25 @@ export const securityApi = {
       .get<SecurityPostureResponse>("/api/security/posture", {
         params: clusterId != null ? { cluster_id: clusterId } : undefined,
       })
+      .then((r) => r.data),
+
+  listRuntimePolicies: (clusterId?: number | null) =>
+    apiClient
+      .get<RuntimePolicyListResponse>("/api/security/runtime/policies", {
+        params: clusterId != null ? { cluster_id: clusterId } : undefined,
+      })
+      .then((r) => r.data),
+
+  createRuntimePolicy: (payload: CreateRuntimePolicyRequest) =>
+    apiClient
+      .post<RuntimeContainmentPolicy>("/api/security/runtime/policies", payload)
+      .then((r) => r.data),
+
+  deleteRuntimePolicy: (policyId: string) =>
+    apiClient
+      .delete<DeleteRuntimePolicyResponse>(
+        `/api/security/runtime/policies/${encodeURIComponent(policyId)}`,
+      )
       .then((r) => r.data),
 
   getArgusStatus: (clusterId?: number | null) =>
