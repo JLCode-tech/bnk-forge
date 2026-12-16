@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.9.1 (2026-12-16) — patch bump
+
+- Merge pull request #61 from JLCode-tech/staging
+- fix(security): refactor Security Plane to Forge UI conventions and runtime policy CRUD (#60)
+
 ## v4.9.0 (2026-12-16) — minor bump
 
 - Merge pull request #59 from JLCode-tech/staging
