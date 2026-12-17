@@ -19,6 +19,8 @@ from services.bnk_upgrade_service import (
     STEP_HEALTH_GATE,
     STEP_HELM_UPGRADE,
     STEP_MANIFEST_APPLY,
+    _normalize_chart_key,
+    canonical_manifest_version,
     evaluate_bnk_241_pre_upgrade_checks,
     extract_bom_chart_versions,
     extract_chart_version_for_step,
@@ -259,22 +261,44 @@ class BnkUpgradePlanMixin:
             }
         )
 
-        # 5. VLANs should be programmed
+        # 5. VLANs / 2.4+ Infra readiness
         vlans = bnk_install.get("vlans") or []
-        all_programmed = all(v.get("programmed", False) for v in vlans) if vlans else True
-        checks.append(
-            {
-                "name": "vlans_programmed",
-                "label": "VLAN Status",
-                "status": "pass" if all_programmed else "warn",
-                "detail": (
-                    f"All {len(vlans)} VLANs programmed"
-                    if all_programmed
-                    else "Some VLANs not programmed — upgrade may cause transient connectivity loss"
-                ),
-                "critical": False,
-            }
-        )
+        crds_info = bnk_install.get("crds") if isinstance(bnk_install.get("crds"), dict) else {}
+        has_gateway_24 = bool(crds_info.get("has_gateway_24"))
+        cne_inst = bnk_install.get("cne_instance") or {}
+        if has_gateway_24 and len(vlans) == 0:
+            cne_name = cne_inst.get("name")
+            cne_ok = bool(cne_name) or bnk_status == "installed"
+            checks.append(
+                {
+                    "name": "vlans_programmed",
+                    "label": "Infra / CNEInstance Readiness",
+                    "status": "pass" if cne_ok else "warn",
+                    "detail": (
+                        f"Infra / CNEInstance '{cne_name}' ready (BNK 2.4+ Gateway API networking)"
+                        if cne_name
+                        else "Infra / CNEInstance ready (BNK 2.4+ Gateway API networking)"
+                        if cne_ok
+                        else "No ready Infra / CNEInstance detected on BNK 2.4+ cluster"
+                    ),
+                    "critical": False,
+                }
+            )
+        else:
+            all_programmed = all(v.get("programmed", False) for v in vlans) if vlans else True
+            checks.append(
+                {
+                    "name": "vlans_programmed",
+                    "label": "VLAN Status",
+                    "status": "pass" if all_programmed else "warn",
+                    "detail": (
+                        f"All {len(vlans)} VLANs programmed"
+                        if all_programmed
+                        else "Some VLANs not programmed — upgrade may cause transient connectivity loss"
+                    ),
+                    "critical": False,
+                }
+            )
 
         # 6. Kubernetes version compatibility
         k8s_version_str = cluster_info.get("version", "")
@@ -418,28 +442,46 @@ class BnkUpgradePlanMixin:
         # discovered (e.g. an ingress controller chart), not FLO.
         flo_info = bnk_install.get("flo") or {}
         helm_release = flo_info.get("helm_release") or {}
-        flo_chart = helm_release.get("chart")
+        raw_chart = helm_release.get("chart")
+        raw_chart_name = helm_release.get("chart_name")
         flo_namespace = helm_release.get("namespace")
         release_name = helm_release.get("name")
+        cne_info = bnk_install.get("cne_instance") or {}
 
-        # Degrade gracefully when the Helm secret couldn't be decoded — the chart
-        # format varies per cluster (gzip/JSON/base64) and may fail silently.
-        # On a FLO install, fall back to the canonical F5 OCI registry path.
-        # On a helm/manual install there's no equivalent well-known chart to
-        # assume, so leave it unresolved and surface a blocking warning instead
-        # of guessing at a chart reference that would be actively wrong.
+        # Degrade gracefully when the Helm secret couldn't be decoded at all.
+        # On a FLO install, always resolve flo_chart as a clean OCI URL
+        # (oci://<registry_uri>/charts/<chart_name>) — never pass a decoded
+        # "<chart_name>-<version>" label directly to `helm upgrade`.
         chart_ref_fallback = False
         namespace_fallback = False
-        if not flo_chart:
-            chart_ref_fallback = True
-            if install_shape == "flo":
-                release_name_for_chart = release_name or "f5-lifecycle-operator"
-                flo_chart = f"oci://repo.f5.com/charts/{release_name_for_chart}"
+        if install_shape == "flo":
+            chart_decoded = bool(raw_chart or raw_chart_name)
+            if isinstance(raw_chart, str) and raw_chart.startswith("oci://"):
+                flo_chart = raw_chart
+            elif isinstance(raw_chart, str) and (
+                raw_chart.startswith(("http://", "https://")) or "/" in raw_chart
+            ):
+                flo_chart = raw_chart
+            else:
+                raw_reg = (cne_info.get("registry_uri") or "repo.f5.com").strip()
+                registry_uri = re.sub(r"^(?:oci|https?)://", "", raw_reg).rstrip("/") or "repo.f5.com"
+                chart_name = (
+                    (raw_chart_name if isinstance(raw_chart_name, str) and raw_chart_name.strip() else None)
+                    or _normalize_chart_key(raw_chart)
+                    or (_normalize_chart_key(release_name) if release_name else None)
+                    or "f5-lifecycle-operator"
+                )
+                flo_chart = f"oci://{registry_uri}/charts/{chart_name}"
+            if not chart_decoded:
+                chart_ref_fallback = True
                 logger.warning(
-                    "FLO helm_release.chart missing — falling back to %s. Airgapped-registry override may be required.",
+                    "FLO helm_release could not be decoded — falling back to %s.",
                     flo_chart,
                 )
-            else:
+        else:
+            flo_chart = raw_chart
+            if not flo_chart:
+                chart_ref_fallback = True
                 logger.warning(
                     "Helm release chart missing for install_shape=%s — no fallback chart available.",
                     install_shape,
@@ -447,8 +489,6 @@ class BnkUpgradePlanMixin:
         if not flo_namespace:
             namespace_fallback = True
             if install_shape == "flo":
-                # Use the namespace from flo pods if we have it; default to f5-cne-core
-                # (the namespace seen in modern BNK 2.3+ clusters).
                 flo_namespace = "f5-cne-core"
                 logger.warning(
                     "FLO helm_release.namespace missing — falling back to %s.",
@@ -617,16 +657,19 @@ class BnkUpgradePlanMixin:
         cne = bnk_install.get("cne_instance") or {}
         if cne.get("name"):
             step += 1
-            plan.append(
-                {
-                    "step": step,
-                    "action": STEP_MANIFEST_APPLY,
-                    "label": "Re-apply CNEInstance (triggers TMM rolling restart)",
-                    "module": "bnk/cneinstance",
-                    "phase": "cneinstance_update",
-                    "timeout": 300,
-                }
-            )
+            cne_step: dict[str, Any] = {
+                "step": step,
+                "action": STEP_MANIFEST_APPLY,
+                "label": "Re-apply CNEInstance (triggers TMM rolling restart)",
+                "module": "bnk/cneinstance",
+                "phase": "cneinstance_update",
+                "timeout": 300,
+            }
+            if rel is not None and getattr(rel, "bnk_manifest_version", None):
+                cne_step["manifest_version"] = canonical_manifest_version(
+                    str(rel.bnk_manifest_version)
+                )
+            plan.append(cne_step)
 
         # Step 6: Health gate — TMM ready
         step += 1

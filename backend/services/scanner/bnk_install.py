@@ -221,24 +221,30 @@ def _find_flo_helm_release(helm_releases: list[dict]) -> dict | None:
 
 
 def _tmm_container_summary(tmm_pods: list[dict]) -> dict[str, Any] | None:
-    """Build TMM container readiness summary from the first TMM pod."""
+    """Build TMM container readiness summary summed across all TMM pods."""
     if not tmm_pods:
         return None
-    containers = tmm_pods[0].get("containers", [])
-    ready_count = sum(1 for c in containers if c.get("ready"))
+    total_count = 0
+    ready_count = 0
+    for pod in tmm_pods:
+        containers = pod.get("containers") or []
+        total_count += len(containers)
+        ready_count += sum(1 for c in containers if c.get("ready"))
     return {
-        "total_containers": len(containers),
+        "total_containers": total_count,
         "ready_containers": ready_count,
-        "containers": f"{ready_count}/{len(containers)}",
+        "containers": f"{ready_count}/{total_count}",
     }
 
 
 def _parse_cneinstance(cneinstances: list) -> dict[str, Any] | None:
-    """Parse the first CNEInstance resource into a feature summary."""
+    """Parse the first CNEInstance resource into a feature and version summary."""
     if not cneinstances:
         return None
     cne = cneinstances[0]
-    spec = cne.get("spec", {})
+    meta = cne.get("metadata") or {}
+    spec = cne.get("spec") or {}
+    registry = spec.get("registry") if isinstance(spec.get("registry"), dict) else {}
     # Derive feature flags from the live spec rather than a hardcoded key list.
     # Any spec key whose value is a dict containing 'enabled' is a feature flag.
     # This surfaces coreCollection, envDiscovery, and any future additions.
@@ -248,7 +254,10 @@ def _parse_cneinstance(cneinstances: list) -> dict[str, Any] | None:
         if isinstance(val, dict) and "enabled" in val
     }
     return {
-        "name": cne.get("metadata", {}).get("name", ""),
+        "name": meta.get("name", ""),
+        "namespace": meta.get("namespace") or "",
+        "manifest_version": spec.get("manifestVersion"),
+        "registry_uri": registry.get("uri"),
         "features": features,
     }
 

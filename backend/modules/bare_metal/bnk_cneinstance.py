@@ -15,10 +15,20 @@ Parity source: catalog_snapshot/bnk/cneinstance/manifests/cneinstance.yaml.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from modules.bare_metal.bnk_ssh_base import BnkSSHModule
 from modules.base import InputSpec, OutputSpec
+
+_MANIFEST_VER_24_RE = re.compile(r"^v?(2\.(?:[4-9]|\d{2,})\.\d+|[3-9]\.\d+\.\d+)(?:[-+].*)?$")
+
+
+def _canonical_manifest_version(raw: str) -> str:
+    """Strip build suffixes on BNK 2.4+ manifestVersion so FLO matches bigip-k8s-manifest-<X.Y.Z>.yaml."""
+    trimmed = (raw or "").strip()
+    m = _MANIFEST_VER_24_RE.match(trimmed)
+    return m.group(1) if m else trimmed
 
 
 def _b(value: Any, default: bool) -> bool:
@@ -89,7 +99,7 @@ class BnkCneInstanceSSHModule(BnkSSHModule):
     def render_manifests(self, v: dict[str, Any]) -> list[dict[str, Any]]:
         name = str(v.get("instance_name", "bnk-instance"))
         ns = str(v.get("instance_namespace", "f5-operator"))
-        manifest_version = str(v.get("manifest_version", ""))
+        manifest_version = _canonical_manifest_version(str(v.get("manifest_version", "")))
         is_kernel = str(v.get("tmm_data_plane_mode", "kernel")) == "kernel"
         mtu = v.get("tmm_default_mtu", 9000)
         ext_nad = str(v.get("external_nad_name", "external-netdevice"))

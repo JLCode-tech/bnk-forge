@@ -11,7 +11,7 @@
  *   - Upgrade history
  */
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import type { AxiosError } from "axios";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -60,9 +60,20 @@ interface BNKUpgradePanelProps {
   clusterId: number;
 }
 
+const NON_TERMINAL_STATUSES = new Set([
+  "planning",
+  "ready",
+  "in_progress",
+  "health_check",
+  "rolling_back",
+]);
+
 export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
   const [selectedVersion, setSelectedVersion] = useState<string>("");
   const [activeUpgradeId, setActiveUpgradeId] = useState<number | null>(null);
+  const [dismissedUpgradeId, setDismissedUpgradeId] = useState<number | null>(
+    null,
+  );
   const [showHistory, setShowHistory] = useState(false);
 
   // Queries
@@ -77,11 +88,34 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
     isError: currentVersionError,
   } = useBnkCurrentVersion(clusterId, { pollingEnabled: true });
   const { data: historyData } = useBnkUpgradeHistory(clusterId);
-  const { data: activeUpgrade } = useBnkUpgradeDetail(
+  const { data: detailUpgrade } = useBnkUpgradeDetail(
     clusterId,
     activeUpgradeId,
     { pollingEnabled: activeUpgradeId !== null },
   ) as { data: BnkUpgrade | undefined };
+
+  useEffect(() => {
+    setActiveUpgradeId(null);
+    setDismissedUpgradeId(null);
+    setSelectedVersion("");
+  }, [clusterId]);
+
+  useEffect(() => {
+    if (activeUpgradeId !== null) return;
+    const nonTerminal = (historyData?.upgrades || []).find(
+      (u) =>
+        u.id !== dismissedUpgradeId && NON_TERMINAL_STATUSES.has(u.status),
+    );
+    if (nonTerminal) {
+      setActiveUpgradeId(nonTerminal.id);
+    }
+  }, [activeUpgradeId, dismissedUpgradeId, historyData]);
+
+  const activeUpgrade =
+    detailUpgrade ??
+    (activeUpgradeId !== null
+      ? historyData?.upgrades?.find((u) => u.id === activeUpgradeId)
+      : undefined);
 
   // Mutations
   const createPlan = useCreateBnkUpgradePlan();
@@ -202,17 +236,35 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
             </p>
           </div>
           <div>
-            <span className="text-muted-foreground">VLANs</span>
-            <p className="font-medium text-foreground">
-              {currentVersion.vlans
-                ? `${currentVersion.vlans.filter((v) => v.programmed).length}/${currentVersion.vlans.length} programmed`
-                : "N/A"}
-            </p>
+            {currentVersion.vlans && currentVersion.vlans.length > 0 ? (
+              <>
+                <span className="text-muted-foreground">VLANs</span>
+                <p className="font-medium text-foreground">
+                  {`${currentVersion.vlans.filter((v) => v.programmed).length}/${currentVersion.vlans.length} programmed`}
+                </p>
+              </>
+            ) : (
+              <>
+                <span className="text-muted-foreground">Infra / Gateways</span>
+                <p className="font-medium text-foreground">
+                  {typeof currentVersion.gateways?.gateways === "number"
+                    ? `${currentVersion.gateways.gateways} Gateway${currentVersion.gateways.gateways === 1 ? "" : "s"}${currentVersion.cne_instance?.name ? ` · ${currentVersion.cne_instance.name}` : ""}`
+                    : currentVersion.cne_instance?.name
+                      ? `Infra (${currentVersion.cne_instance.name})`
+                      : currentVersion.status === "installed"
+                        ? "Infra ready"
+                        : "N/A"}
+                </p>
+              </>
+            )}
           </div>
           <div>
             <span className="text-muted-foreground">FLO Chart</span>
             <p className="font-mono text-xs text-muted-foreground">
               {currentVersion.flo_version || "Not detected"}
+              {currentVersion.manifest_version
+                ? ` · Manifest ${currentVersion.manifest_version}`
+                : ""}
             </p>
           </div>
           {(currentVersion.min_k8s || currentVersion.max_k8s) && (
@@ -328,6 +380,7 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
                     { clusterId, targetVersion: selectedVersion },
                     {
                       onSuccess: (data: BnkUpgrade) => {
+                        setDismissedUpgradeId(null);
                         setActiveUpgradeId(data.id);
                       },
                     },
@@ -485,43 +538,59 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
                 label: "CRD",
                 color: "bg-warning/10 text-warning border-warning/20",
               },
+              warn: {
+                label: "Warn",
+                color: "bg-warning/10 text-warning border-warning/20",
+              },
             }[step.action] || {
               label: step.action,
               color: "bg-muted text-muted-foreground",
             };
 
+            const stepOutput = result?.output?.trim();
+            const stepError = result?.error?.trim();
+
             return (
               <div
                 key={step.step}
                 className={cn(
-                  "flex items-center gap-3 px-3 py-2 rounded text-sm",
+                  "px-3 py-2 rounded text-sm",
                   isCurrentStep && "bg-info/10 border border-info/30",
                   result?.status === "failed" && "bg-destructive/10",
                 )}
               >
-                {stepIcon}
-                <span className="font-mono text-xs text-muted-foreground">
-                  #{step.step}
-                </span>
-                <Badge
-                  variant="outline"
-                  className={cn("text-xs", actionBadge.color)}
-                >
-                  {actionBadge.label}
-                </Badge>
-                <span className="flex-1 text-foreground">{step.label}</span>
-                {step.module && (
-                  <span className="text-xs font-mono text-muted-foreground">
-                    {step.module}
+                <div className="flex items-center gap-3">
+                  {stepIcon}
+                  <span className="font-mono text-xs text-muted-foreground">
+                    #{step.step}
                   </span>
-                )}
-                {result?.error && (
-                  <span
-                    className="text-xs text-destructive truncate max-w-[200px]"
-                    title={result.error}
+                  <Badge
+                    variant="outline"
+                    className={cn("text-xs", actionBadge.color)}
                   >
-                    {result.error}
-                  </span>
+                    {actionBadge.label}
+                  </Badge>
+                  <span className="flex-1 text-foreground">{step.label}</span>
+                  {step.module && (
+                    <span className="text-xs font-mono text-muted-foreground">
+                      {step.module}
+                    </span>
+                  )}
+                </div>
+                {step.detail && (
+                  <p className="mt-1 ml-7 text-xs text-muted-foreground">
+                    {step.detail}
+                  </p>
+                )}
+                {stepOutput && (
+                  <p className="mt-1 ml-7 text-xs font-mono text-muted-foreground whitespace-pre-wrap break-words">
+                    {stepOutput}
+                  </p>
+                )}
+                {stepError && (
+                  <p className="mt-1 ml-7 text-xs text-destructive whitespace-pre-wrap break-words">
+                    {stepError}
+                  </p>
                 )}
               </div>
             );
@@ -589,6 +658,22 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
     };
 
     const config = statusConfig[activeUpgrade.status] || statusConfig.planning;
+    const fromLabel =
+      activeUpgrade.from_ga_label ||
+      currentVersion?.ga_label ||
+      activeUpgrade.from_version ||
+      "?";
+    const matchedTarget = versionData?.available_versions?.find(
+      (v) => v.version === activeUpgrade.to_version,
+    );
+    const toLabel =
+      activeUpgrade.to_ga_label ||
+      matchedTarget?.label ||
+      activeUpgrade.to_version;
+    const showVersionSubtitle =
+      fromLabel !== (activeUpgrade.from_version || "?") ||
+      toLabel !== activeUpgrade.to_version ||
+      Boolean(activeUpgrade.manifest_version);
 
     return (
       <div className="space-y-4">
@@ -599,9 +684,17 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
               {config.icon}
               <div>
                 <h3 className="font-semibold text-foreground">
-                  Upgrade: {activeUpgrade.from_version || "?"} →{" "}
-                  {activeUpgrade.to_version}
+                  Upgrade: {fromLabel} → {toLabel}
                 </h3>
+                {showVersionSubtitle && (
+                  <p className="text-xs font-mono text-muted-foreground">
+                    FLO {activeUpgrade.from_version || "?"} →{" "}
+                    {activeUpgrade.to_version}
+                    {activeUpgrade.manifest_version
+                      ? ` · Manifest ${activeUpgrade.manifest_version}`
+                      : ""}
+                  </p>
+                )}
                 <p className={cn("text-sm", config.color)}>{config.label}</p>
               </div>
             </div>
@@ -615,7 +708,10 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
                       cancelUpgrade.mutate(
                         { clusterId, upgradeId: activeUpgrade.id },
                         {
-                          onSuccess: () => setActiveUpgradeId(null),
+                          onSuccess: () => {
+                            setDismissedUpgradeId(activeUpgrade.id);
+                            setActiveUpgradeId(null);
+                          },
                         },
                       )
                     }
@@ -671,7 +767,10 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => setActiveUpgradeId(null)}
+                  onClick={() => {
+                    setDismissedUpgradeId(activeUpgrade.id);
+                    setActiveUpgradeId(null);
+                  }}
                 >
                   Dismiss
                 </Button>
@@ -785,7 +884,10 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
             {upgrades.map((u: BnkUpgrade) => (
               <button
                 key={u.id}
-                onClick={() => setActiveUpgradeId(u.id)}
+                onClick={() => {
+                  setDismissedUpgradeId(null);
+                  setActiveUpgradeId(u.id);
+                }}
                 className={cn(
                   "w-full flex items-center gap-3 px-3 py-2 rounded text-sm text-left",
                   "hover:bg-muted/50",
@@ -800,7 +902,8 @@ export function BNKUpgradePanel({ clusterId }: BNKUpgradePanelProps) {
                   {u.status}
                 </Badge>
                 <span className="font-mono text-foreground">
-                  {u.from_version || "?"} → {u.to_version}
+                  {u.from_ga_label || u.from_version || "?"} →{" "}
+                  {u.to_ga_label || u.to_version}
                 </span>
                 <span className="text-xs flex-1 text-right text-muted-foreground">
                   {u.created_at

@@ -472,3 +472,79 @@ class TestBnkUpgradeRBAC:
             f"/api/k8s/clusters/{cluster.id}/bnk/upgrade/versions",
         )
         assert response.status_code == 401
+
+
+class TestBnk243InClusterUpgradeRouteFlow:
+    """Route + service integration guard for BNK 2.4.1 -> 2.4.3 in-cluster FLO upgrade."""
+
+    def test_plan_serialize_execute_and_helm_values_guard(
+        self, client, operator_headers, all_test_users, sample_project, make_k8s_cluster, db,
+    ):
+        import base64
+        import gzip
+        import json
+
+        from services.bnk_upgrade_service import BnkUpgradeService
+        from services.scanner.fetch import _decode_helm_release_secret
+
+        # Double-base64 Helm release secret decode parity with live K8s CoreV1Api
+        dbl_b64 = base64.b64encode(
+            base64.b64encode(gzip.compress(json.dumps({"chart": {"metadata": {"name": "f5-lifecycle-operator", "version": "2.30.0-0.11.4"}}}).encode()))
+        ).decode()
+        assert _decode_helm_release_secret(dbl_b64)["chart"]["metadata"]["version"] == "2.30.0-0.11.4"
+
+        cluster = make_k8s_cluster(project=sample_project, name="syd-241-cluster")
+        scan_241 = {
+            "bnk_install": {
+                "status": "installed",
+                "health": "healthy",
+                "install_shape": "flo",
+                "crds": {"has_gateway_24": True, "api_generation": "2.4"},
+                "flo": {
+                    "version": "2.30.0-0.11.4",
+                    "pods": 1,
+                    "running": 1,
+                    "helm_release": {
+                        "name": "flo",
+                        "namespace": "f5-cne-core",
+                        "chart": "f5-lifecycle-operator-2.30.0-0.11.4",
+                        "chart_name": "f5-lifecycle-operator",
+                        "chart_version": "2.30.0-0.11.4",
+                    },
+                },
+                "controller": {"pods": 1, "running": 1, "version": "v14.91.12-0.19.4"},
+                "tmm": {"pods": 2, "running": 2, "version": "v10.204.15-0.8.20", "containers": {"total_containers": 8, "ready_containers": 8}},
+                "cne_instance": {"name": "bnk-instance", "namespace": "f5-cne-system", "manifest_version": "2.4.1", "registry_uri": "repo.f5.com"},
+                "vlans": [],
+            },
+            "cluster_info": {"version": "v1.33.1"},
+        }
+
+        with patch("services.bnk_upgrade_service.ClusterScanner.scan", return_value=scan_241):
+            resp = client.post(
+                f"/api/k8s/clusters/{cluster.id}/bnk/upgrade/plan",
+                json={"target_version": "2.30.0-0.11.8"},
+                headers=operator_headers,
+            )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ready"
+        assert body["from_ga_label"] == "BNK 2.4.1 GA"
+        assert body["to_ga_label"] == "BNK 2.4.3 GA"
+        assert body["manifest_version"] == "2.4.3"
+        assert all(c["status"] == "pass" for c in body["pre_checks"])
+        helm_step = next(s for s in body["plan"] if s["action"] == "helm_upgrade")
+        assert helm_step["chart"] == "oci://repo.f5.com/charts/f5-lifecycle-operator"
+        assert not any(s["action"] == "warn" for s in body["plan"])
+
+        # P0-1 error guard: transient get_values failure must fail hard rather than wiping values with {}
+        svc = BnkUpgradeService(db)
+        with (
+            patch("services.bnk_upgrade_execution_service.HelmService.get_history", return_value=[{"revision": 1}]),
+            patch("services.bnk_upgrade_execution_service.HelmService.get_values", side_effect=RuntimeError("api timeout")),
+            patch("services.bnk_upgrade_execution_service.ClusterScanner.scan", return_value=scan_241),
+        ):
+            failed = svc.execute_upgrade(body["id"])
+        assert failed.status == "failed"
+        assert "api timeout" in (failed.error_message or "")
+        assert failed.rollback_info["from_manifest_version"] == "2.4.1"
