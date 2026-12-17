@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.9.2 (2026-12-17) — patch bump
+
+- Merge pull request #63 from JLCode-tech/staging
+- fix(bnk): harden in-cluster BNK 2.4.1 to 2.4.3+ FLO upgrade and rollback (#62)
+
 ## v4.9.1 (2026-12-16) — patch bump
 
 - Merge pull request #61 from JLCode-tech/staging
