@@ -87,6 +87,7 @@ def _invalidate_cluster_bnk_caches(cluster_id: int) -> None:
         cache.delete_pattern(f"bnk:pods:{cluster_id}*")
         cache.delete(f"bnk:pods:{cluster_id}")
         cache.delete(f"crd_discovery:{cluster_id}")
+        cache.delete(f"cluster_scan:{cluster_id}")
     except Exception as exc:
         logger.debug("Redis cache invalidation skipped for cluster %s: %s", cluster_id, exc)
 
@@ -624,6 +625,58 @@ class BnkUpgradeExecutionMixin:
                     f"Helm upgrade step requires an exact pinned chart version, got {version!r}"
                 )
         timeout = str(step.get("timeout", 600)) + "s"
+        target_clean = str(version).strip().lstrip("v")
+        flo_snap = (
+            ((upgrade.from_bnk_info or {}).get("flo") or {})
+            if upgrade is not None and isinstance(getattr(upgrade, "from_bnk_info", None), dict)
+            else {}
+        )
+        live_flo_tag = str(flo_snap.get("version") or "").strip().lstrip("v")
+        flo_running_ok = int(flo_snap.get("running", 1) or 0) > 0
+        if (
+            step.get("phase") == "flo_upgrade"
+            and target_clean
+            and live_flo_tag == target_clean
+            and flo_running_ok
+        ):
+            rel_meta: dict[str, Any] | None = None
+            for method_name in ("get_status", "get_release"):
+                getter = getattr(helm_service, method_name, None)
+                if callable(getter):
+                    try:
+                        cand = getter(cluster_id, release_name, namespace=namespace)
+                        if isinstance(cand, dict):
+                            rel_meta = cand
+                            break
+                    except Exception:
+                        continue
+            if rel_meta is not None:
+                rel_status = str((rel_meta.get("info") or {}).get("status") or rel_meta.get("status") or "").lower()
+                chart_obj = rel_meta.get("chart")
+                raw_cv = (
+                    ((chart_obj.get("metadata") or {}).get("version") if isinstance(chart_obj, dict) else None)
+                    or rel_meta.get("chart_version")
+                    or ""
+                )
+                if not raw_cv and isinstance(chart_obj, str):
+                    m_cv = re.search(r"-(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$", chart_obj)
+                    raw_cv = m_cv.group(1) if m_cv else ""
+                rel_deployed = rel_status == "deployed" and str(raw_cv).strip().lstrip("v") == target_clean
+            else:
+                snap_rel = flo_snap.get("helm_release") if isinstance(flo_snap.get("helm_release"), dict) else {}
+                snap_status = str(snap_rel.get("status") or "deployed").lower()
+                snap_cv = str(snap_rel.get("chart_version") or "").strip()
+                if not snap_cv and isinstance(snap_rel.get("chart"), str):
+                    m_scv = re.search(r"-(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$", snap_rel["chart"])
+                    snap_cv = m_scv.group(1) if m_scv else ""
+                rel_deployed = bool(snap_cv) and snap_status == "deployed" and snap_cv.lstrip("v") == target_clean
+            if rel_deployed:
+                msg = (
+                    f"Helm release {release_name} in {namespace} already deployed at {version} "
+                    f"— skipping redundant helm upgrade"
+                )
+                emit(f"  {msg}")
+                return {"message": msg, "skipped": True}
 
         emit(f"  Helm upgrading {release_name} in {namespace} to {version}")
 
@@ -1046,16 +1099,22 @@ class BnkUpgradeExecutionMixin:
 
         infra_count = 0
         vlan_count = 0
-        try:
-            inf_resp = custom_api.list_cluster_custom_object(
-                group="gateway.k8s.f5.com",
-                version="v1",
-                plural="infras",
-                _request_timeout=(3, 8),
-            )
-            infra_count = len(inf_resp.get("items") or [])
-        except Exception:
-            pass
+        for ver in ("v1alpha1", "v1"):
+            try:
+                inf_resp = custom_api.list_cluster_custom_object(
+                    group="gateway.k8s.f5.com",
+                    version=ver,
+                    plural="infras",
+                    _request_timeout=(3, 8),
+                )
+                infra_count = len(inf_resp.get("items") or [])
+                break
+            except ApiException as exc:
+                if exc.status == 404:
+                    continue
+                break
+            except Exception:
+                break
         try:
             vlan_resp = custom_api.list_cluster_custom_object(
                 group="k8s.f5net.com",
@@ -1207,10 +1266,20 @@ class BnkUpgradeExecutionMixin:
         # 1. BOM image tag verification when BnkDeployableRelease.full_manifest declares component images
         bom_images = self._extract_target_bom_images(upgrade)
         plan = upgrade.plan or []
-        after_cne_update = phase in ("tmm_health", "post_upgrade") or not any(
-            isinstance(s, dict) and s.get("phase") == "cneinstance_update" for s in plan
+        cne_steps = [
+            int(s.get("step") or 0)
+            for s in plan
+            if isinstance(s, dict) and (s.get("phase") == "cneinstance_update" or s.get("module") == "bnk/cneinstance")
+        ]
+        after_cne_update = (
+            not cne_steps
+            or phase in ("tmm_health", "post_upgrade")
+            or int(getattr(upgrade, "current_step", 0) or 0) > max(cne_steps)
         )
-        if bom_images and after_cne_update:
+        if not after_cne_update:
+            return True
+
+        if bom_images:
             target_ctrl = bom_images.get("f5ingress")
             actual_ctrl = (bnk.get("controller") or {}).get("version")
             if target_ctrl and actual_ctrl != target_ctrl and (
@@ -1239,12 +1308,11 @@ class BnkUpgradeExecutionMixin:
         try:
             cne, cne_ns, cne_name = self._find_live_cneinstance(api_client, upgrade)
             if cne is not None:
-                if after_cne_update:
-                    canon_target = self._resolve_target_manifest_version(upgrade)
-                    live_mv = str((cne.get("spec") or {}).get("manifestVersion") or "")
-                    if canon_target and live_mv and live_mv != canon_target:
-                        emit(f"    CNEInstance {cne_name} manifestVersion={live_mv} != {canon_target}")
-                        return False
+                canon_target = self._resolve_target_manifest_version(upgrade)
+                live_mv = str((cne.get("spec") or {}).get("manifestVersion") or "")
+                if canon_target and live_mv and live_mv != canon_target:
+                    emit(f"    CNEInstance {cne_name} manifestVersion={live_mv} != {canon_target}")
+                    return False
                 for cond_name in ("CNEControllerAvailable", "F5TmmAvailable"):
                     ok, desc = _condition_true_with_gen(cne, cond_name)
                     if not ok:
@@ -1297,18 +1365,25 @@ class BnkUpgradeExecutionMixin:
 
                 has_gw_24_crs = False
                 for plural in ("infras", "gatewaysettings"):
-                    try:
-                        resp = custom_api.list_cluster_custom_object(
-                            group="gateway.k8s.f5.com",
-                            version="v1",
-                            plural=plural,
-                            _request_timeout=(3, 8),
-                        )
-                        if resp.get("items"):
-                            has_gw_24_crs = True
+                    for ver in ("v1alpha1", "v1"):
+                        try:
+                            resp = custom_api.list_cluster_custom_object(
+                                group="gateway.k8s.f5.com",
+                                version=ver,
+                                plural=plural,
+                                _request_timeout=(3, 8),
+                            )
+                            if resp.get("items"):
+                                has_gw_24_crs = True
                             break
-                    except Exception:
-                        continue
+                        except ApiException as exc:
+                            if exc.status == 404:
+                                continue
+                            break
+                        except Exception:
+                            break
+                    if has_gw_24_crs:
+                        break
 
                 if has_gw_24_crs and not has_ugs:
                     emit(
@@ -1492,7 +1567,7 @@ class BnkUpgradeExecutionMixin:
                         return False
 
                 infra_items = []
-                for ver in ("v1", "v1alpha1"):
+                for ver in ("v1alpha1", "v1"):
                     try:
                         inf_resp = custom_api.list_cluster_custom_object(
                             group="gateway.k8s.f5.com",
@@ -1559,15 +1634,32 @@ class BnkUpgradeExecutionMixin:
         Checks f5-cne-core, f5-utils, and cne_namespace for crd-installer Jobs /
         CRDInstaller CRs, and on 2.4+ FLO upgrades waits for CNEManifest bnk-<target>.
         """
-        timeout = step.get("timeout", 120)
+        timeout = step.get("timeout", 180)
         deadline = time.time() + timeout
 
         from services.kubernetes_service import KubernetesService
 
         k8s_svc = KubernetesService(self.db)
         canonical_target = self._resolve_target_manifest_version(upgrade, step)
+        plan_steps = (getattr(upgrade, "plan", None) or []) if upgrade is not None else []
+        cne_steps = [
+            int(s.get("step") or 0)
+            for s in plan_steps
+            if isinstance(s, dict) and (s.get("phase") == "cneinstance_update" or s.get("module") == "bnk/cneinstance")
+        ]
+        if cne_steps:
+            cur_step = int(step.get("step") or getattr(upgrade, "current_step", 0) or 0)
+            done_steps = {
+                int(r.get("step") or 0)
+                for r in (getattr(upgrade, "step_results", None) or [])
+                if isinstance(r, dict) and r.get("status") == "completed"
+            }
+            cne_update_ran = all(cs in done_steps or (cur_step > cs > 0) for cs in cne_steps)
+        else:
+            cne_update_ran = True
         expect_cnemanifest = bool(
-            canonical_target
+            cne_update_ran
+            and canonical_target
             and re.match(r"^\d+\.\d+\.\d+$", canonical_target)
             and parse_version(canonical_target) >= (2, 4)
         )
@@ -1669,7 +1761,10 @@ class BnkUpgradeExecutionMixin:
                                 continue
                             cm_name = (cm.get("metadata") or {}).get("name") or ""
                             cm_ver = (cm.get("spec") or {}).get("version") or ""
-                            if cm_name == expected_manifest_name or cm_ver == canonical_target:
+                            if (
+                                cm_name == expected_manifest_name
+                                or canonical_manifest_version(str(cm_ver)) == canonical_target
+                            ):
                                 cnemanifest_found = True
                                 break
                     except Exception:

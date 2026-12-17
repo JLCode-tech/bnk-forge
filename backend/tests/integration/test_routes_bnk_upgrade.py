@@ -536,6 +536,18 @@ class TestBnk243InClusterUpgradeRouteFlow:
         helm_step = next(s for s in body["plan"] if s["action"] == "helm_upgrade")
         assert helm_step["chart"] == "oci://repo.f5.com/charts/f5-lifecycle-operator"
         assert not any(s["action"] == "warn" for s in body["plan"])
+        assert [s["phase"] for s in body["plan"]] == [
+            "pre_upgrade", "flo_upgrade", "flo_health", "cneinstance_update",
+            "crd_migration", "tmm_health", "gatewayclass_update", "post_upgrade",
+        ]
+        by_phase = {s["phase"]: s for s in body["plan"]}
+        assert by_phase["flo_health"]["checks"] == ["flo_pods_ready"]
+        assert by_phase["cneinstance_update"]["manifest_version"] == "2.4.3"
+        assert by_phase["crd_migration"]["timeout"] == 180
+        assert by_phase["tmm_health"]["checks"] == ["controller_pods_ready", "tmm_pods_ready", "tmm_containers_ready"]
+        assert by_phase["tmm_health"]["timeout"] == 600
+        assert "controller_pods_ready" in by_phase["post_upgrade"]["checks"]
+        assert by_phase["post_upgrade"]["timeout"] == 180
 
         # P0-1 error guard: transient get_values failure must fail hard rather than wiping values with {}
         svc = BnkUpgradeService(db)
@@ -548,3 +560,58 @@ class TestBnk243InClusterUpgradeRouteFlow:
         assert failed.status == "failed"
         assert "api timeout" in (failed.error_message or "")
         assert failed.rollback_info["from_manifest_version"] == "2.4.1"
+
+        # Split FLO upgrade (FLO at v2.30.0-0.11.8, CNEInstance still 2.4.1) + <60s scan cache + DB catalog first
+        from tests.integration.test_pkg_c_readiness_licensing_replay import _seed_deployable_release
+
+        _seed_deployable_release(db, manifest_version="2.4.3-3.2900.1-0.0.4", flo_version="v2.30.0-0.11.8", digest="sha256:syd243", ga_label="BNK 2.4.3 GA")
+        db.commit()
+
+        split_scan = {
+            "bnk_install": {
+                **scan_241["bnk_install"],
+                "flo": {
+                    "version": "v2.30.0-0.11.8",
+                    "pods": 1,
+                    "running": 1,
+                    "helm_release": {"name": "flo", "namespace": "f5-cne-core", "chart": "f5-lifecycle-operator-2.30.0-0.11.8", "chart_version": "2.30.0-0.11.8", "status": "deployed"},
+                },
+            },
+            "cluster_info": {"version": "v1.33.1"},
+            "scan_metadata": {"scanned_at": datetime.now(UTC).isoformat()},
+        }
+        with (
+            patch("services.bnk_upgrade_service.ClusterScanner.scan", return_value=split_scan),
+            patch("services.bnk_upgrade_service.BnkUpgradeService._fetch_oci_versions", side_effect=AssertionError("must prefer DB catalog")),
+        ):
+            cur_resp = client.get(f"/api/k8s/clusters/{cluster.id}/bnk/upgrade/current", headers=operator_headers)
+            ver_resp = client.get(f"/api/k8s/clusters/{cluster.id}/bnk/upgrade/versions", headers=operator_headers)
+        assert cur_resp.status_code == 200 and cur_resp.json()["ga_label"] == "BNK 2.4.1 GA"
+        assert ver_resp.status_code == 200 and ver_resp.json()["current_version"] == "2.4.1"
+        assert ver_resp.json()["available_versions"][0]["version"] == "v2.30.0-0.11.8"
+
+        # <60s scan reuse: POST /plan must not trigger synchronous ClusterScanner.scan
+        with patch("services.bnk_upgrade_service.ClusterScanner.scan", side_effect=AssertionError("must reuse <60s scan")):
+            split_plan = client.post(f"/api/k8s/clusters/{cluster.id}/bnk/upgrade/plan", json={"target_version": "v2.30.0-0.11.8"}, headers=operator_headers)
+        assert split_plan.status_code == 200 and split_plan.json()["status"] == "ready"
+        vc_check = next(c for c in split_plan.json()["pre_checks"] if c["name"] == "version_change")
+        assert vc_check["detail"] == "Complete split upgrade: FLO already at v2.30.0-0.11.8, CNEInstance 2.4.1 → 2.4.3"
+
+        # Idempotent helm skip + gateway.k8s.f5.com/v1alpha1 lookup + pre-cneinstance flo_health gate
+        logs: list[str] = []
+        with (
+            patch("services.bnk_upgrade_execution_service.HelmService.get_history", return_value=[{"revision": 2}]),
+            patch("services.bnk_upgrade_execution_service.HelmService.get_release", return_value={"info": {"status": "deployed"}, "chart": {"metadata": {"version": "2.30.0-0.11.8"}}}),
+            patch("services.bnk_upgrade_execution_service.HelmService.upgrade_release", side_effect=AssertionError("must skip redundant helm upgrade")),
+            patch("services.bnk_upgrade_execution_service.BnkUpgradeExecutionMixin._patch_cneinstance_in_place", return_value={"message": "patched", "manifest_version": "2.4.3"}),
+            patch("services.bnk_upgrade_execution_service.BnkUpgradeExecutionMixin._execute_crd_wait", return_value={"message": "cnemanifest ready"}),
+            patch("services.bnk_upgrade_execution_service.ClusterScanner.scan", return_value=split_scan),
+        ):
+            done = svc.execute_upgrade(split_plan.json()["id"], on_output=logs.append)
+        assert done.status == "completed" and any("skipping redundant helm upgrade" in m for m in logs)
+
+        custom_mock = MagicMock()
+        custom_mock.list_cluster_custom_object.side_effect = [{"items": [{"metadata": {"name": "bnk-infra"}}]}, {"items": []}]
+        with patch.object(svc, "_load_cluster_api_client", return_value=MagicMock()), patch("kubernetes.client.CustomObjectsApi", return_value=custom_mock):
+            net_res = svc._verify_brownfield_network_resources(cluster.id, "bnk/bnk-vlans", {"phase": "vlans_update"}, logs.append)
+        assert net_res["count"] == 1 and custom_mock.list_cluster_custom_object.call_args_list[0].kwargs["version"] == "v1alpha1"
