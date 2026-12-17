@@ -44,15 +44,32 @@ function renderRule(rule: PolicyBuilderRule): string {
   return lines.join('\n');
 }
 
+export type BnkApiGeneration = '2.3' | '2.4';
+
+export type ExtendedPolicyType = PolicyBuilderState['policyType'] | 'app';
+
+export type ExtendedPolicyBuilderState = Omit<PolicyBuilderState, 'policyType'> & {
+  policyType: ExtendedPolicyType;
+};
+
+export type ExtendedConfigBuilderState = ConfigBuilderState & {
+  gatewaySettingsName?: string;
+};
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
 /**
- * Generate YAML manifests for a security policy (BNKSecPolicy + F5BigFwPolicy).
+ * Generate YAML manifests for a security policy:
+ * - 2.3: BNKSecPolicy (gateway.k8s.f5net.com/v1alpha1) + F5BigFwPolicy
+ * - 2.4: SecPolicy (gateway.k8s.f5.com/v1alpha1) + F5BigFwPolicy
  * Returns a multi-document YAML string separated by "---".
  */
-function generateSecurityPolicyYaml(state: PolicyBuilderState): string {
+function generateSecurityPolicyYaml(
+  state: ExtendedPolicyBuilderState,
+  apiGeneration: BnkApiGeneration = '2.3',
+): string {
   const rulesYaml = state.firewallRules.length > 0
     ? state.firewallRules.map(renderRule).join('\n')
     : '[]';
@@ -75,6 +92,36 @@ function generateSecurityPolicyYaml(state: PolicyBuilderState): string {
     ...(state.targetListener ? [`    sectionName: ${state.targetListener}`] : []),
   ].join('\n');
 
+  if (apiGeneration === '2.4') {
+    const extRefs = [
+      { group: 'k8s.f5net.com', kind: 'F5BigFwPolicy', name: state.firewallPolicyName },
+      ...state.extensionRefs,
+    ]
+      .map((ext) =>
+        [
+          `  - group: ${ext.group}`,
+          `    kind: ${ext.kind}`,
+          `    name: ${ext.name}`,
+        ].join('\n'),
+      )
+      .join('\n');
+
+    const secPolicy24 = [
+      `apiVersion: gateway.k8s.f5.com/v1alpha1`,
+      `kind: SecPolicy`,
+      `metadata:`,
+      `  name: ${state.name}`,
+      `  namespace: ${state.namespace}`,
+      `spec:`,
+      `  targetRefs:`,
+      targetRef,
+      `  extensionRefs:`,
+      extRefs,
+    ].join('\n');
+
+    return `${fwPolicy}\n---\n${secPolicy24}`;
+  }
+
   const secPolicy = [
     `apiVersion: gateway.k8s.f5net.com/v1alpha1`,
     `kind: BNKSecPolicy`,
@@ -93,14 +140,21 @@ function generateSecurityPolicyYaml(state: PolicyBuilderState): string {
 }
 
 /**
- * Generate YAML manifest for a network policy (BNKNetPolicy).
+ * Generate YAML manifest for a network or application policy:
+ * - 2.3: BNKNetPolicy (gateway.k8s.f5net.com/v1alpha1)
+ * - 2.4: NetPolicy or AppPolicy (gateway.k8s.f5.com/v1alpha1)
  */
-function generateNetworkPolicyYaml(state: PolicyBuilderState): string {
+function generateExtensionPolicyYaml(
+  state: ExtendedPolicyBuilderState,
+  apiGeneration: BnkApiGeneration = '2.3',
+): string {
+  const isApp = state.policyType === 'app';
+  const targetKind = isApp ? 'HTTPRoute' : 'Gateway';
   const targetRef = [
     `  - group: gateway.networking.k8s.io`,
-    `    kind: Gateway`,
+    `    kind: ${targetKind}`,
     `    name: ${state.targetGateway}`,
-    ...(state.targetListener ? [`    sectionName: ${state.targetListener}`] : []),
+    ...(!isApp && state.targetListener ? [`    sectionName: ${state.targetListener}`] : []),
   ].join('\n');
 
   const extRefs = state.extensionRefs.length > 0
@@ -111,9 +165,19 @@ function generateNetworkPolicyYaml(state: PolicyBuilderState): string {
       ].join('\n')).join('\n')
     : '  []';
 
+  const apiVersion =
+    apiGeneration === '2.4' || isApp
+      ? 'gateway.k8s.f5.com/v1alpha1'
+      : 'gateway.k8s.f5net.com/v1alpha1';
+  const kind = isApp
+    ? 'AppPolicy'
+    : apiGeneration === '2.4'
+      ? 'NetPolicy'
+      : 'BNKNetPolicy';
+
   return [
-    `apiVersion: gateway.k8s.f5net.com/v1alpha1`,
-    `kind: BNKNetPolicy`,
+    `apiVersion: ${apiVersion}`,
+    `kind: ${kind}`,
     `metadata:`,
     `  name: ${state.name}`,
     `  namespace: ${state.namespace}`,
@@ -129,11 +193,15 @@ function generateNetworkPolicyYaml(state: PolicyBuilderState): string {
  * Generate complete YAML from the builder state.
  * Returns one or more YAML documents (separated by "---") ready to apply.
  */
-export function generatePolicyYaml(state: PolicyBuilderState): string {
+export function generatePolicyYaml(
+  state: ExtendedPolicyBuilderState,
+  options?: { apiGeneration?: BnkApiGeneration },
+): string {
+  const apiGeneration = options?.apiGeneration ?? '2.3';
   if (state.policyType === 'security') {
-    return generateSecurityPolicyYaml(state);
+    return generateSecurityPolicyYaml(state, apiGeneration);
   }
-  return generateNetworkPolicyYaml(state);
+  return generateExtensionPolicyYaml(state, apiGeneration);
 }
 
 /**
@@ -150,7 +218,17 @@ export function splitYamlDocuments(yaml: string): string[] {
  */
 export function extractResourceType(yamlDoc: string): string | null {
   const match = yamlDoc.match(/^kind:\s*(\S+)/m);
-  return match ? match[1].toLowerCase() : null;
+  if (!match) return null;
+  const kindLower = match[1].toLowerCase();
+  const apiMatch = yamlDoc.match(/^apiVersion:\s*(\S+)/m);
+  const apiVersion = apiMatch?.[1] ?? '';
+  if (kindLower === 'l4route' && apiVersion.startsWith('gateway.k8s.f5.com/')) {
+    return 'l4route_24';
+  }
+  if (kindLower === 'pool' && apiVersion.startsWith('k8s.f5net.com/')) {
+    return 'f5pool';
+  }
+  return kindLower;
 }
 
 /**
@@ -293,7 +371,10 @@ const ROUTE_API_VERSIONS: Record<ConfigBuilderRoute['kind'], string> = {
 };
 
 /** Generate Gateway YAML */
-function generateGatewayYaml(state: ConfigBuilderState): string {
+function generateGatewayYaml(
+  state: ExtendedConfigBuilderState,
+  apiGeneration: BnkApiGeneration = '2.3',
+): string {
   const listeners = state.listeners.map(l => {
     const lines = [
       `  - name: ${l.name}`,
@@ -310,6 +391,17 @@ function generateGatewayYaml(state: ConfigBuilderState): string {
     return lines.join('\n');
   }).join('\n');
 
+  const infraLines =
+    apiGeneration === '2.4' && state.gatewaySettingsName?.trim()
+      ? [
+          `  infrastructure:`,
+          `    parametersRef:`,
+          `      group: gateway.k8s.f5.com`,
+          `      kind: GatewaySettings`,
+          `      name: ${state.gatewaySettingsName.trim()}`,
+        ]
+      : [];
+
   return [
     `apiVersion: gateway.networking.k8s.io/v1`,
     `kind: Gateway`,
@@ -318,14 +410,22 @@ function generateGatewayYaml(state: ConfigBuilderState): string {
     `  namespace: ${state.namespace}`,
     `spec:`,
     `  gatewayClassName: ${state.gatewayClassName}`,
+    ...infraLines,
     `  listeners:`,
     listeners,
   ].join('\n');
 }
 
 /** Generate a single Route YAML */
-function generateRouteYaml(route: ConfigBuilderRoute, state: ConfigBuilderState): string {
-  const apiVersion = ROUTE_API_VERSIONS[route.kind];
+function generateRouteYaml(
+  route: ConfigBuilderRoute,
+  state: ExtendedConfigBuilderState,
+  apiGeneration: BnkApiGeneration = '2.3',
+): string {
+  const apiVersion =
+    apiGeneration === '2.4' && route.kind === 'TLSRoute'
+      ? 'gateway.networking.k8s.io/v1alpha3'
+      : ROUTE_API_VERSIONS[route.kind];
 
   const parentRef = [
     `  - name: ${state.gatewayName}`,
@@ -388,20 +488,24 @@ function generateRouteYaml(route: ConfigBuilderRoute, state: ConfigBuilderState)
  * Generate all YAML documents from ConfigBuilderState.
  * Returns a multi-document YAML string separated by "---".
  */
-export function generateConfigYaml(state: ConfigBuilderState): string {
+export function generateConfigYaml(
+  state: ExtendedConfigBuilderState,
+  options?: { apiGeneration?: BnkApiGeneration },
+): string {
+  const apiGeneration = options?.apiGeneration ?? '2.3';
   const docs: string[] = [];
 
   // 1. Gateway
-  docs.push(generateGatewayYaml(state));
+  docs.push(generateGatewayYaml(state, apiGeneration));
 
   // 2. Routes
   for (const route of state.routes) {
-    docs.push(generateRouteYaml(route, state));
+    docs.push(generateRouteYaml(route, state, apiGeneration));
   }
 
   // 3. Security policy (optional)
   if (state.securityEnabled && state.securityPolicyName && state.firewallPolicyName) {
-    const secState: PolicyBuilderState = {
+    const secState: ExtendedPolicyBuilderState = {
       mode: 'create',
       policyType: 'security',
       name: state.securityPolicyName,
@@ -412,12 +516,12 @@ export function generateConfigYaml(state: ConfigBuilderState): string {
       firewallRules: state.firewallRules,
       extensionRefs: [],
     };
-    docs.push(...splitYamlDocuments(generatePolicyYaml(secState)));
+    docs.push(...splitYamlDocuments(generatePolicyYaml(secState, { apiGeneration })));
   }
 
   // 4. Network policy (optional)
   if (state.networkEnabled && state.networkPolicyName && state.networkExtensionRefs.length > 0) {
-    const netState: PolicyBuilderState = {
+    const netState: ExtendedPolicyBuilderState = {
       mode: 'create',
       policyType: 'network',
       name: state.networkPolicyName,
@@ -428,7 +532,7 @@ export function generateConfigYaml(state: ConfigBuilderState): string {
       firewallRules: [],
       extensionRefs: state.networkExtensionRefs,
     };
-    docs.push(generatePolicyYaml(netState));
+    docs.push(generatePolicyYaml(netState, { apiGeneration }));
   }
 
   return docs.join('\n---\n');

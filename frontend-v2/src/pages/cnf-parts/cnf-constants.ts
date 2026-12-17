@@ -32,54 +32,9 @@ export interface CnfCategoryItem {
   crdInfo: CRDInfo;
 }
 
-/** Curated CNF & BNK category definitions for static reference and enrichment. */
-export const CURATED_CNF_CATEGORIES: ReadonlyArray<{
-  slug: string;
-  category: string;
-  keys: readonly string[];
-}> = [
-  {
-    slug: "ai-gateway",
-    category: "AI Governance",
-    keys: [
-      "apppolicy",
-      "aigatewayprofile",
-      "aitenant",
-      "aimodel",
-      "aiprovider",
-      "aicredential",
-      "aigateway",
-    ],
-  },
-  {
-    slug: "dns",
-    category: "DNS & GSLB",
-    keys: [
-      "f5bigdnsapps",
-      "f5bigdnsresolvercaches",
-      "f5bigdnscache",
-      "f5bigdnszones",
-      "f5biggslbinstance",
-      "f5biggslbzone",
-      "f5biggslbpool",
-      "f5biggslbwideip",
-    ],
-  },
-  {
-    slug: "telco",
-    category: "Carrier-Grade & Telco",
-    keys: ["f5bigcgnats", "f5bigdiameters", "f5bigipams"],
-  },
-  {
-    slug: "metrics",
-    category: "Observability & Metrics",
-    keys: ["scrapetemplate", "scrapeclass", "scrape"],
-  },
-];
-
 export const CNF_YAML_TEMPLATES: Record<string, (namespace: string) => string> =
   {
-    apppolicy: (namespace) => `apiVersion: gateway.k8s.f5.com/v1
+    apppolicy: (namespace) => `apiVersion: gateway.k8s.f5.com/v1alpha1
 kind: AppPolicy
 metadata:
   name: my-ai-app-policy
@@ -90,15 +45,14 @@ spec:
       kind: HTTPRoute
       name: llm-inference-route
   extensionRefs:
-    - group: k8s.f5net.com
+    - group: inference.k8s.f5.com
       kind: AIGatewayProfile
       name: enterprise-ai-profile`,
 
-    aitenant: (namespace) => `apiVersion: k8s.f5net.com/v1
+    aitenant: () => `apiVersion: inference.k8s.f5.com/v1alpha1
 kind: AITenant
 metadata:
   name: enterprise-tenant
-  namespace: ${namespace}
 spec:
   displayName: Enterprise AI Tenant
   rateLimit:
@@ -108,7 +62,7 @@ spec:
     - gpt-4o-enterprise
     - llama-3-70b-instruct`,
 
-    aicredential: (namespace) => `apiVersion: k8s.f5net.com/v1
+    aicredential: (namespace) => `apiVersion: inference.k8s.f5.com/v1alpha1
 kind: AICredential
 metadata:
   name: openai-api-credential
@@ -121,7 +75,7 @@ spec:
   headerName: Authorization
   headerPrefix: Bearer`,
 
-    aiprovider: (namespace) => `apiVersion: k8s.f5net.com/v1
+    aiprovider: (namespace) => `apiVersion: inference.k8s.f5.com/v1alpha1
 kind: AIProvider
 metadata:
   name: openai-upstream
@@ -133,7 +87,7 @@ spec:
     name: openai-api-credential
   timeoutSeconds: 60`,
 
-    aimodel: (namespace) => `apiVersion: k8s.f5net.com/v1
+    aimodel: (namespace) => `apiVersion: inference.k8s.f5.com/v1alpha1
 kind: AIModel
 metadata:
   name: gpt-4o-enterprise
@@ -145,7 +99,7 @@ spec:
   maxInputTokens: 8192
   maxOutputTokens: 4096`,
 
-    aigatewayprofile: (namespace) => `apiVersion: k8s.f5net.com/v1
+    aigatewayprofile: (namespace) => `apiVersion: inference.k8s.f5.com/v1alpha1
 kind: AIGatewayProfile
 metadata:
   name: enterprise-ai-profile
@@ -161,7 +115,7 @@ spec:
   telemetry:
     tokenAccounting: true`,
 
-    aigateway: (namespace) => `apiVersion: k8s.f5net.com/v1
+    aigateway: (namespace) => `apiVersion: k8s.f5.com/v1
 kind: AIGateway
 metadata:
   name: main-ai-gateway
@@ -175,7 +129,7 @@ spec:
   console:
     enabled: true`,
 
-    scrapetemplate: (namespace) => `apiVersion: metrics.f5.com/v1
+    scrapetemplate: (namespace) => `apiVersion: metrics.f5.com/v1alpha1
 kind: ScrapeTemplate
 metadata:
   name: tmm-prometheus-template
@@ -186,17 +140,16 @@ spec:
   path: /metrics
   port: 9090`,
 
-    scrapeclass: (namespace) => `apiVersion: metrics.f5.com/v1
+    scrapeclass: () => `apiVersion: metrics.f5.com/v1alpha1
 kind: ScrapeClass
 metadata:
   name: bnk-dataplane-scrapeclass
-  namespace: ${namespace}
 spec:
   templateRef:
     name: tmm-prometheus-template
   scheme: http`,
 
-    scrape: (namespace) => `apiVersion: metrics.f5.com/v1
+    scrape: (namespace) => `apiVersion: metrics.f5.com/v1alpha1
 kind: Scrape
 metadata:
   name: cne-tmm-scrape
@@ -206,6 +159,17 @@ spec:
   selector:
     matchLabels:
       app: f5-tmm`,
+
+    ipam: (namespace) => `apiVersion: fic.f5.com/v1
+kind: IPAM
+metadata:
+  name: bnk-vip-ipam
+  namespace: ${namespace}
+spec:
+  hostSpecs:
+    - host: api.example.com
+      key: default
+      ipamLabel: default`,
 
     f5bigdnsapps: (namespace) => `apiVersion: k8s.f5net.com/v1
 kind: F5BigDnsApp
@@ -364,16 +328,24 @@ const CNF_TEMPLATE_ALIASES: Record<string, string> = {
   scrapeclasses: "scrapeclass",
   scrapes: "scrape",
   f5bigdnsapp: "f5bigdnsapps",
+  "f5-big-dns-apps": "f5bigdnsapps",
   f5bigdnsresolvercache: "f5bigdnsresolvercaches",
   f5bigdnscaches: "f5bigdnscache",
+  "f5-big-dns-caches": "f5bigdnscache",
   f5bigdnszone: "f5bigdnszones",
+  "f5-big-dns-zones": "f5bigdnszones",
   f5biggslbinstances: "f5biggslbinstance",
   f5biggslbzones: "f5biggslbzone",
   f5biggslbpools: "f5biggslbpool",
   f5biggslbwideips: "f5biggslbwideip",
   f5bigcgnat: "f5bigcgnats",
+  f5bignatpolicy: "f5bigcgnats",
+  "f5-big-nat-policies": "f5bigcgnats",
   f5bigdiameter: "f5bigdiameters",
+  f5bigdiameterendpoint: "f5bigdiameters",
+  "f5-big-diameter-endpoints": "f5bigdiameters",
   f5bigipam: "f5bigipams",
+  ipams: "ipam",
 };
 
 export const YAML_TEMPLATES = CNF_YAML_TEMPLATES;

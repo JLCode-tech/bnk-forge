@@ -198,9 +198,12 @@ import {
   getResourceTypeKey,
 } from "./f5bnk-parts";
 import { useCrds } from "@/hooks/useCrds";
+import { useRole } from "@/hooks/useRole";
+import { useAuthStore } from "@/stores/authStore";
 import {
   buildBnkCategories,
   BNK_CRD_GROUPS,
+  isBnk24Cluster,
 } from "./f5bnk-parts/bnk-categories";
 
 // ---------------------------------------------------------------------------
@@ -307,6 +310,8 @@ interface SpecialViewProps {
   namespace: string | undefined;
   searchQuery?: string;
   selectedResourceName?: string;
+  apiGeneration?: "2.3" | "2.4";
+  canWrite?: boolean;
   onTopologySelect?: (selection: TopologyResourceSelection) => void;
   onNavigateView?: (viewKey: string) => void;
   onRedirectToFleetDpf?: (clusterId: number) => void;
@@ -327,6 +332,8 @@ function renderSpecialView(
     clusterId,
     namespace,
     searchQuery,
+    apiGeneration,
+    canWrite,
     onTopologySelect,
     onNavigateView,
     onRedirectToFleetDpf,
@@ -472,11 +479,16 @@ function renderSpecialView(
           <div className="mb-6">
             <h2 className="text-xl font-semibold mb-2">Policy Builder</h2>
             <p className={descClass}>
-              Visually create and attach security and network policies to
-              Gateway listeners
+              Visually create and attach security, network, and application
+              policies to Gateway listeners
             </p>
           </div>
-          <PolicyBuilder clusterId={clusterId} namespace={namespace} />
+          <PolicyBuilder
+            clusterId={clusterId}
+            namespace={namespace}
+            apiGeneration={apiGeneration}
+            canWrite={canWrite}
+          />
         </div>
       );
 
@@ -492,7 +504,12 @@ function renderSpecialView(
               listeners, routes, security, and network policies
             </p>
           </div>
-          <ConfigBuilder clusterId={clusterId} namespace={namespace} />
+          <ConfigBuilder
+            clusterId={clusterId}
+            namespace={namespace}
+            apiGeneration={apiGeneration}
+            canWrite={canWrite}
+          />
         </div>
       );
 
@@ -513,7 +530,10 @@ function renderSpecialView(
 // Main Component
 // ---------------------------------------------------------------------------
 
-function mapParamToViewOrResource(param?: string | null): string | null {
+function mapParamToViewOrResource(
+  param?: string | null,
+  is24Plus?: boolean,
+): string | null {
   if (!param) return null;
   const p = param.toLowerCase().trim();
   if (p === "topology" || p === "view-topology") return VIEW_TOPOLOGY;
@@ -582,14 +602,15 @@ function mapParamToViewOrResource(param?: string | null): string | null {
     p === "protocol-reference"
   )
     return VIEW_A2A_REFERENCE;
+  if (p === "ai-analyzers" || p === "aianalyzers" || p === "view-ai-analyzers")
+    return VIEW_AI_ANALYZERS;
   if (
     p === "ai-analyzer" ||
-    p === "ai-analyzers" ||
-    p === "aianalyzers" ||
-    p === "view-ai-analyzers" ||
-    p === "f5biganalyzer"
+    p === "f5aianalyzer" ||
+    p === "f5biganalyzer" ||
+    p === "f5-big-analyzers"
   )
-    return VIEW_AI_ANALYZERS;
+    return "f5aianalyzer";
 
   // CRD aliases
   if (
@@ -598,7 +619,7 @@ function mapParamToViewOrResource(param?: string | null): string | null {
     p === "f5spkegress" ||
     p === "f5-spk-egresses"
   )
-    return "f5spkegress";
+    return is24Plus ? "egressgateway" : "f5spkegress";
   if (p === "snatpool" || p === "f5spksnatpool" || p === "f5-spk-snatpools")
     return "f5spksnatpool";
   if (p === "gateway" || p === "gateways") return "gateway";
@@ -608,7 +629,8 @@ function mapParamToViewOrResource(param?: string | null): string | null {
   if (p === "tcproute" || p === "tcproutes") return "tcproute";
   if (p === "udproute" || p === "udproutes") return "udproute";
   if (p === "tlsroute" || p === "tlsroutes") return "tlsroute";
-  if (p === "l4route" || p === "l4routes") return "l4route";
+  if (p === "l4route" || p === "l4routes")
+    return is24Plus ? "l4route_24" : "l4route";
   if (
     p === "bnkgateway" ||
     p === "f5bnkgateway" ||
@@ -616,13 +638,29 @@ function mapParamToViewOrResource(param?: string | null): string | null {
     p === "f5-bnkgateway"
   )
     return "f5bnkgateway";
-  if (p === "bnksecpolicy" || p === "securitypolicy") return "bnksecpolicy";
-  if (p === "bnknetpolicy" || p === "networkpolicy") return "bnknetpolicy";
+  if (p === "securitypolicy") return is24Plus ? "secpolicy" : "bnksecpolicy";
+  if (p === "bnksecpolicy") return "bnksecpolicy";
+  if (p === "secpolicy" || p === "secpolicies") return "secpolicy";
+  if (p === "networkpolicy") return is24Plus ? "netpolicy" : "bnknetpolicy";
+  if (p === "bnknetpolicy") return "bnknetpolicy";
+  if (p === "netpolicy" || p === "netpolicies") return "netpolicy";
+  if (p === "apppolicy" || p === "apppolicies") return "apppolicy";
   if (p === "f5bigfwpolicy" || p === "firewallpolicy") return "f5bigfwpolicy";
   if (p === "f5bigfwrulelist" || p === "firewallrules")
     return "f5bigfwrulelist";
   if (p === "f5bigcneirule" || p === "irules" || p === "irule")
     return "f5bigcneirule";
+  if (p === "globaloptions")
+    return is24Plus ? "f5bigglobaloptions" : "f5spkglobaloptions";
+  if (p === "pool" || p === "pools" || p === "f5pool") return "f5pool";
+  if (
+    p === "virtualserver" ||
+    p === "f5virtualserver" ||
+    p === "f5-virtualservers"
+  )
+    return "f5virtualserver";
+  if (p === "f5spkvxlan") return "vxlan";
+  if (p === "f5biggretunnel") return "gretunnel";
 
   return p;
 }
@@ -632,6 +670,9 @@ export default function F5BNK() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isOperator } = useRole();
+  const canWrite = !currentUser || isOperator;
   const redirectToFleetDpf = useCallback(
     (clusterId: number) => {
       navigate(`/infrastructure?tab=dpus&cluster=${clusterId}`, {
@@ -933,15 +974,112 @@ export default function F5BNK() {
   // but the queries below would still try to run if not gated here.
   const clusterReachable = useClusterReachable(selectedCluster ?? undefined);
 
+  const resolvedNamespace =
+    selectedNamespace === "all" ? undefined : selectedNamespace;
+
+  // Prefetch the unified BNK data bundle in the background while the user is
+  // on any BNK tab. It shares the cache entry of every insight view (Health,
+  // Traffic Flow, Topology, Policy), so tab switching feels instant.
+  const { data: bnkData } = useBnkData(
+    selectedCluster ?? 0,
+    { namespace: resolvedNamespace },
+    { enabled: !!selectedCluster && clusterReachable, pollingEnabled: false },
+  );
+
   // CRD discovery — drives dynamic category merging (#140)
   const { data: crdsData } = useCrds(selectedCluster ?? 0, {
     enabled: !!selectedCluster && clusterReachable,
     group: BNK_CRD_GROUPS,
   });
-  const discoveredCategories = useMemo(
-    () => buildBnkCategories(crdsData?.crds ?? []),
-    [crdsData?.crds],
+
+  const detectedBnkVersion = useMemo(() => {
+    const cneVer = (
+      bnkData?.health as
+        | { dataPlane?: { cneInstance?: { version?: string } } }
+        | undefined
+    )?.dataPlane?.cneInstance?.version;
+    return (
+      cneVer ??
+      (selectedCluster ? bnkByCluster.get(selectedCluster)?.bnk_version : null)
+    );
+  }, [bnkData?.health, selectedCluster, bnkByCluster]);
+
+  const is24Plus = useMemo(
+    () => isBnk24Cluster(crdsData?.crds ?? [], detectedBnkVersion),
+    [crdsData?.crds, detectedBnkVersion],
   );
+
+  const liveResourceKeys = useMemo(() => {
+    const keys = new Set<string>();
+    const health = bnkData?.health as
+      | {
+          cneManifest?: { name?: string } | null;
+          networking?: {
+            vlans?: { total?: number };
+            egress?: { configured?: boolean };
+            infra?: { total?: number };
+            gatewaySettings?: number;
+            egressGateways?: number;
+          };
+        }
+      | undefined;
+    if ((health?.networking?.vlans?.total ?? 0) > 0) keys.add("f5spkvlan");
+    if (health?.networking?.egress?.configured) keys.add("f5spkegress");
+    if ((health?.networking?.infra?.total ?? 0) > 0) keys.add("infra");
+    if ((health?.networking?.gatewaySettings ?? 0) > 0) {
+      keys.add("gatewaysettings");
+    }
+    if ((health?.networking?.egressGateways ?? 0) > 0) keys.add("egressgateway");
+    if (health?.cneManifest?.name) keys.add("cnemanifest");
+    for (const assoc of bnkData?.policyAssociations ?? []) {
+      const k = (assoc as { policy_kind?: string; kind?: string }).policy_kind;
+      if (k) keys.add(k.toLowerCase());
+    }
+    return keys;
+  }, [bnkData?.health, bnkData?.policyAssociations]);
+
+  const discoveredCategories = useMemo(
+    () =>
+      buildBnkCategories(crdsData?.crds ?? [], {
+        bnkVersion: detectedBnkVersion,
+        liveResourceKeys,
+      }),
+    [crdsData?.crds, detectedBnkVersion, liveResourceKeys],
+  );
+
+  // Re-align generic URL aliases (securitypolicy / networkpolicy) once 2.4+ CRD discovery resolves
+  useEffect(() => {
+    if (!is24Plus) return;
+    const raw =
+      searchParams.get("view") ||
+      searchParams.get("resource") ||
+      searchParams.get("tab");
+    if (!raw) return;
+    const remapped = mapParamToViewOrResource(raw, true);
+    if (
+      remapped &&
+      remapped !== selectedResourceType &&
+      (raw.toLowerCase() === "securitypolicy" ||
+        raw.toLowerCase() === "networkpolicy" ||
+        raw.toLowerCase() === "egress" ||
+        raw.toLowerCase() === "l4route")
+    ) {
+      setSelectedResourceType(remapped);
+    }
+  }, [is24Plus, searchParams, selectedResourceType]);
+
+  const selectedCrdInfo = useMemo(() => {
+    const crds = crdsData?.crds ?? [];
+    const target = selectedResourceType.toLowerCase();
+    return (
+      crds.find(
+        (c) =>
+          c.name.toLowerCase() === target ||
+          c.plural.toLowerCase() === target ||
+          c.kind.toLowerCase() === target,
+      ) ?? null
+    );
+  }, [crdsData?.crds, selectedResourceType]);
 
   // Fetch resources
   const {
@@ -1225,15 +1363,17 @@ export default function F5BNK() {
             </span>
           </h2>
         </div>
-        <Button
-          size="sm"
-          className="ml-3"
-          onClick={() => setCreateDialogOpen(true)}
-          disabled={!selectedCluster}
-        >
-          <Plus className="h-4 w-4 mr-2" />
-          Create
-        </Button>
+        {canWrite && (
+          <Button
+            size="sm"
+            className="ml-3"
+            onClick={() => setCreateDialogOpen(true)}
+            disabled={!selectedCluster}
+          >
+            <Plus className="h-4 w-4 mr-2" />
+            Create
+          </Button>
+        )}
       </div>
 
       {/* Resource Table */}
@@ -1263,6 +1403,7 @@ export default function F5BNK() {
             onNavigateView={handleNavigateView}
             onOpenDialog={handleOpenDialog}
             borderDefault={borderDefault}
+            canWrite={canWrite}
           />
         )}
       </div>
@@ -1292,10 +1433,12 @@ export default function F5BNK() {
               <Shield className="h-4 w-4 mr-2" />
               View Firewall Policies
             </Button>
-            <Button size="sm" onClick={() => setCreateDialogOpen(true)}>
-              <Plus className="h-4 w-4 mr-2" />
-              Create Rule List
-            </Button>
+            {canWrite && (
+              <Button size="sm" onClick={() => setCreateDialogOpen(true)}>
+                <Plus className="h-4 w-4 mr-2" />
+                Create Rule List
+              </Button>
+            )}
           </div>
         </div>
       );
@@ -1340,10 +1483,12 @@ export default function F5BNK() {
               <Shield className="h-4 w-4 mr-2" />
               View Firewall Policies
             </Button>
-            <Button size="sm" onClick={() => setCreateDialogOpen(true)}>
-              <Plus className="h-4 w-4 mr-2" />
-              Create {isAddr ? "Address List" : "Port List"}
-            </Button>
+            {canWrite && (
+              <Button size="sm" onClick={() => setCreateDialogOpen(true)}>
+                <Plus className="h-4 w-4 mr-2" />
+                Create {isAddr ? "Address List" : "Port List"}
+              </Button>
+            )}
           </div>
         </div>
       );
@@ -1360,10 +1505,12 @@ export default function F5BNK() {
             Create a DDoS Global configuration to enable network-level flood
             protection with auto-threshold detection and mitigation.
           </p>
-          <Button size="sm" onClick={() => setCreateDialogOpen(true)}>
-            <Plus className="h-4 w-4 mr-2" />
-            Configure DDoS Protection
-          </Button>
+          {canWrite && (
+            <Button size="sm" onClick={() => setCreateDialogOpen(true)}>
+              <Plus className="h-4 w-4 mr-2" />
+              Configure DDoS Protection
+            </Button>
+          )}
         </div>
       );
     }
@@ -1384,18 +1531,6 @@ export default function F5BNK() {
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
-
-  const resolvedNamespace =
-    selectedNamespace === "all" ? undefined : selectedNamespace;
-
-  // Prefetch the unified BNK data bundle in the background while the user is
-  // on any BNK tab. It shares the cache entry of every insight view (Health,
-  // Traffic Flow, Topology, Policy), so tab switching feels instant.
-  useBnkData(
-    selectedCluster ?? 0,
-    { namespace: resolvedNamespace },
-    { enabled: !!selectedCluster && clusterReachable, pollingEnabled: false },
-  );
 
   return (
     <ResourceExplorerLayout>
@@ -1600,6 +1735,8 @@ export default function F5BNK() {
                       namespace: resolvedNamespace,
                       searchQuery: debouncedSearch,
                       selectedResourceName: selectedResource?.metadata?.name,
+                      apiGeneration: is24Plus ? "2.4" : "2.3",
+                      canWrite,
                       onTopologySelect: handleTopologySelect,
                       onNavigateView: handleNavigateView,
                       onRedirectToFleetDpf: redirectToFleetDpf,
@@ -1633,6 +1770,8 @@ export default function F5BNK() {
                   onNavigateView={handleNavigateView}
                   onOpenDialog={handleOpenDialog}
                   borderDefault={borderDefault}
+                  clusterId={selectedCluster}
+                  canWrite={canWrite}
                 />
               )}
               {/* Topology / Traffic Flow selection */}
@@ -1650,6 +1789,8 @@ export default function F5BNK() {
                     onNavigateView={handleNavigateView}
                     onOpenDialog={handleOpenDialog}
                     borderDefault={borderDefault}
+                    clusterId={selectedCluster}
+                    canWrite={canWrite}
                   />
                 )}
               {topologyLoading &&
@@ -1778,6 +1919,7 @@ export default function F5BNK() {
               open={createDialogOpen}
               onOpenChange={setCreateDialogOpen}
               resourceType={selectedResourceType}
+              crdInfo={selectedCrdInfo}
               namespace={
                 selectedNamespace === "all" ? "default" : selectedNamespace
               }

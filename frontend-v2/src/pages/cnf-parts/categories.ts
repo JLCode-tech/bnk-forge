@@ -9,14 +9,7 @@
 
 import type { CRDInfo } from "@/hooks/useCrds";
 import { crdCategoryLabel } from "@/lib/crd-category-labels";
-import {
-  CURATED_CNF_CATEGORIES,
-  type CnfCategory,
-  type CnfCategoryItem,
-} from "./cnf-constants";
-
-export { CURATED_CNF_CATEGORIES };
-export const CATEGORIES = CURATED_CNF_CATEGORIES;
+import type { CnfCategory, CnfCategoryItem } from "./cnf-constants";
 
 export function buildCnfCategories(crds: CRDInfo[]): CnfCategory[] {
   const map = new Map<string, CnfCategory>();

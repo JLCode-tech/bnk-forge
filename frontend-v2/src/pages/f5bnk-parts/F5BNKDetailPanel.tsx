@@ -6,6 +6,7 @@
  */
 
 import { Button } from '@/components/ui/button';
+import { Bnk24ResourceDetail } from '@/components/k8s/f5bnk-details/shared';
 import { formatAge } from '@/lib/time-utils';
 import { Eye, Edit, Trash2, X } from 'lucide-react';
 import { getDetailComponent, getDetailQuickActions } from './resource-registry';
@@ -26,6 +27,8 @@ interface F5BNKDetailPanelProps {
   /** Open a specific dialog (e.g. irule code viewer) */
   onOpenDialog: (dialogKey: string, resource: K8sResource) => void;
   borderDefault: string;
+  clusterId?: number;
+  canWrite?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -79,9 +82,12 @@ export function F5BNKDetailPanel({
   onNavigateView,
   onOpenDialog,
   borderDefault: _borderDefault,
+  clusterId,
+  canWrite = true,
 }: F5BNKDetailPanelProps) {
   const DetailComponent = getDetailComponent(resource.kind);
   const quickActions = getDetailQuickActions(resource.kind);
+  const hasSpecOrStatus = Boolean(resource.spec || resource.status);
 
   return (
     <div className="h-full">
@@ -91,7 +97,7 @@ export function F5BNKDetailPanel({
           <div>
             <h3 className="font-semibold text-lg mb-1">{resource.metadata?.name}</h3>
             <p className="text-xs text-muted-foreground">
-              {resource.kind} • {resource.metadata?.namespace}
+              {resource.kind} • {resource.metadata?.namespace || 'cluster-wide'}
             </p>
           </div>
           <Button
@@ -115,15 +121,17 @@ export function F5BNKDetailPanel({
             <Eye className="h-3.5 w-3.5 mr-1.5" />
             Describe
           </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-9 text-xs"
-            onClick={() => onEdit(resource)}
-          >
-            <Edit className="h-3.5 w-3.5 mr-1.5" />
-            Edit YAML
-          </Button>
+          {canWrite && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-9 text-xs"
+              onClick={() => onEdit(resource)}
+            >
+              <Edit className="h-3.5 w-3.5 mr-1.5" />
+              Edit YAML
+            </Button>
+          )}
 
           {/* Registry-driven quick actions */}
           {quickActions.map((action) => {
@@ -148,20 +156,34 @@ export function F5BNKDetailPanel({
             );
           })}
 
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-9 text-xs text-destructive"
-            onClick={() => onDelete(resource)}
-          >
-            <Trash2 className="h-3.5 w-3.5 mr-1.5" />
-            Delete
-          </Button>
+          {canWrite && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-9 text-xs text-destructive"
+              onClick={() => onDelete(resource)}
+            >
+              <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+              Delete
+            </Button>
+          )}
         </div>
 
         {/* Resource-specific detail panel */}
         {DetailComponent ? (
-          <DetailComponent resource={resource} onNavigateView={onNavigateView} />
+          <DetailComponent
+            resource={resource}
+            onNavigateView={onNavigateView}
+            clusterId={clusterId}
+            canWrite={canWrite}
+          />
+        ) : hasSpecOrStatus ? (
+          <Bnk24ResourceDetail
+            resource={resource}
+            onNavigateView={onNavigateView}
+            clusterId={clusterId}
+            canWrite={canWrite}
+          />
         ) : (
           <FallbackDetail resource={resource} />
         )}

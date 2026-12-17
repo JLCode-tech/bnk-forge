@@ -156,8 +156,13 @@ export default function KubernetesV2() {
   // ── Selection State (persisted to localStorage) ────────────────────────
   // ?project=<id> in the URL wins over localStorage so deep links from other
   // pages (e.g. project detail's "Go to Kubernetes Page") set the right scope.
+  const isExplicitAll =
+    searchParams.get("cluster") === "all" ||
+    searchParams.get("project") === "all";
+
   const [selectedProject, setSelectedProject] = useState<number | null>(() => {
     const fromUrl = searchParams.get("project");
+    if (fromUrl === "all") return null;
     if (fromUrl) {
       const parsed = parseInt(fromUrl);
       if (!Number.isNaN(parsed)) return parsed;
@@ -175,14 +180,18 @@ export default function KubernetesV2() {
     const nameParam = searchParams.get("name");
     const viewParam = searchParams.get("view");
 
-    if (clusterParam) {
+    if (clusterParam === "all") {
+      setSelectedCluster(null);
+    } else if (clusterParam) {
       const parsed = parseInt(clusterParam);
       if (!Number.isNaN(parsed)) {
         setSelectedCluster(parsed);
         setLinkedCluster(parsed);
       }
     }
-    if (projectParam) {
+    if (projectParam === "all") {
+      setSelectedProject(null);
+    } else if (projectParam) {
       const parsed = parseInt(projectParam);
       if (!Number.isNaN(parsed)) setSelectedProject(parsed);
     }
@@ -217,6 +226,7 @@ export default function KubernetesV2() {
 
   const [selectedCluster, setSelectedCluster] = useState<number | null>(() => {
     const fromUrl = searchParams.get("cluster");
+    if (fromUrl === "all") return null;
     if (fromUrl) {
       const parsed = parseInt(fromUrl);
       if (!Number.isNaN(parsed)) return parsed;
@@ -464,6 +474,7 @@ export default function KubernetesV2() {
     selectedCluster,
     setSelectedProject,
     setSelectedCluster,
+    enabled: !isExplicitAll,
   });
 
   const {
@@ -917,7 +928,10 @@ export default function KubernetesV2() {
               </span>
             </div>
             {selectedClusterData && (
-              <ClusterAuthModeBadge cluster={selectedClusterData} showActions />
+              <ClusterAuthModeBadge
+                cluster={selectedClusterData}
+                showActions={canMutateSelectedCluster}
+              />
             )}
             {selectedClusterData?.is_protected && (
               <Badge

@@ -26,8 +26,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Eye, Edit, Trash2, MoreVertical } from "lucide-react";
+import { deriveResourceStatus } from "@/components/k8s/f5bnk-details/shared";
 import { getContextActions } from "./resource-registry";
-import type { K8sResource, K8sCondition } from "@/types/kubernetes";
+import type { K8sResource } from "@/types/kubernetes";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -45,6 +46,8 @@ interface F5BNKResourceTableProps {
   /** For context actions that open a dialog (e.g. irule-viewer) */
   onOpenDialog: (dialogKey: string, resource: K8sResource) => void;
   borderDefault: string;
+  /** RBAC guard: when false, hide mutating Edit YAML / Delete actions */
+  canWrite?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -52,23 +55,7 @@ interface F5BNKResourceTableProps {
 // ---------------------------------------------------------------------------
 
 function getStatusBadge(resource: K8sResource) {
-  const conditions =
-    (resource.status?.conditions as K8sCondition[] | undefined) || [];
-  const ready = conditions.find(
-    (c) =>
-      c.type === "Ready" || c.type === "Programmed" || c.type === "Accepted",
-  );
-
-  let statusText = "N/A";
-  if (ready?.status === "True") {
-    statusText = "Ready";
-  } else if (ready?.status === "False") {
-    statusText = "Failed";
-  } else if (ready?.status === "Unknown") {
-    statusText = "Unknown";
-  }
-
-  return <StatusBadge status={statusText} />;
+  return <StatusBadge status={deriveResourceStatus(resource)} />;
 }
 
 // ---------------------------------------------------------------------------
@@ -85,6 +72,7 @@ export function F5BNKResourceTable({
   onNavigateView,
   onOpenDialog,
   borderDefault,
+  canWrite = true,
 }: F5BNKResourceTableProps) {
   return (
     <Table className="w-full">
@@ -173,15 +161,17 @@ export function F5BNKResourceTable({
                       <Eye className="h-4 w-4 mr-2" />
                       Describe
                     </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onEdit(resource);
-                      }}
-                    >
-                      <Edit className="h-4 w-4 mr-2" />
-                      Edit YAML
-                    </DropdownMenuItem>
+                    {canWrite && (
+                      <DropdownMenuItem
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onEdit(resource);
+                        }}
+                      >
+                        <Edit className="h-4 w-4 mr-2" />
+                        Edit YAML
+                      </DropdownMenuItem>
+                    )}
 
                     {/* Registry-driven context actions */}
                     {contextActions.map((action) => {
@@ -212,17 +202,21 @@ export function F5BNKResourceTable({
                       );
                     })}
 
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      className="text-destructive"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDelete(resource);
-                      }}
-                    >
-                      <Trash2 className="h-4 w-4 mr-2" />
-                      Delete
-                    </DropdownMenuItem>
+                    {canWrite && (
+                      <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          className="text-destructive"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDelete(resource);
+                          }}
+                        >
+                          <Trash2 className="h-4 w-4 mr-2" />
+                          Delete
+                        </DropdownMenuItem>
+                      </>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </TableCell>

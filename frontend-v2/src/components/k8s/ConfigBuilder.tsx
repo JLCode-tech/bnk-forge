@@ -28,6 +28,9 @@ import {
   ArrowUp, ArrowDown,
 } from 'lucide-react';
 import { refreshBnkData, useBnkData } from '@/hooks/k8s/useBnk';
+import { useRole } from '@/hooks/useRole';
+import { useAuthStore } from '@/stores/authStore';
+import { isBnk24Cluster } from '@/pages/f5bnk-parts/bnk-categories';
 import { useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { notify } from '@/lib/notify';
@@ -42,6 +45,8 @@ import {
   extractResourceType,
   RULE_TEMPLATES,
   POLICY_TEMPLATES,
+  type BnkApiGeneration,
+  type ExtendedConfigBuilderState,
 } from '@/lib/policy-yaml';
 import type {
   ConfigBuilderState,
@@ -62,10 +67,11 @@ import type {
 let _counter = 0;
 function uid(): string { return `item-${Date.now()}-${++_counter}`; }
 
-function createInitialState(namespace: string): ConfigBuilderState {
+function createInitialState(namespace: string): ExtendedConfigBuilderState {
   return {
     gatewayName: '',
     gatewayClassName: '',
+    gatewaySettingsName: '',
     namespace: namespace || 'default',
     listeners: [{ name: 'http', protocol: 'HTTP', port: 80 }],
     routes: [],
@@ -164,14 +170,16 @@ function GatewayStep({
   state,
   onChange,
   gatewayClasses,
+  is24,
 }: {
-  state: ConfigBuilderState;
-  onChange: (partial: Partial<ConfigBuilderState>) => void;
+  state: ExtendedConfigBuilderState;
+  onChange: (partial: Partial<ExtendedConfigBuilderState>) => void;
   gatewayClasses: PaletteGatewayClass[];
+  is24: boolean;
 }) {
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-3 gap-3">
+      <div className={cn('grid gap-3', is24 ? 'grid-cols-4' : 'grid-cols-3')}>
         <div>
           <label className="text-xs font-medium opacity-70">Gateway Name</label>
           <Input
@@ -213,6 +221,17 @@ function GatewayStep({
             className="h-8 text-sm"
           />
         </div>
+        {is24 && (
+          <div>
+            <label className="text-xs font-medium opacity-70">GatewaySettings (2.4)</label>
+            <Input
+              value={state.gatewaySettingsName || ''}
+              onChange={e => onChange({ gatewaySettingsName: e.target.value })}
+              placeholder="default-gw-settings (optional)"
+              className="h-8 text-sm"
+            />
+          </div>
+        )}
       </div>
 
       <div className="rounded-lg border border-border p-4">
@@ -799,14 +818,46 @@ function ReviewStep({
 interface ConfigBuilderProps {
   clusterId: number;
   namespace?: string;
+  apiGeneration?: BnkApiGeneration;
+  canWrite?: boolean;
 }
 
-export function ConfigBuilder({ clusterId, namespace }: ConfigBuilderProps) {
+export function ConfigBuilder({
+  clusterId,
+  namespace,
+  apiGeneration,
+  canWrite,
+}: ConfigBuilderProps) {
   const queryClient = useQueryClient();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isOperator } = useRole();
+  const effectiveCanWrite = canWrite ?? (!currentUser || isOperator);
+
   const { data: bnkData, isLoading, error } = useBnkData(clusterId, { namespace });
 
+  const resolvedGeneration: BnkApiGeneration = useMemo(() => {
+    if (apiGeneration) return apiGeneration;
+    const health = bnkData?.health as
+      | {
+          cneManifest?: { name?: string } | null;
+          dataPlane?: { cneInstance?: { version?: string } };
+          networking?: { infra?: { total?: number }; gatewaySettings?: number };
+        }
+      | undefined;
+    const cneVer = health?.dataPlane?.cneInstance?.version;
+    if (
+      (health?.networking?.infra?.total ?? 0) > 0 ||
+      (health?.networking?.gatewaySettings ?? 0) > 0 ||
+      Boolean(health?.cneManifest?.name)
+    ) {
+      return '2.4';
+    }
+    return isBnk24Cluster([], cneVer) ? '2.4' : '2.3';
+  }, [apiGeneration, bnkData?.health]);
+  const is24 = resolvedGeneration === '2.4';
+
   const [step, setStep] = useState<ConfigBuilderStep>('gateway');
-  const [state, setState] = useState<ConfigBuilderState>(() =>
+  const [state, setState] = useState<ExtendedConfigBuilderState>(() =>
     createInitialState(namespace || 'default')
   );
   const [isApplying, setIsApplying] = useState(false);
@@ -820,18 +871,18 @@ export function ConfigBuilder({ clusterId, namespace }: ConfigBuilderProps) {
   const iRules = palette?.iRules ?? [];
 
   // State update
-  const onChange = useCallback((partial: Partial<ConfigBuilderState>) => {
+  const onChange = useCallback((partial: Partial<ExtendedConfigBuilderState>) => {
     setState(prev => ({ ...prev, ...partial }));
   }, []);
 
   // YAML generation
   const generatedYaml = useMemo(() => {
     try {
-      return generateConfigYaml(state);
+      return generateConfigYaml(state, { apiGeneration: resolvedGeneration });
     } catch {
       return '';
     }
-  }, [state]);
+  }, [state, resolvedGeneration]);
 
   const resourceCount = useMemo(() => {
     return splitYamlDocuments(generatedYaml).length;
@@ -881,7 +932,7 @@ export function ConfigBuilder({ clusterId, namespace }: ConfigBuilderProps) {
 
   // Apply
   const handleApply = async (dryRun: boolean) => {
-    if (!allValid) return;
+    if (!allValid || !effectiveCanWrite) return;
     setIsApplying(true);
     try {
       const docs = splitYamlDocuments(generatedYaml);
@@ -927,7 +978,7 @@ export function ConfigBuilder({ clusterId, namespace }: ConfigBuilderProps) {
       {/* Step content */}
       <div className="min-h-[400px]">
         {step === 'gateway' && (
-          <GatewayStep state={state} onChange={onChange} gatewayClasses={gatewayClasses} />
+          <GatewayStep state={state} onChange={onChange} gatewayClasses={gatewayClasses} is24={is24} />
         )}
         {step === 'routes' && (
           <RoutesStep state={state} onChange={onChange} services={services} />
@@ -971,25 +1022,31 @@ export function ConfigBuilder({ clusterId, namespace }: ConfigBuilderProps) {
 
         <div className="flex items-center gap-2">
           {step === 'review' ? (
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-8 text-xs gap-1.5"
-                onClick={() => handleApply(true)}
-                disabled={!allValid || isApplying}
-              >
-                <Play className="h-3.5 w-3.5" /> Dry Run
-              </Button>
-              <Button
-                size="sm"
-                className="h-8 text-xs gap-1.5"
-                onClick={() => handleApply(false)}
-                disabled={!allValid || isApplying}
-              >
-                <Check className="h-3.5 w-3.5" /> Apply All ({resourceCount})
-              </Button>
-            </>
+            effectiveCanWrite ? (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs gap-1.5"
+                  onClick={() => handleApply(true)}
+                  disabled={!allValid || isApplying}
+                >
+                  <Play className="h-3.5 w-3.5" /> Dry Run
+                </Button>
+                <Button
+                  size="sm"
+                  className="h-8 text-xs gap-1.5"
+                  onClick={() => handleApply(false)}
+                  disabled={!allValid || isApplying}
+                >
+                  <Check className="h-3.5 w-3.5" /> Apply All ({resourceCount})
+                </Button>
+              </>
+            ) : (
+              <Badge variant="outline" className="text-xs text-muted-foreground">
+                Read-only viewer mode
+              </Badge>
+            )
           ) : (
             <Button
               size="sm"

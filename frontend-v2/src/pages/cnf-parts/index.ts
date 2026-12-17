@@ -1,12 +1,7 @@
 /**
  * CNF Dashboard sub-module barrel export.
  */
-export {
-  buildCnfCategories,
-  CURATED_CNF_CATEGORIES,
-  CATEGORIES,
-} from "./categories";
-export { CNFSidebar } from "./CNFSidebar";
+export { buildCnfCategories } from "./categories";
 export { CNFResourceTable } from "./CNFResourceTable";
 export { severityFromConditions } from "./severity";
 export { CNFDetailPanel } from "./CNFDetailPanel";

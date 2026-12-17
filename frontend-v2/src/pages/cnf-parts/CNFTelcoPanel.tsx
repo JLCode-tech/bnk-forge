@@ -29,7 +29,9 @@ import type { K8sResource, K8sCondition } from "@/types/kubernetes";
 interface CNFTelcoPanelProps {
   cnatPolicies: K8sResource[];
   diameterEndpoints: K8sResource[];
-  ipsPolicies: K8sResource[];
+  ipamPools?: K8sResource[];
+  /** @deprecated Legacy alias kept for backward compatibility */
+  ipsPolicies?: K8sResource[];
   isLoading: boolean;
   selectedResource: K8sResource | null;
   onSelectResource: (resource: K8sResource) => void;
@@ -42,20 +44,21 @@ interface CNFTelcoPanelProps {
   borderDefault: string;
 }
 
-type TelcoFilter = "all" | "cnat" | "diameter" | "ips";
+type TelcoFilter = "all" | "cnat" | "diameter" | "ipam";
 
 const TELCO_CATEGORY_RESOURCE_TYPE: Record<
-  "cnat" | "diameter" | "ips",
+  "cnat" | "diameter" | "ipam",
   string
 > = {
   cnat: "f5bigcgnats",
   diameter: "f5bigdiameters",
-  ips: "f5bigipams",
+  ipam: "f5bigipam",
 };
 
 export function CNFTelcoPanel({
   cnatPolicies,
   diameterEndpoints,
+  ipamPools,
   ipsPolicies,
   isLoading,
   selectedResource,
@@ -68,11 +71,15 @@ export function CNFTelcoPanel({
   borderDefault,
 }: CNFTelcoPanelProps) {
   const [activeFilter, setActiveFilter] = useState<TelcoFilter>("all");
+  const resolvedIpamPools = useMemo(
+    () => ipamPools ?? ipsPolicies ?? [],
+    [ipamPools, ipsPolicies],
+  );
 
   const allTelcoResources = useMemo(() => {
     let list: {
       item: K8sResource;
-      kindCategory: "cnat" | "diameter" | "ips";
+      kindCategory: "cnat" | "diameter" | "ipam";
     }[] = [];
     if (activeFilter === "all" || activeFilter === "cnat") {
       list = list.concat(
@@ -84,9 +91,9 @@ export function CNFTelcoPanel({
         diameterEndpoints.map((d) => ({ item: d, kindCategory: "diameter" })),
       );
     }
-    if (activeFilter === "all" || activeFilter === "ips") {
+    if (activeFilter === "all" || activeFilter === "ipam") {
       list = list.concat(
-        ipsPolicies.map((i) => ({ item: i, kindCategory: "ips" })),
+        resolvedIpamPools.map((i) => ({ item: i, kindCategory: "ipam" })),
       );
     }
 
@@ -98,7 +105,13 @@ export function CNFTelcoPanel({
         entry.item.metadata?.namespace?.toLowerCase().includes(q) ||
         entry.item.kind?.toLowerCase().includes(q),
     );
-  }, [cnatPolicies, diameterEndpoints, ipsPolicies, activeFilter, searchQuery]);
+  }, [
+    cnatPolicies,
+    diameterEndpoints,
+    resolvedIpamPools,
+    activeFilter,
+    searchQuery,
+  ]);
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -122,7 +135,7 @@ export function CNFTelcoPanel({
             All Functions (
             {cnatPolicies.length +
               diameterEndpoints.length +
-              ipsPolicies.length}
+              resolvedIpamPools.length}
             )
           </button>
           <button
@@ -150,16 +163,16 @@ export function CNFTelcoPanel({
             Diameter Signaling ({diameterEndpoints.length})
           </button>
           <button
-            onClick={() => setActiveFilter("ips")}
+            onClick={() => setActiveFilter("ipam")}
             className={cn(
               "px-3 py-1.5 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5",
-              activeFilter === "ips"
+              activeFilter === "ipam"
                 ? "bg-card text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
-            <span className="h-1.5 w-1.5 rounded-full bg-destructive" />
-            IPS Inspection ({ipsPolicies.length})
+            <span className="h-1.5 w-1.5 rounded-full bg-success" />
+            IPAM Pools ({resolvedIpamPools.length})
           </button>
         </div>
 
@@ -187,15 +200,15 @@ export function CNFTelcoPanel({
                 Diameter
               </Button>
             )}
-            {(activeFilter === "all" || activeFilter === "ips") && (
+            {(activeFilter === "all" || activeFilter === "ipam") && (
               <Button
                 variant="outline"
                 size="sm"
                 className="h-7 px-2.5 text-xs gap-1"
-                onClick={() => onCreateResource("f5bigipams")}
+                onClick={() => onCreateResource("ipam")}
               >
                 <Plus className="h-3.5 w-3.5" />
-                IPAM / IPS
+                IPAM
               </Button>
             )}
           </div>
@@ -218,8 +231,8 @@ export function CNFTelcoPanel({
                 No Telco Resources Found
               </h3>
               <p className="text-xs text-muted-foreground">
-                No F5BigCnatPolicy, F5DiameterEndpoint, or F5BigIpsPolicy
-                instances were discovered in the selected namespace.
+                No F5BigNatPolicy, F5BigDiameterEndpoint, or IPAM instances were
+                discovered in the selected namespace.
               </p>
             </div>
             <div className="p-3 bg-muted/40 rounded-lg text-left text-xs text-muted-foreground font-mono space-y-2 border border-border/50">
@@ -303,9 +316,24 @@ spec:
                     "Mobile Core";
                   const transport = (spec?.transport as string) || "SCTP";
                   detailsSummary = `Realm: ${realm} (${transport})`;
-                } else if (kindCategory === "ips") {
-                  const mode = (spec?.mode as string) || "Alert & Drop";
-                  detailsSummary = `Inspection Mode: ${mode}`;
+                } else if (kindCategory === "ipam") {
+                  const cidr = spec?.cidr as string | undefined;
+                  const hostSpecs = Array.isArray(spec?.hostSpecs)
+                    ? (spec.hostSpecs as Array<{ host?: string; ipamLabel?: string }>)
+                    : [];
+                  const ranges = Array.isArray(spec?.ipRanges)
+                    ? (spec.ipRanges as Array<{ start?: string; end?: string }>)
+                    : [];
+                  if (cidr) {
+                    detailsSummary =
+                      ranges.length > 0
+                        ? `CIDR: ${cidr} (${ranges.length} range${ranges.length === 1 ? "" : "s"})`
+                        : `CIDR: ${cidr}`;
+                  } else if (hostSpecs.length > 0) {
+                    detailsSummary = `Host Specs: ${hostSpecs.length} (${hostSpecs[0]?.host || hostSpecs[0]?.ipamLabel || "pool"})`;
+                  } else {
+                    detailsSummary = (spec?.provider as string) || "IPAM Pool";
+                  }
                 }
 
                 return (
@@ -331,7 +359,7 @@ spec:
                             ? "warning"
                             : kindCategory === "diameter"
                               ? "default"
-                              : "destructive"
+                              : "secondary"
                         }
                         className="text-2xs font-normal"
                       >

@@ -3,6 +3,8 @@ import { useSearchParams } from "react-router-dom";
 import { useCrds, useCrdSchema, type CRDInfo } from "@/hooks/useCrds";
 import { useClusterResources, useClusterNamespaces } from "@/hooks/useK8s";
 import { useTopology } from "@/hooks/useTopology";
+import { useRole } from "@/hooks/useRole";
+import { useAuthStore } from "@/stores/authStore";
 import { api } from "@/lib/api";
 import { parseApiError } from "@/lib/error-handler";
 import { notify } from "@/lib/notify";
@@ -68,6 +70,9 @@ export function K8sCrdExplorerPanel({
   onExternalNamespaceChange,
 }: K8sCrdExplorerPanelProps) {
   const [searchParams] = useSearchParams();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isOperator } = useRole();
+  const canWrite = !currentUser || isOperator;
   const initialMode =
     searchParams.get("crdMode") === "topology" ||
     searchParams.get("view") === "topology"
@@ -499,15 +504,17 @@ export function K8sCrdExplorerPanel({
                       <FileCode className="h-3.5 w-3.5 mr-1" />
                       Schema
                     </Button>
-                    <Button
-                      variant="default"
-                      size="sm"
-                      className="h-8"
-                      onClick={() => setCreateDialogOpen(true)}
-                    >
-                      <Plus className="h-3.5 w-3.5 mr-1" />
-                      Create Instance
-                    </Button>
+                    {canWrite && (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        className="h-8"
+                        onClick={() => setCreateDialogOpen(true)}
+                      >
+                        <Plus className="h-3.5 w-3.5 mr-1" />
+                        Create Instance
+                      </Button>
+                    )}
                     <Button
                       variant="outline"
                       size="sm"
@@ -575,32 +582,36 @@ export function K8sCrdExplorerPanel({
                                       <Eye className="h-3 w-3 mr-1" />
                                       Describe
                                     </Button>
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      className="h-6 px-2 text-2xs"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setResourceToEdit(inst);
-                                        setEditDialogOpen(true);
-                                      }}
-                                    >
-                                      <Pencil className="h-3 w-3 mr-1" />
-                                      Edit
-                                    </Button>
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      className="h-6 px-2 text-2xs text-destructive hover:text-destructive"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setResourceToDelete(inst);
-                                        setDeleteDialogOpen(true);
-                                      }}
-                                    >
-                                      <Trash2 className="h-3 w-3 mr-1" />
-                                      Delete
-                                    </Button>
+                                    {canWrite && (
+                                      <>
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          className="h-6 px-2 text-2xs"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setResourceToEdit(inst);
+                                            setEditDialogOpen(true);
+                                          }}
+                                        >
+                                          <Pencil className="h-3 w-3 mr-1" />
+                                          Edit
+                                        </Button>
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          className="h-6 px-2 text-2xs text-destructive hover:text-destructive"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setResourceToDelete(inst);
+                                            setDeleteDialogOpen(true);
+                                          }}
+                                        >
+                                          <Trash2 className="h-3 w-3 mr-1" />
+                                          Delete
+                                        </Button>
+                                      </>
+                                    )}
                                   </div>
                                 </div>
                               );
@@ -664,6 +675,7 @@ export function K8sCrdExplorerPanel({
               open={createDialogOpen}
               onOpenChange={setCreateDialogOpen}
               resourceType={selectedCrd.name}
+              crdInfo={selectedCrd}
               namespace={
                 selectedNamespace === "all" ? "default" : selectedNamespace
               }
