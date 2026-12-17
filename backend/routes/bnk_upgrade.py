@@ -58,6 +58,9 @@ class UpgradeResponse(BaseModel):
     project_id: int | None = None
     from_version: str | None = None
     to_version: str
+    from_ga_label: str | None = None
+    to_ga_label: str | None = None
+    manifest_version: str | None = None
     status: str
     pre_check_passed: bool
     pre_checks: list[dict] | None = None
@@ -94,26 +97,94 @@ class CurrentVersionResponse(BaseModel):
     status: str
     health: str | None = None
     flo_version: str | None = None
+    manifest_version: str | None = None
     ga_label: str | None = None
     min_k8s: str | None = None
     max_k8s: str | None = None
     helm_release: dict | None = None
     tmm_pods: dict | None = None
     vlans: list[dict] | None = None
+    cne_instance: dict | None = None
+    api_generation: str | None = None
+    gateways: dict | None = None
 
 
 # ================================================================
 # Helper: serialize BnkUpgrade to response dict
 # ================================================================
 
-def _serialize_upgrade(upgrade) -> dict:
-    """Convert BnkUpgrade ORM object to response dict."""
+def _serialize_upgrade(upgrade, db: Session | None = None) -> dict:
+    """Convert BnkUpgrade ORM object to response dict with resolved GA labels."""
+    import re as _re
+
+    from services.bnk_upgrade_service import (
+        canonical_manifest_version,
+        get_known_version_info,
+        parse_version,
+        resolve_upgrade_target_release,
+    )
+
+    from_ver = upgrade.from_version if isinstance(getattr(upgrade, "from_version", None), str) else None
+    to_ver = upgrade.to_version if isinstance(getattr(upgrade, "to_version", None), str) else None
+    plan = upgrade.plan if isinstance(getattr(upgrade, "plan", None), list) else None
+    from_bnk = upgrade.from_bnk_info if isinstance(getattr(upgrade, "from_bnk_info", None), dict) else {}
+
+    from_ga_label: str | None = None
+    if from_ver:
+        info = get_known_version_info(from_ver, db=db)
+        if info and isinstance(info.get("label"), str):
+            from_ga_label = info["label"]
+    if from_ga_label is None:
+        cne_mv = ((from_bnk.get("cne_instance") or {}) if isinstance(from_bnk.get("cne_instance"), dict) else {}).get(
+            "manifest_version"
+        )
+        if isinstance(cne_mv, str) and cne_mv.strip():
+            info = get_known_version_info(cne_mv.strip(), db=db)
+            if info and isinstance(info.get("label"), str):
+                from_ga_label = info["label"]
+
+    raw_target_mv: str | None = None
+    if plan:
+        for step in plan:
+            if isinstance(step, dict):
+                cand = step.get("manifest_version") or step.get("resolved_bnk_version")
+                if isinstance(cand, str) and cand.strip():
+                    raw_target_mv = cand.strip()
+                    break
+    if raw_target_mv is None and to_ver and isinstance(db, Session):
+        try:
+            rel = resolve_upgrade_target_release(db, to_ver)
+            if rel is not None and isinstance(getattr(rel, "bnk_manifest_version", None), str):
+                raw_target_mv = rel.bnk_manifest_version
+        except Exception:
+            pass
+
+    to_ga_label: str | None = None
+    for lookup in (raw_target_mv, to_ver):
+        if isinstance(lookup, str) and lookup.strip():
+            info = get_known_version_info(lookup.strip(), db=db)
+            if info and isinstance(info.get("label"), str):
+                to_ga_label = info["label"]
+                break
+
+    manifest_version: str | None = canonical_manifest_version(raw_target_mv) if raw_target_mv else None
+    if not manifest_version and to_ga_label:
+        m_lbl = _re.search(r"BNK\s+(\d+\.\d+(?:\.\d+)?)", to_ga_label)
+        if m_lbl:
+            ver_s = m_lbl.group(1)
+            if ver_s.count(".") == 1 and parse_version(ver_s) >= (2, 4):
+                ver_s = f"{ver_s}.0"
+            manifest_version = canonical_manifest_version(ver_s) or None
+
     return {
         "id": upgrade.id,
         "cluster_id": upgrade.cluster_id,
         "project_id": upgrade.project_id,
         "from_version": upgrade.from_version,
         "to_version": upgrade.to_version,
+        "from_ga_label": from_ga_label,
+        "to_ga_label": to_ga_label,
+        "manifest_version": manifest_version,
         "status": upgrade.status,
         "pre_check_passed": upgrade.pre_check_passed or False,
         "pre_checks": upgrade.pre_checks,
@@ -217,7 +288,7 @@ def create_upgrade_plan(
         user=username,
     )
 
-    return _serialize_upgrade(upgrade)
+    return _serialize_upgrade(upgrade, db=db)
 
 
 @router.post("/k8s/clusters/{cluster_id}/bnk/upgrade/{upgrade_id}/execute")
@@ -323,7 +394,7 @@ def cancel_upgrade(
     from services.bnk_upgrade_service import BnkUpgradeService
     service = BnkUpgradeService(db)
     upgrade = service.cancel_upgrade(upgrade_id)
-    return _serialize_upgrade(upgrade)
+    return _serialize_upgrade(upgrade, db=db)
 
 
 @router.get(
@@ -343,7 +414,7 @@ def get_upgrade_history(
     service = BnkUpgradeService(db)
     upgrades = service.list_upgrades(cluster_id, limit=limit)
     return {
-        "upgrades": [_serialize_upgrade(u) for u in upgrades],
+        "upgrades": [_serialize_upgrade(u, db=db) for u in upgrades],
         "total": len(upgrades),
     }
 
@@ -371,7 +442,7 @@ def get_upgrade_detail(
     if upgrade.cluster_id != cluster_id:
         raise NotFoundError("upgrade", f"{upgrade_id} for cluster {cluster_id}")
 
-    return _serialize_upgrade(upgrade)
+    return _serialize_upgrade(upgrade, db=db)
 
 
 # ================================================================

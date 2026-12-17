@@ -463,26 +463,22 @@ def _fetch_multus_pods(
     return _fetch_pods_in_ns(api_client, ns)
 
 
-def _decode_helm_release_secret(raw: str | None) -> dict | None:
+def _decode_helm_release_secret(raw: str | bytes | None) -> dict | None:
     """Decode a Helm 3 release secret payload: base64(base64(gzip(json))).
 
     Returns the parsed release JSON dict, or None on any failure.
-    The Helm client stores the release object double-base64-gzipped in the
-    ``release`` key of the secret's data map.  The k8s Python client already
-    base64-decodes secret .data values once, so we need one more b64 decode
-    then gunzip.
+    K8s CoreV1Api returns ``s.data["release"]`` still base64-encoded
+    (``b64(b64(gzip(json)))``), while pre-decoded test fixtures carry
+    ``b64(gzip(json))``. Try single b64decode first, and if not gzipped
+    (``inner[:2] != b"\\x1f\\x8b"``), b64decode once more before gunzipping.
     """
     if not raw:
         return None
     try:
-        # k8s client returns .data values as already-base64-decoded bytes or str
-        if isinstance(raw, str):
-            raw_bytes = raw.encode()
-        else:
-            raw_bytes = raw
-        # First b64 decode (the outer envelope Helm applies on top of the k8s layer)
+        raw_bytes = raw.encode() if isinstance(raw, str) else raw
         inner = base64.b64decode(raw_bytes)
-        # Gunzip
+        if inner[:2] != b"\x1f\x8b":
+            inner = base64.b64decode(inner)
         payload = gzip.decompress(inner)
         return json.loads(payload)
     except Exception as exc:
@@ -527,6 +523,8 @@ def _fetch_helm_releases(api_client) -> list[dict[str, Any]]:
                         chart_name = meta["name"]
                         chart_version = meta["version"]
                         entry["chart"] = f"{chart_name}-{chart_version}"
+                        entry["chart_name"] = chart_name
+                        entry["chart_version"] = chart_version
                     except (KeyError, TypeError) as exc:
                         logger.debug("helm release %s/%s: chart metadata missing: %s", ns, name, exc)
                 releases[key] = entry

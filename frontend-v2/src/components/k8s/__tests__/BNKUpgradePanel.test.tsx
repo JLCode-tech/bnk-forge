@@ -175,4 +175,57 @@ describe('BNKUpgradePanel', () => {
       expect(screen.getByText(/Upgrade History/)).toBeInTheDocument();
     });
   });
+
+  it('auto-selects non-terminal plan, renders GA labels + Infra/Gateways, and displays step outputs', async () => {
+    const readyUpgrade = {
+      id: 42,
+      cluster_id: 1,
+      from_version: '2.30.0-0.11.4',
+      to_version: '2.30.0-0.11.8',
+      from_ga_label: 'BNK 2.4.1 GA',
+      to_ga_label: 'BNK 2.4.3 GA',
+      manifest_version: '2.4.3',
+      status: 'ready',
+      pre_check_passed: true,
+      total_steps: 2,
+      current_step: 1,
+      rollback_available: true,
+      plan: [
+        { step: 1, action: 'helm_upgrade', label: 'Upgrade FLO to 2.30.0-0.11.8', module: 'bnk/flo' },
+        { step: 2, action: 'manifest_apply', label: 'Re-apply CNEInstance', module: 'bnk/cneinstance' },
+      ],
+      step_results: [
+        { step: 1, label: 'Upgrade FLO', action: 'helm_upgrade', status: 'completed', output: 'Upgraded flo to 2.30.0-0.11.8' },
+      ],
+    };
+    server.use(
+      http.get(/\/api\/k8s\/clusters\/\d+\/bnk\/upgrade\/current$/, () =>
+        HttpResponse.json({
+          ...mockCurrentVersion,
+          flo_version: '2.30.0-0.11.4',
+          manifest_version: '2.4.1',
+          ga_label: 'BNK 2.4.1 GA',
+          vlans: [],
+          cne_instance: { name: 'bnk-instance', namespace: 'f5-cne-system', manifest_version: '2.4.1' },
+          gateways: { gateways: 2, gatewayclasses: 1 },
+        }),
+      ),
+      http.get(/\/api\/k8s\/clusters\/\d+\/bnk\/upgrade\/history/, () =>
+        HttpResponse.json({ upgrades: [readyUpgrade], total: 1 }),
+      ),
+      http.get(/\/api\/k8s\/clusters\/\d+\/bnk\/upgrade\/42$/, () =>
+        HttpResponse.json(readyUpgrade),
+      ),
+    );
+
+    render(<BNKUpgradePanel clusterId={1} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Upgrade: BNK 2.4.1 GA → BNK 2.4.3 GA')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/FLO 2\.30\.0-0\.11\.4 → 2\.30\.0-0\.11\.8 · Manifest 2\.4\.3/)).toBeInTheDocument();
+    expect(screen.getByText('Infra / Gateways')).toBeInTheDocument();
+    expect(screen.getByText(/2 Gateways · bnk-instance/)).toBeInTheDocument();
+    expect(screen.getByText('Upgraded flo to 2.30.0-0.11.8')).toBeInTheDocument();
+  });
 });
