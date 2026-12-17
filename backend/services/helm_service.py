@@ -132,7 +132,8 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
         cluster: KubernetesCluster,
         command: list[str],
         namespace: str | None = None,
-        context: str | None = None
+        context: str | None = None,
+        registry_config_json: str | None = None,
     ) -> dict[str, Any]:
         """
         Run a Helm command with proper kubeconfig setup.
@@ -146,6 +147,8 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
                 the kubeconfig's ``current-context``. When None, behavior is
                 unchanged (no ``--kube-context`` flag). Note: Helm uses
                 ``--kube-context``; ``--context`` (kubectl's flag) is rejected.
+            registry_config_json: Optional Docker config JSON string for OCI
+                registry authentication via ``HELM_REGISTRY_CONFIG``.
 
         Returns:
             Dict with exit_code, stdout, stderr
@@ -157,6 +160,7 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
         # Prepare kubeconfig
         kubeconfig_file = self._prepare_kubeconfig(cluster)
         kubeconfig_path = kubeconfig_file.name
+        registry_config_path: str | None = None
 
         try:
             # Build Helm command
@@ -177,13 +181,24 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
             helm_timeout = self._extract_helm_timeout(command)
             subprocess_timeout = _subprocess_timeout_for(helm_timeout)
 
+            run_kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": subprocess_timeout,
+            }
+            if registry_config_json:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".json", delete=False, encoding="utf-8"
+                ) as reg_file:
+                    reg_file.write(registry_config_json)
+                    registry_config_path = reg_file.name
+                os.chmod(registry_config_path, 0o600)
+                env = dict(os.environ)
+                env["HELM_REGISTRY_CONFIG"] = registry_config_path
+                run_kwargs["env"] = env
+
             # Run command
-            result = subprocess.run(
-                helm_cmd,
-                capture_output=True,
-                text=True,
-                timeout=subprocess_timeout
-            )
+            result = subprocess.run(helm_cmd, **run_kwargs)
 
             return {
                 'exit_code': result.returncode,
@@ -206,6 +221,12 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
                 'stderr': str(e)
             }
         finally:
+            if registry_config_path:
+                try:
+                    if os.path.exists(registry_config_path):
+                        os.unlink(registry_config_path)
+                except Exception:
+                    logger.warning("Failed to delete temporary Helm registry config")
             # Clean up temporary kubeconfig
             try:
                 if os.path.exists(kubeconfig_path):
@@ -413,7 +434,9 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
         version: str | None = None,
         install: bool = True,
         wait: bool = True,
-        timeout: str = "5m"
+        timeout: str = "5m",
+        registry_config_json: str | None = None,
+        reuse_values: bool = False,
     ) -> dict[str, Any]:
         """
         Upgrade a Helm release.
@@ -428,6 +451,9 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
             install: Install if release doesn't exist
             wait: Wait for resources to be ready
             timeout: Timeout for wait
+            registry_config_json: Optional Docker config JSON for OCI chart pulls
+            reuse_values: Reuse the last release's user-supplied values when no
+                explicit values dict is passed
 
         Returns:
             Upgrade result
@@ -453,6 +479,9 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
         if install:
             command.append('--install')
 
+        if reuse_values and not values:
+            command.append('--reuse-values')
+
         if wait:
             command.extend(['--wait', '--timeout', timeout])
 
@@ -465,11 +494,21 @@ class HelmService(HelmRepositoryMixin, HelmChartStoreMixin):
 
             try:
                 command.extend(['--values', values_file])
-                result = self._run_helm_command(cluster, command, namespace)
+                result = self._run_helm_command(
+                    cluster,
+                    command,
+                    namespace,
+                    registry_config_json=registry_config_json,
+                )
             finally:
                 os.unlink(values_file)
         else:
-            result = self._run_helm_command(cluster, command, namespace)
+            result = self._run_helm_command(
+                cluster,
+                command,
+                namespace,
+                registry_config_json=registry_config_json,
+            )
 
         if result['exit_code'] != 0:
             raise RuntimeError(f"Failed to upgrade release: {result['stderr']}")

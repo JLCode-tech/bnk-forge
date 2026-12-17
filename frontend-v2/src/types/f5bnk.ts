@@ -291,6 +291,8 @@ export interface BnkUpgradePlanStep {
   module?: string;
   phase?: string;
   timeout?: number;
+  detail?: string;
+  manifest_version?: string;
 }
 
 export interface BnkUpgrade {
@@ -299,6 +301,9 @@ export interface BnkUpgrade {
   project_id?: number;
   from_version?: string;
   to_version: string;
+  from_ga_label?: string | null;
+  to_ga_label?: string | null;
+  manifest_version?: string | null;
   status:
     | "planning"
     | "ready"
@@ -374,6 +379,7 @@ export interface BnkCurrentVersion {
   status: "installed" | "partial" | "not_installed";
   health: "healthy" | "degraded" | null;
   flo_version: string | null;
+  manifest_version?: string | null;
   ga_label?: string | null;
   min_k8s?: string | null;
   max_k8s?: string | null;
@@ -399,6 +405,17 @@ export interface BnkCurrentVersion {
     mtu: number | null;
     programmed: boolean;
   }>;
+  cne_instance?: {
+    name?: string;
+    namespace?: string;
+    manifest_version?: string | null;
+  } | null;
+  api_generation?: string | null;
+  gateways?: {
+    gatewayclasses?: number;
+    gateways?: number;
+    status?: string;
+  } | null;
 }
 
 // BNK Upgrade Versions Response

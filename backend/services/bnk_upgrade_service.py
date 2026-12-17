@@ -203,7 +203,7 @@ BNK_241_KNOWN_ISSUES: dict[str, dict[str, str]] = {
         "label": "GSLB Instance CRD v1alpha1 → v1 Conflict (ID 2471977-2)",
         "summary": "f5-big-gslb-instances v1alpha1 → v1 CRD conflict",
         "workaround": (
-            "Delete legacy v1alpha1 f5-big-gslb-instances CRDs/CRs prior to FLO 2.30.1+ upgrade "
+            "Delete legacy v1alpha1 f5-big-gslb-instances CRDs/CRs prior to FLO v2.30.0-0.11.x (BNK 2.4.1+) upgrade "
             "and re-apply under k8s.f5net.com/v1."
         ),
     },
@@ -221,6 +221,20 @@ BNK_241_KNOWN_ISSUES: dict[str, dict[str, str]] = {
 
 
 _UNPINNED_TRACK_RE = re.compile(r"^v?\d+\.\d+(?:\.x)?$", re.IGNORECASE)
+_CANONICAL_BNK_24_RE = re.compile(r"^(?:bnk-|v)?(2\.(?:[4-9]|1\d)\.\d+|[3-9]\.\d+\.\d+)(?:[-+].*)?$")
+_DEFAULT_FAR_HOST = "repo.f5.com"
+
+
+def canonical_manifest_version(version: str | None) -> str:
+    """Strip build suffixes on BNK 2.4+ manifest versions (e.g. '2.4.3-3.3175.0-0.0.671' -> '2.4.3').
+
+    Legacy 2.3.x full build tags and FLO 2.20+/2.30+ chart versions pass through unchanged.
+    """
+    if not version or not isinstance(version, str):
+        return ""
+    cleaned = version.strip()
+    m = _CANONICAL_BNK_24_RE.match(cleaned)
+    return m.group(1) if m else cleaned
 
 
 def is_unpinned_track_selector(version: str | None) -> bool:
@@ -406,11 +420,11 @@ def evaluate_bnk_241_pre_upgrade_checks(
             "name": issue_metrics["name"],
             "issue_id": "2455985-2",
             "label": issue_metrics["label"],
-            "status": "warn",
+            "status": "warn" if has_legacy_metrics else "pass",
             "detail": (
                 f"Legacy metrics.f5.net CRDs detected — {issue_metrics['workaround']}"
                 if has_legacy_metrics
-                else f"Verify before upgrade: {issue_metrics['summary']}. {issue_metrics['workaround']}"
+                else "No legacy metrics.f5.net CRDs detected"
             ),
             "critical": False,
         }
@@ -426,31 +440,64 @@ def evaluate_bnk_241_pre_upgrade_checks(
             "name": issue_gslb["name"],
             "issue_id": "2471977-2",
             "label": issue_gslb["label"],
-            "status": "warn",
+            "status": "warn" if has_gslb_v1alpha1 else "pass",
             "detail": (
                 f"f5-big-gslb-instances CRD detected — {issue_gslb['workaround']}"
                 if has_gslb_v1alpha1
-                else f"Verify before upgrade: {issue_gslb['summary']}. {issue_gslb['workaround']}"
+                else "No legacy v1alpha1 f5-big-gslb-instances CRDs detected"
             ),
             "critical": False,
         }
     )
 
     # 3. Known Issue 2569605-1: connected License.spec.jwksConfigMapRef requirement
-    license_info = bnk_install.get("license") or {}
-    license_spec = license_info.get("spec") if isinstance(license_info, dict) else {}
-    jwks_configured = bool(isinstance(license_spec, dict) and license_spec.get("jwksConfigMapRef"))
+    raw_licenses: list[dict] = []
+    if isinstance(bnk_install.get("license"), dict) and bnk_install["license"]:
+        raw_licenses.append(bnk_install["license"])
+    if isinstance(bnk_install.get("licenses"), list):
+        raw_licenses.extend(x for x in bnk_install["licenses"] if isinstance(x, dict) and x)
+
+    missing_connected_jwks = False
+    jwks_configured = False
+    for lic in raw_licenses:
+        lic_spec = lic.get("spec") if isinstance(lic.get("spec"), dict) else {}
+        mode_val = str(lic.get("mode") or lic_spec.get("mode") or "").strip().lower()
+        is_disconnected = mode_val in {"disconnected", "jwt", "offline"} or bool(
+            lic_spec.get("jwtSecretRef") or lic_spec.get("licenseSecretRef")
+        )
+        is_connected = mode_val == "connected" or (
+            bool(lic_spec)
+            and not is_disconnected
+            and (
+                mode_val == ""
+                or bool(
+                    lic_spec.get("connected")
+                    or lic_spec.get("registrationKey")
+                    or lic_spec.get("digitalAssetId")
+                    or lic_spec.get("apiKeySecretRef")
+                    or lic_spec.get("jwksConfigMapRef")
+                )
+            )
+        )
+        if is_connected:
+            if lic_spec.get("jwksConfigMapRef"):
+                jwks_configured = True
+            else:
+                missing_connected_jwks = True
+
     issue_license = BNK_241_KNOWN_ISSUES["2569605-1"]
     checks.append(
         {
             "name": issue_license["name"],
             "issue_id": "2569605-1",
             "label": issue_license["label"],
-            "status": "pass" if jwks_configured else "warn",
+            "status": "warn" if missing_connected_jwks else "pass",
             "detail": (
-                "License.spec.jwksConfigMapRef is configured for BNK 2.4.1 connected mode"
+                f"Connected-mode License CR missing jwksConfigMapRef — {issue_license['workaround']}"
+                if missing_connected_jwks
+                else "License.spec.jwksConfigMapRef is configured for BNK 2.4.1+ connected mode"
                 if jwks_configured
-                else f"Verify before upgrade: {issue_license['summary']}. {issue_license['workaround']}"
+                else "No connected-mode License CR missing jwksConfigMapRef detected"
             ),
             "critical": False,
         }
@@ -482,8 +529,11 @@ def detect_current_bnk_version(bnk_install: dict) -> str | None:
         return flo_version
 
     helm_release = flo_info.get("helm_release") or {}
+    chart_ver = helm_release.get("chart_version")
+    if isinstance(chart_ver, str) and chart_ver.strip():
+        return chart_ver.strip()
     chart = helm_release.get("chart") or ""
-    match = re.search(r"-(\d+\.\d+\.\d+(?:-[\d.]+)?)$", chart)
+    match = re.search(r"-(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$", chart)
     if match:
         return match.group(1)
 
@@ -868,77 +918,225 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
         # Already sorted newest-first in _VERSION_RANGES
         return fallback
 
-    def _get_registry_credentials(self, cluster_id: int) -> tuple[str, str] | None:
-        """
-        Extract username/password for repo.f5.com from the project's cne_pull_secret.
+    @staticmethod
+    def _extract_dockerconfig_credentials(
+        raw_payload: str | bytes | None,
+        preferred_hosts: list[str] | None = None,
+    ) -> tuple[str, str, str] | None:
+        """Decode raw or base64 dockerconfigjson and return (username, password, normalized_json)."""
+        if not raw_payload:
+            return None
+        try:
+            text = raw_payload.decode("utf-8") if isinstance(raw_payload, bytes) else str(raw_payload)
+            text = text.strip()
+            if not text.startswith("{"):
+                text = base64.b64decode(text).decode("utf-8").strip()
+            if not text.startswith("{"):
+                text = base64.b64decode(text).decode("utf-8").strip()
+            config = json.loads(text)
+            auths = config.get("auths") if isinstance(config, dict) else None
+            if not isinstance(auths, dict) or not auths:
+                return None
 
-        The cne_pull_secret is a base64-encoded Docker config JSON:
-          {"auths": {"repo.f5.com": {"auth": "<base64 user:pass>"}}}
+            hosts = [h for h in (preferred_hosts or []) if h] + [_DEFAULT_FAR_HOST]
 
-        Returns (username, password) or None if not available.
-        """
-        cluster = self.db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
-        if not cluster or not cluster.project_id:
+            def _creds_from_entry(entry: object) -> tuple[str, str] | None:
+                if not isinstance(entry, dict):
+                    return None
+                encoded_pair = entry.get("auth")
+                if isinstance(encoded_pair, str) and encoded_pair.strip():
+                    decoded_pair = base64.b64decode(encoded_pair.strip()).decode("utf-8")
+                    if ":" in decoded_pair:
+                        u, p = decoded_pair.split(":", 1)
+                        if u and p:
+                            return (u, p)
+                u = entry.get("username")
+                p = entry.get("password")
+                if isinstance(u, str) and u and isinstance(p, str) and p:
+                    return (u, p)
+                return None
+
+            matched: tuple[str, str] | None = None
+            matched_host: str | None = None
+            for target_host in hosts:
+                clean_target = re.sub(r"^(?:oci|https?)://", "", target_host).strip().rstrip("/")
+                for host_key, entry_val in auths.items():
+                    clean_key = re.sub(r"^(?:oci|https?)://", "", str(host_key)).strip().rstrip("/")
+                    if clean_target and (clean_target in clean_key or clean_key in clean_target):
+                        creds = _creds_from_entry(entry_val)
+                        if creds:
+                            matched = creds
+                            matched_host = clean_target
+                            break
+                if matched:
+                    break
+
+            if matched is None and len(auths) == 1:
+                only_host, only_data = next(iter(auths.items()))
+                creds = _creds_from_entry(only_data)
+                if creds:
+                    matched = creds
+                    matched_host = re.sub(r"^(?:oci|https?)://", "", str(only_host)).strip().rstrip("/")
+
+            if matched is None:
+                return None
+
+            user_val, pass_val = matched
+            b64_pair = base64.b64encode(f"{user_val}:{pass_val}".encode()).decode("ascii")
+            registry_map: dict[str, dict[str, str]] = {}
+            for k, v in auths.items():
+                if isinstance(v, dict):
+                    registry_map[str(k)] = dict(v)
+            alias_set = {
+                matched_host or _DEFAULT_FAR_HOST,
+                _DEFAULT_FAR_HOST,
+                *(
+                    re.sub(r"^(?:oci|https?)://", "", h).strip().rstrip("/")
+                    for h in (preferred_hosts or [])
+                    if h
+                ),
+            }
+            for host_alias in alias_set:
+                if host_alias:
+                    registry_map[host_alias] = dict(
+                        username=user_val,
+                        password=pass_val,
+                        auth=b64_pair,
+                    )
+            return (user_val, pass_val, json.dumps(dict(auths=registry_map)))
+        except Exception:
             return None
 
-        # Find the cne_pull_secret in project secrets
-        secret = (
-            self.db.query(ProjectSecret)
-            .filter(
-                ProjectSecret.project_id == cluster.project_id,
-                ProjectSecret.name == "cne_pull_secret",
-                ProjectSecret.is_active,
-            )
-            .first()
-        )
+    def _get_registry_auth_bundle(
+        self,
+        cluster_id: int,
+        registry_host: str | None = None,
+    ) -> tuple[str, str, str] | None:
+        """Resolve (username, password, dockerconfigjson) from ProjectSecret or in-cluster pull Secret."""
+        raw_db = getattr(self, "db", None)
+        if raw_db is None:
+            return None
 
-        if not secret:
-            # Also try by target_variable_name
+        cluster = raw_db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+        if not cluster:
+            return None
+
+        preferred_hosts = [registry_host] if registry_host else []
+
+        # 1. Check ProjectSecret(cne_pull_secret) first when cluster belongs to a project
+        project_id = getattr(cluster, "project_id", None)
+        if project_id:
             secret = (
-                self.db.query(ProjectSecret)
+                raw_db.query(ProjectSecret)
                 .filter(
-                    ProjectSecret.project_id == cluster.project_id,
-                    ProjectSecret.target_variable_name == "cne_pull_secret",
+                    ProjectSecret.project_id == project_id,
+                    ProjectSecret.name == "cne_pull_secret",
                     ProjectSecret.is_active,
                 )
                 .first()
             )
+            if not secret:
+                secret = (
+                    raw_db.query(ProjectSecret)
+                    .filter(
+                        ProjectSecret.project_id == project_id,
+                        ProjectSecret.target_variable_name == "cne_pull_secret",
+                        ProjectSecret.is_active,
+                    )
+                    .first()
+                )
+            if secret:
+                try:
+                    encrypted = getattr(secret, "value_encrypted", None) or getattr(
+                        secret, "file_content_encrypted", None
+                    )
+                    if encrypted:
+                        raw_value = decrypt_value(encrypted)
+                        bundle = self._extract_dockerconfig_credentials(raw_value, preferred_hosts)
+                        if bundle:
+                            return bundle
+                except Exception as exc:
+                    logger.warning("Failed to extract ProjectSecret registry credentials: %s", exc)
 
-        if not secret:
-            logger.debug("No cne_pull_secret found in project secrets")
-            return None
-
+        # 2. Fallback: read in-cluster kubernetes.io/dockerconfigjson Secret
         try:
-            # Decrypt the secret value
-            encrypted = secret.value_encrypted or secret.file_content_encrypted
-            if not encrypted:
-                return None
+            from kubernetes import client as k8s_client
 
-            raw_value = decrypt_value(encrypted)
-            if not raw_value:
-                return None
+            from services.kubernetes_service import KubernetesService
 
-            # Decode base64 Docker config JSON
-            decoded = base64.b64decode(raw_value).decode("utf-8")
-            config = json.loads(decoded)
-            auths = config.get("auths", {})
+            k8s_svc = KubernetesService(raw_db)
+            api_client = k8s_svc.load_kubeconfig(cluster)
+            custom_api = k8s_client.CustomObjectsApi(api_client)
+            core_api = k8s_client.CoreV1Api(api_client)
 
-            # Look for repo.f5.com entry
-            for host, auth_data in auths.items():
-                if "repo.f5.com" in host:
-                    auth_b64 = auth_data.get("auth", "")
-                    if auth_b64:
-                        auth_decoded = base64.b64decode(auth_b64).decode("utf-8")
-                        if ":" in auth_decoded:
-                            username, password = auth_decoded.split(":", 1)
-                            return (username, password)
+            secret_names: list[str] = []
+            namespaces: list[str] = []
+            try:
+                cne_resp = custom_api.list_cluster_custom_object(
+                    group="k8s.f5.com",
+                    version="v1",
+                    plural="cneinstances",
+                    _request_timeout=(3, 8),
+                )
+                for item in (cne_resp.get("items") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    cne_ns = ((item.get("metadata") or {}).get("namespace") or "").strip()
+                    if cne_ns and cne_ns not in namespaces:
+                        namespaces.append(cne_ns)
+                    reg_spec = (item.get("spec") or {}).get("registry") or {}
+                    if isinstance(reg_spec, dict):
+                        reg_uri = (reg_spec.get("uri") or "").strip()
+                        if reg_uri and reg_uri not in preferred_hosts:
+                            preferred_hosts.append(reg_uri)
+                        for ips in (reg_spec.get("imagePullSecrets") or []):
+                            s_name = ips.get("name") if isinstance(ips, dict) else str(ips)
+                            if isinstance(s_name, str) and s_name.strip() and s_name.strip() not in secret_names:
+                                secret_names.append(s_name.strip())
+            except Exception:
+                pass
 
-            logger.debug(f"No repo.f5.com entry in cne_pull_secret auths: {list(auths.keys())}")
+            for default_secret in ("far-secret", "cne-pull-secret"):
+                if default_secret not in secret_names:
+                    secret_names.append(default_secret)
+            for default_ns in ("f5-cne-core", "f5-cne-system", "f5-utils"):
+                if default_ns not in namespaces:
+                    namespaces.append(default_ns)
+
+            for ns in namespaces:
+                for sec_name in secret_names:
+                    try:
+                        sec = core_api.read_namespaced_secret(
+                            name=sec_name,
+                            namespace=ns,
+                            _request_timeout=(3, 8),
+                        )
+                    except Exception:
+                        continue
+                    sec_data = sec.data or {}
+                    docker_cfg = sec_data.get(".dockerconfigjson") or sec_data.get("config.json")
+                    bundle = self._extract_dockerconfig_credentials(docker_cfg, preferred_hosts)
+                    if bundle:
+                        return bundle
+        except Exception as exc:
+            logger.debug("In-cluster pull secret fallback skipped for cluster %s: %s", cluster_id, exc)
+
+        return None
+
+    def _get_registry_credentials(self, cluster_id: int) -> tuple[str, str] | None:
+        """Return (username, password) for OCI registry access or None if unavailable."""
+        bundle = self._get_registry_auth_bundle(cluster_id)
+        if not bundle:
             return None
+        return (bundle[0], bundle[1])
 
-        except Exception as e:
-            logger.warning(f"Failed to extract registry credentials: {e}")
-            return None
+    def _get_registry_config_json(self, cluster_id: int, chart: str | None = None) -> str | None:
+        """Return normalized dockerconfigjson string for HELM_REGISTRY_CONFIG when pulling OCI charts."""
+        host: str | None = None
+        if isinstance(chart, str) and chart.startswith("oci://"):
+            host = chart[len("oci://") :].split("/", 1)[0].strip() or None
+        bundle = self._get_registry_auth_bundle(cluster_id, registry_host=host)
+        return bundle[2] if bundle else None
 
     def _fetch_oci_versions(self, cluster_id: int) -> list[dict]:
         """
@@ -1073,14 +1271,22 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
                     min_k8s = known.get("min_k8s")
                     max_k8s = known.get("max_k8s")
 
+        cne_inst = bnk.get("cne_instance") or {}
+        crds_info = bnk.get("crds") or {}
+        gateway_api = (scan.get("prerequisites") or {}).get("gateway_api")
+
         return {
             "status": bnk.get("status", "not_installed"),
             "health": bnk.get("health"),
             "flo_version": flo_version,
+            "manifest_version": cne_inst.get("manifest_version"),
             "ga_label": ga_label,
             "min_k8s": min_k8s,
             "max_k8s": max_k8s,
             "helm_release": flo.get("helm_release"),
             "tmm_pods": bnk.get("tmm", {}),
             "vlans": bnk.get("vlans", []),
+            "cne_instance": cne_inst or None,
+            "api_generation": crds_info.get("api_generation"),
+            "gateways": gateway_api,
         }
