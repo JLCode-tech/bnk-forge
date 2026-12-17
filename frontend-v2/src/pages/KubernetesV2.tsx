@@ -56,6 +56,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { useRole } from "@/hooks/useRole";
+import { useAuthStore } from "@/stores/authStore";
 import {
   useProjectClusters,
   useClusterNamespaces,
@@ -628,7 +629,9 @@ export default function KubernetesV2() {
     [helmReleases, debouncedSearchQuery],
   );
 
-  const { canMutateCluster } = useRole();
+  const currentUser = useAuthStore((s) => s.user);
+  const { canMutateCluster, isOperator } = useRole();
+  const canWrite = !currentUser || isOperator;
   const selectedClusterData = useMemo(
     () =>
       visibleClusters.find((c: K8sCluster) => c.id === selectedCluster) ?? null,
@@ -1104,14 +1107,16 @@ export default function KubernetesV2() {
                 clusters={visibleClusters}
                 onSelectCluster={(id) => setSelectedCluster(id)}
                 headerAction={
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="text-xs h-7 gap-1"
-                    onClick={() => setShowDetectConfirm(true)}
-                  >
-                    Auto-detect Clusters
-                  </Button>
+                  canWrite ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="text-xs h-7 gap-1"
+                      onClick={() => setShowDetectConfirm(true)}
+                    >
+                      Auto-detect Clusters
+                    </Button>
+                  ) : undefined
                 }
               />
             </div>

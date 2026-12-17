@@ -330,6 +330,11 @@ def test_bnk_243_crd_fallback_health_security_and_canvas_routes(
         diag_codes = {d["code"] for d in h_body["diagnostics"]}
         assert {"missing_use_gateway_settings", "missing_tmm_k8s_routes"} <= diag_codes
 
+        # TMM_K8S_ROUTES configured as a CIDR list must NOT emit missing_tmm_k8s_routes
+        bnk_payload["classified_pods"]["tmm"][0]["env"] = {"TMM_K8S_ROUTES": "172.20.0.0/16,10.0.11.0/24"}
+        cidr_diag = {d["code"] for d in client.get(f"/api/k8s/clusters/{cl.id}/f5bnk/health?force=true", headers=_hdr(admin)).json()["diagnostics"]}
+        assert "missing_tmm_k8s_routes" not in cidr_diag
+
         c_resp = client.get(f"/api/k8s/clusters/{cl.id}/f5bnk/canvas", headers=_hdr(admin))
         assert c_resp.status_code == 200
         edges = {(e["source"].split("|")[2], e["target"].split("|")[2], e["status"]) for e in c_resp.json()["edges"]}
