@@ -120,6 +120,7 @@ def _serialize_upgrade(upgrade, db: Session | None = None) -> dict:
     from services.bnk_upgrade_service import (
         canonical_manifest_version,
         get_known_version_info,
+        is_split_flo_state,
         parse_version,
         resolve_upgrade_target_release,
     )
@@ -129,19 +130,23 @@ def _serialize_upgrade(upgrade, db: Session | None = None) -> dict:
     plan = upgrade.plan if isinstance(getattr(upgrade, "plan", None), list) else None
     from_bnk = upgrade.from_bnk_info if isinstance(getattr(upgrade, "from_bnk_info", None), dict) else {}
 
+    cne_mv = ((from_bnk.get("cne_instance") or {}) if isinstance(from_bnk.get("cne_instance"), dict) else {}).get(
+        "manifest_version"
+    )
+    split_from, canon_cne_from, _ = is_split_flo_state(
+        from_ver, cne_mv if isinstance(cne_mv, str) else None, db=db
+    )
     from_ga_label: str | None = None
-    if from_ver:
-        info = get_known_version_info(from_ver, db=db)
-        if info and isinstance(info.get("label"), str):
-            from_ga_label = info["label"]
-    if from_ga_label is None:
-        cne_mv = ((from_bnk.get("cne_instance") or {}) if isinstance(from_bnk.get("cne_instance"), dict) else {}).get(
-            "manifest_version"
-        )
-        if isinstance(cne_mv, str) and cne_mv.strip():
-            info = get_known_version_info(cne_mv.strip(), db=db)
+    for cand_from in (
+        (canon_cne_from, from_ver)
+        if split_from
+        else (from_ver, cne_mv.strip() if isinstance(cne_mv, str) else None)
+    ):
+        if isinstance(cand_from, str) and cand_from.strip():
+            info = get_known_version_info(cand_from.strip(), db=db)
             if info and isinstance(info.get("label"), str):
                 from_ga_label = info["label"]
+                break
 
     raw_target_mv: str | None = None
     if plan:
@@ -226,18 +231,48 @@ def get_available_versions(
 
     Returns known FLO chart versions with compatibility info.
     """
-    from services.bnk_upgrade_service import BnkUpgradeService
+    from services.bnk_upgrade_service import (
+        BnkUpgradeService,
+        canonical_manifest_version,
+        is_split_flo_state,
+    )
+
     service = BnkUpgradeService(db)
     versions, registry_error = service.get_available_versions(cluster_id)
 
-    # Also get current version for comparison
+    # Also get current version for comparison (reflecting CNEInstance baseline on split FLO upgrades)
     try:
         current = service.get_cluster_bnk_version(cluster_id)
     except Exception:
         current = {"flo_version": None}
 
+    effective_current = current.get("flo_version")
+    is_split, canon_cne, _ = is_split_flo_state(
+        effective_current,
+        current.get("manifest_version"),
+        db=db,
+    )
+    if is_split:
+        cne_ga = current.get("ga_label")
+        matched_ver = next(
+            (
+                v.get("version")
+                for v in versions
+                if (
+                    canonical_manifest_version(str(v.get("bnk_manifest_version") or "")) == canon_cne
+                    or (cne_ga and v.get("label") == cne_ga)
+                )
+                and v.get("version") != effective_current
+            ),
+            None,
+        )
+        effective_current = matched_ver or canon_cne
+
     return {
-        "current_version": current.get("flo_version"),
+        "current_version": effective_current,
+        "flo_version": current.get("flo_version"),
+        "manifest_version": current.get("manifest_version"),
+        "ga_label": current.get("ga_label"),
         "available_versions": versions,
         "registry_available": registry_error is None,
         "registry_error": registry_error,
