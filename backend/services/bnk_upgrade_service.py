@@ -591,6 +591,17 @@ def get_known_version_info(version: str, db: Session | None = None) -> dict | No
             logger.debug("Dynamic release metadata lookup skipped for %r: %s", version, exc)
 
     parsed = parse_version(version)
+    if len(parsed) >= 2 and parsed[0] == 2 and 3 <= parsed[1] <= 8:
+        if parsed[1] == 3:
+            return {"label": "BNK 2.3 GA", "min_k8s": "1.30", "max_k8s": "1.33"}
+        patch_num = parsed[2] if len(parsed) >= 3 else 0
+        label = (
+            f"BNK 2.{parsed[1]} GA"
+            if patch_num == 0
+            else f"BNK 2.{parsed[1]}.{patch_num} GA"
+        )
+        return {"label": label, "min_k8s": "1.32", "max_k8s": "1.35"}
+
     for vr in _VERSION_RANGES:
         if vr.min_version <= parsed < vr.max_version:
             return {
@@ -599,6 +610,61 @@ def get_known_version_info(version: str, db: Session | None = None) -> dict | No
                 "max_k8s": vr.max_k8s,
             }
     return None
+
+
+def resolve_manifest_version_for_selector(
+    selector: str | None,
+    db: Session | None = None,
+    resolved_release: object | None = None,
+) -> str:
+    """Resolve canonical BNK manifestVersion (e.g. '2.4.3') from a release row, FLO chart tag, or selector."""
+    if resolved_release is not None and getattr(resolved_release, "bnk_manifest_version", None):
+        return canonical_manifest_version(str(resolved_release.bnk_manifest_version))
+    if not selector or not isinstance(selector, str) or not selector.strip():
+        return ""
+    sel = selector.strip()
+    if isinstance(db, Session):
+        try:
+            from services.release_registry_service import ReleaseRegistryService
+
+            ga = ReleaseRegistryService(db).resolve_ga(flo_version=sel, manifest_version=sel)
+            if ga is not None and ga.manifest_version:
+                return canonical_manifest_version(ga.manifest_version)
+        except Exception:
+            pass
+        try:
+            rel = resolve_upgrade_target_release(db, sel)
+            if rel is not None and getattr(rel, "bnk_manifest_version", None):
+                return canonical_manifest_version(str(rel.bnk_manifest_version))
+        except Exception:
+            pass
+
+    known = get_known_version_info(sel, db=db)
+    if known and isinstance(known.get("label"), str):
+        m_lbl = re.search(r"BNK\s+(\d+\.\d+(?:\.\d+)?)", known["label"])
+        if m_lbl:
+            ver_s = m_lbl.group(1)
+            if ver_s.count(".") == 1 and parse_version(ver_s) >= (2, 4):
+                ver_s = f"{ver_s}.0"
+            return canonical_manifest_version(ver_s)
+
+    parsed = parse_version(sel)
+    if len(parsed) >= 2 and parsed[0] == 2 and parsed[1] <= 8:
+        return canonical_manifest_version(sel)
+    return ""
+
+
+def is_split_flo_state(
+    flo_version: str | None,
+    cne_manifest_version: str | None,
+    db: Session | None = None,
+) -> tuple[bool, str, str]:
+    """Return (is_split, canonical_cne_mv, canonical_flo_mv) when CNEInstance lags behind FLO."""
+    canon_cne = canonical_manifest_version(cne_manifest_version)
+    canon_flo = resolve_manifest_version_for_selector(flo_version, db=db)
+    if canon_cne and canon_flo and version_gt(canon_flo, canon_cne):
+        return True, canon_cne, canon_flo
+    return False, canon_cne, canon_flo
 
 
 # ==============================================================
@@ -685,12 +751,15 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
             existing.completed_at = datetime.now(UTC)
             self.db.flush()
 
-        # Scan cluster for current BNK state
-        scanner = ClusterScanner(self.db)
-        try:
-            scan_data = scanner.scan(cluster_id)
-        except Exception as e:
-            raise RuntimeError(f"Failed to scan cluster: {e}")
+        # Reuse recent cluster.bnk_info / scan (<60s) when cne_instance is populated to prevent 30s+ 504s
+        scan_data = self._get_recent_cluster_scan(cluster, max_age_seconds=60)
+        if scan_data is None:
+            scanner = ClusterScanner(self.db)
+            try:
+                scan_data = scanner.scan(cluster_id)
+            except Exception as e:
+                raise RuntimeError(f"Failed to scan cluster: {e}")
+            self._persist_recent_cluster_scan(cluster, scan_data)
 
         bnk_install = scan_data.get("bnk_install", {})
         current_version = detect_current_bnk_version(bnk_install)
@@ -784,20 +853,105 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
         self.db.commit()
         return upgrade
 
+    @staticmethod
+    def _parse_iso_utc(raw_ts: object) -> datetime | None:
+        if isinstance(raw_ts, datetime):
+            return raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            try:
+                parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+            except ValueError:
+                return None
+        return None
+
+    def _get_recent_cluster_scan(
+        self,
+        cluster: KubernetesCluster | None,
+        max_age_seconds: int = 60,
+    ) -> dict | None:
+        """Return recent (<60s) scan payload with populated cne_instance to avoid 30s+ synchronous rescans."""
+        if cluster is None:
+            return None
+        now = datetime.now(UTC)
+        last_synced = self._parse_iso_utc(getattr(cluster, "last_synced_at", None))
+        candidates: list[tuple[dict | None, dict | None, datetime | None]] = []
+
+        direct_bnk = getattr(cluster, "bnk_info", None)
+        if isinstance(direct_bnk, dict):
+            bi = direct_bnk.get("bnk_install") if isinstance(direct_bnk.get("bnk_install"), dict) else direct_bnk
+            ci = direct_bnk.get("cluster_info") if isinstance(direct_bnk.get("cluster_info"), dict) else None
+            ts = (
+                self._parse_iso_utc(direct_bnk.get("refreshed_at") or direct_bnk.get("scanned_at"))
+                or self._parse_iso_utc((direct_bnk.get("scan_metadata") or {}).get("scanned_at") if isinstance(direct_bnk.get("scan_metadata"), dict) else None)
+                or last_synced
+            )
+            candidates.append((bi, ci, ts))
+
+        meta = getattr(cluster, "meta_data", None)
+        if isinstance(meta, dict):
+            ls = meta.get("last_scan")
+            if isinstance(ls, dict) and isinstance(ls.get("bnk_install"), dict):
+                ts = (
+                    self._parse_iso_utc((ls.get("scan_metadata") or {}).get("scanned_at") if isinstance(ls.get("scan_metadata"), dict) else None)
+                    or self._parse_iso_utc(ls.get("scanned_at"))
+                    or last_synced
+                )
+                candidates.append((ls["bnk_install"], ls.get("cluster_info") if isinstance(ls.get("cluster_info"), dict) else None, ts))
+            m_bnk = meta.get("bnk_info")
+            if isinstance(m_bnk, dict):
+                bi = m_bnk.get("bnk_install") if isinstance(m_bnk.get("bnk_install"), dict) else m_bnk
+                ci = m_bnk.get("cluster_info") if isinstance(m_bnk.get("cluster_info"), dict) else None
+                ts = self._parse_iso_utc(m_bnk.get("refreshed_at") or meta.get("bnk_info_refreshed_at")) or last_synced
+                candidates.append((bi, ci, ts))
+
+        for bnk_inst, clust_info, ts_dt in candidates:
+            if not isinstance(bnk_inst, dict) or ts_dt is None:
+                continue
+            cne_inst = bnk_inst.get("cne_instance")
+            if not isinstance(cne_inst, dict) or not (cne_inst.get("name") or cne_inst.get("manifest_version")):
+                continue
+            if (now - ts_dt).total_seconds() <= max_age_seconds:
+                ver_fallback = getattr(cluster, "version", None)
+                resolved_ci = clust_info or ({"version": ver_fallback} if isinstance(ver_fallback, str) else {})
+                return {"bnk_install": bnk_inst, "cluster_info": resolved_ci}
+        return None
+
+    def _persist_recent_cluster_scan(self, cluster: KubernetesCluster | None, scan_data: dict) -> None:
+        """Persist fresh scan snapshot onto cluster.meta_data when backed by a real ORM row."""
+        raw_db = getattr(self, "db", None)
+        if cluster is None or not isinstance(raw_db, Session) or not isinstance(scan_data, dict):
+            return
+        raw_meta = getattr(cluster, "meta_data", None)
+        if raw_meta is not None and not isinstance(raw_meta, dict):
+            return
+        try:
+            from sqlalchemy.orm.attributes import flag_modified
+
+            meta = dict(raw_meta or {})
+            meta["last_scan"] = scan_data
+            if isinstance(scan_data.get("bnk_install"), dict):
+                meta["bnk_info"] = scan_data["bnk_install"]
+                meta["bnk_info_refreshed_at"] = datetime.now(UTC).isoformat()
+            cluster.meta_data = meta
+            flag_modified(cluster, "meta_data")
+            raw_db.flush()
+        except Exception as exc:
+            logger.debug("Skipping scan metadata cache write for cluster %s: %s", getattr(cluster, "id", None), exc)
+
     def get_available_versions(self, cluster_id: int | None = None) -> tuple[list[dict], str | None]:
         """
-        Return available FLO chart versions from the F5 OCI registry,
-        falling back to known BNK GA versions when the registry is unavailable.
-
-        Queries repo.f5.com/v2/charts/f5-lifecycle-operator/tags/list using
-        the cne_pull_secret credentials from the cluster's project.
-
-        Returns:
-            (versions, registry_error) — versions is a list of version dicts,
-            registry_error is None on success or a user-facing message on failure.
+        Return available BNK versions, preferring DB-cached BnkDeployableRelease metadata
+        before falling back to synchronous remote OCI registry queries or static GA ranges.
         """
         if cluster_id is None:
             return [], "No cluster specified — cannot query OCI registry"
+
+        db_obj = getattr(self, "db", None)
+        if isinstance(db_obj, Session):
+            db_versions = self._get_fallback_versions(db=db_obj)
+            if db_versions and any(v.get("source") == "catalog" for v in db_versions):
+                return db_versions, None
 
         try:
             versions = self._fetch_oci_versions(cluster_id)
@@ -805,13 +959,6 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
                 return versions, None
         except Exception as e:
             logger.warning(f"Failed to fetch versions from OCI registry: {e}")
-
-        # Prefer synced BnkDeployableRelease / BnkRelease catalog rows before static _VERSION_RANGES fallback
-        db_obj = getattr(self, "db", None)
-        if isinstance(db_obj, Session):
-            db_versions = self._get_fallback_versions(db=db_obj)
-            if db_versions and any(v.get("source") == "catalog" for v in db_versions):
-                return db_versions, None
 
         # Registry unavailable and no catalog rows — fall back to known versions
         fallback = self._get_fallback_versions()
@@ -1243,20 +1390,35 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
         """Get current BNK version info from cluster."""
         from services.release_registry_service import ReleaseRegistryService
 
+        db_session = self.db if isinstance(getattr(self, "db", None), Session) else None
+        cluster = (
+            db_session.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+            if db_session is not None
+            else None
+        )
         scanner = ClusterScanner(self.db)
         scan = scanner.scan(cluster_id)
+        if cluster is not None and db_session is not None:
+            self._persist_recent_cluster_scan(cluster, scan)
+            db_session.commit()
+
         bnk = scan.get("bnk_install", {})
         flo = bnk.get("flo", {})
         flo_version = detect_current_bnk_version(bnk)
+        cne_inst = bnk.get("cne_instance") or {}
+        cne_mv = cne_inst.get("manifest_version")
+        split_state, canon_cne_mv, _ = is_split_flo_state(flo_version, cne_mv, db=db_session)
 
-        # Prefer registry-driven GA label; fall back to in-code ranges for robustness
+        # Prefer registry-driven GA label; when CNEInstance lags FLO, reflect CNEInstance baseline
         ga_label: str | None = None
         min_k8s: str | None = None
         max_k8s: str | None = None
-        if flo_version:
+        lookup_flo = None if split_state else flo_version
+        lookup_mv = canon_cne_mv if split_state else None
+        if lookup_flo or lookup_mv:
             try:
                 registry_svc = ReleaseRegistryService(self.db)
-                ga_info = registry_svc.resolve_ga(flo_version=flo_version)
+                ga_info = registry_svc.resolve_ga(flo_version=lookup_flo, manifest_version=lookup_mv)
                 if ga_info:
                     ga_label = ga_info.label
                     min_k8s = ga_info.min_k8s
@@ -1265,13 +1427,12 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
                 logger.debug(f"Registry GA lookup failed, falling back to in-code ranges: {e}")
 
             if ga_label is None:
-                known = get_known_version_info(flo_version, db=self.db if isinstance(getattr(self, "db", None), Session) else None)
+                known = get_known_version_info(lookup_mv or lookup_flo or "", db=db_session)
                 if known:
                     ga_label = known["label"]
                     min_k8s = known.get("min_k8s")
                     max_k8s = known.get("max_k8s")
 
-        cne_inst = bnk.get("cne_instance") or {}
         crds_info = bnk.get("crds") or {}
         gateway_api = (scan.get("prerequisites") or {}).get("gateway_api")
 
@@ -1279,7 +1440,7 @@ class BnkUpgradeService(BnkUpgradePlanMixin, BnkUpgradeExecutionMixin):
             "status": bnk.get("status", "not_installed"),
             "health": bnk.get("health"),
             "flo_version": flo_version,
-            "manifest_version": cne_inst.get("manifest_version"),
+            "manifest_version": cne_mv,
             "ga_label": ga_label,
             "min_k8s": min_k8s,
             "max_k8s": max_k8s,

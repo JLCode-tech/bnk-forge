@@ -27,6 +27,7 @@ from services.bnk_upgrade_service import (
     get_known_version_info,
     is_unpinned_track_selector,
     parse_version,
+    resolve_manifest_version_for_selector,
     resolve_upgrade_target_release,
     version_eq,
     version_gt,
@@ -182,11 +183,31 @@ class BnkUpgradePlanMixin:
             }
         )
 
-        # 3. Target version must be different from current
+        # 3. Target version must be different from current (or completing a split FLO/CNEInstance upgrade)
         if current_version and effective_target_version:
             is_upgrade = version_gt(effective_target_version, current_version)
             is_same = version_eq(effective_target_version, current_version)
-            if is_same:
+            live_cne_mv = canonical_manifest_version(
+                str((bnk_install.get("cne_instance") or {}).get("manifest_version") or "")
+            )
+            target_mv = (
+                resolve_manifest_version_for_selector(target_version, db=db, resolved_release=rel)
+                or resolve_manifest_version_for_selector(effective_target_version, db=db, resolved_release=rel)
+            )
+            if is_same and live_cne_mv and target_mv and version_gt(target_mv, live_cne_mv):
+                checks.append(
+                    {
+                        "name": "version_change",
+                        "label": "Version Change",
+                        "status": "pass",
+                        "detail": (
+                            f"Complete split upgrade: FLO already at {current_version}, "
+                            f"CNEInstance {live_cne_mv} → {target_mv}"
+                        ),
+                        "critical": True,
+                    }
+                )
+            elif is_same:
                 checks.append(
                     {
                         "name": "version_change",
@@ -624,20 +645,7 @@ class BnkUpgradePlanMixin:
                     }
                 )
 
-        # Step 3: Wait for CRD migration
-        step += 1
-        plan.append(
-            {
-                "step": step,
-                "action": STEP_CRD_WAIT,
-                "label": "Wait for CRD installer to complete",
-                "module": None,
-                "phase": "crd_migration",
-                "timeout": 120,
-            }
-        )
-
-        # Step 4: Health gate — FLO pods ready
+        # Step 3: Health gate — FLO pods ready (controller rolls only after CNEInstance update)
         step += 1
         plan.append(
             {
@@ -646,12 +654,12 @@ class BnkUpgradePlanMixin:
                 "label": "Verify FLO pods healthy",
                 "module": None,
                 "phase": "flo_health",
-                "checks": ["flo_pods_ready", "controller_pods_ready"],
+                "checks": ["flo_pods_ready"],
                 "timeout": 120,
             }
         )
 
-        # Step 5: Re-apply CNEInstance
+        # Step 4: Re-apply CNEInstance BEFORE crd_wait so FLO reconciles manifestVersion and creates CNEManifest
         # cne_instance is explicit None on a helm/manual scan (no CNEInstance
         # CR), so `.get(k, {})` isn't enough — the key exists with value None.
         cne = bnk_install.get("cne_instance") or {}
@@ -665,13 +673,32 @@ class BnkUpgradePlanMixin:
                 "phase": "cneinstance_update",
                 "timeout": 300,
             }
-            if rel is not None and getattr(rel, "bnk_manifest_version", None):
+            canon_mv = (
+                resolve_manifest_version_for_selector(target_version, db=db, resolved_release=rel)
+                or resolve_manifest_version_for_selector(resolved_chart_version, db=db, resolved_release=rel)
+            )
+            if canon_mv and parse_version(canon_mv) >= (2, 4):
+                cne_step["manifest_version"] = canon_mv
+            elif rel is not None and getattr(rel, "bnk_manifest_version", None):
                 cne_step["manifest_version"] = canonical_manifest_version(
                     str(rel.bnk_manifest_version)
                 )
             plan.append(cne_step)
 
-        # Step 6: Health gate — TMM ready
+        # Step 5: Wait for CRD migration & FLO-generated CNEManifest
+        step += 1
+        plan.append(
+            {
+                "step": step,
+                "action": STEP_CRD_WAIT,
+                "label": "Wait for CRD installer to complete",
+                "module": None,
+                "phase": "crd_migration",
+                "timeout": 180,
+            }
+        )
+
+        # Step 6: Health gate — Controller + TMM ready (realistic 10m image pull + rolling restart timeout)
         step += 1
         plan.append(
             {
@@ -680,8 +707,8 @@ class BnkUpgradePlanMixin:
                 "label": "Verify TMM pods healthy (all containers ready)",
                 "module": None,
                 "phase": "tmm_health",
-                "checks": ["tmm_pods_ready", "tmm_containers_ready"],
-                "timeout": 300,
+                "checks": ["controller_pods_ready", "tmm_pods_ready", "tmm_containers_ready"],
+                "timeout": 600,
             }
         )
 
@@ -724,12 +751,13 @@ class BnkUpgradePlanMixin:
                 "phase": "post_upgrade",
                 "checks": [
                     "flo_pods_ready",
+                    "controller_pods_ready",
                     "tmm_pods_ready",
                     "tmm_containers_ready",
                     "vlans_programmed",
                     "gatewayclass_accepted",
                 ],
-                "timeout": 120,
+                "timeout": 180,
             }
         )
 
