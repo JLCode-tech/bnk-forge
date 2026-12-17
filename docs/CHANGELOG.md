@@ -4,6 +4,12 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.10.0 (2026-12-17) — minor bump
+
+- chore(release): promote staging to main for v4.10.0 (#68)
+- feat(bnk): ship BNK 2.4.3 frontend parity, builders, and CNEInstance Day-2 controls (#67)
+- feat(bnk): add BNK 2.4.3 CRD discovery, health, and security parity (#64)
+
 ## v4.9.3 (2026-12-17) — patch bump
 
 - Merge pull request #66 from JLCode-tech/staging
