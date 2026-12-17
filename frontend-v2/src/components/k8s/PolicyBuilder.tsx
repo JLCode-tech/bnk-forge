@@ -47,6 +47,9 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { refreshBnkData, useBnkData } from "@/hooks/k8s/useBnk";
+import { useRole } from "@/hooks/useRole";
+import { useAuthStore } from "@/stores/authStore";
+import { isBnk24Cluster } from "@/pages/f5bnk-parts/bnk-categories";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { notify } from "@/lib/notify";
@@ -59,6 +62,8 @@ import {
   extractResourceType,
   RULE_TEMPLATES,
   POLICY_TEMPLATES,
+  type BnkApiGeneration,
+  type ExtendedPolicyBuilderState,
 } from "@/lib/policy-yaml";
 import type {
   PolicyBuilderState,
@@ -90,7 +95,7 @@ function createEmptyRule(): PolicyBuilderRule {
   };
 }
 
-function createInitialState(namespace: string): PolicyBuilderState {
+function createInitialState(namespace: string): ExtendedPolicyBuilderState {
   return {
     mode: "create",
     policyType: "security",
@@ -760,17 +765,87 @@ function YamlPreview({ yaml, onClose }: { yaml: string; onClose: () => void }) {
 interface PolicyBuilderProps {
   clusterId: number;
   namespace?: string;
+  apiGeneration?: BnkApiGeneration;
+  canWrite?: boolean;
 }
 
-export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
+const EXTENSION_24_PRESETS: ReadonlyArray<{
+  label: string;
+  group: string;
+  kind: string;
+  defaultName: string;
+}> = [
+  {
+    label: "+ PersistenceProfile",
+    group: "k8s.f5net.com",
+    kind: "F5BigPersistenceProfile",
+    defaultName: "session-persistence",
+  },
+  {
+    label: "+ HTTPSetting",
+    group: "k8s.f5net.com",
+    kind: "F5BigHttpSetting",
+    defaultName: "default-http-setting",
+  },
+  {
+    label: "+ ClientSslSetting",
+    group: "k8s.f5net.com",
+    kind: "F5BigClientSslSetting",
+    defaultName: "default-clientssl",
+  },
+  {
+    label: "+ AIGatewayProfile",
+    group: "inference.k8s.f5.com",
+    kind: "AIGatewayProfile",
+    defaultName: "enterprise-ai-profile",
+  },
+  {
+    label: "+ AccessProfile",
+    group: "access.k8s.f5net.com",
+    kind: "F5BigAccessProfile",
+    defaultName: "zero-trust-access",
+  },
+];
+
+export function PolicyBuilder({
+  clusterId,
+  namespace,
+  apiGeneration,
+  canWrite,
+}: PolicyBuilderProps) {
   const queryClient = useQueryClient();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isOperator } = useRole();
+  const effectiveCanWrite = canWrite ?? (!currentUser || isOperator);
+
   const {
     data: bnkData,
     isLoading,
     error,
   } = useBnkData(clusterId, { namespace });
 
-  const [state, setState] = useState<PolicyBuilderState>(() =>
+  const resolvedGeneration: BnkApiGeneration = useMemo(() => {
+    if (apiGeneration) return apiGeneration;
+    const health = bnkData?.health as
+      | {
+          cneManifest?: { name?: string } | null;
+          dataPlane?: { cneInstance?: { version?: string } };
+          networking?: { infra?: { total?: number }; gatewaySettings?: number };
+        }
+      | undefined;
+    const cneVer = health?.dataPlane?.cneInstance?.version;
+    if (
+      (health?.networking?.infra?.total ?? 0) > 0 ||
+      (health?.networking?.gatewaySettings ?? 0) > 0 ||
+      Boolean(health?.cneManifest?.name)
+    ) {
+      return "2.4";
+    }
+    return isBnk24Cluster([], cneVer) ? "2.4" : "2.3";
+  }, [apiGeneration, bnkData?.health]);
+  const is24 = resolvedGeneration === "2.4";
+
+  const [state, setState] = useState<ExtendedPolicyBuilderState>(() =>
     createInitialState(namespace || "default"),
   );
   const [showPreview, setShowPreview] = useState(false);
@@ -804,9 +879,12 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
   }, [state.targetGateway, state.targetListener, state.name, existingPolicies]);
 
   // Handlers
-  const updateState = useCallback((partial: Partial<PolicyBuilderState>) => {
-    setState((prev) => ({ ...prev, ...partial }));
-  }, []);
+  const updateState = useCallback(
+    (partial: Partial<ExtendedPolicyBuilderState>) => {
+      setState((prev) => ({ ...prev, ...partial }));
+    },
+    [],
+  );
 
   const handleSelectTarget = useCallback(
     (gw: string, listener: string) => {
@@ -874,6 +952,19 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
     }));
   }, []);
 
+  const handleAddExtPreset = useCallback(
+    (group: string, kind: string, defaultName: string) => {
+      setState((prev) => ({
+        ...prev,
+        extensionRefs: [
+          ...prev.extensionRefs,
+          { group, kind, name: defaultName },
+        ],
+      }));
+    },
+    [],
+  );
+
   const handleRemoveExtRef = useCallback((index: number) => {
     setState((prev) => ({
       ...prev,
@@ -885,7 +976,13 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
   const validationErrors = useMemo(() => {
     const errors: string[] = [];
     if (!state.name) errors.push("Policy name is required");
-    if (!state.targetGateway) errors.push("Select a target gateway");
+    if (!state.targetGateway) {
+      errors.push(
+        state.policyType === "app"
+          ? "Specify target HTTPRoute or select gateway"
+          : "Select a target gateway",
+      );
+    }
     if (state.policyType === "security") {
       if (!state.firewallPolicyName)
         errors.push("Firewall policy name is required");
@@ -895,7 +992,7 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
         if (!r.name) errors.push(`Rule #${i + 1} needs a name`);
       });
     }
-    if (state.policyType === "network") {
+    if (state.policyType === "network" || state.policyType === "app") {
       if (state.extensionRefs.length === 0)
         errors.push("Add at least one extension reference");
     }
@@ -907,12 +1004,12 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
   // Generate YAML
   const generatedYaml = useMemo(() => {
     if (!isValid) return "";
-    return generatePolicyYaml(state);
-  }, [state, isValid]);
+    return generatePolicyYaml(state, { apiGeneration: resolvedGeneration });
+  }, [state, isValid, resolvedGeneration]);
 
   // Apply handler
   const handleApply = async (dryRun: boolean) => {
-    if (!isValid) return;
+    if (!isValid || !effectiveCanWrite) return;
     setIsApplying(true);
     try {
       const docs = splitYamlDocuments(generatedYaml);
@@ -996,6 +1093,20 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
             <Network className="h-3 w-3 inline mr-1" />
             Network
           </button>
+          {is24 && (
+            <button
+              onClick={() => updateState({ policyType: "app" })}
+              className={cn(
+                "px-3 py-1 rounded text-xs font-medium transition-colors",
+                state.policyType === "app"
+                  ? "bg-card text-foreground shadow-sm"
+                  : "text-muted-foreground",
+              )}
+            >
+              <Wand2 className="h-3 w-3 inline mr-1" />
+              App (2.4)
+            </button>
+          )}
         </div>
 
         {/* Name fields */}
@@ -1003,8 +1114,14 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
           <div>
             <label className="text-2xs font-medium opacity-60">
               {state.policyType === "security"
-                ? "BNKSecPolicy Name"
-                : "BNKNetPolicy Name"}
+                ? is24
+                  ? "SecPolicy Name"
+                  : "BNKSecPolicy Name"
+                : state.policyType === "app"
+                  ? "AppPolicy Name"
+                  : is24
+                    ? "NetPolicy Name"
+                    : "BNKNetPolicy Name"}
             </label>
             <Input
               value={state.name}
@@ -1013,7 +1130,7 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
               className="h-7 text-xs"
             />
           </div>
-          {state.policyType === "security" && (
+          {state.policyType === "security" ? (
             <div>
               <label className="text-2xs font-medium opacity-60">
                 F5BigFwPolicy Name
@@ -1027,8 +1144,24 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
                 className="h-7 text-xs"
               />
             </div>
-          )}
+          ) : state.policyType === "app" ? (
+            <div>
+              <label className="text-2xs font-medium opacity-60">
+                Target HTTPRoute Name
+              </label>
+              <Input
+                value={state.targetGateway}
+                onChange={(e) => updateState({ targetGateway: e.target.value })}
+                placeholder="llm-inference-route"
+                className="h-7 text-xs"
+              />
+            </div>
+          ) : null}
         </div>
+
+        <Badge variant="outline" className="text-2xs font-mono">
+          {is24 ? "gateway.k8s.f5.com" : "gateway.k8s.f5net.com"}
+        </Badge>
 
         {/* Target badge */}
         {state.targetGateway && (
@@ -1114,8 +1247,30 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
             </div>
           )}
 
-          {state.policyType === "network" && (
+          {(state.policyType === "network" || state.policyType === "app") && (
             <div className="p-3 space-y-2">
+              {is24 && (
+                <div className="flex flex-wrap gap-1 pb-2 border-b border-border">
+                  {EXTENSION_24_PRESETS.map((preset) => (
+                    <Button
+                      key={preset.kind}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-6 px-2 text-2xs"
+                      onClick={() =>
+                        handleAddExtPreset(
+                          preset.group,
+                          preset.kind,
+                          preset.defaultName,
+                        )
+                      }
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
+                </div>
+              )}
               {state.extensionRefs.length === 0 && (
                 <div className="text-center py-8">
                   <Network className="h-8 w-8 mx-auto mb-2 text-muted-foreground" />
@@ -1123,19 +1278,32 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
                     No extensions yet
                   </p>
                   <p className="text-2xs text-muted-foreground">
-                    Add iRules from the palette
+                    {is24
+                      ? "Add PersistenceProfile, *Setting, AIGatewayProfile, AccessProfile, or iRules"
+                      : "Add iRules from the palette"}
                   </p>
                 </div>
               )}
               {state.extensionRefs.map((ext, i) => (
                 <div
-                  key={`${ext.kind}-${ext.name}`}
+                  key={`${ext.kind}-${ext.name}-${i}`}
                   className="flex items-center gap-2 px-3 py-2 rounded border border-border bg-card"
                 >
                   <Code className="h-3.5 w-3.5 text-warning flex-shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <span className="text-xs font-medium">{ext.name}</span>
-                    <span className="text-2xs ml-2 text-muted-foreground">
+                  <div className="min-w-0 flex-1 flex items-center gap-2">
+                    <Input
+                      value={ext.name}
+                      onChange={(e) =>
+                        setState((prev) => ({
+                          ...prev,
+                          extensionRefs: prev.extensionRefs.map((item, idx) =>
+                            idx === i ? { ...item, name: e.target.value } : item,
+                          ),
+                        }))
+                      }
+                      className="h-6 text-xs max-w-[180px]"
+                    />
+                    <span className="text-2xs text-muted-foreground">
                       {ext.kind}
                     </span>
                   </div>
@@ -1162,7 +1330,7 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
             onAddIRule={handleAddIRule}
             iRules={iRules}
             extensionRefs={state.extensionRefs}
-            policyType={state.policyType}
+            policyType={state.policyType === "security" ? "security" : "network"}
           />
         </div>
       </div>
@@ -1191,25 +1359,33 @@ export function PolicyBuilder({ clusterId, namespace }: PolicyBuilderProps) {
           <Eye className="h-3.5 w-3.5" />
           Preview YAML
         </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-8 text-xs gap-1.5"
-          onClick={() => handleApply(true)}
-          disabled={!isValid || isApplying}
-        >
-          <Play className="h-3.5 w-3.5" />
-          Dry Run
-        </Button>
-        <Button
-          size="sm"
-          className="h-8 text-xs gap-1.5"
-          onClick={() => handleApply(false)}
-          disabled={!isValid || isApplying}
-        >
-          <Check className="h-3.5 w-3.5" />
-          Apply
-        </Button>
+        {effectiveCanWrite ? (
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs gap-1.5"
+              onClick={() => handleApply(true)}
+              disabled={!isValid || isApplying}
+            >
+              <Play className="h-3.5 w-3.5" />
+              Dry Run
+            </Button>
+            <Button
+              size="sm"
+              className="h-8 text-xs gap-1.5"
+              onClick={() => handleApply(false)}
+              disabled={!isValid || isApplying}
+            >
+              <Check className="h-3.5 w-3.5" />
+              Apply
+            </Button>
+          </>
+        ) : (
+          <Badge variant="outline" className="text-xs text-muted-foreground">
+            Read-only viewer mode
+          </Badge>
+        )}
       </div>
 
       {/* YAML Preview modal */}

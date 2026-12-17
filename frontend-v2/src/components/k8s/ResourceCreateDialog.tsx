@@ -14,6 +14,13 @@ import { YamlEditor } from "./YamlEditor";
 import { Loader2, FileCode } from "lucide-react";
 import { getCnfYamlTemplate } from "@/pages/cnf-parts/cnf-constants";
 
+interface ResourceCrdHint {
+  group: string;
+  version?: string | null;
+  kind: string;
+  namespaced?: boolean;
+}
+
 interface ResourceCreateDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -21,11 +28,73 @@ interface ResourceCreateDialogProps {
   isLoading?: boolean;
   resourceType?: string;
   namespace?: string;
+  crdInfo?: ResourceCrdHint | null;
+}
+
+const KNOWN_REGISTRY_GVK: Record<string, ResourceCrdHint> = {
+  secpolicy: { group: "gateway.k8s.f5.com", version: "v1alpha1", kind: "SecPolicy", namespaced: true },
+  netpolicy: { group: "gateway.k8s.f5.com", version: "v1alpha1", kind: "NetPolicy", namespaced: true },
+  apppolicy: { group: "gateway.k8s.f5.com", version: "v1alpha1", kind: "AppPolicy", namespaced: true },
+  infra: { group: "gateway.k8s.f5.com", version: "v1alpha1", kind: "Infra", namespaced: false },
+  gatewaysettings: { group: "gateway.k8s.f5.com", version: "v1alpha1", kind: "GatewaySettings", namespaced: true },
+  egressgateway: { group: "gateway.k8s.f5.com", version: "v1alpha1", kind: "EgressGateway", namespaced: true },
+  l4route_24: { group: "gateway.k8s.f5.com", version: "v1alpha1", kind: "L4Route", namespaced: true },
+  cnemanifest: { group: "k8s.f5.com", version: "v1", kind: "CNEManifest", namespaced: true },
+  observer: { group: "k8s.f5.com", version: "v1", kind: "Observer", namespaced: true },
+  license: { group: "k8s.f5.com", version: "v1", kind: "License", namespaced: true },
+  f5epp: { group: "k8s.f5.com", version: "v1", kind: "F5EPP", namespaced: true },
+  analyzer: { group: "k8s.f5.com", version: "v1", kind: "Analyzer", namespaced: true },
+  f5aianalyzer: { group: "k8s.f5net.com", version: "v1", kind: "F5BigAnalyzer", namespaced: true },
+  f5biganalyzer: { group: "k8s.f5net.com", version: "v1", kind: "F5BigAnalyzer", namespaced: true },
+  f5bigpersistenceprofile: { group: "k8s.f5net.com", version: "v1", kind: "F5BigPersistenceProfile", namespaced: true },
+  f5bigglobaloptions: { group: "k8s.f5net.com", version: "v1", kind: "F5BigGlobalOptions", namespaced: true },
+  f5virtualserver: { group: "k8s.f5net.com", version: "v1", kind: "F5VirtualServer", namespaced: true },
+  f5pool: { group: "k8s.f5net.com", version: "v1", kind: "Pool", namespaced: true },
+  vrf: { group: "k8s.f5net.com", version: "v1", kind: "Vrf", namespaced: true },
+  vxlan: { group: "k8s.f5net.com", version: "v1", kind: "F5SPKVxlan", namespaced: true },
+  gretunnel: { group: "k8s.f5net.com", version: "v1", kind: "F5BigGreTunnel", namespaced: true },
+  f5bigclientsslsetting: { group: "k8s.f5net.com", version: "v1", kind: "F5BigClientSslSetting", namespaced: true },
+  f5bigserversslsetting: { group: "k8s.f5net.com", version: "v1", kind: "F5BigServerSslSetting", namespaced: true },
+  f5bighttpsetting: { group: "k8s.f5net.com", version: "v1", kind: "F5BigHttpSetting", namespaced: true },
+  f5bighttp2setting: { group: "k8s.f5net.com", version: "v1", kind: "F5BigHttp2Setting", namespaced: true },
+  f5bigtcpsetting: { group: "k8s.f5net.com", version: "v1", kind: "F5BigTcpSetting", namespaced: true },
+  f5bigfastl4setting: { group: "k8s.f5net.com", version: "v1", kind: "F5BigFastl4Setting", namespaced: true },
+  f5bigudpsetting: { group: "k8s.f5net.com", version: "v1", kind: "F5BigUdpSetting", namespaced: true },
+  backendtlspolicy: { group: "gateway.networking.k8s.io", version: "v1alpha3", kind: "BackendTLSPolicy", namespaced: true },
+  inferencepool: { group: "inference.networking.k8s.io", version: "v1", kind: "InferencePool", namespaced: true },
+  inferencemodelrewrite: { group: "inference.networking.k8s.io", version: "v1alpha2", kind: "InferenceModelRewrite", namespaced: true },
+  inferenceobjective: { group: "inference.networking.x-k8s.io", version: "v1alpha2", kind: "InferenceObjective", namespaced: true },
+  inferencepoolimport: { group: "inference.networking.x-k8s.io", version: "v1alpha1", kind: "InferencePoolImport", namespaced: true },
+  globalroutingconfig: { group: "routing.f5.com", version: "v1", kind: "GlobalRoutingConfig", namespaced: true },
+  routingconfig: { group: "routing.f5.com", version: "v1", kind: "RoutingConfig", namespaced: true },
+  routingtemplate: { group: "routing.f5.com", version: "v1", kind: "RoutingTemplate", namespaced: true },
+  accesspolicymanagement: { group: "access.k8s.f5net.com", version: "v1", kind: "AccessPolicyManagement", namespaced: true },
+  f5bigaccessprofile: { group: "access.k8s.f5net.com", version: "v1", kind: "F5BigAccessProfile", namespaced: true },
+  f5bigaccessaccesspolicy: { group: "access.k8s.f5net.com", version: "v1", kind: "F5BigAccessAccessPolicy", namespaced: true },
+  f5bigaccessoauthserver: { group: "access.k8s.f5net.com", version: "v1", kind: "F5BigAccessOauthServer", namespaced: true },
+  f5bigaccessoauthprovider: { group: "access.k8s.f5net.com", version: "v1", kind: "F5BigAccessOauthProvider", namespaced: true },
+  f5bigaccessjwtconfig: { group: "access.k8s.f5net.com", version: "v1", kind: "F5BigAccessJwtConfig", namespaced: true },
+  f5bigaccesssamlserver: { group: "access.k8s.f5net.com", version: "v1", kind: "F5BigAccessSamlServer", namespaced: true },
+  f5bigoauthjwkconfig: { group: "access.k8s.f5net.com", version: "v1", kind: "F5BigOauthJwkConfig", namespaced: true },
+};
+
+function buildMinimalCrdYaml(
+  hint: ResourceCrdHint,
+  namespace: string,
+): string {
+  const ver = hint.version || "v1";
+  const apiVersion = hint.group ? `${hint.group}/${ver}` : ver;
+  const resourceSlug = hint.kind
+    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+    .toLowerCase();
+  const nsLine = hint.namespaced === false ? "" : `\n  namespace: ${namespace}`;
+  return `apiVersion: ${apiVersion}\nkind: ${hint.kind}\nmetadata:\n  name: my-${resourceSlug}${nsLine}\nspec: {}`;
 }
 
 const getDefaultYaml = (
   resourceType: string = "pod",
   namespace: string = "default",
+  crdInfo?: ResourceCrdHint | null,
 ) => {
   const cnfTemplate = getCnfYamlTemplate(resourceType, namespace);
   if (cnfTemplate) return cnfTemplate;
@@ -223,7 +292,7 @@ spec:
     - name: my-service
       port: 53`,
 
-    tlsroute: `apiVersion: gateway.networking.k8s.io/v1alpha2
+    tlsroute: `apiVersion: gateway.networking.k8s.io/v1alpha3
 kind: TLSRoute
 metadata:
   name: my-tlsroute
@@ -714,7 +783,31 @@ spec:
   #   - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`,
   };
 
-  return templates[resourceType] || templates.pod;
+  const normalized = resourceType.trim().toLowerCase();
+  if (templates[normalized]) return templates[normalized];
+  if (crdInfo) return buildMinimalCrdYaml(crdInfo, namespace);
+  if (KNOWN_REGISTRY_GVK[normalized]) {
+    return buildMinimalCrdYaml(KNOWN_REGISTRY_GVK[normalized], namespace);
+  }
+  if (normalized.includes(".")) {
+    const dotIdx = normalized.indexOf(".");
+    const plural = normalized.slice(0, dotIdx);
+    const group = normalized.slice(dotIdx + 1);
+    const singular = plural.endsWith("ies")
+      ? `${plural.slice(0, -3)}y`
+      : plural.endsWith("s")
+        ? plural.slice(0, -1)
+        : plural;
+    const guessedKind = singular
+      .split(/[-_]/)
+      .map((seg) => seg.charAt(0).toUpperCase() + seg.slice(1))
+      .join("");
+    return buildMinimalCrdYaml(
+      { group, version: "v1", kind: guessedKind, namespaced: true },
+      namespace,
+    );
+  }
+  return templates.pod;
 };
 
 export function ResourceCreateDialog({
@@ -724,18 +817,19 @@ export function ResourceCreateDialog({
   isLoading = false,
   resourceType = "pod",
   namespace = "default",
+  crdInfo = null,
 }: ResourceCreateDialogProps) {
   const [resourceYaml, setResourceYaml] = useState(
-    getDefaultYaml(resourceType, namespace),
+    getDefaultYaml(resourceType, namespace, crdInfo),
   );
   const [dryRun, setDryRun] = useState(false);
 
   // Update YAML when resourceType or namespace changes
   useEffect(() => {
     if (open) {
-      setResourceYaml(getDefaultYaml(resourceType, namespace));
+      setResourceYaml(getDefaultYaml(resourceType, namespace, crdInfo));
     }
-  }, [resourceType, namespace, open]);
+  }, [resourceType, namespace, crdInfo, open]);
 
   const handleSubmit = () => {
     onSubmit(resourceYaml, dryRun);

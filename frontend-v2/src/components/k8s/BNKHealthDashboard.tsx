@@ -451,7 +451,7 @@ export function BNKHealthDashboard({
       });
     }
 
-    // Networking — BNK 2.4 Infra (networks and IPAM pools that replace F5SPKVlan)
+    // Networking — BNK 2.4 Infra (networks, VRFs, VXLAN, static routes, IPAM pools)
     const infra = health.networking?.infra;
     if (infra && infra.total > 0) {
       cards.push({
@@ -466,17 +466,117 @@ export function BNKHealthDashboard({
         nodes: [],
         children: (
           <>
-            {infra.details.map((item) => (
+            {infra.details.map((item) => {
+              const ext = item as unknown as {
+                name: string;
+                programmed: boolean;
+                networks: number;
+                ipams: number;
+                vrfs?: number;
+                vxlan?: number;
+                staticRoutes?: number;
+                networkAttachments?: number;
+              };
+              const extras = [
+                ext.vrfs ? `${ext.vrfs} VRFs` : null,
+                ext.vxlan ? `${ext.vxlan} VXLAN` : null,
+                ext.staticRoutes ? `${ext.staticRoutes} routes` : null,
+                ext.networkAttachments ? `${ext.networkAttachments} NADs` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <div
+                  key={item.name}
+                  className="space-y-0.5 text-xs text-muted-foreground"
+                >
+                  <div className="flex items-center justify-between">
+                    <span>
+                      {item.name}
+                      {item.programmed ? "" : " (not programmed)"}
+                    </span>
+                    <span className="font-mono">
+                      {item.networks} networks · {item.ipams} IPAM pools
+                    </span>
+                  </div>
+                  {extras && (
+                    <div className="font-mono text-2xs text-muted-foreground/80">
+                      {extras}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </>
+        ),
+      });
+    }
+
+    // Networking — BNK 2.4 GatewaySettings & EgressGateways
+    const extHealth = health as unknown as {
+      networking?: {
+        gatewaySettings?: number;
+        gatewaySettingsHealth?: {
+          total?: number;
+          programmed?: number;
+          severity?: HealthSeverity;
+          explanation?: string;
+        };
+        egressGateways?: number;
+        egressGatewaysHealth?: {
+          total?: number;
+          programmed?: number;
+          severity?: HealthSeverity;
+        };
+      };
+      networkingDetails?: {
+        gatewaySettings?: Array<{
+          name: string;
+          sourceNATPools?: number;
+          egressConfigs?: number;
+          programmed?: boolean;
+        }>;
+      };
+    };
+    const gwSettingsTotal =
+      extHealth.networking?.gatewaySettingsHealth?.total ??
+      extHealth.networking?.gatewaySettings ??
+      0;
+    const egressGwTotal =
+      extHealth.networking?.egressGatewaysHealth?.total ??
+      extHealth.networking?.egressGateways ??
+      0;
+    if (gwSettingsTotal > 0 || egressGwTotal > 0) {
+      const gwProg =
+        extHealth.networking?.gatewaySettingsHealth?.programmed ??
+        gwSettingsTotal;
+      const gwSev =
+        extHealth.networking?.gatewaySettingsHealth?.severity ?? "healthy";
+      const gwDetails = extHealth.networkingDetails?.gatewaySettings ?? [];
+      cards.push({
+        name: "GatewaySettings & Egress",
+        severity: gwSev,
+        summary: `${gwProg}/${gwSettingsTotal} GatewaySettings · ${egressGwTotal} EgressGateways`,
+        explanation:
+          extHealth.networking?.gatewaySettingsHealth?.explanation ||
+          "BNK 2.4 GatewaySettings and EgressGateway resources manage listener infrastructure, SNAT pools, and outbound steering.",
+        podDetails: [],
+        remediationActions: [],
+        namespaces: [],
+        zones: [],
+        nodes: [],
+        children: (
+          <>
+            <StatRow label="GatewaySettings" value={gwProg} total={gwSettingsTotal} />
+            <StatRow label="EgressGateways" value={egressGwTotal} />
+            {gwDetails.map((gs) => (
               <div
-                key={item.name}
+                key={gs.name}
                 className="flex items-center justify-between text-xs text-muted-foreground"
               >
-                <span>
-                  {item.name}
-                  {item.programmed ? "" : " (not programmed)"}
-                </span>
+                <span className="font-mono">{gs.name}</span>
                 <span className="font-mono">
-                  {item.networks} networks · {item.ipams} IPAM pools
+                  {gs.sourceNATPools ?? 0} SNAT · {gs.egressConfigs ?? 0} egress
                 </span>
               </div>
             ))}
@@ -661,6 +761,101 @@ export function BNKHealthDashboard({
           </Button>
         </div>
       </div>
+
+      {/* CNEManifest BOM Summary & Wave 3A Quirk Diagnostics */}
+      {(() => {
+        const ext = health as unknown as {
+          cneManifest?: {
+            name?: string;
+            version?: string;
+            chartsCount?: number;
+            imagesCount?: number;
+            keyVersions?: Record<string, string>;
+          } | null;
+          diagnostics?: Array<{
+            code: string;
+            severity: string;
+            component?: string;
+            message: string;
+          }>;
+        };
+        const manifest = ext.cneManifest;
+        const diagnostics = ext.diagnostics ?? [];
+        return (
+          <>
+            {manifest && (manifest.name || manifest.version) && (
+              <div className="rounded-lg border border-border bg-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <span>CNEManifest Release BOM</span>
+                    {manifest.name && (
+                      <code className="text-xs font-mono text-muted-foreground">
+                        {manifest.name}
+                      </code>
+                    )}
+                    {manifest.version && (
+                      <Badge variant="outline" className="text-2xs font-mono">
+                        v{manifest.version.replace(/^v/, "")}
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {manifest.chartsCount ?? 0} Helm charts ·{" "}
+                    {manifest.imagesCount ?? 0} container images verified in BOM
+                  </p>
+                </div>
+                {manifest.keyVersions &&
+                  Object.keys(manifest.keyVersions).length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {Object.entries(manifest.keyVersions)
+                        .slice(0, 5)
+                        .map(([k, v]) => (
+                          <Badge
+                            key={k}
+                            variant="outline"
+                            className="text-2xs font-mono"
+                          >
+                            {k}: {v}
+                          </Badge>
+                        ))}
+                    </div>
+                  )}
+              </div>
+            )}
+
+            {diagnostics.length > 0 && (
+              <div className="rounded-lg border border-warning/40 bg-warning/10 p-3.5 space-y-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-warning">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>BNK 2.4 Data-Plane Configuration Diagnostics</span>
+                </div>
+                <div className="space-y-1.5">
+                  {diagnostics.map((diag, idx) => (
+                    <div
+                      key={`${diag.code}-${idx}`}
+                      className="flex flex-wrap items-start justify-between gap-2 text-xs"
+                    >
+                      <div className="space-x-2">
+                        <Badge variant="outline" className="text-2xs font-mono">
+                          {diag.code}
+                        </Badge>
+                        <span className="text-foreground/90">
+                          {diag.message}
+                        </span>
+                      </div>
+                      {diag.component && (
+                        <code className="text-2xs font-mono text-muted-foreground">
+                          {diag.component}
+                        </code>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        );
+      })()}
 
       {/* License Status Card — K8S-UX-010 */}
       <LicenseStatusCard clusterId={clusterId} />

@@ -27,6 +27,8 @@ import { ErrorState } from "@/components/ui/error-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ResourceViewTabs } from "@/components/layout/ResourceViewTabs";
 import { CollapsibleInnerSidebar } from "@/components/layout/InnerSidebar";
+import { useRole } from "@/hooks/useRole";
+import { useAuthStore } from "@/stores/authStore";
 import { cn } from "@/lib/utils";
 import {
   Globe,
@@ -935,6 +937,9 @@ function CompareResult({ result }: { result: FleetCompareResult }) {
 
 function OverviewView({ fleetId }: { fleetId?: number }) {
   const navigate = useNavigate();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isOperator } = useRole();
+  const canWrite = !currentUser || isOperator;
 
   const {
     data: fleet,
@@ -1220,7 +1225,7 @@ function OverviewView({ fleetId }: { fleetId?: number }) {
               Compare selected
             </Button>
           )}
-          {!fleetId && operators.length >= 2 && (
+          {!fleetId && canWrite && operators.length >= 2 && (
             <Button
               variant="outline"
               size="sm"
@@ -1230,7 +1235,7 @@ function OverviewView({ fleetId }: { fleetId?: number }) {
               Promote config
             </Button>
           )}
-          {!fleetId && (
+          {!fleetId && canWrite && (
             <Button
               variant="default"
               size="sm"
@@ -1326,7 +1331,7 @@ function OverviewView({ fleetId }: { fleetId?: number }) {
               : "Add a Kubernetes cluster to see fleet health. Clusters are queried directly via kubeconfig — no operator installation required."
           }
           action={
-            !fleetId
+            !fleetId && canWrite
               ? {
                   label: "Add your first cluster",
                   onClick: () => setShowAddCluster(true),
@@ -4186,6 +4191,9 @@ function FleetsView() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isOperator } = useRole();
+  const canWrite = !currentUser || isOperator;
 
   const { data: targets, isLoading } = useFleetTargets();
   const createTarget = useCreateFleetTarget();
@@ -4314,25 +4322,27 @@ function FleetsView() {
               </Badge>
             )}
           </div>
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 text-xs gap-1"
-              onClick={() => setSaveConfigFleetId(-1)}
-            >
-              <FileCode className="w-3 h-3" />
-              New Config
-            </Button>
-            <Button
-              size="sm"
-              className="h-7 text-xs gap-1"
-              onClick={() => setShowCreateForm(!showCreateForm)}
-            >
-              <Plus className="w-3 h-3" />
-              New Fleet
-            </Button>
-          </div>
+          {canWrite && (
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs gap-1"
+                onClick={() => setSaveConfigFleetId(-1)}
+              >
+                <FileCode className="w-3 h-3" />
+                New Config
+              </Button>
+              <Button
+                size="sm"
+                className="h-7 text-xs gap-1"
+                onClick={() => setShowCreateForm(!showCreateForm)}
+              >
+                <Plus className="w-3 h-3" />
+                New Fleet
+              </Button>
+            </div>
+          )}
         </div>
 
         {/* Create form */}
@@ -4686,11 +4696,13 @@ export default function Fleet() {
   const urlView =
     rawView === "operators"
       ? "overview"
-      : rawView === "inventory" ||
-          rawView === "bulkops" ||
-          rawView === "compliance"
-        ? "fleets"
-        : rawView;
+      : rawView === "bnk-resources"
+        ? "bnk"
+        : rawView === "inventory" ||
+            rawView === "bulkops" ||
+            rawView === "compliance"
+          ? "fleets"
+          : rawView;
   const initialView: FleetView =
     urlView && VALID_VIEWS.includes(urlView as FleetView)
       ? (urlView as FleetView)

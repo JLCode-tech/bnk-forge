@@ -30,7 +30,9 @@ F5_GATEWAY_LEGACY_GROUP = "gateway.k8s.f5net.com"
 F5_NET_GROUP = "k8s.f5net.com"
 F5_K8S_GROUP = "k8s.f5.com"
 INFERENCE_GROUP = "inference.networking.k8s.io"
+GAIE_X_GROUP = "inference.networking.x-k8s.io"
 F5_INFERENCE_GROUP = "inference.k8s.f5.com"
+F5_ACCESS_GROUP = "access.k8s.f5net.com"
 
 # Resource types (``fetch_all_bnk_data`` keys) the Canvas draws or resolves references against.
 CANVAS_RESOURCE_TYPES: list[str] = [
@@ -41,6 +43,7 @@ CANVAS_RESOURCE_TYPES: list[str] = [
     "tcproute",
     "udproute",
     "tlsroute",
+    "backendtlspolicy",
     "l4route",
     "l4route_24",
     "referencegrant",
@@ -52,7 +55,20 @@ CANVAS_RESOURCE_TYPES: list[str] = [
     "netpolicy",
     "bnksecpolicy",
     "bnknetpolicy",
+    "aitenant",
+    "aicredential",
+    "aiprovider",
+    "aimodel",
     "aigatewayprofile",
+    "aigateway",
+    "accesspolicymanagement",
+    "f5bigaccessprofile",
+    "f5bigaccessaccesspolicy",
+    "f5bigaccessoauthserver",
+    "f5bigaccessoauthprovider",
+    "f5bigaccessjwtconfig",
+    "f5bigaccesssamlserver",
+    "f5bigoauthjwkconfig",
     "f5bigfwpolicy",
     "f5bigcneirule",
     "f5bigcneaddresslist",
@@ -66,6 +82,7 @@ CANVAS_RESOURCE_TYPES: list[str] = [
     "f5spksnatpool",
     "f5spkegress",
     "inferencepool",
+    "inferenceobjective",
     "f5epp",
     "f5bnkgateway",
     "service",
@@ -92,7 +109,7 @@ POLICY_KINDS = {
     (F5_GATEWAY_LEGACY_GROUP, "BNKNetPolicy"),
     (F5_GATEWAY_LEGACY_GROUP, "BNKSecPolicy"),
 }
-CLUSTER_SCOPED_KINDS = {"GatewayClass", "ClusterIssuer"}
+CLUSTER_SCOPED_KINDS = {"GatewayClass", "ClusterIssuer", "AITenant", "CNEManifest"}
 
 # Gateway API listener defaults (attachment.go): route kinds a protocol accepts when allowedRoutes.kinds is
 # empty. Protocols outside this table are implementation-specific and are not checked.
@@ -398,7 +415,10 @@ def _refs(resource: _Resource, index: "_Index") -> list[_Ref]:
         )
 
     elif (group, kind) in POLICY_KINDS:
-        for i, target in enumerate(_maps(spec.get("targetRefs"))):
+        raw_targets = _maps(spec.get("targetRefs"))
+        if not raw_targets and isinstance(spec.get("targetRef"), dict):
+            raw_targets = [_map(spec.get("targetRef"))]
+        for i, target in enumerate(raw_targets):
             add(
                 _str(target.get("group")) or GATEWAY_GROUP,
                 _str(target.get("kind")) or "Gateway",
@@ -410,14 +430,164 @@ def _refs(resource: _Resource, index: "_Index") -> list[_Ref]:
                 label=_str(target.get("sectionName")),
             )
         for i, ext in enumerate(_maps(spec.get("extensionRefs"))):
+            ext_kind = _str(ext.get("kind"))
+            default_ext_group = (
+                F5_INFERENCE_GROUP
+                if ext_kind == "AIGatewayProfile"
+                else F5_ACCESS_GROUP
+                if ext_kind.startswith("F5BigAccess")
+                else F5_NET_GROUP
+            )
             add(
-                _str(ext.get("group")) or F5_NET_GROUP,
-                _str(ext.get("kind")),
-                "",
+                _str(ext.get("group")) or default_ext_group,
+                ext_kind,
+                _str(ext.get("namespace")),
                 _str(ext.get("name")),
                 f"spec.extensionRefs[{i}]",
                 "configuration",
                 "BIG-IP Next policy uses this extension configuration.",
+            )
+
+    elif group == GATEWAY_GROUP and kind == "BackendTLSPolicy":
+        for i, target in enumerate(_maps(spec.get("targetRefs"))):
+            add(
+                _str(target.get("group")),
+                _str(target.get("kind")) or "Service",
+                _str(target.get("namespace")),
+                _str(target.get("name")),
+                f"spec.targetRefs[{i}]",
+                "tls",
+                "BackendTLSPolicy configures backend TLS for this Service.",
+                label=_str(target.get("sectionName")),
+            )
+
+    elif group == GAIE_X_GROUP and kind == "InferenceObjective":
+        pool = _map(spec.get("poolRef"))
+        add(
+            _str(pool.get("group")) or INFERENCE_GROUP,
+            _str(pool.get("kind")) or "InferencePool",
+            _str(pool.get("namespace")),
+            _str(pool.get("name")),
+            "spec.poolRef",
+            "configuration",
+            "InferenceObjective sets priority and SLO targets on this InferencePool.",
+        )
+
+    elif group == F5_INFERENCE_GROUP and kind in ("AIGatewayProfile", "AIModel", "AIProvider", "AICredential"):
+        raw_tenant = spec.get("tenantRef")
+        t_name = _str(raw_tenant.get("name")) if isinstance(raw_tenant, dict) else _str(raw_tenant)
+        add(
+            F5_INFERENCE_GROUP,
+            "AITenant",
+            "",
+            t_name,
+            "spec.tenantRef",
+            "configuration",
+            f"{kind} belongs to this AI Tenant.",
+        )
+        if kind == "AIGatewayProfile":
+            for i, mref in enumerate(_maps(_map(spec.get("modelRouting")).get("modelRefs") or spec.get("modelRefs"))):
+                add(
+                    _str(mref.get("group")) or F5_INFERENCE_GROUP,
+                    _str(mref.get("kind")) or "AIModel",
+                    _str(mref.get("namespace")),
+                    _str(mref.get("name")),
+                    f"spec.modelRefs[{i}]",
+                    "configuration",
+                    "AIGatewayProfile routes inference traffic to this AIModel.",
+                )
+        elif kind == "AIModel":
+            p_ref = spec.get("providerRef")
+            p_name = _str(p_ref.get("name")) if isinstance(p_ref, dict) else _str(p_ref)
+            add(F5_INFERENCE_GROUP, "AIProvider", "", p_name, "spec.providerRef", "backend", "AIModel uses this AIProvider.")
+            for i, dep in enumerate(_maps(spec.get("deployments"))):
+                dp_ref = dep.get("providerRef") or dep.get("provider")
+                dp_name = _str(dp_ref.get("name")) if isinstance(dp_ref, dict) else _str(dp_ref)
+                dp_ns = _str(dp_ref.get("namespace")) if isinstance(dp_ref, dict) else ""
+                add(
+                    F5_INFERENCE_GROUP,
+                    "AIProvider",
+                    dp_ns,
+                    dp_name,
+                    f"spec.deployments[{i}].providerRef",
+                    "backend",
+                    "AIModel deployment targets this AIProvider.",
+                )
+        elif kind == "AIProvider":
+            c_ref = spec.get("credentialRef")
+            c_name = _str(c_ref.get("name")) if isinstance(c_ref, dict) else _str(c_ref)
+            c_ns = _str(c_ref.get("namespace")) if isinstance(c_ref, dict) else ""
+            add(
+                F5_INFERENCE_GROUP,
+                "AICredential",
+                c_ns,
+                c_name,
+                "spec.credentialRef",
+                "authentication",
+                "AIProvider authenticates with this AICredential.",
+            )
+        elif kind == "AICredential":
+            s_ref = _map(spec.get("secretRef"))
+            add(
+                "",
+                "Secret",
+                _str(s_ref.get("namespace")),
+                _str(s_ref.get("name")),
+                "spec.secretRef",
+                "authentication",
+                "AICredential reads upstream API credentials from this Secret (metadata only).",
+            )
+
+    elif kind == "AIGateway" and group in (F5_K8S_GROUP, F5_INFERENCE_GROUP):
+        gw_ref = _map(spec.get("gatewayRef"))
+        add(
+            _str(gw_ref.get("group")) or GATEWAY_GROUP,
+            _str(gw_ref.get("kind")) or "Gateway",
+            _str(gw_ref.get("namespace")),
+            _str(gw_ref.get("name")),
+            "spec.gatewayRef",
+            "parent",
+            "AIGateway runtime binds to this Gateway.",
+        )
+
+    elif group == F5_ACCESS_GROUP:
+        if kind == "F5BigAccessProfile":
+            for fld, tgt_kind, tgt_grp in (
+                ("accessPolicy", "F5BigAccessAccessPolicy", F5_ACCESS_GROUP),
+                ("accessPolicyRef", "F5BigAccessAccessPolicy", F5_ACCESS_GROUP),
+                ("jwtConfig", "F5BigAccessJwtConfig", F5_ACCESS_GROUP),
+                ("jwtConfigRef", "F5BigAccessJwtConfig", F5_ACCESS_GROUP),
+                ("oauthServerRef", "F5BigAccessOauthServer", F5_ACCESS_GROUP),
+                ("samlServerRef", "F5BigAccessSamlServer", F5_ACCESS_GROUP),
+            ):
+                raw_r = spec.get(fld)
+                r_name = _str(raw_r.get("name")) if isinstance(raw_r, dict) else _str(raw_r)
+                r_ns = _str(raw_r.get("namespace")) if isinstance(raw_r, dict) else ""
+                add(tgt_grp, tgt_kind, r_ns, r_name, f"spec.{fld}", "configuration", f"F5BigAccessProfile uses {tgt_kind}.")
+        elif kind == "F5BigAccessOauthServer":
+            for fld in ("providerRef", "oauthProvider"):
+                raw_p = spec.get(fld)
+                p_name = _str(raw_p.get("name")) if isinstance(raw_p, dict) else _str(raw_p)
+                add(
+                    F5_ACCESS_GROUP,
+                    "F5BigAccessOauthProvider",
+                    "",
+                    p_name,
+                    f"spec.{fld}",
+                    "configuration",
+                    "OAuth server delegates identity federation to this provider.",
+                )
+        elif kind == "F5BigAccessJwtConfig":
+            raw_jwk = spec.get("jwkConfigRef") or spec.get("oauthJwkConfig")
+            jwk_name = _str(raw_jwk.get("name")) if isinstance(raw_jwk, dict) else _str(raw_jwk)
+            add(
+                F5_NET_GROUP,
+                "F5BigOauthJwkConfig",
+                "",
+                jwk_name,
+                "spec.jwkConfigRef",
+                "authentication",
+                "JWT config verifies signatures with this F5BigOauthJwkConfig.",
             )
 
     elif group == F5_GATEWAY_GROUP and kind == "EgressGateway":
@@ -1408,6 +1578,13 @@ def _facts(resource: _Resource) -> list[dict[str, str]]:
         add("addresses", [_str(a) for a in _list(spec.get("addresses"))])
     elif kind == "F5BigCnePortlist":
         add("ports", [_num(p) or _str(p) for p in _list(spec.get("ports"))])
+    elif kind == "AIGatewayProfile":
+        add("features", [f for f in ("auth", "failover", "promptCache") if spec.get(f)])
+    elif kind == "AIProvider":
+        add("type", _str(spec.get("type") or spec.get("providerType")))
+        add("endpoint", _str(spec.get("endpoint") or spec.get("baseUrl")))
+    elif kind == "AIModel":
+        add("model", _str(spec.get("modelName") or spec.get("model")))
     return [{"label": label, "value": value} for label, value in facts]
 
 

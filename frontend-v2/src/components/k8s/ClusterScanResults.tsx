@@ -606,7 +606,7 @@ export function ClusterScanResults({
                       </p>
                     )}
                   </div>
-                  {isHugePagesDeploy && (
+                  {isHugePagesDeploy && canExplore && (
                     <Button
                       size="sm"
                       variant="default"
@@ -1800,6 +1800,9 @@ const confidenceConfig: Record<ConfidenceLevel, { color: string }> = {
 };
 
 function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
+  const currentUser = useAuthStore((s) => s.user);
+  const { canExploreCluster } = useRole();
+  const canGeneratePlan = !currentUser || canExploreCluster;
   const planMutation = useAdaptiveModulePlan();
   const { data: bnkReleasesData } = useBnkReleases(true);
   const [selectedTemplate, setSelectedTemplate] = useState<string>("");
@@ -1885,23 +1888,29 @@ function DeploymentPlanSection({ clusterId }: { clusterId: number }) {
               ))}
             </SelectContent>
           </Select>
-          <Button
-            size="sm"
-            onClick={handleGeneratePlan}
-            disabled={isLoading}
-            className="h-8"
-          >
-            {isLoading ? (
-              <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-            ) : (
-              <Zap className="h-3.5 w-3.5 mr-1.5" />
-            )}
-            {isLoading
-              ? "Analyzing..."
-              : planData
-                ? "Refresh Plan"
-                : "Generate Plan"}
-          </Button>
+          {canGeneratePlan ? (
+            <Button
+              size="sm"
+              onClick={handleGeneratePlan}
+              disabled={isLoading}
+              className="h-8"
+            >
+              {isLoading ? (
+                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              ) : (
+                <Zap className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              {isLoading
+                ? "Analyzing..."
+                : planData
+                  ? "Refresh Plan"
+                  : "Generate Plan"}
+            </Button>
+          ) : (
+            <Badge variant="outline" className="text-2xs text-muted-foreground">
+              Read-only viewer role
+            </Badge>
+          )}
         </div>
       </div>
 

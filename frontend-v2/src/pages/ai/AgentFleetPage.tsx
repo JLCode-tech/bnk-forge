@@ -41,6 +41,8 @@ const EMPTY_CLUSTERS: K8sCluster[] = [];
 import { useLlmStats } from "@/hooks/useLlmObservability";
 import { useClusterScope } from "@/hooks/useClusterScope";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
+import { useRole } from "@/hooks/useRole";
+import { useAuthStore } from "@/stores/authStore";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import { queryKeys } from "@/lib/queryKeys";
@@ -96,6 +98,9 @@ function resolveReferenceSection(raw: string | null): ReferenceSection {
 
 export default function AgentFleetPage() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const currentUser = useAuthStore((s) => s.user);
+  const { isOperator } = useRole();
+  const canWrite = !currentUser || isOperator;
   const urlTab = resolveAgentFleetTab(searchParams.get("tab"));
   const [refSection, setRefSection] = useState<ReferenceSection>(() =>
     resolveReferenceSection(searchParams.get("tab")),
@@ -145,7 +150,7 @@ export default function AgentFleetPage() {
     return clusters.map((c) => c.id);
   }, [selectedClusterId, clusters]);
 
-  const shouldProbe = selectedClusterId !== null;
+  const shouldProbe = selectedClusterId !== null && canWrite;
   const agentQueries = useQueries({
     queries: targetClusterIds.map((cid) => ({
       queryKey: queryKeys.k8s.clusters.a2aAgents(cid, { probe: shouldProbe }),
@@ -348,21 +353,23 @@ export default function AgentFleetPage() {
               allowAll={true}
               showProjectSelector
             />
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-8 gap-1.5 text-xs"
-              onClick={refresh}
-              disabled={isRefreshing}
-            >
-              <RefreshCw
-                className={cn(
-                  "h-3.5 w-3.5 text-muted-foreground",
-                  isRefreshing && "animate-spin",
-                )}
-              />
-              Sync Fleet
-            </Button>
+            {canWrite && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 text-xs"
+                onClick={refresh}
+                disabled={isRefreshing}
+              >
+                <RefreshCw
+                  className={cn(
+                    "h-3.5 w-3.5 text-muted-foreground",
+                    isRefreshing && "animate-spin",
+                  )}
+                />
+                Sync Fleet
+              </Button>
+            )}
           </div>
         </div>
 

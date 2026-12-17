@@ -84,6 +84,17 @@ def _strip_none(obj: Any) -> Any:
     return obj
 
 
+def _served_version_names(versions: list[Any] | None) -> set[str]:
+    """Return the set of version names marked ``served: true`` on the CRD."""
+    if not versions:
+        return set()
+    return {
+        str(_get_attr(v, "name"))
+        for v in versions
+        if _get_attr(v, "served", False) and _get_attr(v, "name")
+    }
+
+
 def _pick_version(versions: list[Any]) -> str | None:
     """Return the served version, preferring storage=true, then first served.
 
@@ -101,6 +112,33 @@ def _pick_version(versions: list[Any]) -> str | None:
             return _get_attr(v, "name")
     # Last resort: first entry
     return _get_attr(versions[0], "name")
+
+
+def _select_served_version(
+    versions: list[Any] | None,
+    preferred_version: str | None = None,
+) -> str | None:
+    """Prefer ``preferred_version`` only when it is actively ``served: true`` on the CRD."""
+    if preferred_version and preferred_version in _served_version_names(versions):
+        return preferred_version
+    return _pick_version(versions or [])
+
+
+def _lookup_registry_entry(
+    registry_index: dict[tuple[str, str], K8sResourceType],
+    group: str,
+    kind: str,
+) -> K8sResourceType | None:
+    """Match (group, kind) exactly first, then case-insensitively (e.g. F5Epp vs F5EPP)."""
+    entry = registry_index.get((group, kind))
+    if entry is not None:
+        return entry
+    group_lower = group.lower()
+    kind_lower = kind.lower()
+    for (idx_group, idx_kind), rt in registry_index.items():
+        if idx_group.lower() == group_lower and idx_kind.lower() == kind_lower:
+            return rt
+    return None
 
 
 def _build_registry_index(resource_types: dict[str, K8sResourceType]) -> dict[tuple[str, str], K8sResourceType]:
@@ -156,7 +194,7 @@ def merge_crd_with_registry(
 
     version = _pick_version(versions_raw)
 
-    registry_entry = registry_index.get((group, kind))
+    registry_entry = _lookup_registry_entry(registry_index, group, kind)
     if registry_entry:
         return CRDInfo(
             name=name,
@@ -188,6 +226,7 @@ class CrdDiscoveryService(KubernetesServiceBase):
 
     def __init__(self, db: Session | None = None):
         super().__init__(db)
+        self._raw_crds_by_cluster: dict[int, list[dict[str, Any]]] = {}
 
     @with_breaker("cluster", target_id_arg="cluster_id")
     def list_crds(
@@ -218,6 +257,13 @@ class CrdDiscoveryService(KubernetesServiceBase):
         else:
             raw_crds = cached_raw
 
+        raw_map = getattr(self, "_raw_crds_by_cluster", None)
+        if raw_map is None:
+            raw_map = {}
+            self._raw_crds_by_cluster = raw_map
+        if isinstance(raw_crds, list):
+            raw_map[cluster_id] = raw_crds
+
         # --- Build registry index for enrichment ---
         registry_index = _get_registry_index()
 
@@ -245,6 +291,63 @@ class CrdDiscoveryService(KubernetesServiceBase):
             info=info_msg,
         )
 
+    def _apply_registry_version_guard(self, cluster_id: int, crd: CRDInfo) -> CRDInfo:
+        """Apply registry api_version only when served on the cluster CRD; preserve plural & scope."""
+        registry_entry = _lookup_registry_entry(_get_registry_index(), crd.group, crd.kind)
+        if not registry_entry:
+            return crd
+
+        raw_crds = (getattr(self, "_raw_crds_by_cluster", None) or {}).get(cluster_id)
+        if isinstance(raw_crds, list):
+            for raw in raw_crds:
+                spec = raw.get("spec") or {}
+                names = spec.get("names") or {}
+                raw_group = spec.get("group") or ""
+                raw_plural = names.get("plural") or ""
+                raw_name = (raw.get("metadata") or {}).get("name") or f"{raw_plural}.{raw_group}"
+                if raw_name == crd.name or (raw_group == crd.group and raw_plural == crd.plural):
+                    selected = _select_served_version(spec.get("versions"), registry_entry.api_version)
+                    return crd.model_copy(update={"version": selected or crd.version})
+            return crd
+
+        return crd.model_copy(update={"version": registry_entry.api_version})
+
+    def resolve_fallback_for_registered_type(
+        self,
+        cluster_id: int,
+        static_rt: K8sResourceType,
+        group: str | None = None,
+        alias_kinds: tuple[str, ...] = (),
+    ) -> CRDInfo | None:
+        """Resolve an installed CRD by (group, kind) when a static registry GVR 404s."""
+        envelope = self.list_crds(cluster_id)
+        candidate_kinds = {static_rt.kind.lower(), *(k.lower() for k in alias_kinds)}
+        target_group = (group or static_rt.api_group or "").lower()
+
+        matched: CRDInfo | None = None
+        for crd in envelope.crds:
+            if crd.group.lower() == target_group and crd.kind.lower() in candidate_kinds:
+                matched = crd
+                break
+
+        if matched is None and group is None:
+            cross_group = [c for c in envelope.crds if c.kind.lower() in candidate_kinds]
+            if len(cross_group) == 1:
+                matched = cross_group[0]
+
+        if matched is None:
+            return None
+
+        resolved = self._apply_registry_version_guard(cluster_id, matched)
+        if (
+            resolved.group == static_rt.api_group
+            and resolved.version == static_rt.api_version
+            and resolved.plural == static_rt.plural
+            and resolved.namespaced == static_rt.namespaced
+        ):
+            return None
+        return resolved
+
     def resolve_crd(
         self,
         cluster_id: int,
@@ -259,9 +362,9 @@ class CrdDiscoveryService(KubernetesServiceBase):
              this method. Calling resolve_crd for a registered kind is a programming
              error; this loud guard prevents silent misbehaviour.
           2. Dotted FQ name (<plural>.<group>) → match CRDInfo.name.
-             If the matched CRD's (group, kind) is curated in the static registry,
-             the returned CRDInfo carries the registry's curated api_version instead
-             of the cluster's served/storage version (version-shadowing guard).
+             If the matched CRD's (group, kind) is curated in the static registry
+             and that api_version is served on the cluster CRD, use it; otherwise
+             select the cluster's storage+served (or first served) version.
           3. Bare plural → match CRDInfo.plural; exactly one → resolve;
              optional ``group`` narrows; >1 match without group → BadRequestError.
 
@@ -291,14 +394,7 @@ class CrdDiscoveryService(KubernetesServiceBase):
         if "." in resource_type:
             for crd in crds:
                 if crd.name == resource_type:
-                    # Version-shadowing guard: if this (group, kind) is curated in
-                    # the static registry, use the registry's api_version rather than
-                    # the cluster's served/storage version (e.g. Gateway API v1alpha2).
-                    registry_index = _get_registry_index()
-                    registry_entry = registry_index.get((crd.group, crd.kind))
-                    if registry_entry:
-                        return crd.model_copy(update={"version": registry_entry.api_version})
-                    return crd
+                    return self._apply_registry_version_guard(cluster_id, crd)
             raise NotFoundError("CRD", resource_type)
 
         # Step 3: bare plural match
@@ -326,14 +422,7 @@ class CrdDiscoveryService(KubernetesServiceBase):
                 details={"candidates": candidates},
             )
 
-        # Version-shadowing guard (mirrors Step 2): if this (group, kind) is curated in
-        # the static registry, use the registry's pinned api_version rather than the
-        # cluster's served/storage version (e.g. v1alpha2 for tcproutes/tlsroutes/grpcroutes).
-        registry_index = _get_registry_index()
-        registry_entry = registry_index.get((crd.group, crd.kind))
-        if registry_entry:
-            return crd.model_copy(update={"version": registry_entry.api_version})
-        return crd
+        return self._apply_registry_version_guard(cluster_id, crd)
 
     @with_breaker("cluster", target_id_arg="cluster_id")
     def get_crd_schema(

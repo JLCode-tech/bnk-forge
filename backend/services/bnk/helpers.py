@@ -322,6 +322,7 @@ BNK_RESOURCE_TYPES: list[str] = [
     "tcproute",
     "udproute",
     "tlsroute",
+    "backendtlspolicy",
     "l4route",
     "l4route_24",
     "referencegrant",
@@ -336,18 +337,18 @@ BNK_RESOURCE_TYPES: list[str] = [
     "netpolicy",
     "bnksecpolicy",
     "bnknetpolicy",
-    # BNK 2.4.1 LLM Gateway (inference.f5.com)
+    # BNK 2.4.1+ LLM Gateway (inference.k8s.f5.com & k8s.f5.com)
     "aitenant",
     "aicredential",
     "aiprovider",
     "aimodel",
     "aigatewayprofile",
     "aigateway",
-    # BNK 2.4.1 Metrics (metrics.f5.com)
+    # BNK 2.4.1+ Metrics (metrics.f5.com)
     "scrapetemplate",
     "scrapeclass",
     "scrape",
-    # F5 CRDs & AI Gateway
+    # F5 CRDs & AI Gateway / GAIE
     "f5bigfwpolicy",
     "f5bigcneirule",
     "f5biganalyzer",
@@ -356,17 +357,34 @@ BNK_RESOURCE_TYPES: list[str] = [
     "f5epp",
     "inferencepool",
     "inferencemodelrewrite",
+    "inferenceobjective",
     "f5bigpersistenceprofile",
     "observer",
+    # Zero-Trust Access / OAuth / JWT / SAML (curated top-level)
+    "accesspolicymanagement",
+    "f5bigaccessprofile",
+    "f5bigaccessaccesspolicy",
+    "f5bigaccessoauthserver",
+    "f5bigaccessoauthprovider",
+    "f5bigaccessjwtconfig",
+    "f5bigaccesssamlserver",
+    "f5bigoauthjwkconfig",
+    # BGP / Routing & Overlay (curated top-level)
+    "globalroutingconfig",
+    "routingconfig",
+    "routingtemplate",
+    "vrf",
+    "vxlan",
     # DNS & GSLB (k8s.f5net.com)
     "f5bigdnscache",
     "f5biggslbinstance",
     "f5biggslbzone",
     "f5biggslbpool",
     "f5biggslbwideip",
-    # Data plane (legacy 2.3 + shared)
+    # Data plane & Release BOM (legacy 2.3 + shared)
     "f5spkvlan",
     "cneinstance",
+    "cnemanifest",
     "f5spkstaticroute",
     "f5spksnatpool",
     "f5spkegress",

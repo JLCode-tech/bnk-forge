@@ -56,8 +56,56 @@ interface SecurityPlaneProps {
   view: SecurityViewMode;
 }
 
-type AgentKindFilter = "all" | "agents" | "guardrails";
+type AgentKindFilter = "all" | "agents" | "guardrails" | "access";
 type AuditOutcomeFilter = "all" | "401" | "403" | "429" | "containment";
+
+const ZERO_TRUST_ACCESS_RESOURCES: ReadonlyArray<{
+  key: string;
+  kind: string;
+  label: string;
+}> = [
+  { key: "accesspolicymanagement", kind: "AccessPolicyManagement", label: "Access Policy Mgmt" },
+  { key: "f5bigaccessprofile", kind: "F5BigAccessProfile", label: "Access Profiles" },
+  { key: "f5bigaccessaccesspolicy", kind: "F5BigAccessAccessPolicy", label: "Access Policies" },
+  { key: "f5bigaccessoauthserver", kind: "F5BigAccessOauthServer", label: "OAuth Servers" },
+  { key: "f5bigaccessoauthprovider", kind: "F5BigAccessOauthProvider", label: "OAuth Providers" },
+  { key: "f5bigaccessjwtconfig", kind: "F5BigAccessJwtConfig", label: "JWT Configs" },
+  { key: "f5bigaccesssamlserver", kind: "F5BigAccessSamlServer", label: "SAML Servers" },
+  { key: "f5bigoauthjwkconfig", kind: "F5BigOauthJwkConfig", label: "OAuth JWK Configs" },
+];
+
+const ACCESS_KIND_SET = new Set(ZERO_TRUST_ACCESS_RESOURCES.map((r) => r.kind));
+
+function guardrailKindToBnkResourceKey(kind: string): string {
+  const match = ZERO_TRUST_ACCESS_RESOURCES.find((r) => r.kind === kind);
+  if (match) return match.key;
+  const map: Record<string, string> = {
+    SecPolicy: "secpolicy",
+    BNKSecPolicy: "bnksecpolicy",
+    AppPolicy: "apppolicy",
+    AIGatewayProfile: "aigatewayprofile",
+    F5BigPersistenceProfile: "f5bigpersistenceprofile",
+    F5BigCneIrule: "f5bigcneirule",
+  };
+  return map[kind] ?? kind.toLowerCase();
+}
+
+function renderGuardrailStatusBadge(status: string) {
+  const normalized = status.trim().toLowerCase();
+  const cls =
+    normalized === "degraded" || normalized === "failed"
+      ? "border-rose-500/40 bg-rose-500/10 text-rose-400"
+      : normalized === "pending" || normalized === "progressing"
+        ? "border-amber-500/40 bg-amber-500/10 text-amber-400"
+        : normalized === "discovered"
+          ? "border-border bg-muted/40 text-muted-foreground"
+          : "border-emerald-500/40 bg-emerald-500/10 text-emerald-400";
+  return (
+    <Badge variant="outline" className={cn("text-xs", cls)}>
+      {status || "Discovered"}
+    </Badge>
+  );
+}
 
 const EMPTY_CLUSTERS: ClusterSecurityPosture[] = [];
 const EMPTY_GUARDRAILS: AgentGuardrailEntity[] = [];
@@ -68,12 +116,12 @@ const EMPTY_EVENTS: ArgusQuarantineRecord[] = [];
 
 const VIEW_META: Record<SecurityViewMode, { title: string; subtitle: string }> = {
   agents: {
-    title: "AI Agent Security",
-    subtitle: "Discovered A2A agents, MCP persistence profiles, guardrail iRules, and gateway security policies.",
+    title: "AI Agent & Zero-Trust Access Security",
+    subtitle: "Discovered A2A/MCP services, Zero-Trust Access (OAuth / JWT / SAML), persistence profiles, iRules, and gateway policies.",
   },
   network: {
     title: "L2–L4 Network & Firewall",
-    subtitle: "Per-cluster F5BigFwPolicy firewall rules, DDoS profiles, Multus NADs, VLANs, and SNAT egress.",
+    subtitle: "Per-cluster firewall rules, NetPolicies, DDoS profiles, Infra / Multus VLANs, and GatewaySettings SNAT egress.",
   },
   runtime: {
     title: "DPU & Runtime",
@@ -267,11 +315,29 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
     [agentGuardrails],
   );
 
+  const accessCountsByKind = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of agentGuardrails) {
+      if (ACCESS_KIND_SET.has(item.kind)) {
+        counts[item.kind] = (counts[item.kind] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [agentGuardrails]);
+
+  const totalAccessCount = useMemo(
+    () => Object.values(accessCountsByKind).reduce((sum, n) => sum + n, 0),
+    [accessCountsByKind],
+  );
+
   const filteredAgentEntities = useMemo(() => {
     const q = agentSearch.trim().toLowerCase();
     return agentGuardrails.filter((item) => {
       if (agentFilter === "agents" && item.kind !== "A2A / MCP Service") return false;
-      if (agentFilter === "guardrails" && item.kind === "A2A / MCP Service") return false;
+      if (agentFilter === "guardrails" && (item.kind === "A2A / MCP Service" || ACCESS_KIND_SET.has(item.kind))) {
+        return false;
+      }
+      if (agentFilter === "access" && !ACCESS_KIND_SET.has(item.kind)) return false;
       return (
         !q ||
         item.name.toLowerCase().includes(q) ||
@@ -288,12 +354,13 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
       clusters.reduce(
         (acc, c) => ({
           fw: acc.fw + c.fw_policies,
+          net: acc.net + (c.net_policies ?? 0),
           ddos: acc.ddos + (c.ddos_profiles_count ?? (c.ddos_enabled ? 1 : 0)),
           nads: acc.nads + c.multus_nads,
           vlans: acc.vlans + c.vlans_count,
           snat: acc.snat + c.egress_snat_count,
         }),
-        { fw: 0, ddos: 0, nads: 0, vlans: 0, snat: 0 },
+        { fw: 0, net: 0, ddos: 0, nads: 0, vlans: 0, snat: 0 },
       ),
     [clusters],
   );
@@ -391,12 +458,16 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                   subtext={selectedClusterId === null ? "Across All Clusters" : "Selected Cluster Scope"}
                 />
                 <StatTile
-                  label="Agent Guardrails / iRules"
+                  label="Guardrails & Zero-Trust Access"
                   value={guardrailRulesCount}
                   icon={ShieldCheck}
                   tone={guardrailRulesCount > 0 ? "success" : "muted"}
                   loading={postureQuery.isLoading}
-                  subtext={guardrailRulesCount > 0 ? "MCP persistence, iRules & SecPolicies" : "Not Configured"}
+                  subtext={
+                    guardrailRulesCount > 0
+                      ? `${totalAccessCount} Access/OAuth/JWT · ${guardrailRulesCount - totalAccessCount} Policies/iRules`
+                      : "Not Configured"
+                  }
                 />
                 <StatTile
                   label="Policy Enforcement Blocks (24h)"
@@ -427,8 +498,15 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                       onChange={(e) => setAgentSearch(e.target.value)}
                     />
                   </div>
-                  <div className="flex items-center gap-1">
-                    {([["all", "All"], ["agents", "Agents & MCP"], ["guardrails", "Guardrails & iRules"]] as const).map(([k, lbl]) => (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        ["all", "All"],
+                        ["agents", "Agents & MCP"],
+                        ["guardrails", "Guardrails & Policies"],
+                        ["access", `Zero-Trust Access (${totalAccessCount})`],
+                      ] as const
+                    ).map(([k, lbl]) => (
                       <Button key={k} variant={agentFilter === k ? "default" : "outline"} size="sm" className="text-xs h-7 px-2.5" onClick={() => setAgentFilter(k)}>
                         {lbl}
                       </Button>
@@ -438,9 +516,46 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                 <div className="flex flex-wrap items-center gap-2">
                   <Button asChild variant="outline" size="sm" className="h-7 text-xs"><Link to="/ai/agents?tab=discovery">Discovery Scanner</Link></Button>
                   <Button asChild variant="outline" size="sm" className="h-7 text-xs"><Link to="/ai/agents?tab=irules">A2A / MCP Guardrail iRules</Link></Button>
-                  <Button asChild variant="outline" size="sm" className="h-7 text-xs"><Link to={bnkHref}>BNK Policy Builder</Link></Button>
+                  {!isViewer && (
+                    <Button asChild variant="outline" size="sm" className="h-7 text-xs"><Link to={`${bnkHref}${bnkHref.includes("?") ? "&" : "?"}view=policy-builder`}>BNK Policy Builder</Link></Button>
+                  )}
                 </div>
               </div>
+
+              {/* Curated Zero-Trust Access / OAuth / JWT / SAML Resource Strip */}
+              <SectionCard
+                compact
+                title="Zero-Trust Access, OAuth, JWT & SAML"
+                description="BNK 2.4 access.k8s.f5net.com identity and token enforcement resources across active cluster scope."
+              >
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+                  {ZERO_TRUST_ACCESS_RESOURCES.map((res) => {
+                    const count = accessCountsByKind[res.kind] ?? 0;
+                    const targetHref = selectedClusterId
+                      ? `/bnk?cluster=${selectedClusterId}&resource=${res.key}`
+                      : `/bnk?resource=${res.key}`;
+                    return (
+                      <Link
+                        key={res.key}
+                        to={targetHref}
+                        className="rounded-md border border-border bg-muted/20 hover:bg-muted/40 transition-colors px-2.5 py-2 flex flex-col justify-between gap-1"
+                      >
+                        <span className="text-[11px] font-medium text-foreground truncate" title={res.kind}>
+                          {res.label}
+                        </span>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-sm font-semibold tabular-nums">
+                            {count}
+                          </span>
+                          <span className="text-[10px] text-muted-foreground">
+                            {count > 0 ? "Active" : "Not Configured"}
+                          </span>
+                        </div>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </SectionCard>
 
               <div className="rounded-md border border-border bg-card overflow-hidden">
                 {filteredAgentEntities.length === 0 ? (
@@ -449,8 +564,8 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                     showAccent={false}
                     illustration={false}
                     size="sm"
-                    title="No agent guardrails configured on selected cluster"
-                    description="Discover A2A and MCP services or deploy F5BigPersistenceProfile, F5BigCneIrule, and SecPolicy resources on your BNK gateway."
+                    title="No agent guardrails or access policies configured on selected cluster"
+                    description="Discover A2A and MCP services or deploy SecPolicy, AppPolicy, F5BigAccessProfile, OAuth/JWT/SAML, F5BigPersistenceProfile, and F5BigCneIrule resources."
                     action={{
                       label: isViewer ? "Open Discovery Scanner" : "Deploy Agent Guardrail Policy",
                       onClick: () => navigate(isViewer ? "/ai/agents?tab=discovery" : bnkHref),
@@ -477,13 +592,19 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                           <TableCell className="text-xs font-mono text-muted-foreground">{item.namespace}</TableCell>
                           <TableCell className="text-xs font-mono font-medium">{item.name}</TableCell>
                           <TableCell><Badge variant="outline" className="text-xs">{item.kind}</Badge></TableCell>
-                          <TableCell className="text-xs text-muted-foreground">{item.target}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{item.target || "—"}</TableCell>
                           <TableCell>
-                            <Badge variant="outline" className="text-xs border-emerald-500/40 bg-emerald-500/10 text-emerald-400">{item.status}</Badge>
+                            {renderGuardrailStatusBadge(item.status)}
                           </TableCell>
                           <TableCell className="text-right">
                             <Button asChild variant="ghost" size="sm" className="h-7 text-xs">
-                              <Link to={item.kind === "A2A / MCP Service" ? "/ai/agents" : `/bnk?cluster=${item.cluster_id}`}>
+                              <Link
+                                to={
+                                  item.kind === "A2A / MCP Service"
+                                    ? "/ai/agents"
+                                    : `/bnk?cluster=${item.cluster_id}&resource=${guardrailKindToBnkResourceKey(item.kind)}&namespace=${encodeURIComponent(item.namespace)}&name=${encodeURIComponent(item.name)}`
+                                }
+                              >
                                 {item.kind === "A2A / MCP Service" ? "View Agent" : isViewer ? "Inspect" : "Configure"}
                               </Link>
                             </Button>
@@ -502,12 +623,16 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <StatTile
-                  label="Firewall Policies (F5BigFwPolicy)"
-                  value={networkTotals.fw}
+                  label="Firewall & NetPolicies"
+                  value={networkTotals.fw + networkTotals.net}
                   icon={ShieldCheck}
-                  tone={networkTotals.fw > 0 ? "success" : "muted"}
+                  tone={networkTotals.fw + networkTotals.net > 0 ? "success" : "muted"}
                   loading={postureQuery.isLoading}
-                  subtext={networkTotals.fw > 0 ? "Active L4 policies" : "Not Configured"}
+                  subtext={
+                    networkTotals.fw + networkTotals.net > 0
+                      ? `${networkTotals.fw} FwPolicies · ${networkTotals.net} NetPolicies`
+                      : "Not Configured"
+                  }
                 />
                 <StatTile
                   label="DDoS Profiles (F5BigDdosGlobal)"
@@ -518,20 +643,20 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                   subtext={networkTotals.ddos > 0 ? "Global DDoS protection" : "Not Configured"}
                 />
                 <StatTile
-                  label="Multus NADs / VLANs"
+                  label="Infra / Multus NADs & VLANs"
                   value={`${networkTotals.nads} / ${networkTotals.vlans}`}
                   icon={Network}
                   tone={networkTotals.nads + networkTotals.vlans > 0 ? "primary" : "muted"}
                   loading={postureQuery.isLoading}
-                  subtext={`${networkTotals.nads} NADs · ${networkTotals.vlans} VLANs`}
+                  subtext={`${networkTotals.nads} NADs · ${networkTotals.vlans} Infra/SPK VLANs`}
                 />
                 <StatTile
-                  label="Egress / SNAT Policies"
+                  label="GatewaySettings / Egress & SNAT"
                   value={networkTotals.snat}
                   icon={Lock}
                   tone={networkTotals.snat > 0 ? "primary" : "muted"}
                   loading={postureQuery.isLoading}
-                  subtext={networkTotals.snat > 0 ? "Deterministic egress pools" : "Not Configured"}
+                  subtext={networkTotals.snat > 0 ? "GatewaySettings & SNAT pools" : "Not Configured"}
                 />
               </div>
 
@@ -543,7 +668,7 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                     illustration={false}
                     size="sm"
                     title="No clusters registered in selected scope"
-                    description="Register or connect a Kubernetes cluster to inspect L2–L4 firewall, DDoS, Multus, and SNAT resources."
+                    description="Register or connect a Kubernetes cluster to inspect L2–L4 firewall, NetPolicy, DDoS, Infra/Multus, and GatewaySettings SNAT resources."
                     action={{ label: "Open Cluster Fleet", onClick: () => navigate("/fleet") }}
                   />
                 ) : (
@@ -552,16 +677,18 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                       <TableRow>
                         <TableHead>Cluster</TableHead>
                         <TableHead>Reachability</TableHead>
-                        <TableHead>Firewall Policies</TableHead>
+                        <TableHead>Firewall / NetPolicy</TableHead>
                         <TableHead>DDoS Profiles</TableHead>
-                        <TableHead>Multus / VLANs</TableHead>
-                        <TableHead>SNAT / Egress</TableHead>
+                        <TableHead>Infra / Multus VLANs</TableHead>
+                        <TableHead>GatewaySettings / SNAT</TableHead>
                         <TableHead className="text-right">Actions</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {clusters.map((cl) => {
                         const ddosCount = cl.ddos_profiles_count ?? (cl.ddos_enabled ? 1 : 0);
+                        const netCount = cl.net_policies ?? 0;
+                        const totalFwNet = cl.fw_policies + netCount;
                         const hasL2 = cl.multus_nads > 0 || cl.vlans_count > 0;
                         return (
                           <TableRow key={cl.id}>
@@ -583,7 +710,13 @@ export default function SecurityPlane({ view }: SecurityPlaneProps) {
                               </Badge>
                             </TableCell>
                             <TableCell className="text-xs tabular-nums">
-                              {cl.fw_policies > 0 ? <span className="font-medium">{cl.fw_policies} configured</span> : <NotConfiguredBadge />}
+                              {totalFwNet > 0 ? (
+                                <span className="font-medium">
+                                  {cl.fw_policies} FW · {netCount} NetPolicy
+                                </span>
+                              ) : (
+                                <NotConfiguredBadge />
+                              )}
                             </TableCell>
                             <TableCell className="text-xs tabular-nums">
                               {ddosCount > 0 ? <span className="font-medium">{ddosCount} active</span> : <NotConfiguredBadge />}
