@@ -34,8 +34,11 @@ class ApiGroups:
         "metrics.f5.com"  # BNK 2.4.1 renamed Observer metric scraping CRDs: ScrapeTemplate, ScrapeClass, Scrape
     )
     F5_IPAM = "fic.f5.com"  # F5 IPAM Controller CRDs: IPAMRange, IPAM
+    F5_ROUTING = "routing.f5.com"  # BNK 2.4+ BGP / ZebOS routing CRDs: GlobalRoutingConfig, RoutingConfig, RoutingTemplate
+    F5_ACCESS = "access.k8s.f5net.com"  # BNK 2.4+ Zero-Trust Access, OAuth, JWT, SAML CRDs
     # Gateway API Inference Extension (GAIE)
-    GAIE_INFERENCE = "inference.networking.k8s.io"  # InferencePool, InferenceModelRewrite
+    GAIE_INFERENCE = "inference.networking.k8s.io"  # InferencePool
+    GAIE_X_INFERENCE = "inference.networking.x-k8s.io"  # InferenceModelRewrite, InferenceObjective, InferencePoolImport
     # NVIDIA DPF (DOCA Platform Framework)
     DPF_PROVISIONING = "provisioning.dpu.nvidia.com"  # DPUDevice, DPUSet, DPUCluster, BFB, etc.
     DPF_SERVICE = "svc.dpu.nvidia.com"  # DPUService, DPUServiceChain, etc.
@@ -59,6 +62,7 @@ class ResourceCategory:
     BATCH = "batch"
     AUTOSCALING = "autoscaling"
     GATEWAY_API = "gateway-api"
+    AI_GATEWAY = "ai-gateway"
     F5_BNK = "f5-bnk"
     CERT_MANAGER = "cert-manager"
     DPF = "dpf"

@@ -184,3 +184,158 @@ def test_security_posture_argus_containment_and_three_role_rbac(
         # Global Admin reset clears remaining state
         rst_res = client.post("/api/security/argus/reset", json={}, headers=_hdr(admin))
         assert rst_res.status_code == 200 and rst_res.json()["active_quarantines_count"] == 0
+
+
+def test_bnk_243_crd_fallback_health_security_and_canvas_routes(
+    client, db, make_user, make_project, make_k8s_cluster
+):
+    from kubernetes.client.rest import ApiException
+
+    from services.crd_discovery_service import CrdDiscoveryService, _get_registry_index
+
+    _get_registry_index.cache_clear()
+    admin = make_user(username="bnk243_admin", role="admin")
+    proj = make_project(name="bnk243-proj", user_id=admin.id, visibility="public")
+    cl = make_k8s_cluster(project=proj, name="sydney-bnk-243", connectivity_status="connected")
+    cl_empty = make_k8s_cluster(project=proj, name="empty-bnk-243", connectivity_status="connected")
+
+    discovered_crds = [
+        {
+            "metadata": {"name": "f5epps.inference.k8s.f5.com"},
+            "spec": {
+                "group": "inference.k8s.f5.com",
+                "names": {"kind": "F5Epp", "plural": "f5epps"},
+                "scope": "Namespaced",
+                "versions": [{"name": "v1alpha1", "served": True, "storage": True}],
+            },
+        },
+        {
+            "metadata": {"name": "tlsroutes.gateway.networking.k8s.io"},
+            "spec": {
+                "group": "gateway.networking.k8s.io",
+                "names": {"kind": "TLSRoute", "plural": "tlsroutes"},
+                "scope": "Namespaced",
+                "versions": [
+                    {"name": "v1alpha2", "served": True, "storage": True},
+                    {"name": "v1alpha3", "served": False, "storage": False},
+                ],
+            },
+        },
+    ]
+
+    class _FakeCustomApi:
+        def __init__(self, _api_client=None):
+            pass
+
+        def list_cluster_custom_object(self, group, version, plural, **_kw):
+            if (group, version, plural) == ("inference.k8s.f5.com", "v1alpha1", "f5epps"):
+                return {"items": [{"metadata": {"name": "epp-1", "namespace": "ai"}}]}
+            if (group, version, plural) == ("gateway.networking.k8s.io", "v1alpha2", "tlsroutes"):
+                return {"items": [{"metadata": {"name": "tls-1", "namespace": "ai"}}]}
+            raise ApiException(status=404, reason="Not Found")
+
+        def delete_namespaced_custom_object(self, group, version, namespace, plural, name, **_kw):
+            if (group, version, plural, name) == ("inference.k8s.f5.com", "v1alpha1", "f5epps", "epp-1"):
+                return {"status": "Success"}
+            raise ApiException(status=404, reason="Not Found")
+
+    with (
+        patch.object(CrdDiscoveryService, "_discover", return_value=discovered_crds),
+        patch("services.kubernetes._base.KubernetesServiceBase.load_kubeconfig", return_value=object()),
+        patch("services.kubernetes._resources.client.CustomObjectsApi", _FakeCustomApi),
+        patch("services.crd_discovery_service.cache.get", return_value=None),
+        patch("services.crd_discovery_service.cache.set", return_value=True),
+    ):
+        r_epp = client.get(f"/api/k8s/clusters/{cl.id}/resources/f5epp", headers=_hdr(admin))
+        assert r_epp.status_code == 200 and r_epp.json()["count"] == 1
+        r_tls = client.get(f"/api/k8s/clusters/{cl.id}/resources/tlsroute", headers=_hdr(admin))
+        assert r_tls.status_code == 200 and r_tls.json()["count"] == 1
+        r_del = client.delete(f"/api/k8s/clusters/{cl.id}/resources/f5epp/epp-1?namespace=ai", headers=_hdr(admin))
+        assert r_del.status_code == 200 and r_del.json()["success"] is True
+
+    bnk_payload = {
+        "resources": {
+            "gatewayclass": [{"apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass", "metadata": {"name": "f5"}, "spec": {"controllerName": "f5.com/f5-bnk"}}],
+            "gateway": [{"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "metadata": {"name": "ai-gw", "namespace": "ai"}, "spec": {"gatewayClassName": "f5", "listeners": [{"name": "https", "port": 443, "protocol": "HTTPS"}]}, "status": {"conditions": [{"type": "Programmed", "status": "True"}, {"type": "Accepted", "status": "True"}]}}],
+            "infra": [{"apiVersion": "gateway.k8s.f5.com/v1alpha1", "kind": "Infra", "metadata": {"name": "underlay", "namespace": "f5-bnk"}, "spec": {"networks": [{"name": "ext"}], "networkAttachments": [{"name": "attach-1", "networkAttachmentDefinitions": [{"name": "nad-ext"}]}], "ipams": [{"name": "pool-1"}], "vrfs": [{"name": "blue"}], "vxlan": {"name": "vx0"}, "egressDefaults": {"maxActiveReplicas": 2}, "staticRoutes": [{"destinations": ["0.0.0.0/0"], "nextHop": "10.0.0.1"}]}, "status": {"conditions": [{"type": "Programmed", "status": "True"}]}}],
+            "gatewaysettings": [{"apiVersion": "gateway.k8s.f5.com/v1alpha1", "kind": "GatewaySettings", "metadata": {"name": "gs-ai", "namespace": "ai"}, "spec": {"ingressConfig": {"defaultListenerNetwork": {"networkRefs": [{"name": "ext"}], "ipamRefs": [{"name": "pool-1"}]}}, "egressConfigs": [{"name": "eg-1"}], "sourceNATPools": [{"name": "snat-1"}]}, "status": {"conditions": [{"type": "Accepted", "status": "True"}, {"type": "Programmed", "status": "False", "message": "IPAM pending"}]}}],
+            "egressgateway": [{"apiVersion": "gateway.k8s.f5.com/v1alpha1", "kind": "EgressGateway", "metadata": {"name": "egw-ai", "namespace": "ai"}, "spec": {"gatewayClassName": "f5", "infrastructure": {"parametersRef": {"name": "gs-ai", "sectionName": "eg-1"}}}, "status": {"conditions": [{"type": "Accepted", "status": "True"}, {"type": "Programmed", "status": "True"}]}}],
+            "apppolicy": [{"apiVersion": "gateway.k8s.f5.com/v1alpha1", "kind": "AppPolicy", "metadata": {"name": "llm-app-pol", "namespace": "ai"}, "spec": {"targetRefs": [{"kind": "Gateway", "name": "ai-gw", "sectionName": "https"}, {"kind": "Gateway", "name": "ai-gw"}], "extensionRefs": [{"group": "inference.k8s.f5.com", "kind": "AIGatewayProfile", "name": "gov-prof"}]}, "status": {"ancestors": [{"conditions": [{"type": "Accepted", "status": "True"}]}], "descendants": [{"conditions": [{"type": "Programmed", "status": "True"}]}]}}],
+            "secpolicy": [{"apiVersion": "gateway.k8s.f5.com/v1alpha1", "kind": "SecPolicy", "metadata": {"name": "zt-sec-pol", "namespace": "ai"}, "spec": {"targetRefs": [{"kind": "Gateway", "name": "ai-gw"}], "extensionRefs": [{"group": "access.k8s.f5net.com", "kind": "F5BigAccessProfile", "name": "zt-prof"}]}, "status": {"conditions": [{"type": "Accepted", "status": "True"}]}}],
+            "aitenant": [{"apiVersion": "inference.k8s.f5.com/v1alpha1", "kind": "AITenant", "metadata": {"name": "corp"}}],
+            "aicredential": [{"apiVersion": "inference.k8s.f5.com/v1alpha1", "kind": "AICredential", "metadata": {"name": "oai-cred", "namespace": "ai"}, "spec": {"tenantRef": "corp", "secretRef": {"name": "oai-sec"}}}],
+            "aiprovider": [{"apiVersion": "inference.k8s.f5.com/v1alpha1", "kind": "AIProvider", "metadata": {"name": "openai", "namespace": "ai"}, "spec": {"tenantRef": "corp", "type": "OpenAI", "credentialRef": "oai-cred"}}],
+            "aimodel": [{"apiVersion": "inference.k8s.f5.com/v1alpha1", "kind": "AIModel", "metadata": {"name": "gpt4", "namespace": "ai"}, "spec": {"tenantRef": "corp", "modelName": "gpt-4o", "deployments": [{"providerRef": "openai"}]}}],
+            "aigatewayprofile": [{"apiVersion": "inference.k8s.f5.com/v1alpha1", "kind": "AIGatewayProfile", "metadata": {"name": "gov-prof", "namespace": "ai"}, "spec": {"tenantRef": "corp", "auth": {"jwt": True}, "failover": {"enabled": True}, "promptCache": {"enabled": True}}, "status": {"conditions": [{"type": "Accepted", "status": "False", "reason": "RefNotFound"}]}}],
+            "aigateway": [{"apiVersion": "k8s.f5.com/v1", "kind": "AIGateway", "metadata": {"name": "aigw-rt", "namespace": "ai"}, "spec": {"gatewayRef": {"name": "ai-gw"}}}],
+            "accesspolicymanagement": [{"apiVersion": "k8s.f5.com/v1", "kind": "AccessPolicyManagement", "metadata": {"name": "apm-1", "namespace": "ai"}, "spec": {}}],
+            "f5bigaccessprofile": [{"apiVersion": "access.k8s.f5net.com/v1alpha1", "kind": "F5BigAccessProfile", "metadata": {"name": "zt-prof", "namespace": "ai"}, "spec": {"jwtConfigRef": "jwt-1"}}],
+            "f5bigaccessjwtconfig": [{"apiVersion": "access.k8s.f5net.com/v1alpha1", "kind": "F5BigAccessJwtConfig", "metadata": {"name": "jwt-1", "namespace": "ai"}, "spec": {"jwkConfigRef": "jwk-1"}}],
+            "f5bigoauthjwkconfig": [{"apiVersion": "k8s.f5net.com/v1", "kind": "F5BigOauthJwkConfig", "metadata": {"name": "jwk-1", "namespace": "ai"}, "spec": {}}],
+            "cneinstance": [{"apiVersion": "k8s.f5.com/v1", "kind": "CNEInstance", "metadata": {"name": "cne-1", "namespace": "f5-bnk"}, "spec": {"manifestVersion": "2.4.3"}}],
+            "cnemanifest": [{"apiVersion": "k8s.f5.com/v1", "kind": "CNEManifest", "metadata": {"name": "bigip-k8s-manifest-2-4-3"}, "spec": {"version": "2.4.3", "charts": [{"name": "charts/f5-lifecycle-operator", "version": "v2.30.0-0.11.8"}, {"name": "charts/f5ingress", "version": "v15.1020.0"}], "images": [{"name": "images/f5-tmm", "version": "15.1020.0"}]}}],
+            "routingconfig": [{"apiVersion": "routing.f5.com/v1", "kind": "RoutingConfig", "metadata": {"name": "bgp-1", "namespace": "f5-bnk"}, "spec": {}}],
+        },
+        "classified_pods": {
+            "flo": [{"name": "flo-0", "namespace": "f5-utils", "phase": "Running", "containers": [{"name": "flo", "ready": True, "state": "running"}]}],
+            "controller": [{"name": "f5-cne-controller-0", "namespace": "f5-bnk", "phase": "Running", "env": {}, "containers": [{"name": "controller", "ready": True, "state": "running"}]}],
+            "tmm": [{"name": "f5-tmm-0", "namespace": "f5-bnk", "phase": "Running", "env": {}, "containers": [{"name": "f5-tmm", "ready": True, "state": "running"}]}],
+            "analyzer": [],
+            "crd_installer": [],
+        },
+        "nodes": {},
+    }
+    empty_payload = {"resources": {}, "classified_pods": {"flo": [], "controller": [], "tmm": []}, "nodes": {}}
+    sec_cache = {
+        f"reachability:state:cluster:{cl.id}": {"state": "reachable"},
+        f"reachability:state:cluster:{cl_empty.id}": {"state": "reachable"},
+        f"bnk:data:{cl.id}:all:True": bnk_payload,
+        f"bnk:data:{cl_empty.id}:all:True": empty_payload,
+    }
+
+    with (
+        patch("routes.security.cache.get", side_effect=lambda k: sec_cache.get(k)),
+        patch("routes.security.cache.set", side_effect=lambda k, v, ttl_seconds=300: sec_cache.__setitem__(k, v) or True),
+        patch("services.llm_observability_service.LlmObservabilityService.logs", return_value={"available": False}),
+        patch("routes.k8s.f5bnk.fetch_all_bnk_data", return_value=bnk_payload),
+        patch("routes.k8s.f5bnk.fetch_canvas_extras", return_value={}),
+    ):
+        p_resp = client.get(f"/api/security/posture?cluster_id={cl.id}", headers=_hdr(admin))
+        assert p_resp.status_code == 200
+        p_body = p_resp.json()
+        cl_posture = p_body["clusters"][0]
+        assert cl_posture["multus_nads"] == 2
+        assert cl_posture["vlans_count"] == 5  # Infra networks+ipams+vrfs (3) + GatewaySettings ingress network+ipam refs (2)
+        assert cl_posture["egress_snat_count"] == 4  # EgressGateway (1) + Infra egressDefaults (1) + GS egressConfigs+sourceNATPools (2)
+        gr_by_name = {g["name"]: g for g in p_body["agent_guardrails"]}
+        assert gr_by_name["llm-app-pol"]["status"] == "Programmed"
+        assert "Gateway/ai-gw:https, Gateway/ai-gw -> AIGatewayProfile/gov-prof" == gr_by_name["llm-app-pol"]["target"]
+        assert gr_by_name["gov-prof"]["status"] == "Degraded"
+        assert "[auth, failover, promptCache]" in gr_by_name["gov-prof"]["target"]
+        assert gr_by_name["zt-sec-pol"]["status"] == "Accepted"
+        assert gr_by_name["apm-1"]["status"] == "Pending"
+        assert all(g["status"] != "Active" for g in p_body["agent_guardrails"])
+
+        empty_resp = client.get(f"/api/security/posture?cluster_id={cl_empty.id}", headers=_hdr(admin)).json()
+        assert empty_resp["agent_guardrails"] == [] and empty_resp["summary"]["active_guardrails_count"] == 0
+
+        h_resp = client.get(f"/api/k8s/clusters/{cl.id}/f5bnk/health", headers=_hdr(admin))
+        assert h_resp.status_code == 200
+        h_body = h_resp.json()
+        assert h_body["networking"]["severity"] == "critical"  # GatewaySettings Programmed=False (0/1 healthy)
+        assert h_body["networking"]["snatPools"] == 1
+        assert h_body["networkingDetails"]["vrfs"] == 1 and h_body["networkingDetails"]["vxlans"] == 1
+        assert h_body["networkingDetails"]["egressConfigs"] == 1
+        assert h_body["cneManifest"]["version"] == "2.4.3" and h_body["cneManifest"]["chartsCount"] == 2
+        diag_codes = {d["code"] for d in h_body["diagnostics"]}
+        assert {"missing_use_gateway_settings", "missing_tmm_k8s_routes"} <= diag_codes
+
+        c_resp = client.get(f"/api/k8s/clusters/{cl.id}/f5bnk/canvas", headers=_hdr(admin))
+        assert c_resp.status_code == 200
+        edges = {(e["source"].split("|")[2], e["target"].split("|")[2], e["status"]) for e in c_resp.json()["edges"]}
+        assert ("AppPolicy", "AIGatewayProfile", "valid") in edges
+        assert ("AIGatewayProfile", "AITenant", "valid") in edges
+        assert ("AIModel", "AIProvider", "valid") in edges
+        assert ("AIGateway", "Gateway", "valid") in edges
+        assert ("SecPolicy", "F5BigAccessProfile", "valid") in edges
+        assert ("F5BigAccessJwtConfig", "F5BigOauthJwkConfig", "valid") in edges

@@ -223,6 +223,16 @@ def _is_bnk_pod(pod) -> bool:
 # -----------------------------------------------------------------------
 
 
+_DIAGNOSTIC_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "USE_GATEWAY_SETTINGS",
+        "TMM_K8S_ROUTES",
+        "MAX_ACTIVE_TMM_REPLICAS",
+        "ZEBOS_STATE",
+    }
+)
+
+
 def pod_to_dict(pod) -> dict[str, Any]:
     """
     Convert a kubernetes.client.V1Pod to a plain dict.
@@ -241,7 +251,17 @@ def pod_to_dict(pod) -> dict[str, Any]:
             status.start_time.isoformat() if hasattr(status.start_time, "isoformat") else str(status.start_time)
         )
 
-    return {
+    spec_containers = getattr(spec, "containers", None) if spec else None
+    diag_env: dict[str, str] | None = None
+    if spec_containers is not None:
+        diag_env = {}
+        for sc in spec_containers or []:
+            for ev in getattr(sc, "env", None) or []:
+                ev_name = getattr(ev, "name", None)
+                if ev_name in _DIAGNOSTIC_ENV_KEYS and getattr(ev, "value", None) is not None:
+                    diag_env[str(ev_name)] = str(ev.value)
+
+    result: dict[str, Any] = {
         "name": meta.name if meta else "",
         "namespace": meta.namespace if meta else "",
         "nodeName": spec.node_name if spec and spec.node_name else None,
@@ -274,6 +294,9 @@ def pod_to_dict(pod) -> dict[str, Any]:
         else [],
         "labels": dict(meta.labels or {}) if meta and meta.labels else {},
     }
+    if diag_env is not None:
+        result["env"] = diag_env
+    return result
 
 
 # -----------------------------------------------------------------------

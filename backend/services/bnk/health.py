@@ -335,6 +335,20 @@ def _build_data_plane_health(
     }
 
 
+def _gateway_ext_healthy(resource: dict) -> bool:
+    """Evaluate Accepted/Programmed/Ready conditions on GatewaySettings or EgressGateway."""
+    conds = safe_get(resource, "status", "conditions", default=None)
+    if not isinstance(conds, list) or not conds:
+        return True
+    if (
+        has_condition(resource, "Accepted", "False")
+        or has_condition(resource, "Programmed", "False")
+        or has_condition(resource, "Ready", "False")
+    ):
+        return False
+    return has_condition(resource, "Programmed") or has_condition(resource, "Accepted") or has_condition(resource, "Ready")
+
+
 def _build_networking_health(resources: dict[str, list]) -> dict[str, Any]:
     """Build the networking health section (gateways, VLANs/Infra, listeners, routes)."""
     gateways = resources.get("gateway", [])
@@ -347,12 +361,30 @@ def _build_networking_health(resources: dict[str, list]) -> dict[str, Any]:
     gw_accepted = [g for g in gateways if has_condition(g, "Accepted")]
     vlans_programmed = [v for v in vlans if has_condition(v, "Programmed")]
     infras_programmed = [i for i in infras if has_condition(i, "Programmed") or has_condition(i, "Ready")]
+    gs_healthy = [gs for gs in gatewaysettings if _gateway_ext_healthy(gs)]
+    eg_healthy = [eg for eg in egressgateways if _gateway_ext_healthy(eg)]
 
     total_listeners = sum(len(safe_get(g, "spec", "listeners", default=[]) or []) for g in gateways)
 
     gw_sev = calc_severity(len(gw_programmed), len(gateways))
     vlan_sev = calc_severity(len(vlans_programmed), len(vlans))
     infra_sev = calc_severity(len(infras_programmed), len(infras)) if infras else "unknown"
+    gs_sev = calc_severity(len(gs_healthy), len(gatewaysettings)) if gatewaysettings else "unknown"
+    eg_sev = calc_severity(len(eg_healthy), len(egressgateways)) if egressgateways else "unknown"
+
+    infra_vrfs = sum(len(safe_get(i, "spec", "vrfs", default=[]) or []) for i in infras)
+    infra_vxlans = sum(
+        (len(safe_get(i, "spec", "vxlans", default=[]) or []) or (1 if safe_get(i, "spec", "vxlan") else 0))
+        for i in infras
+    )
+    infra_routes = sum(len(safe_get(i, "spec", "staticRoutes", default=[]) or []) for i in infras)
+    infra_attachments = sum(len(safe_get(i, "spec", "networkAttachments", default=[]) or []) for i in infras)
+    gs_snat_pools = sum(
+        len(safe_get(gs, "spec", "sourceNATPools", default=[]) or [])
+        + len(safe_get(gs, "spec", "snatPools", default=[]) or [])
+        for gs in gatewaysettings
+    )
+    gs_egress_configs = sum(len(safe_get(gs, "spec", "egressConfigs", default=[]) or []) for gs in gatewaysettings)
 
     networking: dict[str, Any] = {
         "severity": "unknown",
@@ -395,26 +427,64 @@ def _build_networking_health(resources: dict[str, list]) -> dict[str, Any]:
                     "programmed": has_condition(i, "Programmed") or has_condition(i, "Ready"),
                     "networks": len(safe_get(i, "spec", "networks", default=[]) or []),
                     "ipams": len(safe_get(i, "spec", "ipams", default=[]) or []),
+                    "vrfs": len(safe_get(i, "spec", "vrfs", default=[]) or []),
+                    "vxlan": (
+                        len(safe_get(i, "spec", "vxlans", default=[]) or [])
+                        or (1 if safe_get(i, "spec", "vxlan") else 0)
+                    ),
+                    "staticRoutes": len(safe_get(i, "spec", "staticRoutes", default=[]) or []),
+                    "networkAttachments": len(safe_get(i, "spec", "networkAttachments", default=[]) or []),
                 }
                 for i in infras
             ],
         },
         "gatewaySettings": len(gatewaysettings),
+        "gatewaySettingsHealth": {
+            "total": len(gatewaysettings),
+            "healthy": len(gs_healthy),
+            "accepted": sum(1 for gs in gatewaysettings if has_condition(gs, "Accepted")),
+            "programmed": sum(1 for gs in gatewaysettings if has_condition(gs, "Programmed")),
+            "severity": gs_sev,
+            "details": [
+                {
+                    "name": resource_name(gs),
+                    "accepted": has_condition(gs, "Accepted"),
+                    "programmed": has_condition(gs, "Programmed"),
+                    "healthy": _gateway_ext_healthy(gs),
+                    "sourceNATPools": len(safe_get(gs, "spec", "sourceNATPools", default=[]) or []),
+                    "egressConfigs": len(safe_get(gs, "spec", "egressConfigs", default=[]) or []),
+                    "error": get_condition_message(gs, "Accepted") or get_condition_message(gs, "Programmed") or None,
+                }
+                for gs in gatewaysettings
+            ],
+        },
         "egressGateways": len(egressgateways),
+        "egressGatewaysHealth": {
+            "total": len(egressgateways),
+            "healthy": len(eg_healthy),
+            "accepted": sum(1 for eg in egressgateways if has_condition(eg, "Accepted")),
+            "programmed": sum(1 for eg in egressgateways if has_condition(eg, "Programmed")),
+            "severity": eg_sev,
+            "details": [
+                {
+                    "name": resource_name(eg),
+                    "accepted": has_condition(eg, "Accepted"),
+                    "programmed": has_condition(eg, "Programmed"),
+                    "healthy": _gateway_ext_healthy(eg),
+                    "error": get_condition_message(eg, "Accepted") or get_condition_message(eg, "Programmed") or None,
+                }
+                for eg in egressgateways
+            ],
+        },
         "listeners": total_listeners,
         "httpRoutes": len(resources.get("httproute", [])),
-        # Legacy F5SPKStaticRoutes, else the routes BNK 2.4 Infra CRs carry (same rule as topology)
-        "staticRoutes": len(resources.get("f5spkstaticroute", []))
-        or sum(len(safe_get(i, "spec", "staticRoutes", default=[]) or []) for i in infras),
-        "snatPools": len(resources.get("f5spksnatpool", [])),
+        "vrfs": len(resources.get("vrf", [])) + infra_vrfs,
+        "vxlans": len(resources.get("vxlan", [])) + infra_vxlans,
+        "networkAttachments": infra_attachments,
+        "staticRoutes": len(resources.get("f5spkstaticroute", [])) + infra_routes,
+        "snatPools": len(resources.get("f5spksnatpool", [])) + gs_snat_pools,
+        "egressConfigs": len(resources.get("f5spkegress", [])) + gs_egress_configs,
     }
-    # Only include sub-components that have resources — a component with
-    # zero resources reports "unknown" via calc_severity(0, 0), and "unknown"
-    # sorts below "healthy" in _SEVERITY_ORDER, so including it would mask
-    # a healthy sub-component (e.g. VLANs green + 0 gateways → unknown).
-    # The outer rollup already gates on has_networking_resources at the
-    # cluster level, so reaching here means at least one networking
-    # sub-component is present.
     rollup_inputs: list[str] = []
     if gateways:
         rollup_inputs.append(gw_sev)
@@ -422,6 +492,10 @@ def _build_networking_health(resources: dict[str, list]) -> dict[str, Any]:
         rollup_inputs.append(vlan_sev)
     elif infras:
         rollup_inputs.append(infra_sev)
+    if gatewaysettings:
+        rollup_inputs.append(gs_sev)
+    if egressgateways:
+        rollup_inputs.append(eg_sev)
     networking["severity"] = rollup_severity(rollup_inputs) if rollup_inputs else "healthy"
     return networking
 
@@ -642,11 +716,129 @@ def _build_integration_status(data: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _collect_env_map(pods: list[dict], cne_env: Any) -> tuple[dict[str, str], bool]:
+    """Extract env var map from CNEInstance spec env and/or pod/container dicts."""
+    merged: dict[str, str] = {}
+    inspected = False
+
+    def _ingest(raw_env: Any) -> None:
+        nonlocal inspected
+        if isinstance(raw_env, dict):
+            inspected = True
+            for k, v in raw_env.items():
+                if v is not None:
+                    merged[str(k)] = str(v)
+        elif isinstance(raw_env, list):
+            inspected = True
+            for item in raw_env:
+                if isinstance(item, dict) and item.get("name"):
+                    merged[str(item["name"])] = str(item.get("value") or "")
+
+    if cne_env is not None:
+        _ingest(cne_env)
+    for pod in pods:
+        if not isinstance(pod, dict):
+            continue
+        if "env" in pod:
+            _ingest(pod.get("env"))
+        for ctr in pod.get("containers") or []:
+            if isinstance(ctr, dict) and "env" in ctr:
+                _ingest(ctr.get("env"))
+    return merged, inspected
+
+
+def _build_quirk_diagnostics(
+    resources: dict[str, list],
+    classified: dict[str, list],
+    cneinstances: list[dict],
+) -> list[dict[str, str]]:
+    """Surface BNK 2.4.3 controller/TMM env-var configuration quirks."""
+    cne_spec = cneinstances[0].get("spec") if cneinstances and isinstance(cneinstances[0].get("spec"), dict) else {}
+    ctrl_cne_env = safe_get(cne_spec, "advanced", "cneController", "env")
+    tmm_cne_env = safe_get(cne_spec, "advanced", "tmm", "env")
+
+    ctrl_env, ctrl_inspected = _collect_env_map(classified.get("controller", []), ctrl_cne_env)
+    tmm_env, tmm_inspected = _collect_env_map(classified.get("tmm", []), tmm_cne_env)
+
+    diagnostics: list[dict[str, str]] = []
+    has_f5_gw_crs = any(
+        resources.get(k)
+        for k in ("infra", "gatewaysettings", "egressgateway", "secpolicy", "netpolicy", "apppolicy", "l4route_24")
+    )
+    if has_f5_gw_crs and (ctrl_inspected or bool(cneinstances)):
+        if ctrl_env.get("USE_GATEWAY_SETTINGS", "").strip().lower() != "true":
+            diagnostics.append(
+                {
+                    "code": "missing_use_gateway_settings",
+                    "severity": "warning",
+                    "component": "controller",
+                    "message": (
+                        "gateway.k8s.f5.com CRs exist without USE_GATEWAY_SETTINGS=true on f5-cne-controller; "
+                        "BNK 2.4+ GatewaySettings/Infra policies will not be reconciled."
+                    ),
+                }
+            )
+
+    has_routes_or_bgp = bool(
+        resources.get("f5spkstaticroute")
+        or any(safe_get(i, "spec", "staticRoutes") for i in resources.get("infra", []))
+        or resources.get("globalroutingconfig")
+        or resources.get("routingconfig")
+        or resources.get("routingtemplate")
+    )
+    if has_routes_or_bgp and (tmm_inspected or bool(cneinstances)):
+        if tmm_env.get("TMM_K8S_ROUTES", "").strip().lower() not in ("true", "1", "enabled"):
+            diagnostics.append(
+                {
+                    "code": "missing_tmm_k8s_routes",
+                    "severity": "warning",
+                    "component": "tmm",
+                    "message": (
+                        "Static routes or BGP routing CRs exist without TMM_K8S_ROUTES enabled on f5-tmm; "
+                        "route programming into TMM/ZebOS may be skipped."
+                    ),
+                }
+            )
+    return diagnostics
+
+
+def _extract_cne_manifest_summary(cnemanifests: list[dict], cneinstances: list[dict]) -> dict[str, Any] | None:
+    """Summarize CNEManifest BOM (version, chart/image counts, key component versions) if present."""
+    valid = [m for m in cnemanifests if isinstance(m, dict)]
+    if not valid:
+        return None
+    desired_ver = safe_get(cneinstances[0], "spec", "manifestVersion", default="") if cneinstances else ""
+    chosen = next(
+        (m for m in valid if desired_ver and str(safe_get(m, "spec", "version", default="")) == str(desired_ver)),
+        valid[-1],
+    )
+    spec = chosen.get("spec") if isinstance(chosen.get("spec"), dict) else {}
+    charts = spec.get("charts") or spec.get("helmCharts") or spec.get("helm_charts") or []
+    images = spec.get("images") or spec.get("dockerImages") or spec.get("docker_images") or []
+    key_versions: dict[str, str] = {}
+    for entry in [*(charts if isinstance(charts, list) else []), *(images if isinstance(images, list) else [])]:
+        if not isinstance(entry, dict):
+            continue
+        ename = str(entry.get("name") or "")
+        ever = str(entry.get("version") or "")
+        short_name = ename.rsplit("/", 1)[-1]
+        if short_name in ("f5-lifecycle-operator", "f5ingress", "f5-tmm", "tmm-img", "f5-ipam-controller") and ever:
+            key_versions[short_name] = ever
+    return {
+        "name": resource_name(chosen),
+        "version": str(spec.get("version") or ""),
+        "chartsCount": len(charts) if isinstance(charts, list) else 0,
+        "imagesCount": len(images) if isinstance(images, list) else 0,
+        "keyVersions": key_versions,
+    }
+
+
 def analyze_health(data: dict[str, Any]) -> dict[str, Any]:
     """Build the health dashboard response from raw BNK data."""
     resources = data["resources"]
     classified = data["classified_pods"]
     cneinstances = resources.get("cneinstance", [])
+    cnemanifests = resources.get("cnemanifest", [])
     crd_installer_job: dict | None = data.get("crd_installer_job")
     nodes_by_name: dict[str, dict[str, Any]] = data.get("nodes") or {}
     install_shape = detect_install_shape(classified)
@@ -657,6 +849,8 @@ def analyze_health(data: dict[str, Any]) -> dict[str, Any]:
     security = _build_security_health(resources)
     cne_features = data_plane["cneInstance"]
     ai = _build_ai_health(resources, cne_features, classified)
+    diagnostics = _build_quirk_diagnostics(resources, classified, cneinstances)
+    cne_manifest = _extract_cne_manifest_summary(cnemanifests, cneinstances)
 
     # Readiness-aware overall severity:
     # - Always include platform + data-plane readiness.
@@ -723,8 +917,19 @@ def analyze_health(data: dict[str, Any]) -> dict[str, Any]:
         "platform": platform,
         "dataPlane": data_plane,
         "networking": networking,
+        "networkingDetails": {
+            "vrfs": networking["vrfs"],
+            "vxlans": networking["vxlans"],
+            "networkAttachments": networking["networkAttachments"],
+            "egressConfigs": networking["egressConfigs"],
+            "infraDetails": networking["infra"]["details"],
+            "gatewaySettingsHealth": networking["gatewaySettingsHealth"],
+            "egressGatewaysHealth": networking["egressGatewaysHealth"],
+        },
         "security": security,
         "ai": ai,
+        "diagnostics": diagnostics,
+        "cneManifest": cne_manifest,
         "counts": {
             "gateways": len(gateways),
             "listeners": total_listeners,
