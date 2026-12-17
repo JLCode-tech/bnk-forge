@@ -42,7 +42,6 @@ def test_bnk_241_crd_registry_entries():
         ("aiprovider", "aiproviders"),
         ("aimodel", "aimodels"),
         ("aigatewayprofile", "aigatewayprofiles"),
-        ("aigateway", "aigateways"),
     ]:
         cfg = get_resource_type(kind_key)
         assert cfg is not None, f"Missing {kind_key}"
@@ -50,6 +49,12 @@ def test_bnk_241_crd_registry_entries():
         assert cfg.api_version == "v1alpha1"
         assert cfg.plural == plural
         assert cfg.namespaced is True
+
+    aigw_cfg = get_resource_type("aigateway")
+    assert aigw_cfg.api_group == "k8s.f5.com"
+    assert aigw_cfg.api_version == "v1"
+    assert aigw_cfg.plural == "aigateways"
+    assert aigw_cfg.namespaced is True
 
     # AppPolicy (gateway.k8s.f5.com/v1alpha1)
     app_policy_cfg = get_resource_type("apppolicy")
@@ -66,9 +71,10 @@ def test_bnk_241_crd_registry_entries():
         cfg = get_resource_type(kind_key)
         assert cfg is not None
         assert cfg.api_group == "metrics.f5.com"
+        assert cfg.api_version == "v1alpha1"
         assert cfg.plural == plural
 
-    # BNK 2.4.1 GA v1 GSLB & F5BigDnsCache CRDs
+    # BNK 2.4.1 GA v1 GSLB & F5BigDnsCache CRDs (k8s.f5net.com/v1)
     for kind_key in [
         "f5bigdnscache",
         "f5biggslbinstance",
@@ -78,6 +84,7 @@ def test_bnk_241_crd_registry_entries():
     ]:
         cfg = get_resource_type(kind_key)
         assert cfg is not None
+        assert cfg.api_group == "k8s.f5net.com"
         assert cfg.api_version == "v1"
         assert kind_key in RESOURCE_REGISTRY
 

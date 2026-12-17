@@ -49,6 +49,7 @@ from routes.auth import (
 )
 from services.bnk.a2a_discovery import discover_a2a_agents
 from services.bnk.fetch import fetch_all_bnk_data
+from services.bnk.helpers import get_policy_operational_status, has_condition
 from services.bnk.topology import analyze_topology
 from services.dpf import detect_dpf, fetch_all_dpf_data
 from services.kubernetes._resources import resolve_resource_type
@@ -583,6 +584,116 @@ def _fetch_optional_crd_list(k8s_service: KubernetesService, api_client: Any, ci
         return []
 
 
+_GUARDRAIL_CRD_KINDS: tuple[tuple[str, str], ...] = (
+    ("f5bigpersistenceprofile", "F5BigPersistenceProfile (MCP)"),
+    ("f5bigcneirule", "F5BigCneIrule"),
+    ("secpolicy", "SecPolicy"),
+    ("bnksecpolicy", "BNKSecPolicy"),
+    ("apppolicy", "AppPolicy"),
+    ("aigatewayprofile", "AIGatewayProfile"),
+    ("netpolicy", "NetPolicy"),
+    ("bnknetpolicy", "BNKNetPolicy"),
+    ("accesspolicymanagement", "AccessPolicyManagement"),
+    ("f5bigaccessprofile", "F5BigAccessProfile"),
+    ("f5bigaccessaccesspolicy", "F5BigAccessAccessPolicy"),
+    ("f5bigaccessoauthserver", "F5BigAccessOauthServer"),
+    ("f5bigaccessoauthprovider", "F5BigAccessOauthProvider"),
+    ("f5bigaccessjwtconfig", "F5BigAccessJwtConfig"),
+    ("f5bigaccesssamlserver", "F5BigAccessSamlServer"),
+    ("f5bigoauthjwkconfig", "F5BigOauthJwkConfig"),
+)
+
+
+def _derive_guardrail_status(item: dict[str, Any]) -> str:
+    """Derive honest operational status from status.conditions, ancestors[], and descendants[]."""
+    status_obj = item.get("status")
+    status = status_obj if isinstance(status_obj, dict) else {}
+    all_conds: list[dict[str, Any]] = [c for c in (status.get("conditions") or []) if isinstance(c, dict)]
+    for grp_key in ("ancestors", "descendants"):
+        for entry in status.get(grp_key) or []:
+            if isinstance(entry, dict):
+                all_conds.extend(c for c in (entry.get("conditions") or []) if isinstance(c, dict))
+
+    for cond in all_conds:
+        c_status = str(cond.get("status") or "").lower()
+        c_reason = str(cond.get("reason") or "")
+        if c_status == "false" or c_reason in ("RefNotFound", "Invalid", "ProgramFailed", "Conflicted"):
+            return "Degraded"
+
+    if all_conds:
+        op = get_policy_operational_status(item)
+        has_explicit_programmed = any(
+            str(c.get("type") or "").lower() == "programmed" and str(c.get("status") or "").lower() == "true"
+            for c in all_conds
+        )
+        if has_explicit_programmed and op.get("programmed"):
+            return "Programmed"
+        if op.get("resolved") or has_condition(item, "Accepted") or has_condition(item, "Ready"):
+            return "Accepted"
+        return "Pending"
+
+    raw_state = str(status.get("state") or "").strip().upper()
+    if raw_state in ("SUCCESS", "PROGRAMMED", "READY", "ACTIVE"):
+        return "Programmed"
+    if raw_state in ("ERROR", "FAILED", "FAILURE", "INVALID"):
+        return "Degraded"
+    return "Pending"
+
+
+def _format_guardrail_target(key: str, spec: dict[str, Any], kind_label: str) -> str:
+    """Format all targetRefs + extensionRefs (and AIGatewayProfile capabilities) cleanly."""
+    targets: list[str] = []
+    raw_targets = spec.get("targetRefs")
+    if isinstance(raw_targets, list):
+        ref_list = [r for r in raw_targets if isinstance(r, dict)]
+    elif isinstance(spec.get("targetRef"), dict):
+        ref_list = [spec["targetRef"]]
+    else:
+        ref_list = []
+
+    for ref in ref_list:
+        r_name = str(ref.get("name") or "").strip()
+        if not r_name:
+            continue
+        r_kind = str(ref.get("kind") or "").strip()
+        r_sec = str(ref.get("sectionName") or "").strip()
+        label = f"{r_kind}/{r_name}" if r_kind else r_name
+        if r_sec:
+            label = f"{label}:{r_sec}"
+        targets.append(label)
+
+    exts: list[str] = []
+    for ext in spec.get("extensionRefs") or []:
+        if isinstance(ext, dict) and ext.get("name"):
+            e_kind = str(ext.get("kind") or "").strip()
+            e_name = str(ext.get("name")).strip()
+            exts.append(f"{e_kind}/{e_name}" if e_kind else e_name)
+
+    if key == "aigatewayprofile":
+        t_ref = spec.get("tenantRef")
+        tenant = (
+            str(t_ref.get("name") or "").strip()
+            if isinstance(t_ref, dict)
+            else str(t_ref or "").strip()
+        )
+        features = [f for f in ("auth", "failover", "promptCache") if spec.get(f)]
+        prof_parts: list[str] = []
+        if tenant:
+            prof_parts.append(f"AITenant/{tenant}")
+        if features:
+            prof_parts.append(f"[{', '.join(features)}]")
+        if prof_parts:
+            targets.append(" ".join(prof_parts))
+
+    if targets and exts:
+        return f"{', '.join(targets)} -> {', '.join(exts)}"
+    if targets:
+        return ", ".join(targets)
+    if exts:
+        return f"ext: {', '.join(exts)}"
+    return kind_label if key.startswith(("f5bigaccess", "f5bigoauth", "access")) else "Gateway / Listener"
+
+
 def _extract_agent_guardrails(
     cid: int,
     cname: str,
@@ -606,12 +717,7 @@ def _extract_agent_guardrails(
                 status="Discovered",
             )
         )
-    for key, kind_label in (
-        ("f5bigpersistenceprofile", "F5BigPersistenceProfile (MCP)"),
-        ("f5bigcneirule", "F5BigCneIrule"),
-        ("secpolicy", "SecPolicy"),
-        ("bnksecpolicy", "BNKSecPolicy"),
-    ):
+    for key, kind_label in _GUARDRAIL_CRD_KINDS:
         for item in resources.get(key) or []:
             if not isinstance(item, dict):
                 continue
@@ -622,14 +728,7 @@ def _extract_agent_guardrails(
             name = str(meta.get("name") or "")
             if not name:
                 continue
-            spec = item.get("spec") or {}
-            t_ref = spec.get("targetRef") or spec.get("targetRefs") or {}
-            if isinstance(t_ref, list) and t_ref and isinstance(t_ref[0], dict):
-                target = str(t_ref[0].get("name") or kind_label)
-            elif isinstance(t_ref, dict) and t_ref.get("name"):
-                target = str(t_ref.get("name"))
-            else:
-                target = "Gateway / Listener"
+            spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
             entities.append(
                 AgentGuardrailEntity(
                     id=f"{cid}:{key}:{ns}/{name}",
@@ -638,8 +737,8 @@ def _extract_agent_guardrails(
                     namespace=ns,
                     name=name,
                     kind=kind_label,
-                    target=target,
-                    status="Active",
+                    target=_format_guardrail_target(key, spec, kind_label),
+                    status=_derive_guardrail_status(item),
                 )
             )
     return entities
@@ -763,7 +862,9 @@ def _inspect_single_cluster(
                     try:
                         cluster_obj = k8s_svc.get_cluster(cid)
                         api_client = k8s_svc.load_kubeconfig(cluster_obj)
-                        ddos_items = _fetch_optional_crd_list(k8s_svc, api_client, cid, "f5bigddosglobal")
+                        ddos_items = _fetch_optional_crd_list(
+                            k8s_svc, api_client, cid, "f5bigddosglobal"
+                        ) + _fetch_optional_crd_list(k8s_svc, api_client, cid, "f5bigddosprofile")
                         nad_items = _fetch_optional_crd_list(
                             k8s_svc, api_client, cid, "networkattachmentdefinition"
                         )
@@ -788,39 +889,70 @@ def _inspect_single_cluster(
     pers_total = len(pers_list)
     mcp_pers = sum(1 for p in pers_list if _is_mcp_persistence(p))
 
-    ddos_count = len(ddos_items)
+    ddos_count = len(ddos_items) + len(resources.get("f5bigddosprofile") or []) + len(resources.get("f5bigddosglobal") or [])
     ddos_enabled = ddos_count > 0
 
-    nad_names = sorted(
-        {
-            str((n.get("metadata") or {}).get("name") or "")
-            for n in nad_items
-            if isinstance(n, dict) and (n.get("metadata") or {}).get("name")
-        }
-    )
+    nad_set = {
+        str((n.get("metadata") or {}).get("name") or "")
+        for n in nad_items
+        if isinstance(n, dict) and (n.get("metadata") or {}).get("name")
+    }
+    infra_underlay = 0
+    infra_egress_defaults = 0
     for inf in resources.get("infra") or []:
-        if isinstance(inf, dict):
-            for na in (inf.get("spec") or {}).get("networkAttachments") or []:
-                na_name = str((na or {}).get("name") or "") if isinstance(na, dict) else ""
-                if na_name and na_name not in nad_names:
-                    nad_names.append(na_name)
+        if not isinstance(inf, dict):
+            continue
+        inf_spec = inf.get("spec") if isinstance(inf.get("spec"), dict) else {}
+        for na in inf_spec.get("networkAttachments") or []:
+            if not isinstance(na, dict):
+                continue
+            na_name = str(na.get("name") or "")
+            if na_name:
+                nad_set.add(na_name)
+            for nad_ref in na.get("networkAttachmentDefinitions") or []:
+                if isinstance(nad_ref, dict) and nad_ref.get("name"):
+                    nad_set.add(str(nad_ref["name"]))
+        infra_underlay += (
+            len(inf_spec.get("networks") or [])
+            + len(inf_spec.get("vlans") or [])
+            + len(inf_spec.get("ipams") or [])
+            + len(inf_spec.get("vrfs") or [])
+        )
+        eg_def = inf_spec.get("egressDefaults")
+        if isinstance(eg_def, list):
+            infra_egress_defaults += len(eg_def)
+        elif eg_def:
+            infra_egress_defaults += 1
+    nad_names = sorted(nad_set)
 
-    spk_vlans = len(resources.get("f5spkvlan") or [])
-    infra_vlans = sum(
-        len((inf.get("spec") or {}).get("vlans") or [])
-        for inf in (resources.get("infra") or [])
-        if isinstance(inf, dict)
-    )
-    vlans_count = (spk_vlans + infra_vlans) or int(cluster_snap.get("db_vlan_count") or 0)
+    gs_ingress_count = 0
+    gs_egress = 0
+    for gs in resources.get("gatewaysettings") or []:
+        if not isinstance(gs, dict):
+            continue
+        gs_spec = gs.get("spec") if isinstance(gs.get("spec"), dict) else {}
+        ing_cfg = gs_spec.get("ingressConfig")
+        if isinstance(ing_cfg, dict) and ing_cfg:
+            def_net = ing_cfg.get("defaultListenerNetwork")
+            if isinstance(def_net, dict):
+                refs_n = len(def_net.get("networkRefs") or []) + len(def_net.get("ipamRefs") or [])
+                gs_ingress_count += refs_n or 1
+            else:
+                gs_ingress_count += 1
+        gs_egress += (
+            len(gs_spec.get("egressConfigs") or [])
+            + len(gs_spec.get("sourceNATPools") or [])
+            + len(gs_spec.get("snatPools") or [])
+        )
+
+    spk_vlans = len(resources.get("f5spkvlan") or []) + len(resources.get("vrf") or [])
+    vlans_count = (spk_vlans + infra_underlay + gs_ingress_count) or int(cluster_snap.get("db_vlan_count") or 0)
 
     egress_gw = len(resources.get("egressgateway") or []) + len(resources.get("f5spkegress") or [])
     snat_pools = len(resources.get("f5spksnatpool") or [])
-    gs_egress = sum(
-        len((gs.get("spec") or {}).get("egressConfigs") or []) + len((gs.get("spec") or {}).get("snatPools") or [])
-        for gs in (resources.get("gatewaysettings") or [])
-        if isinstance(gs, dict)
+    egress_snat_count = (egress_gw + snat_pools + infra_egress_defaults + gs_egress) or int(
+        cluster_snap.get("db_egress_snat_count") or 0
     )
-    egress_snat_count = (egress_gw + snat_pools + gs_egress) or int(cluster_snap.get("db_egress_snat_count") or 0)
 
     candidates: list[dict[str, Any]] = []
     if isinstance(bnk_data, dict) and resources:
@@ -851,7 +983,22 @@ def _inspect_single_cluster(
         bnk_data=bnk_data,
     )
 
-    guardrail_total = fw_total + net_pol + irules + mcp_pers + ddos_count
+    extra_guardrails = sum(
+        len(resources.get(k) or [])
+        for k in (
+            "apppolicy",
+            "aigatewayprofile",
+            "accesspolicymanagement",
+            "f5bigaccessprofile",
+            "f5bigaccessaccesspolicy",
+            "f5bigaccessoauthserver",
+            "f5bigaccessoauthprovider",
+            "f5bigaccessjwtconfig",
+            "f5bigaccesssamlserver",
+            "f5bigoauthjwkconfig",
+        )
+    )
+    guardrail_total = fw_total + net_pol + irules + mcp_pers + ddos_count + extra_guardrails
 
     return (
         ClusterSecurityPosture(

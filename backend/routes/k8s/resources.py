@@ -22,6 +22,7 @@ from kubernetes.client.rest import ApiException
 from sqlalchemy.orm import Session
 
 from core.errors import AppError, NotFoundError, handle_route_errors
+from core.k8s_resource_registry import get_resource_type
 from database import get_db
 from models import KubernetesCluster, User
 from routes.auth import is_cluster_mutable, require_cluster_owner, require_cluster_read_access
@@ -35,6 +36,7 @@ from routes.k8s._shared import (
 )
 from schemas.k8s import (
     ClusterEventsResponse,
+    CRDInfo,
     NodeTopResponse,
     PodLogsResponse,
     PodRestartResponse,
@@ -42,12 +44,109 @@ from schemas.k8s import (
     ResourceDescribeEnvelope,
     ResourceListEnvelope,
 )
+from services.crd_discovery_service import CrdDiscoveryService
 from services.kubernetes._resources import API_GROUP_CLIENTS, redact_secret_resource, resolve_resource_type
 from services.kubernetes_service import KubernetesService
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["k8s-resources"])
+
+_CRD_KIND_ALIASES: dict[str, tuple[str, ...]] = {
+    "F5SPKGlobalOptions": ("F5BigGlobalOptions",),
+    "F5BigGlobalOptions": ("F5SPKGlobalOptions",),
+    "F5BigDns": ("F5BigDnsApp",),
+    "F5BigDnsApp": ("F5BigDns",),
+    "F5BigCgnat": ("F5BigNatPolicy", "F5BigCnatPolicy"),
+    "F5BigNatPolicy": ("F5BigCgnat", "F5BigCnatPolicy"),
+    "F5BigDiameter": ("F5BigDiameterEndpoint", "F5DiameterEndpoint"),
+    "F5BigDiameterEndpoint": ("F5BigDiameter", "F5DiameterEndpoint"),
+    "F5BigGreTunnel": ("GreTunnel",),
+    "GreTunnel": ("F5BigGreTunnel",),
+    "F5BigAnalyzer": ("Analyzer",),
+    "Analyzer": ("F5BigAnalyzer",),
+}
+
+
+def _is_k8s_404(exc: BaseException | None) -> bool:
+    """Return True when ``exc`` (or its chained cause/context) represents a K8s 404."""
+    seen: set[int] = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ApiException) and cur.status == 404:
+            return True
+        if isinstance(cur, NotFoundError):
+            return True
+        if isinstance(cur, ValueError) and "Not Found" in str(cur):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _discover_fallback_crd(
+    db: Session | None,
+    cluster_id: int | None,
+    resource_type: str,
+    group: str | None = None,
+) -> CRDInfo | None:
+    """Resolve live CRD by (group, kind) when a static registry GVR fails with 404."""
+    if db is None or cluster_id is None or "." in resource_type:
+        return None
+    try:
+        static_rt = get_resource_type(resource_type)
+    except ValueError:
+        return None
+    if static_rt.api_group in API_GROUP_CLIENTS:
+        return None
+    try:
+        return CrdDiscoveryService(db).resolve_fallback_for_registered_type(
+            cluster_id,
+            static_rt,
+            group=group,
+            alias_kinds=_CRD_KIND_ALIASES.get(static_rt.kind, ()),
+        )
+    except Exception as exc:
+        logger.debug("Live CRD fallback skipped for %s on cluster %s: %s", resource_type, cluster_id, exc)
+        return None
+
+
+def _rewrite_yaml_for_crd(resource_yaml: str, fallback_crd: CRDInfo) -> str:
+    """Align YAML apiVersion/kind with the cluster's discovered CRD on retry."""
+    import yaml as yaml_lib
+
+    try:
+        doc = yaml_lib.safe_load(resource_yaml)
+    except Exception:
+        return resource_yaml
+    if not isinstance(doc, dict):
+        return resource_yaml
+    doc = dict(doc)
+    doc["apiVersion"] = f"{fallback_crd.group}/{fallback_crd.version}" if fallback_crd.group else fallback_crd.version
+    if fallback_crd.kind:
+        doc["kind"] = fallback_crd.kind
+    return yaml_lib.safe_dump(doc, sort_keys=False)
+
+
+def _call_with_crd_fallback(db: Session, cluster_id: int, resource_type: str, op, *, group: str | None = None):
+    """Execute ``op(type_key, fallback_crd)`` and retry once via live CRD discovery on 404."""
+    try:
+        return op(resource_type, None)
+    except Exception as exc:
+        if not _is_k8s_404(exc):
+            raise
+        fallback_crd = _discover_fallback_crd(db, cluster_id, resource_type, group=group)
+        if fallback_crd is None:
+            raise
+        logger.info(
+            "Retrying %s on cluster %s via discovered CRD %s (%s/%s)",
+            resource_type,
+            cluster_id,
+            fallback_crd.name,
+            fallback_crd.group,
+            fallback_crd.version,
+        )
+        return op(fallback_crd.name, fallback_crd)
 
 
 # ============================================================================
@@ -82,23 +181,28 @@ def get_cluster_resources(
 
     try:
         k8s_service = KubernetesService(db)
-        try:
-            resources = k8s_service.get_resources(
-                cluster_id,
-                resource_type,
-                namespace,
-                label_selector,
-                group=group,
-                include_secret_values=can_read_secrets,
-            )
-        except TypeError:
-            resources = k8s_service.get_resources(
-                cluster_id,
-                resource_type,
-                namespace,
-                label_selector,
-                group=group,
-            )
+
+        def _list_op(type_key: str, fb_crd: CRDInfo | None):
+            eff_group = fb_crd.group if fb_crd is not None else group
+            try:
+                return k8s_service.get_resources(
+                    cluster_id,
+                    type_key,
+                    namespace,
+                    label_selector,
+                    group=eff_group,
+                    include_secret_values=can_read_secrets,
+                )
+            except TypeError:
+                return k8s_service.get_resources(
+                    cluster_id,
+                    type_key,
+                    namespace,
+                    label_selector,
+                    group=eff_group,
+                )
+
+        resources = _call_with_crd_fallback(db, cluster_id, resource_type, _list_op, group=group)
         if not can_read_secrets:
             resources = [
                 redact_secret_resource(r)
@@ -535,14 +639,18 @@ def create_resource(
     Supports dry-run mode to preview changes without applying.
     """
     k8s_service = KubernetesService(db)
-    result = k8s_service.create_resource(
-        cluster_id=cluster_id,
-        resource_type_key=resource_type,
-        resource_yaml=request.resource_yaml,
-        namespace=request.namespace,
-        dry_run=request.dry_run,
+    return _call_with_crd_fallback(
+        db,
+        cluster_id,
+        resource_type,
+        lambda type_key, fb_crd: k8s_service.create_resource(
+            cluster_id=cluster_id,
+            resource_type_key=type_key,
+            resource_yaml=_rewrite_yaml_for_crd(request.resource_yaml, fb_crd) if fb_crd else request.resource_yaml,
+            namespace=request.namespace,
+            dry_run=request.dry_run,
+        ),
     )
-    return result
 
 
 @router.put("/k8s/clusters/{cluster_id}/resources/{resource_type}/{resource_name}")
@@ -560,15 +668,19 @@ def update_resource(
     Supports dry-run mode to preview changes without applying.
     """
     k8s_service = KubernetesService(db)
-    result = k8s_service.update_resource(
-        cluster_id=cluster_id,
-        resource_type_key=resource_type,
-        resource_name=resource_name,
-        resource_yaml=request.resource_yaml,
-        namespace=request.namespace,
-        dry_run=request.dry_run,
+    return _call_with_crd_fallback(
+        db,
+        cluster_id,
+        resource_type,
+        lambda type_key, fb_crd: k8s_service.update_resource(
+            cluster_id=cluster_id,
+            resource_type_key=type_key,
+            resource_name=resource_name,
+            resource_yaml=_rewrite_yaml_for_crd(request.resource_yaml, fb_crd) if fb_crd else request.resource_yaml,
+            namespace=request.namespace,
+            dry_run=request.dry_run,
+        ),
     )
-    return result
 
 
 @router.delete("/k8s/clusters/{cluster_id}/resources/{resource_type}/{resource_name}")
@@ -587,14 +699,18 @@ def delete_resource(
     Supports dry-run mode to preview changes without applying.
     """
     k8s_service = KubernetesService(db)
-    result = k8s_service.delete_resource(
-        cluster_id=cluster_id,
-        resource_type_key=resource_type,
-        resource_name=resource_name,
-        namespace=namespace,
-        dry_run=dry_run,
+    return _call_with_crd_fallback(
+        db,
+        cluster_id,
+        resource_type,
+        lambda type_key, _fb: k8s_service.delete_resource(
+            cluster_id=cluster_id,
+            resource_type_key=type_key,
+            resource_name=resource_name,
+            namespace=namespace,
+            dry_run=dry_run,
+        ),
     )
-    return result
 
 
 @router.patch("/k8s/clusters/{cluster_id}/resources/{resource_type}/{resource_name}")
@@ -617,15 +733,19 @@ def patch_resource(
         - json: JSON patch (RFC 6902)
     """
     k8s_service = KubernetesService(db)
-    result = k8s_service.patch_resource(
-        cluster_id=cluster_id,
-        resource_type_key=resource_type,
-        resource_name=resource_name,
-        patch_data=request.patch_data,
-        namespace=request.namespace,
-        patch_type=request.patch_type,
+    return _call_with_crd_fallback(
+        db,
+        cluster_id,
+        resource_type,
+        lambda type_key, _fb: k8s_service.patch_resource(
+            cluster_id=cluster_id,
+            resource_type_key=type_key,
+            resource_name=resource_name,
+            patch_data=request.patch_data,
+            namespace=request.namespace,
+            patch_type=request.patch_type,
+        ),
     )
-    return result
 
 
 # ============================================================================
@@ -648,15 +768,19 @@ def label_resource(
     Equivalent to: kubectl label {resource_type} {resource_name} key=value
     """
     k8s_service = KubernetesService(db)
-    result = k8s_service.label_resource(
-        cluster_id=cluster_id,
-        resource_type_key=resource_type,
-        resource_name=resource_name,
-        labels=request.labels,
-        namespace=request.namespace,
-        overwrite=request.overwrite,
+    return _call_with_crd_fallback(
+        db,
+        cluster_id,
+        resource_type,
+        lambda type_key, _fb: k8s_service.label_resource(
+            cluster_id=cluster_id,
+            resource_type_key=type_key,
+            resource_name=resource_name,
+            labels=request.labels,
+            namespace=request.namespace,
+            overwrite=request.overwrite,
+        ),
     )
-    return result
 
 
 @router.post("/k8s/clusters/{cluster_id}/resources/{resource_type}/{resource_name}/annotate")
@@ -674,15 +798,19 @@ def annotate_resource(
     Equivalent to: kubectl annotate {resource_type} {resource_name} key=value
     """
     k8s_service = KubernetesService(db)
-    result = k8s_service.annotate_resource(
-        cluster_id=cluster_id,
-        resource_type_key=resource_type,
-        resource_name=resource_name,
-        annotations=request.annotations,
-        namespace=request.namespace,
-        overwrite=request.overwrite,
+    return _call_with_crd_fallback(
+        db,
+        cluster_id,
+        resource_type,
+        lambda type_key, _fb: k8s_service.annotate_resource(
+            cluster_id=cluster_id,
+            resource_type_key=type_key,
+            resource_name=resource_name,
+            annotations=request.annotations,
+            namespace=request.namespace,
+            overwrite=request.overwrite,
+        ),
     )
-    return result
 
 
 # ============================================================================
@@ -809,8 +937,16 @@ def describe_resource(
 
     k8s_service = KubernetesService(db)
     description = dict(
-        k8s_service.describe_resource(
-            cluster_id=cluster_id, resource_type_key=resource_type, resource_name=resource_name, namespace=namespace
+        _call_with_crd_fallback(
+            db,
+            cluster_id,
+            resource_type,
+            lambda type_key, _fb: k8s_service.describe_resource(
+                cluster_id=cluster_id,
+                resource_type_key=type_key,
+                resource_name=resource_name,
+                namespace=namespace,
+            ),
         )
     )
     is_secret = description.get("kind") == "Secret" or resource_type.lower() in ("secret", "secrets", "v1/secret")

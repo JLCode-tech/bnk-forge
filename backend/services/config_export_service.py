@@ -89,7 +89,7 @@ EXPORT_RESOURCE_TYPES = {
         {"api_version": "gateway.networking.k8s.io/v1", "kind": "Gateway", "plural": "gateways", "namespaced": True},
         {"api_version": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "plural": "httproutes", "namespaced": True},
         {"api_version": "inference.networking.k8s.io/v1", "kind": "InferencePool", "plural": "inferencepools", "namespaced": True},
-        {"api_version": "inference.networking.k8s.io/v1alpha2", "kind": "InferenceModelRewrite", "plural": "inferencemodelrewrites", "namespaced": True},
+        {"api_version": "inference.networking.x-k8s.io/v1alpha2", "kind": "InferenceModelRewrite", "plural": "inferencemodelrewrites", "namespaced": True},
     ],
     "bnk_security": [
         {"api_version": "gateway.k8s.f5net.com/v1alpha1", "kind": "BNKSecPolicy", "plural": "bnksecpolicies", "namespaced": True},
