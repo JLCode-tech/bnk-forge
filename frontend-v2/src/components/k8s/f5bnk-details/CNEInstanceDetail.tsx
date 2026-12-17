@@ -13,7 +13,7 @@ import { api } from '@/lib/api';
 import { parseApiError } from '@/lib/error-handler';
 import { notify } from '@/lib/notify';
 import { formatAge } from '@/lib/time-utils';
-import type { K8sResource } from '@/types';
+import type { JsonValue, K8sResource } from '@/types';
 import {
   InfoRow,
   Section,
@@ -67,7 +67,12 @@ interface CNEInstanceSpec {
   wholeCluster?: boolean;
   manifest?: string | { name?: string };
   cneManifest?: { name?: string };
+  manifestVersion?: string;
   version?: string;
+  telemetry?: {
+    metricSubsystem?: FeatureToggleSpec;
+    loggingSubsystem?: FeatureToggleSpec;
+  };
   containerPlatform?: string;
   dataplaneMode?: string;
   tmmReplicas?: number;
@@ -152,6 +157,15 @@ export function CNEInstanceDetail({
       ? spec.manifest
       : spec.manifest?.name ?? spec.cneManifest?.name ?? status.manifestName) ||
     '';
+  const desiredVersion = String(
+    spec.manifestVersion ??
+      spec.version ??
+      status.manifestVersion ??
+      status.version ??
+      '',
+  )
+    .trim()
+    .replace(/^v/, '');
 
   const linkedManifest = useMemo((): K8sResource | null => {
     const items = Array.isArray(manifestsResp)
@@ -165,17 +179,45 @@ export function CNEInstanceDetail({
         [];
     if (items.length === 0) return null;
     if (manifestRefName) {
-      return (
-        items.find((m) => m.metadata?.name === manifestRefName) ?? items[0]
+      const byRef = items.find(
+        (m) => (m.metadata?.name ?? m.name) === manifestRefName,
       );
+      if (byRef) return byRef;
+    }
+    if (desiredVersion) {
+      const hyphenVer = desiredVersion.replace(/\./g, '-');
+      const byVersion = items.find((m) => {
+        const mName = m.metadata?.name ?? m.name ?? '';
+        const mVer = String(m.spec?.version ?? '').trim().replace(/^v/, '');
+        return (
+          mName === `bnk-${desiredVersion}` ||
+          mVer === desiredVersion ||
+          mName.endsWith(`-${hyphenVer}`)
+        );
+      });
+      if (byVersion) return byVersion;
     }
     return items[0];
-  }, [manifestsResp, manifestRefName]);
+  }, [manifestsResp, manifestRefName, desiredVersion]);
+
+  const readToggleEnabled = (
+    featureName: FeatureToggleKey,
+  ): boolean | undefined => {
+    if (
+      featureName === 'metricSubsystem' ||
+      featureName === 'loggingSubsystem'
+    ) {
+      return (
+        spec.telemetry?.[featureName]?.enabled ?? spec[featureName]?.enabled
+      );
+    }
+    return spec[featureName]?.enabled;
+  };
 
   // Display feature toggles (preserve backward-compatible filtering when undefined in minimal fixtures)
   const definedFeatures = DAY2_FEATURE_DEFS.map((def) => ({
     ...def,
-    value: spec[def.key]?.enabled as boolean | undefined,
+    value: readToggleEnabled(def.key),
   }));
   const displayFeatures = definedFeatures.some((f) => f.value !== undefined)
     ? [
@@ -187,22 +229,54 @@ export function CNEInstanceDetail({
     : definedFeatures.map((f) => ({ ...f, value: false }));
 
   const hasDirtyToggles = (Object.keys(draftToggles) as FeatureToggleKey[]).some(
-    (k) => {
-      const currentVal = Boolean(spec[k]?.enabled);
-      return draftToggles[k] !== currentVal;
+    (featureName) => {
+      const currentVal = Boolean(readToggleEnabled(featureName));
+      return draftToggles[featureName] !== currentVal;
     },
   );
 
   const handleApplyToggles = async () => {
     if (!clusterId || !effectiveCanWrite || !resource.metadata?.name) return;
-    const specPatch: Record<string, { enabled: boolean }> = {};
-    for (const [rawKey, nextVal] of Object.entries(draftToggles)) {
-      const k = rawKey as FeatureToggleKey;
-      if (nextVal !== Boolean(spec[k]?.enabled)) {
-        specPatch[k] = { enabled: nextVal };
+    const isLegacy23Telemetry =
+      spec.telemetry === undefined &&
+      (spec.metricSubsystem !== undefined ||
+        spec.loggingSubsystem !== undefined);
+    const use24Telemetry =
+      spec.telemetry !== undefined ||
+      (!isLegacy23Telemetry &&
+        (resource.kind === 'CNEInstance' ||
+          Boolean(
+            resource.apiVersion?.includes('k8s.f5.com') ||
+              spec.manifestVersion ||
+              spec.dataPlane ||
+              spec.storage ||
+              spec.registry ||
+              spec.license,
+          )));
+
+    const specPatch: Record<string, JsonValue> = {};
+    const telemetryPatch: Record<string, JsonValue> = {};
+    let changedCount = 0;
+
+    for (const [rawField, nextVal] of Object.entries(draftToggles)) {
+      const featureName = rawField as FeatureToggleKey;
+      if (nextVal !== Boolean(readToggleEnabled(featureName))) {
+        changedCount += 1;
+        if (
+          use24Telemetry &&
+          (featureName === 'metricSubsystem' ||
+            featureName === 'loggingSubsystem')
+        ) {
+          telemetryPatch[featureName] = { enabled: nextVal };
+        } else {
+          specPatch[featureName] = { enabled: nextVal };
+        }
       }
     }
-    if (Object.keys(specPatch).length === 0) {
+    if (Object.keys(telemetryPatch).length > 0) {
+      specPatch.telemetry = telemetryPatch;
+    }
+    if (changedCount === 0) {
       setMode('display');
       return;
     }
@@ -221,7 +295,7 @@ export function CNEInstanceDetail({
       );
       notify.success(
         'CNEInstance feature toggles updated',
-        `${Object.keys(specPatch).length} Day-2 toggle(s) patched on ${resource.metadata.name}`,
+        `${changedCount} Day-2 toggle(s) patched on ${resource.metadata.name}`,
         { category: 'cluster' },
       );
       setDraftToggles({});
@@ -275,11 +349,15 @@ export function CNEInstanceDetail({
   const bomComponents = linkedManifest
     ? ((linkedManifest.spec?.components ??
         linkedManifest.spec?.charts ??
+        linkedManifest.spec?.helmCharts ??
+        linkedManifest.spec?.helm_charts ??
         linkedManifest.status?.components ??
         []) as Array<Record<string, unknown>>)
     : [];
   const bomImages = linkedManifest
     ? ((linkedManifest.spec?.images ??
+        linkedManifest.spec?.dockerImages ??
+        linkedManifest.spec?.docker_images ??
         linkedManifest.status?.images ??
         []) as unknown[])
     : [];
@@ -341,7 +419,7 @@ export function CNEInstanceDetail({
             {mode === 'configure' && effectiveCanWrite && clusterId ? (
               <div className="space-y-2.5">
                 {DAY2_FEATURE_DEFS.filter((d) => d.day2Editable).map((def) => {
-                  const currentEnabled = Boolean(spec[def.key]?.enabled);
+                  const currentEnabled = Boolean(readToggleEnabled(def.key));
                   const checked =
                     def.key in draftToggles
                       ? draftToggles[def.key]
@@ -413,17 +491,24 @@ export function CNEInstanceDetail({
             )}
           </Section>
 
-          {(manifestRefName || linkedManifest || status.version) && (
+          {(manifestRefName || linkedManifest || desiredVersion) && (
             <Section title="CNEManifest & Release BOM">
               <InfoRow
                 label="Manifest Ref"
-                value={manifestRefName || linkedManifest?.metadata?.name}
+                value={
+                  manifestRefName ||
+                  linkedManifest?.metadata?.name ||
+                  linkedManifest?.name ||
+                  (spec.manifestVersion ? `bnk-${spec.manifestVersion}` : undefined)
+                }
                 mono
               />
               <InfoRow
                 label="Release Version"
                 value={
                   linkedManifest?.spec?.version ??
+                  spec.manifestVersion ??
+                  spec.version ??
                   status.version ??
                   status.manifestVersion
                 }
@@ -466,7 +551,13 @@ export function CNEInstanceDetail({
             />
             <InfoRow
               label="Manifest"
-              value={manifestRefName || spec.version}
+              value={
+                manifestRefName ||
+                linkedManifest?.metadata?.name ||
+                linkedManifest?.name ||
+                spec.manifestVersion ||
+                spec.version
+              }
               mono
             />
             <InfoRow

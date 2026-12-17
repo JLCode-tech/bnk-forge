@@ -787,7 +787,8 @@ def _build_quirk_diagnostics(
         or resources.get("routingtemplate")
     )
     if has_routes_or_bgp and (tmm_inspected or bool(cneinstances)):
-        if tmm_env.get("TMM_K8S_ROUTES", "").strip().lower() not in ("true", "1", "enabled"):
+        tmm_routes_val = tmm_env.get("TMM_K8S_ROUTES", "").strip().lower()
+        if not tmm_routes_val or tmm_routes_val in ("false", "0", "disabled", "no", "none", "null"):
             diagnostics.append(
                 {
                     "code": "missing_tmm_k8s_routes",
