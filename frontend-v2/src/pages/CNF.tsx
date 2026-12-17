@@ -50,6 +50,14 @@ import {
   YAML_TEMPLATES,
 } from "./cnf-parts";
 
+function unwrapK8sList(data: unknown): K8sResource[] {
+  if (!data) return [];
+  if (Array.isArray(data)) return data as K8sResource[];
+  const obj = data as { resources?: K8sResource[]; items?: K8sResource[] };
+  const list = obj.resources ?? obj.items;
+  return Array.isArray(list) ? list : [];
+}
+
 export default function CNF() {
   const queryClient = useQueryClient();
 
@@ -219,29 +227,6 @@ export default function CNF() {
     setDescribeOpen(true);
   }, []);
 
-  const handleCreateResource = useCallback((resourceType: string) => {
-    setCreateResourceType(resourceType);
-    setCreateDialogOpen(true);
-  }, []);
-
-  const handleEditResource = useCallback(
-    (resource: K8sResource, resourceType: string) => {
-      setResourceToEdit(resource);
-      setEditResourceType(resourceType);
-      setEditDialogOpen(true);
-    },
-    [],
-  );
-
-  const handleDeleteResource = useCallback(
-    (resource: K8sResource, resourceType: string) => {
-      setResourceToDelete(resource);
-      setDeleteResourceType(resourceType);
-      setDeleteDialogOpen(true);
-    },
-    [],
-  );
-
   // ---------------------------------------------------------------------------
   // Dedicated CNF Telemetry Queries (aligned with k8s_resource_registry.py)
   // ---------------------------------------------------------------------------
@@ -285,14 +270,40 @@ export default function CNF() {
         return "f5bigdiameter";
       }
       if (slug === "f5bigipams" || slug === "f5bigipam" || slug === "ipam") {
-        return discoveredCrdPlurals.has("ipams") &&
-          !discoveredCrdPlurals.has("f5bigipams")
-          ? "ipam"
-          : "f5bigipam";
+        return discoveredCrdPlurals.has("f5bigipams") &&
+          !discoveredCrdPlurals.has("ipams")
+          ? "f5bigipam"
+          : "ipam";
       }
       return slug;
     },
     [discoveredCrdPlurals],
+  );
+
+  const handleCreateResource = useCallback(
+    (resourceType: string) => {
+      setCreateResourceType(normalizeCnfResourceKey(resourceType));
+      setCreateDialogOpen(true);
+    },
+    [normalizeCnfResourceKey],
+  );
+
+  const handleEditResource = useCallback(
+    (resource: K8sResource, resourceType: string) => {
+      setResourceToEdit(resource);
+      setEditResourceType(normalizeCnfResourceKey(resourceType));
+      setEditDialogOpen(true);
+    },
+    [normalizeCnfResourceKey],
+  );
+
+  const handleDeleteResource = useCallback(
+    (resource: K8sResource, resourceType: string) => {
+      setResourceToDelete(resource);
+      setDeleteResourceType(normalizeCnfResourceKey(resourceType));
+      setDeleteDialogOpen(true);
+    },
+    [normalizeCnfResourceKey],
   );
 
   const hasDnsAppsCrd =
@@ -413,47 +424,35 @@ export default function CNF() {
     },
   );
 
-  const dnsApps: K8sResource[] = useMemo(() => {
-    if (!dnsAppsData) return [];
-    if (Array.isArray(dnsAppsData)) return dnsAppsData;
-    const items = (dnsAppsData as { items?: K8sResource[] }).items;
-    return Array.isArray(items) ? items : [];
-  }, [dnsAppsData]);
+  const dnsApps: K8sResource[] = useMemo(
+    () => unwrapK8sList(dnsAppsData),
+    [dnsAppsData],
+  );
 
-  const dnsCaches: K8sResource[] = useMemo(() => {
-    if (!dnsCachesData) return [];
-    if (Array.isArray(dnsCachesData)) return dnsCachesData;
-    const items = (dnsCachesData as { items?: K8sResource[] }).items;
-    return Array.isArray(items) ? items : [];
-  }, [dnsCachesData]);
+  const dnsCaches: K8sResource[] = useMemo(
+    () => unwrapK8sList(dnsCachesData),
+    [dnsCachesData],
+  );
 
-  const dnsZones: K8sResource[] = useMemo(() => {
-    if (!dnsZonesData) return [];
-    if (Array.isArray(dnsZonesData)) return dnsZonesData;
-    const items = (dnsZonesData as { items?: K8sResource[] }).items;
-    return Array.isArray(items) ? items : [];
-  }, [dnsZonesData]);
+  const dnsZones: K8sResource[] = useMemo(
+    () => unwrapK8sList(dnsZonesData),
+    [dnsZonesData],
+  );
 
-  const cgnatInstances: K8sResource[] = useMemo(() => {
-    if (!cnatData) return [];
-    if (Array.isArray(cnatData)) return cnatData;
-    const items = (cnatData as { items?: K8sResource[] }).items;
-    return Array.isArray(items) ? items : [];
-  }, [cnatData]);
+  const cgnatInstances: K8sResource[] = useMemo(
+    () => unwrapK8sList(cnatData),
+    [cnatData],
+  );
 
-  const diameterInstances: K8sResource[] = useMemo(() => {
-    if (!diameterData) return [];
-    if (Array.isArray(diameterData)) return diameterData;
-    const items = (diameterData as { items?: K8sResource[] }).items;
-    return Array.isArray(items) ? items : [];
-  }, [diameterData]);
+  const diameterInstances: K8sResource[] = useMemo(
+    () => unwrapK8sList(diameterData),
+    [diameterData],
+  );
 
-  const ipamInstances: K8sResource[] = useMemo(() => {
-    if (!ipsData) return [];
-    if (Array.isArray(ipsData)) return ipsData;
-    const items = (ipsData as { items?: K8sResource[] }).items;
-    return Array.isArray(items) ? items : [];
-  }, [ipsData]);
+  const ipamInstances: K8sResource[] = useMemo(
+    () => unwrapK8sList(ipsData),
+    [ipsData],
+  );
 
   const activeCnfResourcesCount =
     dnsCaches.length +
