@@ -65,32 +65,55 @@ spec:
           port: 8080`,
   },
   {
-    name: "BNK Security Policy (Rate Limit & DDoS)",
+    name: "BNK 2.4 SecPolicy + Firewall Policy",
     category: "security",
-    desc: "F5 BNK rate limiting and denial of service protection",
-    yaml: `apiVersion: gateway.k8s.f5net.com/v1alpha1
-kind: BNKSecPolicy
+    desc: "BNK 2.4 gateway.k8s.f5.com SecPolicy attaching F5BigFwPolicy",
+    yaml: `apiVersion: k8s.f5net.com/v1
+kind: F5BigFwPolicy
 metadata:
-  name: fleet-rate-limit-policy
+  name: fleet-edge-fw-policy
   namespace: default
 spec:
-  rateLimit:
-    requestsPerSecond: 1000
-    burst: 200
-  dosProtection:
-    enabled: true`,
+  rule:
+    - name: allow-https
+      action: accept
+      ipProtocol: tcp
+      destination:
+        ports:
+          - "443"
+      logging: true
+---
+apiVersion: gateway.k8s.f5.com/v1alpha1
+kind: SecPolicy
+metadata:
+  name: fleet-edge-secpolicy
+  namespace: default
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: bnk-gateway
+  extensionRefs:
+    - group: k8s.f5net.com
+      kind: F5BigFwPolicy
+      name: fleet-edge-fw-policy`,
   },
   {
-    name: "F5 BNK Gateway Ingress",
+    name: "BNK 2.4 Gateway + GatewaySettings",
     category: "gateway",
-    desc: "Standard Gateway listener configuration",
+    desc: "Gateway API listener wired to BNK 2.4 GatewaySettings infrastructure",
     yaml: `apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: bnk-gateway
   namespace: default
 spec:
-  gatewayClassName: f5-bnk
+  gatewayClassName: f5-gateway-class
+  infrastructure:
+    parametersRef:
+      group: gateway.k8s.f5.com
+      kind: GatewaySettings
+      name: default-gw-settings
   listeners:
     - name: http
       protocol: HTTP
@@ -98,6 +121,53 @@ spec:
       allowedRoutes:
         namespaces:
           from: All`,
+  },
+  {
+    name: "BNK 2.4 AI AppPolicy + AIGatewayProfile",
+    category: "ai",
+    desc: "Attach inference.k8s.f5.com AIGatewayProfile guardrails to an HTTPRoute",
+    yaml: `apiVersion: inference.k8s.f5.com/v1alpha1
+kind: AIGatewayProfile
+metadata:
+  name: fleet-ai-profile
+  namespace: default
+spec:
+  promptGuardrails:
+    piiRedaction: true
+    promptInjectionProtection: true
+---
+apiVersion: gateway.k8s.f5.com/v1alpha1
+kind: AppPolicy
+metadata:
+  name: fleet-ai-app-policy
+  namespace: default
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: fleet-http-route
+  extensionRefs:
+    - group: inference.k8s.f5.com
+      kind: AIGatewayProfile
+      name: fleet-ai-profile`,
+  },
+  {
+    name: "BNK 2.3 Security Policy (Legacy)",
+    category: "security",
+    desc: "BNK 2.3 gateway.k8s.f5net.com BNKSecPolicy firewall attachment",
+    yaml: `apiVersion: gateway.k8s.f5net.com/v1alpha1
+kind: BNKSecPolicy
+metadata:
+  name: fleet-legacy-secpolicy
+  namespace: default
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: bnk-gateway
+  policy:
+    firewallPolicy:
+      name: fleet-edge-fw-policy`,
   },
   {
     name: "AI InferencePool",

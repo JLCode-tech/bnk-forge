@@ -11,7 +11,7 @@ import type { LucideIcon } from 'lucide-react';
 import type { K8sResource } from '@/types/kubernetes';
 import {
   Shield, Globe, Route, Network, Server, Activity, Settings,
-  Code, ShieldAlert, FileText, Map, Eye, Layers, Cpu, Database,
+  Code, ShieldAlert, FileText, Map, Eye, Layers, Cpu, Database, Bot, Lock, KeyRound,
 } from 'lucide-react';
 
 // Detail panel components
@@ -29,13 +29,11 @@ import {
   CNEInstanceDetail,
   StaticRouteDetail,
   EgressDetail,
-  HslPublisherDetail,
   LogProfileDetail,
   GlobalOptionsDetail,
   DdosGlobalDetail,
   GatewayClassDetail,
   L4RouteDetail,
-  IpamRangeDetail,
   BnkGatewayDetail,
   FirewallRuleListDetail,
   ServiceDetail,
@@ -45,6 +43,11 @@ import {
   F5EPPDetail,
   InferencePoolDetail,
 } from '@/components/k8s/f5bnk-details';
+import {
+  Bnk24ResourceDetail,
+  type DetailPanelProps,
+} from '@/components/k8s/f5bnk-details/shared';
+import { getResourceTypeKey as baseGetResourceTypeKey } from './resource-type-key';
 
 import { VIEW_POLICY_MAP, VIEW_AI_ANALYZERS } from './bnk-constants';
 
@@ -52,11 +55,7 @@ import { VIEW_POLICY_MAP, VIEW_AI_ANALYZERS } from './bnk-constants';
 // Types
 // ---------------------------------------------------------------------------
 
-/** A detail panel component accepts a single K8s resource */
-export interface DetailPanelProps {
-  resource: K8sResource;
-  onNavigateView?: (viewKey: string) => void;
-}
+export type { DetailPanelProps };
 
 /**
  * A context action for a resource kind.
@@ -186,7 +185,7 @@ const registry: Record<string, ResourceRegistryEntry> = {
     icon: Network,
   },
   F5BigLogHslpub: {
-    detailComponent: HslPublisherDetail,
+    detailComponent: Bnk24ResourceDetail,
     contextActions: [
       { label: 'View Publisher Config', icon: Activity, type: 'select' },
     ],
@@ -224,7 +223,14 @@ const registry: Record<string, ResourceRegistryEntry> = {
     icon: Route,
   },
   IPAMRange: {
-    detailComponent: IpamRangeDetail,
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [
+      { label: 'View Allocations', icon: Network, type: 'select' },
+    ],
+    icon: Network,
+  },
+  IPAM: {
+    detailComponent: Bnk24ResourceDetail,
     contextActions: [
       { label: 'View Allocations', icon: Network, type: 'select' },
     ],
@@ -238,7 +244,14 @@ const registry: Record<string, ResourceRegistryEntry> = {
     icon: Globe,
   },
   F5BigAnalyzer: {
-    detailComponent: null,
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [
+      { label: 'View AI Dashboard', icon: Activity, type: 'navigate', targetView: VIEW_AI_ANALYZERS },
+    ],
+    icon: Activity,
+  },
+  Analyzer: {
+    detailComponent: Bnk24ResourceDetail,
     contextActions: [
       { label: 'View AI Dashboard', icon: Activity, type: 'navigate', targetView: VIEW_AI_ANALYZERS },
     ],
@@ -273,7 +286,14 @@ const registry: Record<string, ResourceRegistryEntry> = {
     icon: Network,
   },
   SecPolicy: {
-    detailComponent: SecurityPolicyDetail,
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [
+      { label: 'View Gateway Associations', icon: Globe, type: 'navigate', targetView: VIEW_POLICY_MAP },
+    ],
+    icon: Shield,
+  },
+  AppPolicy: {
+    detailComponent: Bnk24ResourceDetail,
     contextActions: [
       { label: 'View Gateway Associations', icon: Globe, type: 'navigate', targetView: VIEW_POLICY_MAP },
     ],
@@ -301,14 +321,204 @@ const registry: Record<string, ResourceRegistryEntry> = {
     icon: Cpu,
   },
   InferenceModelRewrite: {
-    detailComponent: null,
+    detailComponent: Bnk24ResourceDetail,
     contextActions: [],
     icon: Route,
   },
+  InferenceObjective: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Cpu,
+  },
+  InferencePoolImport: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Server,
+  },
   F5BigPersistenceProfile: {
-    detailComponent: null,
+    detailComponent: Bnk24ResourceDetail,
     contextActions: [],
     icon: Database,
+  },
+  CNEManifest: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [{ label: 'View Release BOM', icon: Layers, type: 'select' }],
+    icon: Layers,
+  },
+  AIGatewayProfile: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Bot,
+  },
+  AITenant: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Layers,
+  },
+  AIModel: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Cpu,
+  },
+  AIProvider: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Server,
+  },
+  AICredential: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Lock,
+  },
+  AIGateway: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Globe,
+  },
+  ScrapeTemplate: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Activity,
+  },
+  ScrapeClass: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Settings,
+  },
+  Scrape: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: FileText,
+  },
+  Observer: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Activity,
+  },
+  License: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: KeyRound,
+  },
+  GlobalRoutingConfig: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Route,
+  },
+  RoutingConfig: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Route,
+  },
+  RoutingTemplate: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: FileText,
+  },
+  Vrf: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Layers,
+  },
+  F5SPKVxlan: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Network,
+  },
+  F5BigGreTunnel: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Network,
+  },
+  F5VirtualServer: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Globe,
+  },
+  Pool: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Server,
+  },
+  BackendTLSPolicy: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Lock,
+  },
+  F5BigClientSslSetting: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Lock,
+  },
+  F5BigServerSslSetting: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Lock,
+  },
+  F5BigHttpSetting: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Settings,
+  },
+  F5BigHttp2Setting: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Settings,
+  },
+  F5BigTcpSetting: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Settings,
+  },
+  F5BigFastl4Setting: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Settings,
+  },
+  F5BigUdpSetting: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Settings,
+  },
+  AccessPolicyManagement: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Shield,
+  },
+  F5BigAccessProfile: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Shield,
+  },
+  F5BigAccessAccessPolicy: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Lock,
+  },
+  F5BigAccessOauthServer: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: KeyRound,
+  },
+  F5BigAccessOauthProvider: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: KeyRound,
+  },
+  F5BigAccessJwtConfig: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: KeyRound,
+  },
+  F5BigAccessSamlServer: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: Lock,
+  },
+  F5BigOauthJwkConfig: {
+    detailComponent: Bnk24ResourceDetail,
+    contextActions: [],
+    icon: KeyRound,
   },
 };
 
@@ -322,7 +532,21 @@ const DEFAULT_ENTRY: ResourceRegistryEntry = {
   icon: Eye,
 };
 
-export { getResourceTypeKey } from './resource-type-key';
+/**
+ * Backend registry key for a fetched resource, handling BNK 2.4 group/kind aliases
+ * (`L4Route` in `gateway.k8s.f5.com` -> `l4route_24`, `Pool` in `k8s.f5net.com` -> `f5pool`, etc.).
+ */
+export function getResourceTypeKey(
+  resource: Pick<K8sResource, 'kind' | 'apiVersion'>,
+): string {
+  const base = baseGetResourceTypeKey(resource);
+  if (base === 'pool' && resource.apiVersion?.startsWith('k8s.f5net.com/')) {
+    return 'f5pool';
+  }
+  if (base === 'f5spkvxlan') return 'vxlan';
+  if (base === 'f5biggretunnel') return 'gretunnel';
+  return base;
+}
 
 /** Look up the full registry entry for a resource kind */
 export function getRegistryEntry(kind: string): ResourceRegistryEntry {

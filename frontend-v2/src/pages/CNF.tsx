@@ -33,6 +33,8 @@ import { useAutoSelectProjectCluster } from "@/hooks/useAutoSelectProjectCluster
 import { useClusterReachable } from "@/hooks/useConnectivity";
 import { useClusterResources } from "@/hooks/useK8sResources";
 import { useCrds } from "@/hooks/useCrds";
+import { useRole } from "@/hooks/useRole";
+import { useAuthStore } from "@/stores/authStore";
 import { api } from "@/lib/api";
 import { parseApiError } from "@/lib/error-handler";
 import { notify } from "@/lib/notify";
@@ -109,8 +111,15 @@ export default function CNF() {
     return allClusters.filter((c) => c.project_id === selectedProject);
   }, [selectedProject, allClusters]);
 
+  const currentUser = useAuthStore((s) => s.user);
+  const { isOperator } = useRole();
+  const canWrite = !currentUser || isOperator;
+
+  const isExplicitAll = searchParams.get("cluster") === "all";
+
   const [selectedCluster, setSelectedCluster] = useState<number | null>(() => {
     const fromUrl = searchParams.get("cluster");
+    if (fromUrl === "all") return null;
     if (fromUrl) {
       const parsed = Number(fromUrl);
       if (Number.isFinite(parsed) && parsed > 0) {
@@ -119,12 +128,19 @@ export default function CNF() {
       }
     }
     const fromStorage = localStorage.getItem(STORAGE_KEYS.CNF_CLUSTER);
-    return fromStorage ? Number(fromStorage) : null;
+    const parsedStorage = fromStorage ? Number(fromStorage) : NaN;
+    return Number.isFinite(parsedStorage) && parsedStorage > 0
+      ? parsedStorage
+      : null;
   });
 
   // Sync URL ?cluster= changes after initial mount
   useEffect(() => {
     const clusterParam = searchParams.get("cluster");
+    if (clusterParam === "all") {
+      if (selectedCluster !== null) setSelectedCluster(null);
+      return;
+    }
     if (clusterParam) {
       const parsed = Number(clusterParam);
       if (Number.isFinite(parsed) && parsed > 0 && parsed !== selectedCluster) {
@@ -154,6 +170,7 @@ export default function CNF() {
     selectedCluster,
     setSelectedProject,
     setSelectedCluster,
+    enabled: !isExplicitAll,
   });
 
   const isClusterReachable = useClusterReachable(selectedCluster ?? undefined);
@@ -226,13 +243,13 @@ export default function CNF() {
   );
 
   // ---------------------------------------------------------------------------
-  // Dedicated CNF Telemetry Queries
+  // Dedicated CNF Telemetry Queries (aligned with k8s_resource_registry.py)
   // ---------------------------------------------------------------------------
   const nsParam =
     selectedNamespace === "all" ? undefined : { namespace: selectedNamespace };
 
   const { data: crdsData } = useCrds(selectedCluster ?? 0, {
-    group: ["k8s.f5net.com"],
+    group: ["k8s.f5net.com", "fic.f5.com"],
     enabled: !!selectedCluster && isClusterReachable,
   });
 
@@ -241,73 +258,157 @@ export default function CNF() {
     [crdsData],
   );
 
+  const normalizeCnfResourceKey = useCallback(
+    (rawType: string): string => {
+      const slug = rawType.trim().toLowerCase();
+      if (
+        slug === "f5bigdnsresolvercaches" ||
+        slug === "f5bigdnscaches" ||
+        slug === "f5-big-dns-caches" ||
+        slug === "f5bigdnscache"
+      ) {
+        return discoveredCrdPlurals.has("f5bigdnsresolvercaches") &&
+          !discoveredCrdPlurals.has("f5-big-dns-caches")
+          ? "f5bigdnsresolvercaches"
+          : "f5bigdnscache";
+      }
+      if (slug === "f5bigdnsapps" || slug === "f5-big-dns-apps") {
+        return "f5bigdnsapp";
+      }
+      if (slug === "f5bigdnszones" || slug === "f5-big-dns-zones") {
+        return "f5bigdnszone";
+      }
+      if (slug === "f5bigcgnats" || slug === "f5-big-nat-policies") {
+        return "f5bigcgnat";
+      }
+      if (slug === "f5bigdiameters" || slug === "f5-big-diameter-endpoints") {
+        return "f5bigdiameter";
+      }
+      if (slug === "f5bigipams" || slug === "f5bigipam" || slug === "ipam") {
+        return discoveredCrdPlurals.has("ipams") &&
+          !discoveredCrdPlurals.has("f5bigipams")
+          ? "ipam"
+          : "f5bigipam";
+      }
+      return slug;
+    },
+    [discoveredCrdPlurals],
+  );
+
+  const hasDnsAppsCrd =
+    discoveredCrdPlurals.has("f5-big-dns-apps") ||
+    discoveredCrdPlurals.has("f5bigdnsapps");
+  const dnsAppsQueryKey = discoveredCrdPlurals.has("f5bigdnsapps") &&
+    !discoveredCrdPlurals.has("f5-big-dns-apps")
+    ? "f5bigdnsapps"
+    : "f5bigdnsapp";
+
+  const hasDnsCachesCrd =
+    discoveredCrdPlurals.has("f5-big-dns-caches") ||
+    discoveredCrdPlurals.has("f5bigdnscaches") ||
+    discoveredCrdPlurals.has("f5bigdnsresolvercaches");
+  const dnsCachesQueryKey =
+    discoveredCrdPlurals.has("f5bigdnsresolvercaches") &&
+    !discoveredCrdPlurals.has("f5-big-dns-caches")
+      ? "f5bigdnsresolvercaches"
+      : "f5bigdnscache";
+
+  const hasDnsZonesCrd =
+    discoveredCrdPlurals.has("f5-big-dns-zones") ||
+    discoveredCrdPlurals.has("f5bigdnszones");
+  const dnsZonesQueryKey =
+    discoveredCrdPlurals.has("f5bigdnszones") &&
+    !discoveredCrdPlurals.has("f5-big-dns-zones")
+      ? "f5bigdnszones"
+      : "f5bigdnszone";
+
+  const hasCgnatCrd =
+    discoveredCrdPlurals.has("f5-big-nat-policies") ||
+    discoveredCrdPlurals.has("f5bigcgnats");
+  const cgnatQueryKey =
+    discoveredCrdPlurals.has("f5bigcgnats") &&
+    !discoveredCrdPlurals.has("f5-big-nat-policies")
+      ? "f5bigcgnats"
+      : "f5bigcgnat";
+
+  const hasDiameterCrd =
+    discoveredCrdPlurals.has("f5-big-diameter-endpoints") ||
+    discoveredCrdPlurals.has("f5bigdiameters");
+  const diameterQueryKey =
+    discoveredCrdPlurals.has("f5bigdiameters") &&
+    !discoveredCrdPlurals.has("f5-big-diameter-endpoints")
+      ? "f5bigdiameters"
+      : "f5bigdiameter";
+
+  const hasIpamCrd =
+    discoveredCrdPlurals.has("ipams") ||
+    discoveredCrdPlurals.has("f5bigipams");
+  const ipamQueryKey = discoveredCrdPlurals.has("ipams")
+    ? "ipam"
+    : "f5bigipam";
+
   const { data: dnsAppsData, isLoading: dnsAppsLoading } = useClusterResources(
     selectedCluster ?? 0,
-    "f5bigdnsapps",
+    dnsAppsQueryKey,
     nsParam,
     {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
-        discoveredCrdPlurals.has("f5bigdnsapps") &&
+        hasDnsAppsCrd &&
         (view === "overview" || view === "dns" || view === "network-graph"),
     },
   );
 
   const { data: dnsCachesData, isLoading: dnsCachesLoading } =
-    useClusterResources(
-      selectedCluster ?? 0,
-      "f5bigdnsresolvercaches",
-      nsParam,
-      {
-        enabled:
-          !!selectedCluster &&
-          isClusterReachable &&
-          discoveredCrdPlurals.has("f5bigdnsresolvercaches") &&
-          (view === "overview" || view === "dns"),
-      },
-    );
-
-  const { data: dnsZonesData, isLoading: dnsZonesLoading } =
-    useClusterResources(selectedCluster ?? 0, "f5bigdnszones", nsParam, {
+    useClusterResources(selectedCluster ?? 0, dnsCachesQueryKey, nsParam, {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
-        discoveredCrdPlurals.has("f5bigdnszones") &&
+        hasDnsCachesCrd &&
+        (view === "overview" || view === "dns"),
+    });
+
+  const { data: dnsZonesData, isLoading: dnsZonesLoading } =
+    useClusterResources(selectedCluster ?? 0, dnsZonesQueryKey, nsParam, {
+      enabled:
+        !!selectedCluster &&
+        isClusterReachable &&
+        hasDnsZonesCrd &&
         (view === "overview" || view === "dns"),
     });
 
   const { data: cnatData, isLoading: cnatLoading } = useClusterResources(
     selectedCluster ?? 0,
-    "f5bigcgnats",
+    cgnatQueryKey,
     nsParam,
     {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
-        discoveredCrdPlurals.has("f5bigcgnats") &&
+        hasCgnatCrd &&
         (view === "overview" || view === "telco" || view === "network-graph"),
     },
   );
 
   const { data: diameterData, isLoading: diameterLoading } =
-    useClusterResources(selectedCluster ?? 0, "f5bigdiameters", nsParam, {
+    useClusterResources(selectedCluster ?? 0, diameterQueryKey, nsParam, {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
-        discoveredCrdPlurals.has("f5bigdiameters") &&
+        hasDiameterCrd &&
         (view === "overview" || view === "telco" || view === "network-graph"),
     });
 
   const { data: ipsData, isLoading: ipsLoading } = useClusterResources(
     selectedCluster ?? 0,
-    "f5bigipams",
+    ipamQueryKey,
     nsParam,
     {
       enabled:
         !!selectedCluster &&
         isClusterReachable &&
-        discoveredCrdPlurals.has("f5bigipams") &&
+        hasIpamCrd &&
         (view === "overview" || view === "telco"),
     },
   );
@@ -421,8 +522,24 @@ export default function CNF() {
           setSelectedCluster(id);
           if (id) {
             localStorage.setItem(STORAGE_KEYS.CNF_CLUSTER, String(id));
+            setSearchParams(
+              (prev) => {
+                const next = new URLSearchParams(prev);
+                next.set("cluster", String(id));
+                return next;
+              },
+              { replace: true },
+            );
           } else {
             localStorage.removeItem(STORAGE_KEYS.CNF_CLUSTER);
+            setSearchParams(
+              (prev) => {
+                const next = new URLSearchParams(prev);
+                next.set("cluster", "all");
+                return next;
+              },
+              { replace: true },
+            );
           }
         }}
         namespaces={namespaces}
@@ -555,9 +672,9 @@ export default function CNF() {
                     selectedResource={selectedResource}
                     onSelectResource={setSelectedResource}
                     onDescribe={handleDescribe}
-                    onCreateResource={handleCreateResource}
-                    onEditResource={handleEditResource}
-                    onDeleteResource={handleDeleteResource}
+                    onCreateResource={canWrite ? handleCreateResource : undefined}
+                    onEditResource={canWrite ? handleEditResource : undefined}
+                    onDeleteResource={canWrite ? handleDeleteResource : undefined}
                     searchQuery={searchQuery}
                     onSearchChange={setSearchQuery}
                     borderDefault="border-border"
@@ -568,14 +685,14 @@ export default function CNF() {
                   <CNFTelcoPanel
                     cnatPolicies={cgnatInstances}
                     diameterEndpoints={diameterInstances}
-                    ipsPolicies={ipamInstances}
+                    ipamPools={ipamInstances}
                     isLoading={cnatLoading || diameterLoading || ipsLoading}
                     selectedResource={selectedResource}
                     onSelectResource={setSelectedResource}
                     onDescribe={handleDescribe}
-                    onCreateResource={handleCreateResource}
-                    onEditResource={handleEditResource}
-                    onDeleteResource={handleDeleteResource}
+                    onCreateResource={canWrite ? handleCreateResource : undefined}
+                    onEditResource={canWrite ? handleEditResource : undefined}
+                    onDeleteResource={canWrite ? handleDeleteResource : undefined}
                     searchQuery={searchQuery}
                     onSearchChange={setSearchQuery}
                     borderDefault="border-border"
@@ -620,7 +737,7 @@ export default function CNF() {
               try {
                 await api.createK8sResource(
                   selectedCluster,
-                  createResourceType,
+                  normalizeCnfResourceKey(createResourceType),
                   {
                     resource_yaml: resourceYaml,
                     namespace:
@@ -658,7 +775,7 @@ export default function CNF() {
                 try {
                   await api.updateK8sResource(
                     selectedCluster,
-                    editResourceType,
+                    normalizeCnfResourceKey(editResourceType),
                     resourceToEdit.metadata.name,
                     {
                       resource_yaml: resourceYaml,
@@ -696,7 +813,7 @@ export default function CNF() {
                 try {
                   await api.deleteK8sResource(
                     selectedCluster,
-                    deleteResourceType,
+                    normalizeCnfResourceKey(deleteResourceType),
                     resourceToDelete.metadata.name,
                     { namespace: resourceToDelete.metadata.namespace },
                   );
