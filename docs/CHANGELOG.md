@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.9.3 (2026-12-17) — patch bump
+
+- Merge pull request #66 from JLCode-tech/staging
+- fix(bnk): sequence CNEInstance before CNEManifest wait and support split FLO upgrades (#65)
+
 ## v4.9.2 (2026-12-17) — patch bump
 
 - Merge pull request #63 from JLCode-tech/staging
