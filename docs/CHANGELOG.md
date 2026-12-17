@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.10.1 (2026-12-17) — patch bump
+
+- Merge pull request #70 from JLCode-tech/staging
+- fix(bnk): resolve CNF resource unwrapping, CNEInstance 2.4.3 BOM/telemetry, and TMM route check (#69)
+
 ## v4.10.0 (2026-12-17) — minor bump
 
 - chore(release): promote staging to main for v4.10.0 (#68)
