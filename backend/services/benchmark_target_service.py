@@ -24,9 +24,12 @@ from services.proxy_deploy_service import _safe_release_name
 
 logger = logging.getLogger(__name__)
 
-# Valid proxy types (nodeport = direct to LLM, no proxy layer)
+# Valid proxy types (nodeport/f5-bnk = discovered/direct baselines; DEPLOYABLE_PROXY_TYPES = Forge-deployable)
 VALID_PROXY_TYPES = frozenset(
     {"envoy", "nginx", "haproxy", "f5-bnk", "f5-bnk-epp", "nodeport", "envoy-ai-gateway", "llm-d-router"}
+)
+DEPLOYABLE_PROXY_TYPES = frozenset(
+    {"envoy", "nginx", "haproxy", "f5-bnk-epp", "envoy-ai-gateway", "llm-d-router"}
 )
 
 # Real Helm chart references — used when deploying proxies that aren't already on cluster.
@@ -101,6 +104,7 @@ class BenchmarkTargetService(BaseService):
         self,
         status: str | None = None,
         cluster_id: int | None = None,
+        project_id: int | None = None,
         name: str | None = None,
     ) -> tuple[list[BenchmarkTarget], int]:
         """List all benchmark targets with optional filters."""
@@ -112,6 +116,12 @@ class BenchmarkTargetService(BaseService):
             query = query.filter(BenchmarkTarget.status == status)
         if cluster_id:
             query = query.filter(BenchmarkTarget.cluster_id == cluster_id)
+        if project_id is not None:
+            from models.kubernetes import KubernetesCluster
+
+            query = query.join(KubernetesCluster, BenchmarkTarget.cluster_id == KubernetesCluster.id).filter(
+                KubernetesCluster.project_id == project_id
+            )
         if name:
             query = query.filter(BenchmarkTarget.name == name)
 
@@ -139,6 +149,12 @@ class BenchmarkTargetService(BaseService):
         """Create a new benchmark target."""
         if hasattr(data, "model_dump"):
             data = data.model_dump()
+        from schemas.benchmarks import validate_benchmark_target_url
+
+        try:
+            validate_benchmark_target_url(data["llm_base_url"])
+        except ValueError as exc:
+            raise BadRequestError(str(exc), code="INVALID_TARGET_URL") from exc
         # Check unique (cluster_id, name)
         existing = self.db.query(BenchmarkTarget).filter(
             BenchmarkTarget.cluster_id == data["cluster_id"],
@@ -189,6 +205,14 @@ class BenchmarkTargetService(BaseService):
             if not cluster:
                 raise NotFoundError("kubernetes_cluster", data["cluster_id"])
 
+        if data.get("llm_base_url") is not None:
+            from schemas.benchmarks import validate_benchmark_target_url
+
+            try:
+                validate_benchmark_target_url(data["llm_base_url"])
+            except ValueError as exc:
+                raise BadRequestError(str(exc), code="INVALID_TARGET_URL") from exc
+
         for key, value in data.items():
             if value is not None:
                 setattr(target, key, value)
@@ -198,60 +222,89 @@ class BenchmarkTargetService(BaseService):
         return target
 
     def delete_target(self, target_id: int) -> None:
-        """Delete a benchmark target (cascades to proxy deployments)."""
-        target = self.get_target(target_id)
+        """Delete a benchmark target after best-effort cluster proxy cleanup."""
+        target = self.get_target(target_id, with_details=True)
+        for deploy in list(target.proxy_deployments or []):
+            if deploy.status in (ProxyDeploymentStatus.READY, ProxyDeploymentStatus.DEPLOYING):
+                try:
+                    from services.proxy_deploy_service import ProxyDeployService
+
+                    ProxyDeployService(self.db).undeploy(deploy.id)
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort undeploy of proxy %d during target %d delete failed: %s",
+                        deploy.id,
+                        target_id,
+                        exc,
+                    )
         self.db.delete(target)
         self.db.flush()
         logger.info("Deleted benchmark target: id=%d name=%s", target_id, target.name)
 
-    def validate_target(self, target_id: int) -> BenchmarkTarget:
-        """Test connectivity to the target's LLM endpoint.
-
-        Probes the target's health by sending a lightweight request to
-        the LLM base URL.  Falls back to a TCP connect check when the
-        endpoint doesn't support GET on its root path.
-
-        Updates target status to ACTIVE (reachable) or ERROR (unreachable).
-        """
+    def validate_target(self, target_id: int, *, agent_probe_fn: Any = None) -> BenchmarkTarget:
+        """Test connectivity to the target's LLM endpoint (preferring connected agent perspective)."""
         import socket
         from urllib.parse import urlparse
 
         import requests as http_requests
 
+        from schemas.benchmarks import validate_benchmark_target_url
+
         target = self.get_target(target_id)
         now = datetime.now(UTC)
         target.last_validated = now
 
-        probe_url = target.llm_base_url.rstrip('/')
+        probe_url = (target.llm_base_url or "").rstrip("/")
+        try:
+            validate_benchmark_target_url(probe_url)
+        except ValueError as exc:
+            target.status = BenchmarkTargetStatus.ERROR
+            target.validation_msg = f"Validation blocked: {exc}"
+            target.updated_at = now
+            self.db.flush()
+            return target
+
         parsed = urlparse(probe_url)
         host = parsed.hostname or ""
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-        # --- Layer 1: HTTP probe (GET on models or health endpoint) ---
         http_ok = False
         http_msg = ""
-        for probe_path in ["/v1/models", "/health", "/healthz", "/"]:
+
+        # --- Layer 0: Connected Benchmark Agent probe (authoritative in-cluster/VPC perspective) ---
+        if callable(agent_probe_fn):
             try:
-                resp = http_requests.get(
-                    f"{probe_url}{probe_path}",
-                    timeout=10,
-                    verify=False,  # Internal K8s services often use self-signed certs
-                )
-                if resp.status_code < 500:
+                probe_res = agent_probe_fn(target, probe_url)
+                if isinstance(probe_res, dict) and probe_res.get("ok"):
                     http_ok = True
-                    http_msg = f"HTTP {resp.status_code} on {probe_path}"
-                    break
-            except http_requests.ConnectionError:
-                http_msg = f"Connection refused on {probe_path}"
-            except http_requests.Timeout:
-                http_msg = f"Timeout on {probe_path}"
-            except Exception as e:
-                http_msg = f"Error on {probe_path}: {type(e).__name__}"
+                    http_msg = f"Agent probe OK ({probe_res.get('detail') or probe_res.get('status_code')})"
+            except Exception as exc:
+                logger.debug("Agent probe skipped for target %d: %s", target_id, exc)
+
+        # --- Layer 1: HTTP probe from Forge (only when Layer 0 did not already validate) ---
+        if not http_ok:
+            for probe_path in ["/v1/models", "/health", "/healthz", "/"]:
+                try:
+                    resp = http_requests.get(
+                        f"{probe_url}{probe_path}",
+                        timeout=6,
+                        verify=False,  # Internal K8s services / BNK VIPs often use self-signed certs
+                    )
+                    if resp.status_code < 500:
+                        http_ok = True
+                        http_msg = f"HTTP {resp.status_code} on {probe_path}"
+                        break
+                except http_requests.ConnectionError:
+                    http_msg = f"Connection refused on {probe_path}"
+                except http_requests.Timeout:
+                    http_msg = f"Timeout on {probe_path}"
+                except Exception as e:
+                    http_msg = f"Error on {probe_path}: {type(e).__name__}"
 
         # --- Layer 2: TCP fallback if HTTP failed ---
         if not http_ok:
             try:
-                sock = socket.create_connection((host, port), timeout=5)
+                sock = socket.create_connection((host, port), timeout=4)
                 sock.close()
                 http_ok = True
                 http_msg = f"TCP connect OK to {host}:{port} (HTTP probes failed: {http_msg})"
@@ -354,10 +407,11 @@ class BenchmarkTargetService(BaseService):
         target = self.get_target(target_id)
         proxy_type = data["proxy_type"]
 
-        # Validate proxy type
-        if proxy_type not in VALID_PROXY_TYPES:
+        # Validate deployable proxy type (f5-bnk and nodeport are discovered baselines, not Helm-deployable)
+        if proxy_type not in DEPLOYABLE_PROXY_TYPES:
             raise BadRequestError(
-                f"Invalid proxy type '{proxy_type}'. Must be one of: {', '.join(sorted(VALID_PROXY_TYPES))}",
+                f"Proxy type '{proxy_type}' is not deployable via Forge. "
+                f"Must be one of: {', '.join(sorted(DEPLOYABLE_PROXY_TYPES))}",
                 code="INVALID_PROXY_TYPE",
             )
 

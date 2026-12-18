@@ -166,6 +166,18 @@ class CWCHandlers:
                 "Run cwc_setup_certs first, then restart the operator with cert volume."
             )
 
+        clean_path = (path or "").strip()
+        if (
+            not clean_path.startswith("/")
+            or clean_path.startswith("//")
+            or "@" in clean_path
+            or ".." in clean_path
+            or "\\" in clean_path
+            or any(ch.isspace() for ch in clean_path)
+        ):
+            raise ValueError(f"Invalid CWC API path: {path!r}")
+        path = clean_path
+
         port = await self._get_cwc_port()
         url = f"https://{CWC_SERVICE}.{CWC_NAMESPACE}:{port}{path}"
         token = await self._get_bearer_token()
@@ -257,7 +269,7 @@ class CWCHandlers:
                     "size": len(result),
                 }
             if on_output:
-                await on_output(f"  OK")
+                await on_output("  OK")
             return {"success": True, **result}
         except Exception as e:
             if on_output:

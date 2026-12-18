@@ -48,10 +48,15 @@ RUN apt-get update && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
 
-# Create non-root user
-RUN groupadd -f operator && useradd -r -g operator -d /app -s /sbin/nologin operator
+# Create numeric non-root user and group-root writable /app + /tmp/.helm for OpenShift restricted-v2
+RUN groupadd -f -g 10001 operator && useradd -r -u 10001 -g 10001 -d /tmp -s /sbin/nologin operator
 
 WORKDIR /app
+
+ENV HOME=/tmp \
+    HELM_CACHE_HOME=/tmp/.helm/cache \
+    HELM_CONFIG_HOME=/tmp/.helm/config \
+    HELM_DATA_HOME=/tmp/.helm/data
 
 # Install Python dependencies
 COPY requirements.txt .
@@ -60,8 +65,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy operator code
 COPY *.py ./
 
-# Switch to non-root user
-USER operator
+RUN mkdir -p /tmp/.helm/cache /tmp/.helm/config /tmp/.helm/data \
+    && chgrp -R 0 /app /tmp/.helm \
+    && chmod -R g=u /app /tmp/.helm
+
+# Switch to numeric non-root UID (required for runAsNonRoot without pinned pod UID on OpenShift)
+USER 10001
 
 # Health server port
 EXPOSE 8080

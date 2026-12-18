@@ -107,7 +107,7 @@ def _make_config(db, **overrides):
     config = BenchmarkConfig(
         name=overrides.get("name", "test-config"),
         tool=overrides.get("tool", "aiperf"),
-        config_json=overrides.get("config_json", {"url": "http://localhost:8000", "request_count": 10}),
+        config_json=overrides.get("config_json", {"url": "http://vllm.default:8000", "request_count": 10}),
         created_by=overrides.get("created_by", "admin"),
     )
     db.add(config)
@@ -551,7 +551,7 @@ class TestCreateBenchmarkConfig:
         payload = {
             "name": "new-config",
             "tool": "aiperf",
-            "config_json": {"url": "http://localhost:8000"},
+            "config_json": {"url": "http://vllm.default:8000"},
         }
         resp = client.post("/api/benchmarks/configs", json=payload, headers=operator_headers)
         assert resp.status_code == 201
@@ -3653,3 +3653,110 @@ class TestRunGroupCurves:
         assert [len(g["points"]) for g in data["groups"]] == [1, 1]  # failed children are not points
         assert [g["points"][0]["ttft_p99"] for g in data["groups"]] == [120.0, 300.0]
         assert data["mismatch_reasons"] == ["different models"]
+
+
+class TestV4110BenchmarksParity:
+    """v4.11.0 regression guards: SSRF, dead enums, scoping, in-cluster agent, simulator, blueprints & A/B."""
+
+    def test_ssrf_and_dead_options_rejected(self, client, operator_headers, make_k8s_cluster, db):
+        cluster = make_k8s_cluster(name="v4110-sec-cluster")
+        target = _make_target(db, cluster.id, name="v4110-sec-target")
+        for bad_url in ("http://localhost:8000", "http://169.254.169.254/latest", "http://127.0.0.1:8080"):
+            assert (
+                client.post(
+                    "/api/benchmarks/targets",
+                    json={"name": "bad", "cluster_id": cluster.id, "llm_base_url": bad_url, "llm_model": "m"},
+                    headers=operator_headers,
+                ).status_code
+                == 422
+            )
+        assert (
+            client.post(
+                "/api/benchmarks/configs",
+                json={"name": "bad-tool", "tool": "llm-bench", "config_json": {"url": "http://vllm.default:8000"}},
+                headers=operator_headers,
+            ).status_code
+            == 422
+        )
+        for ptype in ("f5-bnk", "nodeport"):
+            assert (
+                client.post(
+                    f"/api/benchmarks/targets/{target.id}/proxies",
+                    json={"proxy_type": ptype},
+                    headers=operator_headers,
+                ).status_code
+                == 422
+            )
+
+    def test_scope_filters_incluster_simulator_and_blueprint_ab(
+        self, client, operator_headers, viewer_headers, all_test_users, make_k8s_cluster, db
+    ):
+        cluster = make_k8s_cluster(name="v4110-bnk-c2")
+        for ep in ("/api/benchmarks/targets", "/api/benchmarks/runs", "/api/benchmarks/run-groups", "/api/benchmarks/agents", "/api/benchmarks/configs", "/api/benchmarks/summary"):
+            assert client.get(f"{ep}?project_id=all&cluster_id=all", headers=viewer_headers).status_code == 200
+
+        bp_resp = client.get("/api/benchmarks/blueprints", headers=viewer_headers)
+        assert bp_resp.status_code == 200 and bp_resp.json()["total"] >= 5
+
+        assert client.get(f"/api/benchmarks/clusters/{cluster.id}/readiness", headers=viewer_headers).status_code == 200
+
+        with (
+            patch("services.benchmark_agent_provision_service.apply_cluster_manifests"),
+            patch("services.benchmark_agent_provision_service.delete_cluster_manifests"),
+            patch("core.config.settings.FORGE_EXTERNAL_URL", "https://forge.example.com"),
+        ):
+            ag = client.post(f"/api/benchmarks/clusters/{cluster.id}/incluster-agent", json={}, headers=operator_headers)
+            assert ag.status_code == 201 and ag.json()["deployment_name"] == "f5-benchmark-agent"
+            assert client.delete(f"/api/benchmarks/clusters/{cluster.id}/incluster-agent", headers=operator_headers).status_code == 200
+
+        with (
+            patch("services.benchmark_agent_provision_service.apply_cluster_manifests"),
+            patch("services.benchmark_agent_provision_service.delete_cluster_manifests"),
+        ):
+            sim1 = client.post(f"/api/benchmarks/clusters/{cluster.id}/simulator", json={}, headers=operator_headers)
+            assert sim1.status_code == 201 and sim1.json()["simulator_engine"] == "llm-d-sim"
+            assert "v1.1.0" in sim1.json()["image"]
+            sim2 = client.post(
+                f"/api/benchmarks/clusters/{cluster.id}/simulator",
+                json={"simulator_engine": "nvidia-dynamo-mocker", "hardware_profile": "H200_TP1P_TP1D"},
+                headers=operator_headers,
+            )
+            assert sim2.status_code == 201 and sim2.json()["simulator_engine"] == "nvidia-dynamo-mocker"
+            assert "1.7.1" in sim2.json()["image"]
+            target_id = sim2.json()["target_id"]
+
+        epp_proxy = _make_proxy(
+            db, target_id, proxy_type="f5-bnk-epp", status="ready", proxy_url="http://10.0.10.50:80",
+        )
+        epp_proxy.routing_info = {"epp": "F5 Endpoint Picker (F5EPP sim-epp, InferencePool sim)", "host_header": "sim.forge.local"}
+        agent = _make_agent(db, name="v4110-incluster-agent", status="connected")
+        db.commit()
+
+        with patch("routes.benchmarks.dispatch_to_agent", return_value=True):
+            # Reject invalid A/B when baseline is also EPP
+            bad_ab = client.post(
+                "/api/benchmarks/run-blueprint",
+                json={
+                    "blueprint_key": "bnk-243-f5epp-prefix-cache-ab",
+                    "target_id": target_id,
+                    "ab_compare": True,
+                    "baseline_proxy_id": epp_proxy.id,
+                    "epp_proxy_id": epp_proxy.id,
+                    "agent_id": agent.id,
+                },
+                headers=operator_headers,
+            )
+            assert bad_ab.status_code == 400
+            # Valid A/B pairs non-EPP baseline (f5-bnk) against f5-bnk-epp
+            good_ab = client.post(
+                "/api/benchmarks/run-blueprint",
+                json={
+                    "blueprint_key": "bnk-243-f5epp-prefix-cache-ab",
+                    "target_id": target_id,
+                    "ab_compare": True,
+                    "agent_id": agent.id,
+                },
+                headers=operator_headers,
+            )
+            assert good_ab.status_code == 201
+            assert len(good_ab.json()["run_group_ids"]) == 2

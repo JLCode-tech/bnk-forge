@@ -90,11 +90,6 @@ x-worker-volumes: &worker-volumes
   # Custom TLS CA certificates (corporate SSL inspection proxies). Read-only;
   # backend/entrypoint.sh installs them into the system trust store on startup.
   - ./certs:/app/certs:ro
-  # *bnkctl family binaries (linux/amd64). Only the worker needs the binary —
-  # the API container deliberately omits CLI tools.
-  # Provisioned by `make fetch-awsbnkctl` (pinned + checksum-verified release
-  # download); build-worker depends on it. Override with AWSBNKCTL_VERSION.
-  - ./scripts/bin/awsbnkctl:/usr/local/bin/awsbnkctl:ro
   # Host AWS CLI config, credentials, and SSO cache for profile/SSO auth
   - ~/.aws:/home/bnkforge/.aws
 
@@ -195,7 +190,6 @@ services:
       # Custom TLS CA certificates (corporate SSL inspection proxies). Read-only;
       # backend/entrypoint.sh installs them into the system trust store on startup.
       - ./certs:/app/certs:ro
-      - ./scripts/bin/awsbnkctl:/usr/local/bin/awsbnkctl:ro
       - ~/.aws:/home/bnkforge/.aws
       # Backend-specific volumes (not needed by workers)
       - ./VERSION:/app/VERSION:ro
@@ -576,6 +570,9 @@ services:
       AGENT_TOKEN_FILE: /run/forge/builtin_agent.token
       # Leave blank to let the agent resolve its own IP via socket
       AGENT_ADVERTISE_IP: ${FORGE_AGENT_ADVERTISE_IP:-}
+      FORGE_AGENT_AUTO_REGISTER: ${FORGE_AGENT_AUTO_REGISTER:-true}
+      HOME: /tmp
+      HF_HOME: /tmp/.cache
     volumes:
       # A DEDICATED volume holding only the bootstrap token -- never the keys
       # volume, which also holds jwt_secret.key and encryption.key. (A volume
@@ -586,7 +583,6 @@ services:
       # token is deliberately narrow (role=agent, no agent_id): it can register
       # and open a claimless WS, nothing more.
       - bnk-forge-agent-token:/run/forge:ro
-      - ./scripts/bin/awsbnkctl:/usr/local/bin/awsbnkctl:ro
     depends_on:
       backend:
         condition: service_healthy

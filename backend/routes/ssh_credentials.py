@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import handle_route_errors
 from database import get_db
-from routes.auth import require_admin, require_viewer
+from routes.auth import require_admin, require_operator
 from services.ssh_credential_service import SSHCredentialService
 
 logger = logging.getLogger(__name__)
@@ -119,13 +119,13 @@ def setup_ssh_credential(data: SSHCredentialSetup, db: Session = Depends(get_db)
 # ============================================================================
 
 
-@router.get("", response_model=list[SSHCredentialResponse], dependencies=[Depends(require_viewer)])
+@router.get("", response_model=list[SSHCredentialResponse], dependencies=[Depends(require_operator)])
 def list_ssh_credentials(db: Session = Depends(get_db)):
     """List all SSH credentials."""
     return SSHCredentialService(db).list_credentials()
 
 
-@router.get("/{credential_id}", response_model=SSHCredentialResponse, dependencies=[Depends(require_viewer)])
+@router.get("/{credential_id}", response_model=SSHCredentialResponse, dependencies=[Depends(require_operator)])
 def get_ssh_credential(credential_id: int, db: Session = Depends(get_db)):
     """Get a specific SSH credential by ID."""
     return SSHCredentialService(db).get_credential(credential_id)

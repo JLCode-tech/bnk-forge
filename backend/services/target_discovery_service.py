@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 # Service/deployment name substrings that indicate an LLM inference server
 LLM_NAME_PATTERNS = frozenset({
-    "vllm", "tgi", "text-generation", "litellm", "ollama",
+    "vllm", "sglang", "nim", "tgi", "text-generation", "litellm", "ollama",
     "triton", "inference", "llm", "genai", "chat",
 })
 
@@ -46,6 +46,8 @@ LLM_PORTS = frozenset({8000, 8080, 11434, 8001, 5000, 3000})
 # Container image substrings that indicate LLM inference
 LLM_IMAGE_PATTERNS = frozenset({
     "vllm/vllm", "vllm-openai",
+    "lmsysorg/sglang", "sglang",
+    "nvcr.io/nim/",
     "text-generation-inference", "huggingface/tgi",
     "litellm/litellm",
     "ollama/ollama",
@@ -58,8 +60,10 @@ SKIP_NAMESPACES = frozenset({
     "kube-system", "kube-public", "kube-node-lease",
     "cert-manager", "ingress-nginx", "metallb-system",
     "monitoring", "prometheus", "grafana",
-    "envoy-gateway-system", "haproxy-controller",
-    "f5-bnk", "f5-operator", "f5-utils",
+    "envoy-gateway-system", "envoy-ai-gateway-system", "agentgateway-system",
+    "haproxy-controller",
+    "f5-bnk", "f5-cne-system", "f5-cne-core", "f5-operator", "f5-utils",
+    "forge-benchmarks",
     "local-path-storage", "calico-system", "tigera-operator",
 })
 
@@ -77,7 +81,7 @@ class DiscoveredLLMService:
     __slots__ = (
         "service_name", "namespace", "base_url", "port",
         "confidence", "reason", "model_hint",
-        "gpu_count", "image", "labels",
+        "gpu_count", "image", "labels", "endpoint", "tags",
     )
 
     def __init__(
@@ -93,6 +97,8 @@ class DiscoveredLLMService:
         gpu_count: int = 0,
         image: str | None = None,
         labels: dict[str, str] | None = None,
+        endpoint: str = DEFAULT_LLM_ENDPOINT,
+        tags: dict[str, Any] | None = None,
     ):
         self.service_name = service_name
         self.namespace = namespace
@@ -104,6 +110,8 @@ class DiscoveredLLMService:
         self.gpu_count = gpu_count
         self.image = image
         self.labels = labels or {}
+        self.endpoint = endpoint or DEFAULT_LLM_ENDPOINT
+        self.tags = tags or {}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +124,8 @@ class DiscoveredLLMService:
             "model_hint": self.model_hint,
             "gpu_count": self.gpu_count,
             "image": self.image,
+            "endpoint": self.endpoint,
+            "tags": self.tags,
         }
 
 
@@ -159,8 +169,9 @@ class TargetDiscoveryService:
 
         api_client = self.k8s.load_kubeconfig(cluster)
 
-        # 1. Scan for LLM services across all namespaces
+        # 1. Scan for LLM services across all namespaces + BNK 2.4.3 AIGateway CRDs
         discovered = self._scan_all_namespaces(api_client)
+        discovered.extend(self._discover_bnk_aigateways(api_client))
 
         # 2. Enrich with GPU info from backing pods
         self._enrich_with_pod_info(api_client, discovered)
@@ -266,6 +277,102 @@ class TargetDiscoveryService:
                     logger.debug("Failed to scan namespace %s: %s", ns, exc)
 
         return discovered
+
+    def _discover_bnk_aigateways(
+        self,
+        api_client: k8s_client.ApiClient,
+    ) -> list[DiscoveredLLMService]:
+        """Discover BNK 2.4.3 AIGateway (k8s.f5.com/v1) + AppPolicy / AIModel targets."""
+        custom = k8s_client.CustomObjectsApi(api_client)
+        found: list[DiscoveredLLMService] = []
+        try:
+            aigws_resp = custom.list_cluster_custom_object("k8s.f5.com", "v1", "aigateways", _request_timeout=10)
+        except Exception:
+            return []
+        items = aigws_resp.get("items") if isinstance(aigws_resp, dict) else None
+        if not isinstance(items, list) or not items:
+            return []
+
+        def _safe_items(group: str, version: str, plural: str) -> list[dict]:
+            try:
+                resp = custom.list_cluster_custom_object(group, version, plural, _request_timeout=10)
+                raw = resp.get("items") if isinstance(resp, dict) else None
+                return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+            except Exception:
+                return []
+
+        gateways = _safe_items("gateway.networking.k8s.io", "v1", "gateways")
+        aimodels = _safe_items("k8s.f5.com", "v1", "aimodels")
+        aitenants = _safe_items("k8s.f5.com", "v1", "aitenants")
+        apppolicies = _safe_items("gateway.k8s.f5.com", "v1", "apppolicies")
+
+        gw_index: dict[tuple[str, str], dict] = {}
+        for gw in gateways:
+            meta = gw.get("metadata") or {}
+            if meta.get("name"):
+                gw_index[(meta.get("namespace", "default"), meta["name"])] = gw
+
+        has_virtual_keys = any(bool((t.get("spec") or {}).get("virtualKeys")) for t in aitenants)
+        default_model = None
+        for m in aimodels:
+            mspec = m.get("spec") or {}
+            default_model = mspec.get("modelName") or mspec.get("model") or (m.get("metadata") or {}).get("name")
+            if default_model:
+                break
+
+        for aigw in items:
+            if not isinstance(aigw, dict):
+                continue
+            meta = aigw.get("metadata") or {}
+            spec = aigw.get("spec") or {}
+            ns = meta.get("namespace", "default")
+            name = meta.get("name", "aigateway")
+
+            # Resolve attached Gateway via AppPolicy targetRef or Gateway in same/default namespace
+            matched_gw = None
+            for pol in apppolicies:
+                pspec = pol.get("spec") or {}
+                pns = (pol.get("metadata") or {}).get("namespace", ns)
+                tref = pspec.get("targetRef") or {}
+                if tref.get("kind") == "Gateway" and tref.get("name"):
+                    matched_gw = gw_index.get((tref.get("namespace", pns), tref["name"]))
+                    if matched_gw:
+                        break
+            if not matched_gw and gateways:
+                matched_gw = gw_index.get((ns, name)) or gateways[0]
+            if not matched_gw:
+                continue
+
+            addrs = ((matched_gw.get("status") or {}).get("addresses")) or []
+            vip = addrs[0].get("value") if addrs and isinstance(addrs[0], dict) else None
+            if not vip:
+                continue
+            listeners = ((matched_gw.get("spec") or {}).get("listeners")) or []
+            l0 = listeners[0] if listeners and isinstance(listeners[0], dict) else {}
+            port = int(l0.get("port") or 80)
+            proto = str(l0.get("protocol") or "HTTP").upper()
+            scheme = "https" if proto in ("HTTPS", "TLS") else "http"
+            base_url = f"{scheme}://{vip}:{port}"
+
+            found.append(
+                DiscoveredLLMService(
+                    service_name=f"aigateway-{name}",
+                    namespace=ns,
+                    base_url=base_url,
+                    port=port,
+                    confidence="high",
+                    reason=f"BNK 2.4 AIGateway CRD '{ns}/{name}' on Gateway VIP {vip}",
+                    model_hint=spec.get("defaultModel") or default_model or "gpt-4o-mini",
+                    endpoint=DEFAULT_LLM_ENDPOINT,
+                    tags={
+                        "aigateway": True,
+                        "aigateway_name": name,
+                        "virtual_key_required": has_virtual_keys,
+                        "tls": scheme == "https",
+                    },
+                )
+            )
+        return found
 
     def _model_from_service_pods(
         self,
@@ -535,12 +642,13 @@ class TargetDiscoveryService:
                     "llm_base_url": svc.base_url,
                     "llm_model": model,
                     "llm_namespace": svc.namespace,
-                    "llm_endpoint": DEFAULT_LLM_ENDPOINT,
+                    "llm_endpoint": svc.endpoint or DEFAULT_LLM_ENDPOINT,
                     "proxy_namespace": "perf-proxies",
                     "tags": {
                         "auto_discovered": True,
                         "confidence": svc.confidence,
                         "reason": svc.reason,
+                        **(svc.tags or {}),
                     },
                 })
                 created.append(target)

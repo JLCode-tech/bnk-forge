@@ -1,9 +1,9 @@
 """Benchmark models for LLM inference load testing.
 
-Phase 2: Forge Dashboard — stores benchmark results from aiperf/llm-bench CLI tools,
+Phase 2: Forge Dashboard — stores benchmark results from aiperf CLI runs,
 tracks test client agents, and provides proxy-vs-proxy comparison data.
 Phase 4b: Benchmark Targets — K8s clusters + LLM endpoints that benchmarks run against,
-with proxy deployments (envoy, nginx, haproxy, f5-bnk) managed via Helm.
+with proxy deployments (envoy, nginx, haproxy, f5-bnk, f5-bnk-epp) managed via Helm/CRDs.
 
 ⚠️  TERMINOLOGY (see ai-perf DESIGN.md disambiguation section):
   - BenchmarkRun    = one load test execution through one proxy → stores BenchmarkResult JSON
@@ -54,7 +54,7 @@ class BenchmarkRun(Base):
     id = Column(Integer, primary_key=True, index=True)
 
     # Which tool produced this result
-    tool = Column(String(50), nullable=False, default="aiperf", index=True)  # aiperf | llm-bench | etc.
+    tool = Column(String(50), nullable=False, default="aiperf", index=True)  # aiperf
 
     # Labels (denormalized from result_json for quick querying/filtering)
     proxy = Column(String(50), nullable=False, default="nodeport", index=True)  # envoy|nginx|haproxy|f5-bnk|nodeport
@@ -125,9 +125,68 @@ class BenchmarkRun(Base):
     run_group = relationship("BenchmarkRunGroup", back_populates="runs")
 
     @property
+    def cluster_id(self) -> int | None:
+        try:
+            return self.target.cluster_id if self.target else None
+        except Exception:
+            return None
+
+    @property
     def cluster_name(self) -> str | None:
         """Name of the associated Kubernetes cluster (via target)."""
-        return self.target.cluster.name if (self.target and self.target.cluster) else None
+        try:
+            return self.target.cluster.name if (self.target and self.target.cluster) else None
+        except Exception:
+            return None
+
+    @property
+    def project_id(self) -> int | None:
+        try:
+            return self.target.cluster.project_id if (self.target and self.target.cluster) else None
+        except Exception:
+            return None
+
+    @property
+    def project_name(self) -> str | None:
+        try:
+            proj = self.target.cluster.project if (self.target and self.target.cluster) else None
+            return str(proj.name) if proj else None
+        except Exception:
+            return None
+
+    @property
+    def is_simulated_gpu(self) -> bool:
+        t: dict[str, Any] = self.tags if isinstance(self.tags, dict) else {}
+        if "is_simulated_gpu" in t:
+            return bool(t["is_simulated_gpu"])
+        return t.get("model_server") in ("llm-d-inference-sim", "nvidia-dynamo-mocker")
+
+    @is_simulated_gpu.setter
+    def is_simulated_gpu(self, value: bool) -> None:
+        t: dict[str, Any] = dict(self.tags) if isinstance(self.tags, dict) else {}
+        t["is_simulated_gpu"] = bool(value)
+        self.tags = t  # type: ignore[assignment]
+
+    @property
+    def kv_cache_hit_rate_delta(self) -> float | None:
+        rj: dict[str, Any] = self.result_json if isinstance(self.result_json, dict) else {}
+        if rj.get("kv_cache_hit_rate_delta") is not None:
+            return float(rj["kv_cache_hit_rate_delta"])
+        totals = ((rj.get("model_server") or {}).get("totals")) or {}
+        if totals.get("hit_pct") is not None:
+            return float(totals["hit_pct"])
+        t: dict[str, Any] = self.tags if isinstance(self.tags, dict) else {}
+        if t.get("kv_cache_hit_rate_delta") is not None:
+            return float(t["kv_cache_hit_rate_delta"])
+        return None
+
+    @kv_cache_hit_rate_delta.setter
+    def kv_cache_hit_rate_delta(self, value: float | None) -> None:
+        if value is None:
+            return
+        rj: dict[str, Any] = dict(self.result_json) if isinstance(self.result_json, dict) else {}
+        rj["kv_cache_hit_rate_delta"] = float(value)
+        self.result_json = rj  # type: ignore[assignment]
 
     __table_args__ = (
         Index("idx_benchmark_run_proxy_created", "proxy", "created_at"),
@@ -196,9 +255,65 @@ class BenchmarkRunGroup(Base):
     target = relationship("BenchmarkTarget")
 
     @property
+    def cluster_id(self) -> int | None:
+        try:
+            return self.target.cluster_id if self.target else None
+        except Exception:
+            return None
+
+    @property
     def cluster_name(self) -> str | None:
         """Name of the associated Kubernetes cluster (via target)."""
-        return self.target.cluster.name if (self.target and self.target.cluster) else None
+        try:
+            return self.target.cluster.name if (self.target and self.target.cluster) else None
+        except Exception:
+            return None
+
+    @property
+    def project_id(self) -> int | None:
+        try:
+            return self.target.cluster.project_id if (self.target and self.target.cluster) else None
+        except Exception:
+            return None
+
+    @property
+    def project_name(self) -> str | None:
+        try:
+            proj = self.target.cluster.project if (self.target and self.target.cluster) else None
+            return str(proj.name) if proj else None
+        except Exception:
+            return None
+
+    @property
+    def is_simulated_gpu(self) -> bool:
+        t: dict[str, Any] = self.tags if isinstance(self.tags, dict) else {}
+        if "is_simulated_gpu" in t:
+            return bool(t["is_simulated_gpu"])
+        return t.get("model_server") in ("llm-d-inference-sim", "nvidia-dynamo-mocker")
+
+    @is_simulated_gpu.setter
+    def is_simulated_gpu(self, value: bool) -> None:
+        t: dict[str, Any] = dict(self.tags) if isinstance(self.tags, dict) else {}
+        t["is_simulated_gpu"] = bool(value)
+        self.tags = t  # type: ignore[assignment]
+
+    @property
+    def kv_cache_hit_rate_delta(self) -> float | None:
+        agg: dict[str, Any] = self.aggregate_json if isinstance(self.aggregate_json, dict) else {}
+        if agg.get("kv_cache_hit_rate_delta") is not None:
+            return float(agg["kv_cache_hit_rate_delta"])
+        t: dict[str, Any] = self.tags if isinstance(self.tags, dict) else {}
+        if t.get("kv_cache_hit_rate_delta") is not None:
+            return float(t["kv_cache_hit_rate_delta"])
+        return None
+
+    @kv_cache_hit_rate_delta.setter
+    def kv_cache_hit_rate_delta(self, value: float | None) -> None:
+        if value is None:
+            return
+        agg: dict[str, Any] = dict(self.aggregate_json) if isinstance(self.aggregate_json, dict) else {}
+        agg["kv_cache_hit_rate_delta"] = float(value)
+        self.aggregate_json = agg  # type: ignore[assignment]
 
     __table_args__ = (
         Index("idx_benchmark_run_group_scenario", "scenario_key"),
@@ -223,10 +338,40 @@ class BenchmarkConfig(Base):
     description = Column(Text, nullable=True)
 
     # Which benchmark tool this config is for
-    tool = Column(String(50), nullable=False, default="aiperf")  # aiperf | llm-bench
+    tool = Column(String(50), nullable=False, default="aiperf")  # aiperf
 
     # The full RunConfig as JSON (base_url, model, proxy, phases, etc.)
     config_json = Column(JSON, nullable=False)
+
+    @property
+    def cluster_id(self) -> int | None:
+        cfg: dict[str, Any] = self.config_json if isinstance(self.config_json, dict) else {}
+        val = cfg.get("_cluster_id")
+        return int(val) if isinstance(val, int) or (isinstance(val, str) and val.isdigit()) else None
+
+    @cluster_id.setter
+    def cluster_id(self, value: int | None) -> None:
+        cfg: dict[str, Any] = dict(self.config_json) if isinstance(self.config_json, dict) else {}
+        if value is None:
+            cfg.pop("_cluster_id", None)
+        else:
+            cfg["_cluster_id"] = int(value)
+        self.config_json = cfg  # type: ignore[assignment]
+
+    @property
+    def project_id(self) -> int | None:
+        cfg: dict[str, Any] = self.config_json if isinstance(self.config_json, dict) else {}
+        val = cfg.get("_project_id")
+        return int(val) if isinstance(val, int) or (isinstance(val, str) and val.isdigit()) else None
+
+    @project_id.setter
+    def project_id(self, value: int | None) -> None:
+        cfg: dict[str, Any] = dict(self.config_json) if isinstance(self.config_json, dict) else {}
+        if value is None:
+            cfg.pop("_project_id", None)
+        else:
+            cfg["_project_id"] = int(value)
+        self.config_json = cfg  # type: ignore[assignment]
 
     # Metadata
     created_by = Column(String(255), nullable=True)  # username who created it
@@ -384,6 +529,17 @@ class BenchmarkAgent(Base):
 
         return []
 
+    @property
+    def cluster_id(self) -> int | None:
+        t: dict[str, Any] = self.tags if isinstance(self.tags, dict) else {}
+        cid = t.get("cluster_id")
+        return int(cid) if isinstance(cid, int) or (isinstance(cid, str) and cid.isdigit()) else None
+
+    @property
+    def cluster_name(self) -> str | None:
+        t: dict[str, Any] = self.tags if isinstance(self.tags, dict) else {}
+        return str(t["cluster_name"]) if t.get("cluster_name") else None
+
     __table_args__ = (
         Index("idx_benchmark_agent_status", "status"),
         Index("idx_benchmark_agent_project", "project_id"),
@@ -434,7 +590,25 @@ class BenchmarkTarget(Base):
     @property
     def cluster_name(self) -> str | None:
         """Name of the associated Kubernetes cluster."""
-        return self.cluster.name if self.cluster else None
+        try:
+            return self.cluster.name if self.cluster else None
+        except Exception:
+            return None
+
+    @property
+    def project_id(self) -> int | None:
+        try:
+            return self.cluster.project_id if self.cluster else None
+        except Exception:
+            return None
+
+    @property
+    def project_name(self) -> str | None:
+        try:
+            proj = self.cluster.project if self.cluster else None
+            return str(proj.name) if proj else None
+        except Exception:
+            return None
 
     @property
     def proxy_count(self) -> int:

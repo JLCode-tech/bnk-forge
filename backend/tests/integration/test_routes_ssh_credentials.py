@@ -78,21 +78,21 @@ class TestSSHCredentialCRUD:
         mock_svc.create_credential.assert_called_once()
 
     @patch("routes.ssh_credentials.SSHCredentialService")
-    def test_get_credential(self, mock_svc_cls, client, viewer_headers, all_test_users):
-        """Viewer can get a single SSH credential by ID."""
+    def test_get_credential(self, mock_svc_cls, client, operator_headers, all_test_users):
+        """Operator can get a single SSH credential by ID."""
         mock_svc = MagicMock()
         mock_svc.get_credential.return_value = _make_ssh_response(id=5, name="staging-bastion")
         mock_svc_cls.return_value = mock_svc
 
-        response = client.get("/api/ssh-credentials/5", headers=viewer_headers)
+        response = client.get("/api/ssh-credentials/5", headers=operator_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["id"] == 5
         assert data["name"] == "staging-bastion"
 
     @patch("routes.ssh_credentials.SSHCredentialService")
-    def test_list_credentials(self, mock_svc_cls, client, viewer_headers, all_test_users):
-        """Viewer can list all SSH credentials."""
+    def test_list_credentials(self, mock_svc_cls, client, operator_headers, all_test_users):
+        """Operator can list all SSH credentials."""
         mock_svc = MagicMock()
         mock_svc.list_credentials.return_value = [
             _make_ssh_response(id=1, name="bastion-prod"),
@@ -100,7 +100,7 @@ class TestSSHCredentialCRUD:
         ]
         mock_svc_cls.return_value = mock_svc
 
-        response = client.get("/api/ssh-credentials", headers=viewer_headers)
+        response = client.get("/api/ssh-credentials", headers=operator_headers)
         assert response.status_code == 200
         data = response.json()
         assert len(data) == 2
@@ -193,25 +193,15 @@ class TestSSHCredentialRBAC:
         response = client.post("/api/ssh-credentials/1/test", headers=viewer_headers)
         assert response.status_code == 403
 
-    @patch("routes.ssh_credentials.SSHCredentialService")
-    def test_viewer_can_list(self, mock_svc_cls, client, viewer_headers, all_test_users):
-        """Viewer can list SSH credentials."""
-        mock_svc = MagicMock()
-        mock_svc.list_credentials.return_value = []
-        mock_svc_cls.return_value = mock_svc
-
+    def test_viewer_cannot_list(self, client, viewer_headers, all_test_users):
+        """Viewer cannot list SSH credentials — returns 403 (operator required)."""
         response = client.get("/api/ssh-credentials", headers=viewer_headers)
-        assert response.status_code == 200
+        assert response.status_code == 403
 
-    @patch("routes.ssh_credentials.SSHCredentialService")
-    def test_viewer_can_get(self, mock_svc_cls, client, viewer_headers, all_test_users):
-        """Viewer can get a specific SSH credential."""
-        mock_svc = MagicMock()
-        mock_svc.get_credential.return_value = _make_ssh_response()
-        mock_svc_cls.return_value = mock_svc
-
+    def test_viewer_cannot_get(self, client, viewer_headers, all_test_users):
+        """Viewer cannot get a specific SSH credential — returns 403 (operator required)."""
         response = client.get("/api/ssh-credentials/1", headers=viewer_headers)
-        assert response.status_code == 200
+        assert response.status_code == 403
 
     def test_unauthenticated_list(self, client):
         """Unauthenticated request to list returns 401."""

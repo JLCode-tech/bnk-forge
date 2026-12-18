@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.9.0"
+    "version": "4.10.1"
   },
   "paths": {
     "/": {
@@ -30583,6 +30583,42 @@
               ],
               "title": "Tool"
             }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Project ID or 'all'",
+              "title": "Project Id"
+            },
+            "description": "Project ID or 'all'"
+          },
+          {
+            "name": "cluster_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cluster ID or 'all'",
+              "title": "Cluster Id"
+            },
+            "description": "Cluster ID or 'all'"
           }
         ],
         "responses": {
@@ -30846,14 +30882,34 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "integer"
+                  "type": "string"
                 },
                 {
                   "type": "null"
                 }
               ],
+              "description": "Cluster ID or 'all'",
               "title": "Cluster Id"
-            }
+            },
+            "description": "Cluster ID or 'all'"
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Project ID or 'all'",
+              "title": "Project Id"
+            },
+            "description": "Project ID or 'all'"
           },
           {
             "name": "q",
@@ -31172,40 +31228,19 @@
       }
     },
     "/api/benchmarks/agents": {
-      "get": {
-        "summary": "List Benchmark Agents",
-        "description": "List all registered test client agents.",
-        "operationId": "list_benchmark_agents_api_benchmarks_agents_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/BenchmarkAgentResponse"
-                  },
-                  "type": "array",
-                  "title": "Response List Benchmark Agents Api Benchmarks Agents Get"
-                }
-              }
-            }
-          }
-        }
-      },
       "post": {
         "summary": "Register Benchmark Agent",
         "description": "Register a test client agent.\n\nCalled via curl or script. If an agent with the same name\nalready exists, it updates its info and marks it as connected.",
         "operationId": "register_benchmark_agent_api_benchmarks_agents_post",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BenchmarkAgentRegister"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
@@ -31214,6 +31249,75 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BenchmarkAgentResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List Benchmark Agents",
+        "description": "List all registered test client agents.",
+        "operationId": "list_benchmark_agents_api_benchmarks_agents_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Project ID or 'all'",
+              "title": "Project Id"
+            },
+            "description": "Project ID or 'all'"
+          },
+          {
+            "name": "cluster_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cluster ID or 'all'",
+              "title": "Cluster Id"
+            },
+            "description": "Cluster ID or 'all'"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BenchmarkAgentResponse"
+                  },
+                  "title": "Response List Benchmark Agents Api Benchmarks Agents Get"
                 }
               }
             }
@@ -31962,14 +32066,34 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "integer"
+                  "type": "string"
                 },
                 {
                   "type": "null"
                 }
               ],
+              "description": "Cluster ID or 'all'",
               "title": "Cluster Id"
-            }
+            },
+            "description": "Cluster ID or 'all'"
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Project ID or 'all'",
+              "title": "Project Id"
+            },
+            "description": "Project ID or 'all'"
           }
         ],
         "responses": {
@@ -32132,14 +32256,34 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "integer"
+                  "type": "string"
                 },
                 {
                   "type": "null"
                 }
               ],
+              "description": "Cluster ID or 'all'",
               "title": "Cluster Id"
-            }
+            },
+            "description": "Cluster ID or 'all'"
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Project ID or 'all'",
+              "title": "Project Id"
+            },
+            "description": "Project ID or 'all'"
           },
           {
             "name": "name",
@@ -32343,7 +32487,7 @@
     "/api/benchmarks/targets/{target_id}/validate": {
       "post": {
         "summary": "Validate Benchmark Target",
-        "description": "Test connectivity to the target's LLM endpoint.",
+        "description": "Test connectivity to the target's LLM endpoint (from connected agent first, then Forge/K8s).",
         "operationId": "validate_benchmark_target_api_benchmarks_targets__target_id__validate_post",
         "parameters": [
           {
@@ -32941,6 +33085,42 @@
             }
           },
           {
+            "name": "cluster_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cluster ID or 'all'",
+              "title": "Cluster Id"
+            },
+            "description": "Cluster ID or 'all'"
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Project ID or 'all'",
+              "title": "Project Id"
+            },
+            "description": "Project ID or 'all'"
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -33058,6 +33238,342 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ScenarioRunResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/clusters/{cluster_id}/incluster-agent": {
+      "post": {
+        "summary": "Deploy Incluster Benchmark Agent",
+        "description": "Deploy a zero-SSH OpenShift restricted-v2 compatible benchmark agent Deployment in forge-benchmarks.",
+        "operationId": "deploy_incluster_benchmark_agent_api_benchmarks_clusters__cluster_id__incluster_agent_post",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InClusterAgentDeployRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Data"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InClusterAgentResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Undeploy Incluster Benchmark Agent",
+        "description": "Remove the in-cluster benchmark agent Deployment/ConfigMap/Secret from forge-benchmarks.",
+        "operationId": "undeploy_incluster_benchmark_agent_api_benchmarks_clusters__cluster_id__incluster_agent_delete",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InClusterAgentResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/clusters/{cluster_id}/readiness": {
+      "get": {
+        "summary": "Get Cluster Benchmark Readiness Route",
+        "description": "Inspect BNK 2.4.3 F5EPP + InferencePool + AIGateway CRDs, GPU capacity, simulator, and in-cluster agent.",
+        "operationId": "get_cluster_benchmark_readiness_route_api_benchmarks_clusters__cluster_id__readiness_get",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterBenchmarkReadinessResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/clusters/{cluster_id}/simulator": {
+      "post": {
+        "summary": "Deploy Cluster Gpu Simulator",
+        "description": "Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1).",
+        "operationId": "deploy_cluster_gpu_simulator_api_benchmarks_clusters__cluster_id__simulator_post",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SimulatorDeployRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Data"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulatorDeployResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Undeploy Cluster Gpu Simulator",
+        "description": "Remove the Forge GPU simulator + its HTTPRoutes / F5EPP / InferencePool from forge-benchmarks.",
+        "operationId": "undeploy_cluster_gpu_simulator_api_benchmarks_clusters__cluster_id__simulator_delete",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Cluster Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulatorDeployResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/blueprints": {
+      "get": {
+        "summary": "List Benchmark Blueprints",
+        "description": "List curated cluster-agnostic BNK 2.4.3 / F5EPP blueprints plus user-saved profiles.",
+        "operationId": "list_benchmark_blueprints_api_benchmarks_blueprints_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Project ID or 'all'",
+              "title": "Project Id"
+            },
+            "description": "Project ID or 'all'"
+          },
+          {
+            "name": "cluster_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cluster ID or 'all'",
+              "title": "Cluster Id"
+            },
+            "description": "Cluster ID or 'all'"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkBlueprintListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/run-blueprint": {
+      "post": {
+        "summary": "Run Benchmark Blueprint",
+        "description": "Run a curated or saved blueprint (single-arm or paired Baseline vs F5EPP A/B).",
+        "operationId": "run_benchmark_blueprint_api_benchmarks_run_blueprint_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunBlueprintRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunBlueprintResponse"
                 }
               }
             }
@@ -39707,7 +40223,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "maxLength": 45
+                "maxLength": 255
               },
               {
                 "type": "null"
@@ -40262,6 +40778,28 @@
             ],
             "title": "Project Name"
           },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Name"
+          },
           "connected_projects": {
             "anyOf": [
               {
@@ -40462,7 +41000,8 @@
               {
                 "type": "string",
                 "maxLength": 255,
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9._-]+$"
               },
               {
                 "type": "null"
@@ -40567,6 +41106,111 @@
         "type": "object",
         "title": "BenchmarkAgentUpdate",
         "description": "Schema for PATCH /api/benchmarks/agents/{agent_id} \u2014 agent update."
+      },
+      "BenchmarkBlueprintItem": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "category": {
+            "type": "string",
+            "title": "Category"
+          },
+          "scenario_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scenario Key"
+          },
+          "config_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Id"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "default": "builtin"
+          },
+          "recommended_ab": {
+            "type": "boolean",
+            "title": "Recommended Ab",
+            "default": false
+          },
+          "requires_epp": {
+            "type": "boolean",
+            "title": "Requires Epp",
+            "default": false
+          },
+          "requires_virtual_key": {
+            "type": "boolean",
+            "title": "Requires Virtual Key",
+            "default": false
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Tags"
+          },
+          "default_overrides": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Default Overrides"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "name",
+          "description",
+          "category"
+        ],
+        "title": "BenchmarkBlueprintItem",
+        "description": "Curated or user-saved benchmark blueprint profile."
+      },
+      "BenchmarkBlueprintListResponse": {
+        "properties": {
+          "blueprints": {
+            "items": {
+              "$ref": "#/components/schemas/BenchmarkBlueprintItem"
+            },
+            "type": "array",
+            "title": "Blueprints"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          }
+        },
+        "type": "object",
+        "required": [
+          "blueprints",
+          "total"
+        ],
+        "title": "BenchmarkBlueprintListResponse",
+        "description": "Response from GET /api/benchmarks/blueprints."
       },
       "BenchmarkCompareRequest": {
         "properties": {
@@ -40994,6 +41638,22 @@
             ],
             "title": "Cache Hit Pct"
           },
+          "kv_cache_hit_rate_delta": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Hit Rate Delta"
+          },
+          "is_simulated_gpu": {
+            "type": "boolean",
+            "title": "Is Simulated Gpu",
+            "default": false
+          },
           "load_spread": {
             "anyOf": [
               {
@@ -41131,8 +41791,30 @@
           "tool": {
             "type": "string",
             "title": "Tool",
-            "description": "Benchmark tool: aiperf | llm-bench",
+            "description": "Benchmark tool: aiperf",
             "default": "aiperf"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
           },
           "config_json": {
             "additionalProperties": true,
@@ -41173,6 +41855,50 @@
           "tool": {
             "type": "string",
             "title": "Tool"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Name"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Name"
           },
           "config_json": {
             "additionalProperties": true,
@@ -41249,6 +41975,28 @@
               }
             ],
             "title": "Tool"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
           },
           "config_json": {
             "anyOf": [
@@ -41691,6 +42439,17 @@
             ],
             "title": "Target Id"
           },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
           "cluster_name": {
             "anyOf": [
               {
@@ -41701,6 +42460,28 @@
               }
             ],
             "title": "Cluster Name"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Name"
           },
           "proxy_deployment_id": {
             "anyOf": [
@@ -41754,6 +42535,22 @@
             "type": "boolean",
             "title": "Is Baseline",
             "default": false
+          },
+          "is_simulated_gpu": {
+            "type": "boolean",
+            "title": "Is Simulated Gpu",
+            "default": false
+          },
+          "kv_cache_hit_rate_delta": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Hit Rate Delta"
           },
           "baseline_latency_p99": {
             "anyOf": [
@@ -42121,6 +42918,17 @@
             ],
             "title": "Target Id"
           },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
           "cluster_name": {
             "anyOf": [
               {
@@ -42131,6 +42939,28 @@
               }
             ],
             "title": "Cluster Name"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Name"
           },
           "proxy_deployment_id": {
             "anyOf": [
@@ -42184,6 +43014,22 @@
             "type": "boolean",
             "title": "Is Baseline",
             "default": false
+          },
+          "is_simulated_gpu": {
+            "type": "boolean",
+            "title": "Is Simulated Gpu",
+            "default": false
+          },
+          "kv_cache_hit_rate_delta": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Hit Rate Delta"
           },
           "baseline_latency_p99": {
             "anyOf": [
@@ -42611,6 +43457,28 @@
             ],
             "title": "Cluster Name"
           },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Name"
+          },
           "llm_base_url": {
             "type": "string",
             "title": "Llm Base Url"
@@ -42772,6 +43640,28 @@
               }
             ],
             "title": "Cluster Name"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Name"
           },
           "llm_base_url": {
             "type": "string",
@@ -47594,6 +48484,146 @@
           "regions"
         ],
         "title": "CloudRegionsResponse"
+      },
+      "ClusterBenchmarkReadinessResponse": {
+        "properties": {
+          "cluster_id": {
+            "type": "integer",
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "bnk_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Version"
+          },
+          "has_gateway_api": {
+            "type": "boolean",
+            "title": "Has Gateway Api",
+            "default": false
+          },
+          "has_inference_pool_crd": {
+            "type": "boolean",
+            "title": "Has Inference Pool Crd",
+            "default": false
+          },
+          "inference_pool_api_groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Inference Pool Api Groups"
+          },
+          "has_f5_epp_crd": {
+            "type": "boolean",
+            "title": "Has F5 Epp Crd",
+            "default": false
+          },
+          "has_aigateway_crd": {
+            "type": "boolean",
+            "title": "Has Aigateway Crd",
+            "default": false
+          },
+          "f5_epps": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "F5 Epps"
+          },
+          "inference_pools": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Inference Pools"
+          },
+          "ai_gateways": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Ai Gateways"
+          },
+          "gpu_capacity": {
+            "type": "integer",
+            "title": "Gpu Capacity",
+            "default": 0
+          },
+          "simulator_deployed": {
+            "type": "boolean",
+            "title": "Simulator Deployed",
+            "default": false
+          },
+          "simulator_engine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simulator Engine"
+          },
+          "supported_simulator_engines": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Supported Simulator Engines"
+          },
+          "incluster_agent_deployed": {
+            "type": "boolean",
+            "title": "Incluster Agent Deployed",
+            "default": false
+          },
+          "incluster_agent_connected": {
+            "type": "boolean",
+            "title": "Incluster Agent Connected",
+            "default": false
+          },
+          "epp_ready": {
+            "type": "boolean",
+            "title": "Epp Ready",
+            "default": false
+          },
+          "recommended_action": {
+            "type": "string",
+            "title": "Recommended Action"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cluster_id",
+          "cluster_name",
+          "recommended_action"
+        ],
+        "title": "ClusterBenchmarkReadinessResponse",
+        "description": "BNK 2.4.3 + F5EPP + AI Inference benchmark readiness snapshot for a cluster."
       },
       "ClusterConnectionTestResponse": {
         "properties": {
@@ -53225,6 +54255,17 @@
             ],
             "title": "Target Id"
           },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
           "cluster_name": {
             "anyOf": [
               {
@@ -53235,6 +54276,39 @@
               }
             ],
             "title": "Cluster Name"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Name"
+          },
+          "kv_cache_hit_rate_delta": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Hit Rate Delta"
           },
           "proxy": {
             "anyOf": [
@@ -54734,6 +55808,16 @@
               }
             ],
             "title": "Image"
+          },
+          "endpoint": {
+            "type": "string",
+            "title": "Endpoint",
+            "default": "/v1/chat/completions"
+          },
+          "tags": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Tags"
           }
         },
         "type": "object",
@@ -61325,6 +62409,146 @@
         ],
         "title": "ImportedBlueprintProjectCreateResponse"
       },
+      "InClusterAgentDeployRequest": {
+        "properties": {
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image",
+            "description": "Override benchmark agent container image"
+          },
+          "image_pull_secrets": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Pull Secrets",
+            "description": "Optional imagePullSecret names"
+          },
+          "multus_network": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Multus Network",
+            "description": "Optional Multus network attachment (e.g. 'f5-utils/ext-vlan') for TMM VIP access"
+          },
+          "forge_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forge Url",
+            "description": "Optional override for FORGE_EXTERNAL_URL"
+          }
+        },
+        "type": "object",
+        "title": "InClusterAgentDeployRequest",
+        "description": "Deploy a zero-SSH in-cluster benchmark agent Deployment into forge-benchmarks."
+      },
+      "InClusterAgentResponse": {
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "agent_name": {
+            "type": "string",
+            "title": "Agent Name"
+          },
+          "cluster_id": {
+            "type": "integer",
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "namespace": {
+            "type": "string",
+            "title": "Namespace",
+            "default": "forge-benchmarks"
+          },
+          "deployment_name": {
+            "type": "string",
+            "title": "Deployment Name",
+            "default": "f5-benchmark-agent"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "openshift_compatible": {
+            "type": "boolean",
+            "title": "Openshift Compatible",
+            "default": true
+          },
+          "multus_network": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Multus Network"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "agent_name",
+          "cluster_id",
+          "cluster_name",
+          "status",
+          "message"
+        ],
+        "title": "InClusterAgentResponse",
+        "description": "Response from deploying or undeploying an in-cluster benchmark agent."
+      },
       "IngressSearchResult": {
         "properties": {
           "kind": {
@@ -67516,7 +68740,7 @@
           "proxy_type": {
             "type": "string",
             "title": "Proxy Type",
-            "description": "Proxy type: envoy|nginx|haproxy|f5-bnk|nodeport|envoy-ai-gateway|llm-d-router"
+            "description": "Deployable proxy type: envoy|nginx|haproxy|f5-bnk-epp|envoy-ai-gateway|llm-d-router"
           },
           "helm_values": {
             "anyOf": [
@@ -70854,6 +72078,284 @@
         ],
         "title": "RshimStatusResponse"
       },
+      "RunBlueprintRequest": {
+        "properties": {
+          "blueprint_key": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Blueprint Key"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id",
+            "description": "Target ID to benchmark (optional when cluster_id + auto_deploy_simulator=True)"
+          },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id",
+            "description": "Cluster ID when auto-provisioning simulator + target"
+          },
+          "proxy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proxy Id"
+          },
+          "baseline_proxy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Proxy Id"
+          },
+          "epp_proxy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epp Proxy Id"
+          },
+          "ab_compare": {
+            "type": "boolean",
+            "title": "Ab Compare",
+            "default": false
+          },
+          "reset_prefix_cache": {
+            "type": "boolean",
+            "title": "Reset Prefix Cache",
+            "default": true
+          },
+          "virtual_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Virtual Key",
+            "description": "Optional AIGateway virtual key (Bearer token)"
+          },
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "auto_deploy_incluster_agent": {
+            "type": "boolean",
+            "title": "Auto Deploy Incluster Agent",
+            "default": false
+          },
+          "auto_deploy_simulator": {
+            "type": "boolean",
+            "title": "Auto Deploy Simulator",
+            "default": false
+          },
+          "simulator_engine": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "llm-d-sim",
+                  "nvidia-dynamo-mocker"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simulator Engine",
+            "description": "Simulator engine ('llm-d-sim' or 'nvidia-dynamo-mocker') when auto-deploying or tagging"
+          },
+          "speedup_ratio": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 100.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speedup Ratio"
+          },
+          "hardware_profile": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hardware Profile"
+          },
+          "run_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Label"
+          },
+          "overrides": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overrides"
+          }
+        },
+        "type": "object",
+        "required": [
+          "blueprint_key"
+        ],
+        "title": "RunBlueprintRequest",
+        "description": "Execute a curated or saved blueprint (single-arm or paired F5EPP vs Baseline A/B)."
+      },
+      "RunBlueprintResponse": {
+        "properties": {
+          "blueprint_key": {
+            "type": "string",
+            "title": "Blueprint Key"
+          },
+          "ab_compare": {
+            "type": "boolean",
+            "title": "Ab Compare"
+          },
+          "target_id": {
+            "type": "integer",
+            "title": "Target Id"
+          },
+          "agent_id": {
+            "type": "integer",
+            "title": "Agent Id"
+          },
+          "simulator_engine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simulator Engine"
+          },
+          "run_group_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Run Group Ids"
+          },
+          "run_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Run Ids"
+          },
+          "baseline_proxy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Proxy Id"
+          },
+          "candidate_proxy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Proxy Id"
+          },
+          "prefix_cache_reset": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefix Cache Reset"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "blueprint_key",
+          "ab_compare",
+          "target_id",
+          "agent_id",
+          "status",
+          "message"
+        ],
+        "title": "RunBlueprintResponse",
+        "description": "Response from POST /api/benchmarks/run-blueprint."
+      },
       "RunGroupChildSummary": {
         "properties": {
           "id": {
@@ -70951,6 +72453,22 @@
               }
             ],
             "title": "Cache Hit Pct"
+          },
+          "kv_cache_hit_rate_delta": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Hit Rate Delta"
+          },
+          "is_simulated_gpu": {
+            "type": "boolean",
+            "title": "Is Simulated Gpu",
+            "default": false
           },
           "ttft_avg": {
             "anyOf": [
@@ -71118,6 +72636,17 @@
             ],
             "title": "Target Id"
           },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
           "cluster_name": {
             "anyOf": [
               {
@@ -71128,6 +72657,39 @@
               }
             ],
             "title": "Cluster Name"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Name"
+          },
+          "kv_cache_hit_rate_delta": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Hit Rate Delta"
           },
           "proxy": {
             "anyOf": [
@@ -71383,6 +72945,17 @@
             ],
             "title": "Target Id"
           },
+          "cluster_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster Id"
+          },
           "cluster_name": {
             "anyOf": [
               {
@@ -71393,6 +72966,39 @@
               }
             ],
             "title": "Cluster Name"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Name"
+          },
+          "kv_cache_hit_rate_delta": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Hit Rate Delta"
           },
           "proxy": {
             "anyOf": [
@@ -73260,6 +74866,298 @@
         "type": "object",
         "title": "SettingsResponse",
         "description": "Response for GET /api/settings."
+      },
+      "SimulatorDeployRequest": {
+        "properties": {
+          "simulator_engine": {
+            "type": "string",
+            "enum": [
+              "llm-d-sim",
+              "nvidia-dynamo-mocker"
+            ],
+            "title": "Simulator Engine",
+            "description": "Simulator engine: 'llm-d-sim' (v1.1.0) or 'nvidia-dynamo-mocker' (1.7.1)",
+            "default": "llm-d-sim"
+          },
+          "replicas": {
+            "type": "integer",
+            "maximum": 16.0,
+            "minimum": 1.0,
+            "title": "Replicas",
+            "default": 3
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Model",
+            "default": "Qwen/Qwen3-0.6B"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image",
+            "description": "Override simulator image (air-gapped registries)"
+          },
+          "image_pull_secrets": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Pull Secrets",
+            "description": "Optional imagePullSecret names"
+          },
+          "gateway_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gateway Name",
+            "description": "Existing Gateway name to attach HTTPRoutes to"
+          },
+          "gateway_namespace": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gateway Namespace",
+            "description": "Existing Gateway namespace"
+          },
+          "deploy_f5_epp": {
+            "type": "boolean",
+            "title": "Deploy F5 Epp",
+            "description": "Also deploy F5EPP + InferencePool + EPP HTTPRoute",
+            "default": true
+          },
+          "auto_patch_epp_namespaces": {
+            "type": "boolean",
+            "title": "Auto Patch Epp Namespaces",
+            "description": "Explicitly opt in to patching BNK helm release eppNamespaces when forge-benchmarks is missing",
+            "default": false
+          },
+          "kv_cache_size": {
+            "type": "integer",
+            "maximum": 1048576.0,
+            "minimum": 64.0,
+            "title": "Kv Cache Size",
+            "default": 8192
+          },
+          "block_size": {
+            "type": "integer",
+            "maximum": 128.0,
+            "minimum": 8.0,
+            "title": "Block Size",
+            "default": 64
+          },
+          "time_to_first_token_ms": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Time To First Token Ms",
+            "default": 40
+          },
+          "inter_token_latency_ms": {
+            "type": "integer",
+            "maximum": 2000.0,
+            "minimum": 1.0,
+            "title": "Inter Token Latency Ms",
+            "default": 8
+          },
+          "speedup_ratio": {
+            "type": "number",
+            "maximum": 100.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Speedup Ratio",
+            "description": "Dynamo mocker speedup ratio",
+            "default": 1.0
+          },
+          "hardware_profile": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hardware Profile",
+            "description": "Optional Dynamo planner hardware profile (e.g. 'H200_TP1P_TP1D')"
+          },
+          "render_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Render Url",
+            "description": "Optional tokenizer render URL for exact HF block-hash parity on llm-d-sim"
+          }
+        },
+        "type": "object",
+        "title": "SimulatorDeployRequest",
+        "description": "Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1)."
+      },
+      "SimulatorDeployResponse": {
+        "properties": {
+          "cluster_id": {
+            "type": "integer",
+            "title": "Cluster Id"
+          },
+          "cluster_name": {
+            "type": "string",
+            "title": "Cluster Name"
+          },
+          "namespace": {
+            "type": "string",
+            "title": "Namespace",
+            "default": "forge-benchmarks"
+          },
+          "deployment_name": {
+            "type": "string",
+            "title": "Deployment Name",
+            "default": "forge-vllm-sim"
+          },
+          "service_name": {
+            "type": "string",
+            "title": "Service Name",
+            "default": "forge-vllm-sim"
+          },
+          "simulator_engine": {
+            "type": "string",
+            "title": "Simulator Engine",
+            "default": "llm-d-sim"
+          },
+          "replicas": {
+            "type": "integer",
+            "title": "Replicas",
+            "default": 0
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
+          },
+          "speedup_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speedup Ratio"
+          },
+          "hardware_profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hardware Profile"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          },
+          "baseline_proxy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Proxy Id"
+          },
+          "epp_proxy_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epp Proxy Id"
+          },
+          "is_simulated_gpu": {
+            "type": "boolean",
+            "title": "Is Simulated Gpu",
+            "default": true
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cluster_id",
+          "cluster_name",
+          "status",
+          "message"
+        ],
+        "title": "SimulatorDeployResponse",
+        "description": "Response from deploying or undeploying the CPU-only GPU simulator."
       },
       "StackInstanceCreate": {
         "properties": {
