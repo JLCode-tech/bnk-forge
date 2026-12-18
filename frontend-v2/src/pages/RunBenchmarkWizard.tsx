@@ -885,7 +885,7 @@ export function RunBenchmarkWizard({
                           mintToken.mutate(targetAgent.id, {
                             onSuccess: (res) => {
                               setMintedTokenCmd(
-                                `FORGE_URL="${forgeOrigin}" FORGE_TOKEN="${res.token}" FORGE_AGENT_NAME="${res.agent_name}" python3 forge_agent.py`,
+                                `FORGE_URL="${forgeOrigin}" AGENT_TOKEN="${res.token}" AGENT_NAME="${res.agent_name}" python3 forge_agent.py`,
                               );
                             },
                           });

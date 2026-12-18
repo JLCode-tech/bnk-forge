@@ -1141,7 +1141,7 @@ export function BenchmarkAgentsTab({
                   Dismiss
                 </Button>
               </div>
-              <CodeBlock>{`FORGE_URL="${forgeUrl}" FORGE_TOKEN="${mintedTokenInfo.token}" FORGE_AGENT_NAME="${mintedTokenInfo.agentName}" python3 forge_agent.py`}</CodeBlock>
+              <CodeBlock>{`FORGE_URL="${forgeUrl}" AGENT_TOKEN="${mintedTokenInfo.token}" AGENT_NAME="${mintedTokenInfo.agentName}" python3 forge_agent.py`}</CodeBlock>
             </div>
           </SectionCard>
         )}
@@ -1413,7 +1413,7 @@ export function BenchmarkAgentsTab({
                   <p className="font-medium text-foreground mb-1">
                     Step 1 — Launch forge_agent with Scoped Token
                   </p>
-                  <CodeBlock>{`python3 -m pip install "aiperf==0.13.0" websockets requests\nFORGE_URL="${forgeUrl}" FORGE_TOKEN="<scoped-agent-token>" FORGE_AGENT_NAME="loadgen-01" python3 forge_agent.py`}</CodeBlock>
+                  <CodeBlock>{`python3 -m pip install "aiperf==0.13.0" websockets requests\nFORGE_URL="${forgeUrl}" AGENT_TOKEN="<scoped-agent-token>" AGENT_NAME="loadgen-01" python3 forge_agent.py`}</CodeBlock>
                 </div>
               </div>
             </CollapsibleContent>
