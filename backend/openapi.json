@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.11.2"
+    "version": "4.12.2"
   },
   "paths": {
     "/": {
@@ -48965,6 +48965,11 @@
             "title": "Simulator Deployed",
             "default": false
           },
+          "simulator_orphaned": {
+            "type": "boolean",
+            "title": "Simulator Orphaned",
+            "default": false
+          },
           "simulator_engine": {
             "anyOf": [
               {
@@ -49024,6 +49029,11 @@
             "type": "boolean",
             "title": "Incluster Agent Connected",
             "default": false
+          },
+          "external_agents_connected": {
+            "type": "integer",
+            "title": "External Agents Connected",
+            "default": 0
           },
           "epp_ready": {
             "type": "boolean",
@@ -63114,6 +63124,18 @@
             "title": "Image",
             "description": "Override benchmark agent container image"
           },
+          "image_pull_secret": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Pull Secret",
+            "description": "Optional single imagePullSecret name"
+          },
           "image_pull_secrets": {
             "anyOf": [
               {
@@ -73176,6 +73198,18 @@
             "title": "Auto Deploy Incluster Agent",
             "default": false
           },
+          "forge_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forge Url",
+            "description": "Optional control-plane URL override when auto-deploying agent"
+          },
           "auto_deploy_simulator": {
             "type": "boolean",
             "title": "Auto Deploy Simulator",
@@ -76113,6 +76147,18 @@
             "title": "Image",
             "description": "Override simulator image (air-gapped registries)"
           },
+          "image_pull_secret": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Pull Secret",
+            "description": "Optional single imagePullSecret name"
+          },
           "image_pull_secrets": {
             "anyOf": [
               {
@@ -76161,8 +76207,8 @@
           "auto_patch_epp_namespaces": {
             "type": "boolean",
             "title": "Auto Patch Epp Namespaces",
-            "description": "Explicitly opt in to patching BNK CNEInstance eppNamespaces when forge-benchmarks is missing",
-            "default": false
+            "description": "Automatically add forge-benchmarks to BNK CNEInstance.spec.eppNamespaces when missing",
+            "default": true
           },
           "kv_cache_size": {
             "anyOf": [

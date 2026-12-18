@@ -28,6 +28,8 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
+    select,
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -74,6 +76,15 @@ class BenchmarkRun(Base):
     target_id = Column(Integer, ForeignKey("benchmark_targets.id", ondelete="SET NULL"), nullable=True)
     proxy_deployment_id = Column(
         Integer, ForeignKey("proxy_deployments.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+
+    # Persisted cluster/project scope so deleting a temporary BenchmarkTarget
+    # (ON DELETE SET NULL) never erases cluster run counts or history.
+    cluster_id = Column(
+        Integer, ForeignKey("kubernetes_clusters.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    project_id = Column(
+        Integer, ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
     # Link to parent run-group (Phase 6 — scenario expansion). A scenario expands into
@@ -123,32 +134,24 @@ class BenchmarkRun(Base):
     target = relationship("BenchmarkTarget", back_populates="runs")
     proxy_deployment = relationship("ProxyDeployment", back_populates="runs")
     run_group = relationship("BenchmarkRunGroup", back_populates="runs")
-
-    @property
-    def cluster_id(self) -> int | None:
-        try:
-            return self.target.cluster_id if self.target else None
-        except Exception:
-            return None
+    cluster = relationship("KubernetesCluster", foreign_keys=[cluster_id])
+    project = relationship("Project", foreign_keys=[project_id])
 
     @property
     def cluster_name(self) -> str | None:
-        """Name of the associated Kubernetes cluster (via target)."""
+        """Name of the associated Kubernetes cluster (persisted or via target)."""
         try:
+            if self.cluster is not None:
+                return str(self.cluster.name)
             return self.target.cluster.name if (self.target and self.target.cluster) else None
-        except Exception:
-            return None
-
-    @property
-    def project_id(self) -> int | None:
-        try:
-            return self.target.cluster.project_id if (self.target and self.target.cluster) else None
         except Exception:
             return None
 
     @property
     def project_name(self) -> str | None:
         try:
+            if self.project is not None:
+                return str(self.project.name)
             proj = self.target.cluster.project if (self.target and self.target.cluster) else None
             return str(proj.name) if proj else None
         except Exception:
@@ -210,6 +213,55 @@ class BenchmarkRun(Base):
         Index("idx_benchmark_run_target", "target_id"),
         Index("idx_benchmark_run_group", "run_group_id"),
     )
+
+
+@event.listens_for(BenchmarkRun, "before_insert")
+def _populate_benchmark_run_scope(_mapper: Any, connection: Any, run: BenchmarkRun) -> None:
+    """Auto-populate cluster_id and project_id on BenchmarkRun before insert when omitted."""
+    if run.cluster_id is None:
+        if run.target is not None and getattr(run.target, "cluster_id", None) is not None:
+            run.cluster_id = int(run.target.cluster_id)
+        elif run.target_id is not None:
+            row = connection.execute(
+                select(BenchmarkTarget.__table__.c.cluster_id).where(BenchmarkTarget.__table__.c.id == run.target_id)
+            ).first()
+            if row and row[0] is not None:
+                run.cluster_id = int(row[0])
+        elif run.agent_id is not None:
+            arow = connection.execute(
+                select(BenchmarkAgent.__table__.c.name, BenchmarkAgent.__table__.c.tags).where(
+                    BenchmarkAgent.__table__.c.id == run.agent_id
+                )
+            ).first()
+            if arow:
+                t = arow[1] if isinstance(arow[1], dict) else {}
+                raw_cid = t.get("cluster_id")
+                if isinstance(raw_cid, int) or (isinstance(raw_cid, str) and raw_cid.isdigit()):
+                    run.cluster_id = int(raw_cid)
+                elif isinstance(arow[0], str) and arow[0].startswith("incluster-cluster-"):
+                    suffix = arow[0].removeprefix("incluster-cluster-")
+                    if suffix.isdigit():
+                        run.cluster_id = int(suffix)
+
+    if run.project_id is None:
+        if run.cluster_id is not None:
+            from models.kubernetes import KubernetesCluster
+
+            crow = connection.execute(
+                select(KubernetesCluster.__table__.c.project_id).where(
+                    KubernetesCluster.__table__.c.id == run.cluster_id
+                )
+            ).first()
+            if crow and crow[0] is not None:
+                run.project_id = int(crow[0])
+            elif crow is None:
+                run.cluster_id = None
+        if run.project_id is None and run.agent_id is not None:
+            prow = connection.execute(
+                select(BenchmarkAgent.__table__.c.project_id).where(BenchmarkAgent.__table__.c.id == run.agent_id)
+            ).first()
+            if prow and prow[0] is not None:
+                run.project_id = int(prow[0])
 
 
 class BenchmarkRunGroup(Base):

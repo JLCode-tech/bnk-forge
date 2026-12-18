@@ -18428,6 +18428,11 @@ export interface components {
              * @default false
              */
             simulator_deployed: boolean;
+            /**
+             * Simulator Orphaned
+             * @default false
+             */
+            simulator_orphaned: boolean;
             /** Simulator Engine */
             simulator_engine?: string | null;
             /** Simulator Model */
@@ -18456,6 +18461,11 @@ export interface components {
              * @default false
              */
             incluster_agent_connected: boolean;
+            /**
+             * External Agents Connected
+             * @default 0
+             */
+            external_agents_connected: number;
             /**
              * Epp Ready
              * @default false
@@ -23462,6 +23472,11 @@ export interface components {
              */
             image?: string | null;
             /**
+             * Image Pull Secret
+             * @description Optional single imagePullSecret name
+             */
+            image_pull_secret?: string | null;
+            /**
              * Image Pull Secrets
              * @description Optional imagePullSecret names
              */
@@ -27170,6 +27185,11 @@ export interface components {
              */
             auto_deploy_incluster_agent: boolean;
             /**
+             * Forge Url
+             * @description Optional control-plane URL override when auto-deploying agent
+             */
+            forge_url?: string | null;
+            /**
              * Auto Deploy Simulator
              * @default false
              */
@@ -28189,6 +28209,11 @@ export interface components {
              */
             image?: string | null;
             /**
+             * Image Pull Secret
+             * @description Optional single imagePullSecret name
+             */
+            image_pull_secret?: string | null;
+            /**
              * Image Pull Secrets
              * @description Optional imagePullSecret names
              */
@@ -28211,8 +28236,8 @@ export interface components {
             deploy_f5_epp: boolean;
             /**
              * Auto Patch Epp Namespaces
-             * @description Explicitly opt in to patching BNK CNEInstance eppNamespaces when forge-benchmarks is missing
-             * @default false
+             * @description Automatically add forge-benchmarks to BNK CNEInstance.spec.eppNamespaces when missing
+             * @default true
              */
             auto_patch_epp_namespaces: boolean;
             /**

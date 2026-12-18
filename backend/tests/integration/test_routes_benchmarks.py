@@ -4005,3 +4005,122 @@ class TestV4120BenchmarksPhase2Guards:
         assert picker_ab.status_code == 201
         ab_json = picker_ab.json()
         assert ab_json["resolved_bnk_version"] == "2.4.3" and len(ab_json["run_group_ids"]) == 2
+
+
+class TestV4130TurnkeyBackendGuards:
+    """Compact Slice 1 turnkey route guards: FORGE_EXTERNAL_URL fallback, simulator GIE+EPP+ACTIVE, target teardown + run scope persistence, and auto-deploy agent wait."""
+
+    def test_request_url_fallback_and_auto_deploy_agent_wait(
+        self, client, operator_headers, all_test_users, make_k8s_cluster, db
+    ):
+        from core.config import settings
+
+        c2 = make_k8s_cluster(name="v4130-c2")
+        c2.meta_data = {"bnk_info": {"cne_instance": {"manifest_version": "2.4.3"}}}
+        db.commit()
+        seen_manifests: list[list[dict]] = []
+
+        with (
+            patch("core.config.settings.FORGE_EXTERNAL_URL", ""),
+            patch("services.benchmark_agent_provision_service.apply_cluster_manifests", side_effect=lambda _db, _c, m, **_kw: seen_manifests.append(m)),
+        ):
+            ag = client.post(
+                f"/api/benchmarks/clusters/{c2.id}/incluster-agent",
+                json={"image_pull_secret": "regcred"},
+                headers={**operator_headers, "Origin": "https://192.0.2.10:8443"},
+            )
+        assert ag.status_code == 201 and ag.json()["image"].endswith(f":{settings.VERSION}")
+        dep_spec = seen_manifests[-1][-1]["spec"]["template"]["spec"]
+        env_map = {e["name"]: e.get("value") for e in dep_spec["containers"][0]["env"]}
+        dshm = next(v for v in dep_spec["volumes"] if v["name"] == "dshm")
+        assert env_map["FORGE_URL"] == "https://192.0.2.10:8443"
+        assert dshm["emptyDir"]["sizeLimit"] == "1Gi" and dep_spec["imagePullSecrets"] == [{"name": "regcred"}]
+
+        target = _make_target(db, c2.id, name="v4130-bp-tgt", llm_base_url="http://vllm.ai.svc.cluster.local:8000")
+        _make_proxy(db, target.id, proxy_type="direct", status="ready", proxy_url="http://vllm.ai.svc.cluster.local:8000")
+        db.commit()
+
+        def _fake_wait(self_svc, cid, **_kw):
+            row = db.query(BenchmarkAgent).filter(BenchmarkAgent.name == f"incluster-cluster-{cid}").first()
+            row.status = "connected"
+            db.commit()
+            return row
+
+        with (
+            patch("core.config.settings.FORGE_EXTERNAL_URL", ""),
+            patch("services.benchmark_agent_provision_service.apply_cluster_manifests"),
+            patch("services.benchmark_agent_provision_service.BenchmarkAgentProvisionService.wait_for_incluster_agent_ready", _fake_wait),
+            patch("routes.benchmarks.dispatch_to_agent", return_value=True),
+        ):
+            bp = client.post(
+                "/api/benchmarks/run-blueprint",
+                json={"blueprint_key": "gateway-http-latency-smoke", "target_id": target.id, "auto_deploy_incluster_agent": True},
+                headers={**operator_headers, "Origin": "https://192.0.2.10:8443"},
+            )
+        assert bp.status_code == 201
+
+    def test_simulator_epp_turnkey_readiness_teardown_and_run_cluster_persistence(
+        self, client, operator_headers, viewer_headers, all_test_users, make_k8s_cluster, db
+    ):
+        c4 = make_k8s_cluster(name="v4130-c4")
+        forge_local = _make_agent(db, name="forge-local-turnkey", status="connected")
+        forge_local.tags = {"_forge_builtin": True, "builtin": True}
+        db.commit()
+
+        fake_custom = MagicMock()
+        fake_core = MagicMock()
+        applied_batches: list[list[dict]] = []
+        same_only_gw = [{"metadata": {"name": "bnk-gw", "namespace": "f5-bnk"}, "spec": {"gatewayClassName": "f5-gateway-class", "listeners": [{"name": "http", "port": 80, "protocol": "HTTP", "allowedRoutes": {"namespaces": {"from": "Same"}}}]}, "status": {"addresses": [{"value": "10.0.10.80"}]}}]
+        all_ns_gw = [{"metadata": {"name": "bnk-gw", "namespace": "f5-bnk"}, "spec": {"gatewayClassName": "f5-gateway-class", "listeners": [{"name": "http", "port": 80, "protocol": "HTTP", "allowedRoutes": {"namespaces": {"from": "All"}}}]}, "status": {"addresses": [{"value": "10.0.10.80"}]}}]
+        cnes = [{"metadata": {"name": "f5-cne", "namespace": "f5-bnk"}, "spec": {"eppNamespaces": ["default"]}}]
+
+        with (
+            patch("services.proxy_deploy_service.KubernetesService") as mock_k8s,
+            patch("services.proxy_deploy_service.k8s_client.CustomObjectsApi", return_value=fake_custom),
+            patch("services.proxy_deploy_service.k8s_client.CoreV1Api", return_value=fake_core),
+            patch("services.proxy_deploy_service._read_crd_dict", return_value=None),
+            patch("services.proxy_deploy_service._discover_benchmark_crd_names", return_value={"f5-epps.inference.k8s.f5.com"}),
+            patch("services.proxy_deploy_service._wait_f5_epp_available", return_value=True),
+            patch("services.benchmark_agent_provision_service.is_openshift_cluster", return_value=False),
+            patch("services.benchmark_agent_provision_service.apply_cluster_manifests", side_effect=lambda _db, _c, m, **_kw: applied_batches.append(m)),
+        ):
+            mock_k8s.return_value.get_cluster.return_value = c4
+            mock_k8s.return_value.load_kubeconfig.return_value = MagicMock()
+            with patch("services.proxy_discovery_service._safe_list_cluster_custom", return_value=[{"metadata": {"name": "f5-gateway-class"}, "spec": {"controllerName": "f5.com/cne"}}]):
+                with patch("services.proxy_discovery_service._safe_list_all_custom", side_effect=[same_only_gw]):
+                    bad = client.post(f"/api/benchmarks/clusters/{c4.id}/simulator", json={}, headers=operator_headers)
+                    assert bad.status_code == 422
+                with patch("services.proxy_discovery_service._safe_list_all_custom", side_effect=[all_ns_gw, cnes]):
+                    ok = client.post(f"/api/benchmarks/clusters/{c4.id}/simulator", json={"image_pull_secret": "ngc-sec"}, headers=operator_headers)
+        assert ok.status_code == 201
+        tid = ok.json()["target_id"]
+        assert db.get(BenchmarkTarget, tid).status == "active"
+        fake_custom.patch_namespaced_custom_object.assert_called_once()
+        assert "forge-benchmarks" in fake_custom.patch_namespaced_custom_object.call_args.args[5]["spec"]["eppNamespaces"]
+        assert any(d.get("kind") == "CustomResourceDefinition" for batch in applied_batches for d in batch)
+        sim_dep = next(d for d in applied_batches[-1] if d.get("kind") == "Deployment")
+        assert sim_dep["spec"]["template"]["spec"]["securityContext"]["runAsUser"] == 10001
+
+        run = _make_run(db, target_id=tid, status="completed")
+        assert run.cluster_id == c4.id
+        with patch("services.proxy_deploy_service.teardown_simulator_k8s_resources") as mock_td:
+            assert client.delete(f"/api/benchmarks/targets/{tid}", headers=operator_headers).status_code == 204
+            mock_td.assert_called_once_with(db, c4.id)
+
+        assert client.get(f"/api/benchmarks/runs?cluster_id={c4.id}", headers=viewer_headers).json()["total"] == 1
+        assert client.get(f"/api/benchmarks/summary?cluster_id={c4.id}", headers=viewer_headers).json()["total_runs"] == 1
+
+        fake_apps = MagicMock()
+        fake_apps.list_namespaced_deployment.return_value.items = [MagicMock(metadata=MagicMock(labels={"forge.f5.com/simulator-engine": "llm-d-sim"}))]
+        fake_apps.list_namespaced_deployment.return_value.items[0].metadata.name = "forge-vllm-sim"
+        with (
+            patch("services.proxy_deploy_service.KubernetesService") as mock_k8s2,
+            patch("services.proxy_deploy_service.k8s_client.AppsV1Api", return_value=fake_apps),
+            patch("services.proxy_deploy_service.k8s_client.CoreV1Api"),
+            patch("services.proxy_deploy_service.k8s_client.CustomObjectsApi"),
+        ):
+            mock_k8s2.return_value.get_cluster.return_value = c4
+            mock_k8s2.return_value.load_kubeconfig.return_value = MagicMock()
+            rd = client.get(f"/api/benchmarks/clusters/{c4.id}/readiness", headers=viewer_headers).json()
+        assert rd["simulator_deployed"] is False and rd["simulator_orphaned"] is True and rd["external_agents_connected"] == 0
+

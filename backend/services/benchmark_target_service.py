@@ -292,10 +292,26 @@ class BenchmarkTargetService(BaseService):
 
         cluster_id = target.cluster_id
         target_name = target.name
+        target_tags = target.tags if isinstance(target.tags, dict) else {}
+        is_sim_target = bool(
+            target_tags.get("is_simulated_gpu")
+            or (
+                target.llm_namespace == "forge-benchmarks"
+                and "forge-vllm-sim" in (target.llm_base_url or "")
+            )
+        )
         self.db.delete(target)
         self.db.flush()
 
-        if cleanup_items and cluster_id:
+        if is_sim_target and cluster_id:
+            try:
+                from services.proxy_deploy_service import teardown_simulator_k8s_resources
+
+                teardown_simulator_k8s_resources(self.db, cluster_id)
+            except Exception as exc:
+                logger.warning("Could not tear down K8s simulator manifests for deleted target %d: %s", target_id, exc)
+
+        if cleanup_items and cluster_id and not is_sim_target:
             try:
                 from tasks.proxy_deploy_tasks import cleanup_target_proxies_task
 

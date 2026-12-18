@@ -91,6 +91,8 @@ x-backend-env: &backend-env
   JWT_SECRET_KEY:
   ENCRYPTION_KEY:
   ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+  FORGE_EXTERNAL_URL: ${FORGE_EXTERNAL_URL:-}
+  BENCHMARK_AGENT_IMAGE: ${BENCHMARK_AGENT_IMAGE:-}
   TF_PLUGIN_CACHE_DIR: /app/provider-cache
 
 x-worker-volumes: &worker-volumes
@@ -240,6 +242,7 @@ services:
       - module_catalog:/tmp/bnk-forge-modules
       - bnk-forge-data:/app/projects
       - bnk-forge-keys:/app/keys
+      - bnk-forge-agent-token:/app/agent-token
       - state_data:/app/state
       - helm_cache:/home/bnkforge/.cache/helm
       - helm_config:/home/bnkforge/.config/helm
@@ -464,6 +467,36 @@ services:
           cpus: '0.1'
           memory: 64M
 
+  forge-agent:
+    image: ${BNK_FORGE_REGISTRY:-ghcr.io/f5devcentral}/bnk-forge-agent:${BNK_FORGE_VERSION:-4.12.2}
+    container_name: bnk-forge-agent
+    network_mode: host
+    shm_size: '2gb'
+    logging: *default-logging
+    environment:
+      FORGE_URL: http://localhost:8000
+      AGENT_NAME: ${FORGE_AGENT_NAME:-forge-local}
+      AGENT_TOKEN: ${FORGE_AGENT_TOKEN:-}
+      AGENT_TOKEN_FILE: /run/forge/builtin_agent.token
+      AGENT_ADVERTISE_IP: ${FORGE_AGENT_ADVERTISE_IP:-}
+      FORGE_AGENT_AUTO_REGISTER: ${FORGE_AGENT_AUTO_REGISTER:-true}
+      HOME: /tmp
+      HF_HOME: /tmp/.cache
+    volumes:
+      - bnk-forge-agent-token:/run/forge:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4G
+        reservations:
+          cpus: '0.05'
+          memory: 64M
+
   postgres-backup:
     image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: bnk-forge-postgres-backup
@@ -547,6 +580,8 @@ volumes:
   bnk-forge-data:
     driver: local
   bnk-forge-keys:
+    driver: local
+  bnk-forge-agent-token:
     driver: local
   state_data:
     driver: local

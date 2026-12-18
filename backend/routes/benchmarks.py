@@ -13,12 +13,15 @@ Provides:
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
+import os
 import socket
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, WebSocket, WebSocketDisconnect
 from sqlalchemy.orm import Session
@@ -955,18 +958,33 @@ def connect_benchmark_agent(
     is_local_runner = agent.name == "forge-local" or bool(tags.get("_forge_builtin"))
     if is_local_runner:
         restarted = False
-        try:
-            import urllib.request
+        import urllib.request
 
-            req = urllib.request.Request(
-                "http://docker-socket-proxy:2375/containers/bnk-forge-agent/restart",
-                data=b"",
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                restarted = resp.status in (200, 204)
-        except Exception:
-            pass
+        raw_proxy = (
+            str(getattr(settings, "DOCKER_PROXY_URL", "") or os.environ.get("DOCKER_PROXY_URL") or os.environ.get("DOCKER_HOST") or "")
+            .strip()
+            .rstrip("/")
+        )
+        if raw_proxy.startswith("tcp://"):
+            raw_proxy = "http://" + raw_proxy[len("tcp://"):]
+        proxy_candidates: list[str] = []
+        for cand in (raw_proxy, "http://docker-socket-proxy:2375"):
+            if cand and cand.startswith(("http://", "https://")) and cand not in proxy_candidates:
+                proxy_candidates.append(cand)
+
+        for proxy_base in proxy_candidates:
+            try:
+                req = urllib.request.Request(
+                    f"{proxy_base}/containers/bnk-forge-agent/restart",
+                    data=b"",
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    if resp.status in (200, 204):
+                        restarted = True
+                        break
+            except Exception:
+                continue
 
         if restarted:
             import time
@@ -1160,6 +1178,44 @@ def delete_benchmark_agent(
 # ============================================================================
 
 
+def derive_forge_external_url(request: Request | None) -> str | None:
+    """Derive a non-loopback Forge base URL from incoming Request Origin / X-Forwarded-* / Host headers."""
+    if request is None:
+        return None
+
+    def _valid_external_base(raw_url: str) -> str | None:
+        try:
+            parsed = urlparse(raw_url)
+        except Exception:
+            return None
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+            return None
+        host_lower = parsed.hostname.lower()
+        if host_lower in ("localhost", "testserver", "0.0.0.0", "::1"):
+            return None
+        try:
+            ip = ipaddress.ip_address(host_lower)
+            if ip.is_loopback or ip.is_unspecified:
+                return None
+        except ValueError:
+            pass
+        return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+
+    origin = str(request.headers.get("origin") or "").strip()
+    if origin:
+        from_origin = _valid_external_base(origin)
+        if from_origin:
+            return from_origin
+
+    proto = str(request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",", 1)[0].strip().lower()
+    if proto not in ("http", "https"):
+        proto = "https"
+    fwd_host = str(request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc or "").split(",", 1)[0].strip()
+    if not fwd_host:
+        return None
+    return _valid_external_base(f"{proto}://{fwd_host}")
+
+
 def _check_project_access(project_id: int, user: User, db: Session) -> Project:
     """Raise NotFoundError/ForbiddenError if the user cannot mutate the project."""
     project = db.query(Project).filter(Project.id == project_id).first()
@@ -1170,7 +1226,9 @@ def _check_project_access(project_id: int, user: User, db: Session) -> Project:
     if getattr(project, "is_protected", False):
         raise ForbiddenError("Protected flagship workspace — Platform Admin required")
     if project.user_id is not None and project.user_id != user.id:
-        raise ForbiddenError("You don't have permission to access this project")
+        raise ForbiddenError(
+            f"Project '{project.name}' belongs to another user — select a workspace you own or ask a Platform Admin"
+        )
     if project.user_id is not None:
         check_project_mutable(user, project)
     return project
@@ -1418,6 +1476,7 @@ def scan_agent_host(
 @handle_route_errors("provision benchmark agent host")
 def provision_agent_host(
     host_id: int,
+    request: Request,
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
@@ -1457,6 +1516,12 @@ def provision_agent_host(
         )
     if not agent.managed or not agent.ssh_credential_id:
         raise NotFoundError("agent host", host_id)
+
+    if not settings.FORGE_EXTERNAL_URL:
+        derived_url = derive_forge_external_url(request)
+        if derived_url:
+            agent.tags = {**tags, "_derived_forge_url": derived_url}
+            db.commit()
 
     from tasks.benchmark_agent_tasks import provision_benchmark_agent_host
 
@@ -2686,6 +2751,7 @@ def _serialize_run_group(group) -> RunGroupResponse:
 @handle_route_errors("deploy in-cluster benchmark agent")
 def deploy_incluster_benchmark_agent(
     cluster_id: int,
+    request: Request,
     data: InClusterAgentDeployRequest | None = None,
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
@@ -2695,12 +2761,13 @@ def deploy_incluster_benchmark_agent(
     from services.benchmark_agent_provision_service import BenchmarkAgentProvisionService
 
     req = data or InClusterAgentDeployRequest()
+    pull_secrets = [s for s in [req.image_pull_secret, *(req.image_pull_secrets or [])] if s]
     return BenchmarkAgentProvisionService(db).deploy_incluster_agent(
         cluster_id,
         image=req.image,
-        image_pull_secrets=req.image_pull_secrets,
+        image_pull_secrets=pull_secrets or None,
         multus_network=req.multus_network,
-        forge_url=req.forge_url,
+        forge_url=req.forge_url or derive_forge_external_url(request),
     )
 
 
@@ -2814,6 +2881,7 @@ def list_benchmark_blueprints(
 @handle_route_errors("run benchmark blueprint")
 def run_benchmark_blueprint(
     data: RunBlueprintRequest,
+    request: Request,
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
@@ -2898,7 +2966,15 @@ def run_benchmark_blueprint(
             )
 
     if data.auto_deploy_incluster_agent and not data.agent_id:
-        BenchmarkAgentProvisionService(db).deploy_incluster_agent(target.cluster_id)
+        prov_svc = BenchmarkAgentProvisionService(db)
+        prov_svc.deploy_incluster_agent(
+            target.cluster_id,
+            forge_url=data.forge_url or derive_forge_external_url(request),
+        )
+        prov_svc.wait_for_incluster_agent_ready(
+            target.cluster_id,
+            is_ws_connected=_is_agent_ws_connected,
+        )
 
     probe_dispatch_url = (
         (ready_proxies[0].external_url or ready_proxies[0].proxy_url) if ready_proxies else None

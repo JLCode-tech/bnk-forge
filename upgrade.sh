@@ -362,7 +362,7 @@ if [ "$DIFF_BASE_COMMIT" != "unknown" ] && [ "$CURRENT_COMMIT" != "unknown" ] &&
         fi
 
         # Check AI Agent changes
-        if grep -qE "^(forge-agent/|agent/|cmd/|pkg/|go\.mod|proxy/Dockerfile\.agent|Dockerfile\.agent)" <<< "$CHANGED_FILES"; then
+        if grep -qE "^(forge-agent/|agent/|cmd/|pkg/|go\.mod|proxy/Dockerfile\.agent|Dockerfile\.agent|scripts/forge_agent\.py$)" <<< "$CHANGED_FILES"; then
             AGENT_CHANGED=true
         fi
         
@@ -538,9 +538,9 @@ sleep 5
 
 # Fix volume permissions (non-fatal — warn but don't abort)
 echo "  Fixing volume permissions..."
-if ! docker exec -u root bnk-forge-backend chown -R bnkforge:bnkforge /app/state /app/keys /app/projects /app/workspaces /app/helm_charts 2>/dev/null; then
+if ! docker exec -u root bnk-forge-backend chown -R bnkforge:bnkforge /app/state /app/keys /app/agent-token /app/projects /app/workspaces /app/helm_charts 2>/dev/null; then
     echo "  WARNING: Could not fix volume permissions. This may cause issues."
-    echo "  You can fix manually: docker exec -u root bnk-forge-backend chown -R bnkforge:bnkforge /app/state /app/keys /app/projects /app/workspaces /app/helm_charts"
+    echo "  You can fix manually: docker exec -u root bnk-forge-backend chown -R bnkforge:bnkforge /app/state /app/keys /app/agent-token /app/projects /app/workspaces /app/helm_charts"
 fi
 
 # ---------------------------------------------------------------------------

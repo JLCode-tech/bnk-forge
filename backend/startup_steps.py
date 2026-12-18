@@ -229,14 +229,21 @@ def seed_cli_bnkctl_modules_step():
 
 
 def seed_deployable_releases_step():
-    """Seed BNK deployable releases into the catalog if not already present."""
+    """Seed BNK release baselines, DOCA images, and deployable releases into the catalog."""
     from database import get_db_context
+    from init_db import seed_catalog_release_baselines
     from services.bare_metal.version_profiles import BnkDeployableReleaseService
     with get_db_context() as db:
+        baseline_counts = seed_catalog_release_baselines(db.connection())
         seeded_count = BnkDeployableReleaseService(db).seed_profiles()
         db.commit()
-    if seeded_count > 0:
-        logger.info(f"  Seeded {seeded_count} BNK deployable release(s)")
+    if seeded_count > 0 or baseline_counts["bnk_releases"] > 0 or baseline_counts["doca_images"] > 0:
+        logger.info(
+            "  Seeded %d BNK deployable release(s), %d BNK registry baseline(s), %d DOCA image(s)",
+            seeded_count,
+            baseline_counts["bnk_releases"],
+            baseline_counts["doca_images"],
+        )
     else:
         logger.info("  BNK deployable releases already configured")
 

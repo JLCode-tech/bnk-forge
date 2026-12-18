@@ -119,11 +119,13 @@ COPY backend/*.py ./
 # Create required directories and set ownership to bnkforge user
 # /app/bfb-cache is pre-created so the named Docker volume inherits
 # correct ownership on first mount (otherwise it initializes as root).
-RUN mkdir -p /tmp/bnk-forge-logs /tmp/bnk-forge-modules /app/state /app/helm_charts /app/projects /app/keys /app/agent-token /app/workspaces /app/bfb-cache /app/provider-cache && \
+RUN mkdir -p /tmp/bnk-forge-logs /tmp/bnk-forge-modules /opt/forge-bin /app/state /app/helm_charts /app/projects /app/keys /app/agent-token /app/workspaces /app/bfb-cache /app/provider-cache && \
+    ln -sf /opt/forge-bin/awsbnkctl /usr/local/bin/awsbnkctl && \
     chown -R bnkforge:bnkforge /app /tmp/bnk-forge-logs /tmp/bnk-forge-modules
 
-# Shared OpenTofu provider cache path (mounted from compose volume at runtime)
-ENV TF_PLUGIN_CACHE_DIR=/app/provider-cache
+# Shared OpenTofu provider cache path and optional host CLI bin dir
+ENV TF_PLUGIN_CACHE_DIR=/app/provider-cache \
+    PATH="/opt/forge-bin:${PATH}"
 
 # Copy entrypoint script (handles DB migrations for API, skips for celery)
 COPY backend/entrypoint.sh /entrypoint.sh
