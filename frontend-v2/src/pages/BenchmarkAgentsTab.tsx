@@ -681,9 +681,21 @@ function RemoteHostRow({
   const [showReadiness, setShowReadiness] = useState(false);
   const [showProvisionLog, setShowProvisionLog] = useState(false);
 
+  const hostTags = host.tags as Record<string, unknown> | null;
+  const isOutboundOnly =
+    host.provision_status === "self_managed" ||
+    hostTags?.mode === "incluster" ||
+    hostTags?.agent_mode === "outbound" ||
+    hostTags?.builtin === true ||
+    host.name === "forge-local" ||
+    host.name.startsWith("incluster-") ||
+    !host.host_ip ||
+    !host.ssh_credential_id;
+
   const readinessVerdict = readiness?.verdict;
   const canProvision =
     canWrite &&
+    !isOutboundOnly &&
     !isScanning &&
     !isProvisioning &&
     host.provision_status !== "provisioned" &&
@@ -788,76 +800,80 @@ function RemoteHostRow({
             )}
             {canWrite && (
               <>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 text-muted-foreground"
-                      disabled={isScanning}
-                      title={
-                        isScanning ? "Scanning…" : "Run SSH suitability scan"
-                      }
-                      onClick={() => scanHost.mutate({ hostId: host.id })}
-                    >
-                      {isScanning ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <ScanLine className="h-3.5 w-3.5" />
-                      )}
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {isScanning ? "Scanning…" : "Run SSH suitability scan"}
-                  </TooltipContent>
-                </Tooltip>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className={cn(
-                          "h-7 w-7",
-                          canProvision
-                            ? "text-muted-foreground hover:text-primary"
-                            : "text-muted-foreground/40",
-                        )}
-                        disabled={!canProvision}
-                        title={
-                          isProvisioning
-                            ? "Provisioning in progress…"
-                            : canProvision
-                              ? "SSH-provision host (install aiperf + forge_agent)"
-                              : host.provision_status === "provisioned"
-                                ? "Already provisioned"
-                                : "Run a scan first to check host readiness"
-                        }
-                        onClick={() => {
-                          if (canProvision) {
-                            setShowProvisionLog(true);
-                            provisionHost.mutate(host.id);
+                {!isOutboundOnly && (
+                  <>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-muted-foreground"
+                          disabled={isScanning}
+                          title={
+                            isScanning ? "Scanning…" : "Run SSH suitability scan"
                           }
-                        }}
-                      >
-                        {isProvisioning ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Wrench className="h-3.5 w-3.5" />
-                        )}
-                      </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {isProvisioning
-                      ? "Provisioning in progress…"
-                      : canProvision
-                        ? "SSH-provision: install aiperf + forge_agent + systemd"
-                        : host.provision_status === "provisioned"
-                          ? "Already provisioned"
-                          : "Scan the host first"}
-                  </TooltipContent>
-                </Tooltip>
+                          onClick={() => scanHost.mutate({ hostId: host.id })}
+                        >
+                          {isScanning ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <ScanLine className="h-3.5 w-3.5" />
+                          )}
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {isScanning ? "Scanning…" : "Run SSH suitability scan"}
+                      </TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className={cn(
+                              "h-7 w-7",
+                              canProvision
+                                ? "text-muted-foreground hover:text-primary"
+                                : "text-muted-foreground/40",
+                            )}
+                            disabled={!canProvision}
+                            title={
+                              isProvisioning
+                                ? "Provisioning in progress…"
+                                : canProvision
+                                  ? "SSH-provision host (install aiperf + forge_agent)"
+                                  : host.provision_status === "provisioned"
+                                    ? "Already provisioned"
+                                    : "Run a scan first to check host readiness"
+                            }
+                            onClick={() => {
+                              if (canProvision) {
+                                setShowProvisionLog(true);
+                                provisionHost.mutate(host.id);
+                              }
+                            }}
+                          >
+                            {isProvisioning ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Wrench className="h-3.5 w-3.5" />
+                            )}
+                          </Button>
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {isProvisioning
+                          ? "Provisioning in progress…"
+                          : canProvision
+                            ? "SSH-provision: install aiperf + forge_agent + systemd"
+                            : host.provision_status === "provisioned"
+                              ? "Already provisioned"
+                              : "Scan the host first"}
+                      </TooltipContent>
+                    </Tooltip>
+                  </>
+                )}
                 <Button
                   variant="ghost"
                   size="icon"
@@ -992,6 +1008,7 @@ export function BenchmarkAgentsTab({
     selectedClusterId != null ? String(selectedClusterId) : "",
   );
   const [multusNet, setMultusNet] = useState("");
+  const [showMultusInput, setShowMultusInput] = useState(false);
   const [mintedTokenInfo, setMintedTokenInfo] = useState<{
     agentName: string;
     token: string;
@@ -1065,10 +1082,26 @@ export function BenchmarkAgentsTab({
                 </Select>
               )}
               {targetClusterId != null && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-8 text-xs text-muted-foreground"
+                  onClick={() => setShowMultusInput((v) => !v)}
+                >
+                  {showMultusInput ? (
+                    <ChevronDown className="h-3.5 w-3.5 mr-1" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 mr-1" />
+                  )}
+                  Advanced networking (Multus VLAN)
+                </Button>
+              )}
+              {targetClusterId != null && showMultusInput && (
                 <Input
                   value={multusNet}
                   onChange={(e) => setMultusNet(e.target.value)}
-                  placeholder="Multus net (opt, e.g. f5-utils/ext-vlan)"
+                  placeholder="Multus net (e.g. f5-utils/ext-vlan)"
                   className="h-8 w-56 text-xs font-mono"
                 />
               )}

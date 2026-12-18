@@ -15,6 +15,8 @@ export const PLAIN_PROXIES = new Set([
   "nginx",
   "envoy",
   "nodeport",
+  "direct",
+  "external",
   "f5-bnk",
 ]);
 
@@ -61,11 +63,13 @@ export function isSimulated(
 /** The endpoint picker the run went through, or how a plain proxy balances. */
 export function routerLabel(proxy: string, tags: Tags): string {
   if (typeof tags?.router === "string") {
+    const picker =
+      typeof tags.epp_picker === "string" ? ` · ${tags.epp_picker}` : "";
     const kv =
       typeof tags.router_kv_events === "string"
         ? ` · KV events: ${tags.router_kv_events}`
         : "";
-    return `${tags.router}${kv}`;
+    return `${tags.router}${picker}${kv}`;
   }
   if (PLAIN_PROXIES.has(proxy))
     return `${PROXY_LABELS[proxy] ?? proxy} — no endpoint picker (cache-unaware)`;

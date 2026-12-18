@@ -806,6 +806,31 @@ describe("useValidateBenchmarkTarget", () => {
     expect(validateUrl).toBe("/api/benchmarks/targets/1/validate");
     expect(result.data).toMatchObject({ status: "active" });
   });
+
+  it("fires notify.error instead of notify.success when validate returns status=error", async () => {
+    const { notify } = await import("@/lib/notify");
+    const errSpy = vi.spyOn(notify, "error");
+    const okSpy = vi.spyOn(notify, "success");
+    server.use(
+      http.post("*/api/benchmarks/targets/:targetId/validate", () =>
+        HttpResponse.json(
+          mockTargetResponse({
+            status: "error",
+            validation_msg: "Validation failed: HTTP 401 on /v1/models",
+          }),
+        ),
+      ),
+    );
+    await runMutation(() => useValidateBenchmarkTarget(), 1);
+    expect(errSpy).toHaveBeenCalledWith(
+      "Validation failed: HTTP 401 on /v1/models",
+      undefined,
+      expect.any(Object),
+    );
+    expect(okSpy).not.toHaveBeenCalled();
+    errSpy.mockRestore();
+    okSpy.mockRestore();
+  });
 });
 
 // ============================================================================

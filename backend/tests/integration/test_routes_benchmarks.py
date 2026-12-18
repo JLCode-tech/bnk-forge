@@ -1438,15 +1438,23 @@ class TestValidateBenchmarkTarget:
     def test_happy_path(self, client, operator_headers, make_k8s_cluster, db):
         cluster = make_k8s_cluster(name="tgt-validate-cluster")
         target = _make_target(db, cluster.id, name="tgt-validate")
-        # Target validation probes the LLM endpoint via HTTP + TCP. In the test
-        # container the hostname (vllm.default) doesn't resolve, so stub the
-        # TCP fallback to succeed.
+        # Raw TCP connect MUST NOT pass validation; cluster-matched agent HTTP 200 on /v1/models validates cleanly
         with patch("socket.create_connection", return_value=MagicMock()):
+            bad = client.post(f"/api/benchmarks/targets/{target.id}/validate", headers=operator_headers)
+        assert bad.status_code == 200
+        assert bad.json()["status"] == "error"
+
+        with patch(
+            "routes.benchmarks._probe_target_via_connected_agent",
+            return_value={"ok": True, "status_code": 200, "models": [target.llm_model], "message": "Agent HTTP 200 on /v1/models"},
+        ):
             resp = client.post(f"/api/benchmarks/targets/{target.id}/validate", headers=operator_headers)
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "active"
         assert data["last_validated"] is not None
+        assert len(data["steps"]) == 3
+        assert data["detected_models"] == [target.llm_model]
 
     def test_requires_valid_token(self, client, make_k8s_cluster, db):
         cluster = make_k8s_cluster(name="tgt-validate-noauth-cluster")
@@ -1684,7 +1692,7 @@ class TestDeployProxy:
         mock_task.delay.return_value = MagicMock(id="celery-deploy-001")
         cluster = make_k8s_cluster(name="proxy-deploy-cluster")
         target = _make_target(db, cluster.id, name="proxy-deploy-target")
-        payload = {"proxy_type": "envoy"}
+        payload = {"proxy_type": "f5-bnk-epp"}
         resp = client.post(
             f"/api/benchmarks/targets/{target.id}/proxies",
             json=payload,
@@ -1692,7 +1700,7 @@ class TestDeployProxy:
         )
         assert resp.status_code == 201
         data = resp.json()
-        assert data["proxy_type"] == "envoy"
+        assert data["proxy_type"] == "f5-bnk-epp"
         assert data["status"] == "pending"
         assert data["celery_task_id"] == "celery-deploy-001"
 
@@ -1702,7 +1710,7 @@ class TestDeployProxy:
         target = _make_target(db, cluster.id, name="proxy-deploy-noauth")
         resp = client.post(
             f"/api/benchmarks/targets/{target.id}/proxies",
-            json={"proxy_type": "nginx"},
+            json={"proxy_type": "f5-bnk"},
         )
         assert resp.status_code == 401
 
@@ -1711,10 +1719,10 @@ class TestDeployProxy:
         mock_task.delay.return_value = MagicMock(id="celery-dup")
         cluster = make_k8s_cluster(name="proxy-dup-cluster")
         target = _make_target(db, cluster.id, name="proxy-dup-target")
-        _make_proxy(db, target.id, proxy_type="envoy")
+        _make_proxy(db, target.id, proxy_type="f5-bnk")
         resp = client.post(
             f"/api/benchmarks/targets/{target.id}/proxies",
-            json={"proxy_type": "envoy"},
+            json={"proxy_type": "f5-bnk"},
             headers=operator_headers,
         )
         assert resp.status_code == 409
@@ -1726,7 +1734,7 @@ class TestDeployProxy:
         target = _make_target(db, cluster.id, name="proxy-contract-deploy")
         resp = client.post(
             f"/api/benchmarks/targets/{target.id}/proxies",
-            json={"proxy_type": "haproxy"},
+            json={"proxy_type": "f5-bnk"},
             headers=operator_headers,
         )
         data = resp.json()
@@ -1742,47 +1750,44 @@ class TestDeployProxy:
         ):
             assert key in data
 
-    @patch("tasks.proxy_deploy_tasks.deploy_proxy_task")
-    def test_envoy_ai_gateway_uses_default_chart(self, mock_task, client, operator_headers, make_k8s_cluster, db):
-        from services.benchmark_target_service import DEFAULT_HELM_CHARTS
-
-        mock_task.delay.return_value = MagicMock(id="celery-aigw")
-        cluster = make_k8s_cluster(name="proxy-aigw-cluster")
-        target = _make_target(db, cluster.id, name="proxy-aigw-target")
-        resp = client.post(
+    def test_direct_and_external_activate_immediately_while_legacy_3rd_party_rejected(
+        self, client, operator_headers, make_k8s_cluster, db
+    ):
+        cluster = make_k8s_cluster(name="proxy-direct-ext-cluster")
+        target = _make_target(db, cluster.id, name="proxy-direct-ext-target")
+        direct = client.post(
             f"/api/benchmarks/targets/{target.id}/proxies",
-            json={"proxy_type": "envoy-ai-gateway"},
+            json={"proxy_type": "direct"},
             headers=operator_headers,
         )
-        assert resp.status_code == 201
-        data = resp.json()
-        assert data["proxy_type"] == "envoy-ai-gateway"
-        assert data["status"] == "pending"
-        assert data["celery_task_id"] == "celery-aigw"
-        defaults = DEFAULT_HELM_CHARTS["envoy-ai-gateway"]
-        assert data["helm_chart"] == defaults["chart"]
-        assert data["helm_version"] == defaults["version"]
+        assert direct.status_code == 201 and direct.json()["status"] == "ready"
+        assert ".svc.cluster.local:" in direct.json()["proxy_url"]
 
-    @patch("tasks.proxy_deploy_tasks.deploy_proxy_task")
-    def test_llm_d_router_uses_default_chart(self, mock_task, client, operator_headers, make_k8s_cluster, db):
-        from services.benchmark_target_service import DEFAULT_HELM_CHARTS
-
-        mock_task.delay.return_value = MagicMock(id="celery-llmd")
-        cluster = make_k8s_cluster(name="proxy-llmd-cluster")
-        target = _make_target(db, cluster.id, name="proxy-llmd-target")
-        resp = client.post(
+        ext = client.post(
             f"/api/benchmarks/targets/{target.id}/proxies",
-            json={"proxy_type": "llm-d-router"},
+            json={
+                "proxy_type": "external",
+                "proxy_url": "http://kong-ai.kong.svc.cluster.local:8000",
+                "custom_label": "kong-ai",
+                "host_header": "llm.internal",
+                "virtual_key": "sk-secret-key",
+            },
             headers=operator_headers,
         )
-        assert resp.status_code == 201
-        data = resp.json()
-        assert data["proxy_type"] == "llm-d-router"
-        assert data["status"] == "pending"
-        assert data["celery_task_id"] == "celery-llmd"
-        defaults = DEFAULT_HELM_CHARTS["llm-d-router"]
-        assert data["helm_chart"] == defaults["chart"]
-        assert data["helm_version"] == defaults["version"]
+        assert ext.status_code == 201 and ext.json()["status"] == "ready"
+        rinfo = ext.json()["routing_info"]
+        assert rinfo["is_external"] is True and rinfo["custom_label"] == "kong-ai" and rinfo["has_auth_header"] is True
+        assert "auth_header_encrypted" not in rinfo and "virtual_key" not in rinfo
+
+        for retired in ("envoy", "nginx", "haproxy", "envoy-ai-gateway", "llm-d-router", "nodeport"):
+            assert (
+                client.post(
+                    f"/api/benchmarks/targets/{target.id}/proxies",
+                    json={"proxy_type": retired},
+                    headers=operator_headers,
+                ).status_code
+                == 422
+            )
 
 
 class TestUpdateProxyDeployment:
@@ -1837,14 +1842,15 @@ class TestDeleteProxyDeployment:
             f"/api/benchmarks/targets/{target.id}/proxies/{proxy.id}",
             headers=operator_headers,
         )
-        assert resp.status_code == 202
+        assert resp.status_code == 204
+        assert client.get(f"/api/benchmarks/targets/{target.id}/proxies/{proxy.id}", headers=operator_headers).status_code == 404
 
     @patch("tasks.proxy_deploy_tasks.undeploy_proxy_task")
     def test_ready_proxy_dispatches_undeploy(self, mock_task, client, operator_headers, make_k8s_cluster, db):
         mock_task.delay.return_value = MagicMock(id="celery-undeploy-001")
         cluster = make_k8s_cluster(name="proxy-del-ready-cluster")
         target = _make_target(db, cluster.id, name="proxy-del-ready")
-        proxy = _make_proxy(db, target.id, status="ready")
+        proxy = _make_proxy(db, target.id, status="ready", helm_release="perf-f5-bnk-epp-ready")
         resp = client.delete(
             f"/api/benchmarks/targets/{target.id}/proxies/{proxy.id}",
             headers=operator_headers,
@@ -1860,7 +1866,7 @@ class TestDeleteProxyDeployment:
             f"/api/benchmarks/targets/{target.id}/proxies/{proxy.id}",
             headers=operator_headers,
         )
-        assert resp.status_code == 202
+        assert resp.status_code == 204
 
     def test_requires_valid_token(self, client, make_k8s_cluster, db):
         cluster = make_k8s_cluster(name="proxy-del-noauth-cluster")
@@ -2472,7 +2478,7 @@ class TestMutatingRoutesForbidViewer:
                 lambda c: {"cluster_id": c["cluster"].id, "auto_create": True},
             ),
             ("post", lambda c: f"/api/benchmarks/targets/{c['target'].id}/discover-proxies", None),
-            ("post", lambda c: f"/api/benchmarks/targets/{c['target'].id}/proxies", lambda c: {"proxy_type": "envoy"}),
+            ("post", lambda c: f"/api/benchmarks/targets/{c['target'].id}/proxies", lambda c: {"proxy_type": "f5-bnk"}),
             ("delete", lambda c: f"/api/benchmarks/targets/{c['target'].id}/proxies/{c['proxy'].id}", None),
             (
                 "post",
@@ -3678,7 +3684,7 @@ class TestV4110BenchmarksParity:
             ).status_code
             == 422
         )
-        for ptype in ("f5-bnk", "nodeport"):
+        for ptype in ("envoy", "nginx", "haproxy", "nodeport"):
             assert (
                 client.post(
                     f"/api/benchmarks/targets/{target.id}/proxies",
@@ -3767,7 +3773,16 @@ class TestV4110BenchmarksParity:
 
         docs, _ = build_simulator_manifests(simulator_engine="llm-d-sim")
         args = docs[1]["spec"]["template"]["spec"]["containers"][0]["args"]
-        assert "--prefill-overhead=20ms" in args and "--inter-token-latency=8ms" in args
+        assert (
+            "--model=Qwen/Qwen2.5-72B-Instruct" in args
+            and "--prefill-overhead=65ms" in args
+            and "--prefill-time-per-token=4ms" in args
+            and "--inter-token-latency=22ms" in args
+            and "--kv-cache-size=4096" in args
+        )
+        small_docs, _ = build_simulator_manifests(simulator_engine="llm-d-sim", model_preset="small")
+        small_args = small_docs[1]["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert "--model=Qwen/Qwen2.5-7B-Instruct" in small_args and "--prefill-time-per-token=600us" in small_args
 
         listeners = [
             {"name": "http", "port": 80, "protocol": "HTTP", "allowedRoutes": {"namespaces": {"from": "Same"}}},
@@ -3778,3 +3793,214 @@ class TestV4110BenchmarksParity:
         )
         assert allows is True
         assert chosen is not None and chosen["name"] == "https" and chosen["port"] == 443
+
+
+class TestV4120BenchmarksPhase2Guards:
+    """Compact Phase 2 integration error guards: forge-local guard, 3-step validate, BNK version gates, F5EPP picker & simulator presets."""
+
+    def test_simulator_presets_and_gatewayless_direct_baseline(
+        self, client, operator_headers, viewer_headers, all_test_users, make_k8s_cluster, db
+    ):
+        presets = client.get("/api/benchmarks/simulator-presets", headers=viewer_headers)
+        assert presets.status_code == 200
+        pdata = presets.json()
+        assert pdata["default_preset"] == "large" and pdata["default_model"] == "Qwen/Qwen2.5-72B-Instruct"
+        assert {p["key"] for p in pdata["model_presets"]} >= {"nano", "small", "medium", "large", "frontier", "custom"}
+        assert {h["gpu_family"] for h in pdata["hardware_profiles"]} == {"A100", "H100", "H200", "B200"}
+
+        c4 = make_k8s_cluster(name="v4120-eks-no-gw")
+        c4.meta_data = {"bnk_info": {"cne_instance": {"manifest_version": "2.4.1-100.1"}}}
+        db.commit()
+
+        rd = client.get(f"/api/benchmarks/clusters/{c4.id}/readiness", headers=viewer_headers)
+        assert rd.status_code == 200 and rd.json()["bnk_version"] == "2.4.1"
+
+        with patch("services.benchmark_agent_provision_service.apply_cluster_manifests"):
+            sim = client.post(
+                f"/api/benchmarks/clusters/{c4.id}/simulator",
+                json={"simulator_engine": "nvidia-dynamo-mocker", "model_preset": "large", "hardware_profile": "H200"},
+                headers=operator_headers,
+            )
+        assert sim.status_code == 201
+        sjson = sim.json()
+        assert sjson["model_preset"] == "large" and sjson["model"] == "Qwen/Qwen2.5-72B-Instruct"
+        assert sjson["hardware_profile"] == "H200_TP1P_TP1D"
+        # Gateway-less cluster registers 'direct' instead of a fake 'f5-bnk' row
+        proxies = client.get(f"/api/benchmarks/targets/{sjson['target_id']}/proxies", headers=viewer_headers).json()
+        assert [p["proxy_type"] for p in proxies] == ["direct"]
+        assert "ZMQ mode" in proxies[0]["routing_info"]["model_server"]
+
+    def test_forge_local_cluster_dns_blocked_and_target_delete_cancels_runs(
+        self, client, operator_headers, make_k8s_cluster, db
+    ):
+        cluster = make_k8s_cluster(name="v4120-c2")
+        cluster.meta_data = {"bnk_info": {"cne_instance": {"manifest_version": "2.4.3"}}}
+        db.commit()
+        target = _make_target(
+            db,
+            cluster.id,
+            name="v4120-sim-tgt",
+            llm_base_url="http://forge-vllm-sim.forge-benchmarks.svc.cluster.local:8000",
+        )
+        direct_proxy = _make_proxy(
+            db,
+            target.id,
+            proxy_type="direct",
+            status="ready",
+            proxy_url="http://forge-vllm-sim.forge-benchmarks.svc.cluster.local:8000",
+        )
+        forge_local = _make_agent(db, name="forge-local", status="connected")
+        forge_local.tags = {"builtin": True}
+        db.commit()
+
+        # Block dispatching .svc.cluster.local to forge-local on /run, /run-scenario, and /runs
+        r1 = client.post(
+            f"/api/benchmarks/targets/{target.id}/proxies/{direct_proxy.id}/run",
+            json={"agent_id": forge_local.id},
+            headers=operator_headers,
+        )
+        assert r1.status_code == 422 and "In-Cluster Load Agent" in r1.json()["error"]["message"]
+
+        r2 = client.post(
+            "/api/benchmarks/runs",
+            json={"model": "m", "base_url": "http://forge-vllm-sim.forge-benchmarks.svc.cluster.local:8000"},
+            headers=operator_headers,
+        )
+        assert r2.status_code == 422
+
+        # 3-step validate rejects HTTP 401 (<500 false positive) and forwards Host + Authorization headers
+        seen_headers: dict = {}
+
+        def _fake_probe(_db, _tgt, _url, *, headers=None):
+            seen_headers.update(headers or {})
+            return {"ok": False, "status_code": 401, "message": "Agent HTTP 401 on /v1/models"}
+
+        direct_proxy.routing_info = {"host_header": "sim.forge.local"}
+        db.commit()
+        with patch("routes.benchmarks._probe_target_via_connected_agent", side_effect=_fake_probe):
+            pv = client.post(
+                f"/api/benchmarks/targets/{target.id}/proxies/{direct_proxy.id}/validate",
+                headers=operator_headers,
+            )
+        assert pv.status_code == 200 and pv.json()["status"] == "error"
+        assert seen_headers.get("Host") == "sim.forge.local"
+
+        # Active/pending runs are failed cleanly when target is deleted
+        orphan_run = _make_run(db, target_id=target.id, status="running")
+        assert client.delete(f"/api/benchmarks/targets/{target.id}", headers=operator_headers).status_code == 204
+        db.refresh(orphan_run)
+        assert orphan_run.status == "failed"
+
+    def test_bnk_version_gates_and_f5epp_picker_validation_and_rollback(
+        self, client, operator_headers, viewer_headers, all_test_users, make_k8s_cluster, db
+    ):
+        c2 = make_k8s_cluster(name="v4120-epp-c2")
+        c2.meta_data = {"bnk_info": {"cne_instance": {"manifest_version": "2.4.3"}}}
+        db.commit()
+        target = _make_target(db, c2.id, name="v4120-dynamo-tgt", llm_model="Qwen/Qwen2.5-72B-Instruct")
+        epp_proxy = _make_proxy(
+            db,
+            target.id,
+            proxy_type="f5-bnk-epp",
+            status="ready",
+            helm_release="dyn-pool",
+            proxy_url="http://10.0.10.99:80",
+        )
+        epp_proxy.routing_info = {
+            "epp": "F5 Endpoint Picker (F5EPP dyn-pool-epp, InferencePool dyn-pool)",
+            "epp_name": "dyn-pool-epp",
+            "epp_namespace": "default",
+            "engine": "dynamo",
+            "nats_url": "nats://nats.default.svc:4222",
+            "host_header": "dyn.forge.local",
+        }
+        incluster_agent = _make_agent(db, name=f"incluster-cluster-{c2.id}", status="running")
+        incluster_agent.tags = {"cluster_id": c2.id}
+        db.commit()
+
+        # 1. Reject prefill_weight with explicit HTTP 422 message
+        bad_w = client.patch(
+            f"/api/benchmarks/targets/{target.id}/proxies/{epp_proxy.id}/epp-config",
+            json={"picker_type": "linear-weighted-picker", "weights": {"prefill_weight": 1.0}},
+            headers=operator_headers,
+        )
+        assert bad_w.status_code == 422 and "prefill_weight is not supported" in str(bad_w.json())
+
+        # 2. CrashLoop 'Failed to parse' triggers automatic rollback + HTTP 422
+        fake_custom = MagicMock()
+        fake_core = MagicMock()
+        fake_core.read_namespaced_service.return_value = MagicMock()
+        with (
+            patch("services.proxy_deploy_service.KubernetesService") as mock_k8s,
+            patch("services.proxy_deploy_service.k8s_client.CustomObjectsApi", return_value=fake_custom),
+            patch("services.proxy_deploy_service.k8s_client.CoreV1Api", return_value=fake_core),
+            patch(
+                "services.proxy_deploy_service.inspect_f5_epp_state",
+                return_value={
+                    "epp_name": "dyn-pool-epp",
+                    "namespace": "default",
+                    "engine": "dynamo",
+                    "nats_url": "nats://nats.default.svc:4222",
+                    "pool_name": "dyn-pool",
+                    "config_source": "Merged",
+                    "picker_type": "hcl-picker",
+                    "picker_weights": None,
+                    "conditions": {"Available": "True"},
+                    "epp_config": {"config": {"plugins": [{"name": "custom-scorer", "type": "custom-scorer"}]}},
+                },
+            ),
+            patch(
+                "services.proxy_deploy_service._watch_epp_rollout_and_conditions",
+                return_value=(False, 'Failed to parse config: unknown field "bad"', {}),
+            ),
+        ):
+            mock_k8s.return_value.load_kubeconfig.return_value = MagicMock()
+            rb_resp = client.patch(
+                f"/api/benchmarks/targets/{target.id}/proxies/{epp_proxy.id}/epp-config",
+                json={"picker_type": "linear-weighted-picker", "weights": {"prefix_weight": 3.0, "queue_weight": 2.0, "kv_weight": 1.0}},
+                headers=operator_headers,
+            )
+        assert rb_resp.status_code == 422 and rb_resp.json()["error"]["details"]["rolled_back"] is True
+        # Dry-run + apply + auto-rollback = 3 patch_namespaced_custom_object calls, preserving custom-scorer on apply
+        assert fake_custom.patch_namespaced_custom_object.call_count == 3
+        applied_plugins = fake_custom.patch_namespaced_custom_object.call_args_list[1].kwargs["body"]["spec"]["eppConfig"]["config"]["plugins"]
+        assert [p["type"] for p in applied_plugins] == ["custom-scorer", "linear-weighted-picker"]
+
+        # 3. :9090/metrics endpoint parses linear-weighted-picker vs epp_hcl_pick_path_total
+        sample_prom = (
+            'inference_extension_plugin_duration_seconds_count{name="picker",plugin_type="linear-weighted-picker"} 42\n'
+            'epp_hcl_pick_path_total{path="cold"} 0\n'
+        )
+        with patch("services.proxy_deploy_service.KubernetesService") as mock_k8s:
+            mock_k8s.return_value.load_kubeconfig.return_value.call_api.return_value = sample_prom
+            m_resp = client.get(
+                f"/api/benchmarks/targets/{target.id}/proxies/{epp_proxy.id}/epp-metrics",
+                headers=viewer_headers,
+            )
+        assert m_resp.status_code == 200
+        assert m_resp.json()["linear_weighted_picks"] == 42.0 and m_resp.json()["verified_active_picker"] == "linear-weighted-picker"
+
+        # 4. bnk_version_target capability gate (<2.4 & 2.4.1 vs 2.4.3) + f5-bnk-epp-picker-ab sequential blueprint
+        gate_23 = client.post(
+            "/api/benchmarks/run-blueprint",
+            json={"blueprint_key": "f5-bnk-epp-prefix-cache-ab", "target_id": target.id, "bnk_version_target": "2.3.x"},
+            headers=operator_headers,
+        )
+        assert gate_23.status_code == 422 and "2.4+" in gate_23.json()["error"]["message"]
+
+        gate_241 = client.post(
+            "/api/benchmarks/run-blueprint",
+            json={"blueprint_key": "f5-bnk-epp-picker-ab", "target_id": target.id, "bnk_version_target": "2.4.1"},
+            headers=operator_headers,
+        )
+        assert gate_241.status_code == 422 and "2.4.3+" in gate_241.json()["error"]["message"]
+
+        with patch("routes.benchmarks.dispatch_to_agent", return_value=True):
+            picker_ab = client.post(
+                "/api/benchmarks/run-blueprint",
+                json={"blueprint_key": "f5-bnk-epp-picker-ab", "target_id": target.id, "bnk_version_target": "auto"},
+                headers=operator_headers,
+            )
+        assert picker_ab.status_code == 201
+        ab_json = picker_ab.json()
+        assert ab_json["resolved_bnk_version"] == "2.4.3" and len(ab_json["run_group_ids"]) == 2

@@ -523,6 +523,8 @@ export interface BenchmarkTarget {
   status: BenchmarkTargetStatus;
   last_validated: string | null;
   validation_msg: string | null;
+  steps?: ValidationStep[];
+  detected_models?: string[];
   tags: Record<string, unknown> | null;
   proxy_count: number;
   created_at: string;
@@ -576,8 +578,8 @@ export interface ProxyDeployment {
   helm_values: Record<string, unknown> | null;
   proxy_url: string | null;
   external_url: string | null;
-  /** What the proxy routes on (EPP, tokens, KV events), set on deploy */
-  routing_info?: Record<string, string> | null;
+  /** What the proxy routes on (EPP, picker, tokens, KV events, external metadata) */
+  routing_info?: Record<string, unknown> | null;
   status: ProxyDeploymentStatus;
   status_message: string | null;
   celery_task_id: string | null;
@@ -596,17 +598,13 @@ export interface ProxyTaskStatus {
   celery_state: string | null;
 }
 
-export interface ProxyDeployRequest {
-  proxy_type: string;
-  helm_values?: Record<string, unknown>;
-  helm_chart?: string;
-  helm_version?: string;
-}
+export type ProxyDeployRequest = components["schemas"]["ProxyDeployRequest"];
 
 export interface ProxyDeploymentUpdate {
   helm_values?: Record<string, unknown>;
   proxy_url?: string;
   external_url?: string;
+  routing_info?: Record<string, unknown>;
   status?: string;
   status_message?: string;
 }
@@ -615,17 +613,7 @@ export interface ProxyDeploymentUpdate {
 // Run Orchestration (Phase 4d) — trigger benchmark against a deployed proxy
 // =============================================================================
 
-export interface TriggerRunRequest {
-  config_id?: number;
-  agent_id?: number;
-  run_label?: string;
-  tags?: Record<string, string>;
-  total_requests?: number;
-  max_tokens?: number;
-  timeout?: number;
-  /** aiperf settings applied over the config (null unsets a config key). */
-  overrides?: Record<string, unknown>;
-}
+export type TriggerRunRequest = components["schemas"]["TriggerRunRequest"];
 
 export interface TriggerRunResponse {
   run_id: number;
@@ -745,6 +733,30 @@ export type SimulatorDeployRequest =
 export type SimulatorDeployResponse =
   components["schemas"]["SimulatorDeployResponse"];
 export type SimulatorEngine = "llm-d-sim" | "nvidia-dynamo-mocker";
+export type SimulatorModelTier =
+  | "nano"
+  | "small"
+  | "medium"
+  | "large"
+  | "frontier"
+  | "custom";
+export type SimulatorPresetsResponse =
+  components["schemas"]["SimulatorPresetsResponse"];
+export type SimulatorModelPresetItem =
+  components["schemas"]["SimulatorModelPresetItem"];
+export type SimulatorHardwareProfileItem =
+  components["schemas"]["SimulatorHardwareProfileItem"];
+export type ValidationStep = components["schemas"]["ValidationStep"];
+export type TargetModelsResponse =
+  components["schemas"]["TargetModelsResponse"];
+export type ProxyValidateResponse =
+  components["schemas"]["ProxyValidateResponse"];
+export type F5EppPickerWeights = components["schemas"]["F5EppPickerWeights"];
+export type F5EppConfigUpdateRequest =
+  components["schemas"]["F5EppConfigUpdateRequest"];
+export type F5EppConfigResponse = components["schemas"]["F5EppConfigResponse"];
+export type F5EppMetricsResponse =
+  components["schemas"]["F5EppMetricsResponse"];
 
 // =============================================================================
 // Agent Host — Forge-managed remote benchmark host (Slice 1)

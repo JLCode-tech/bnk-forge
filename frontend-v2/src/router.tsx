@@ -22,6 +22,36 @@ const System = lazy(() => import("@/pages/System"));
 const Fleet = lazy(() => import("@/pages/Fleet"));
 const UserManagement = lazy(() => import("@/pages/UserManagement"));
 const Benchmarks = lazy(() => import("@/pages/Benchmarks"));
+const BenchmarkIndexRedirect = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkIndexRedirect,
+  })),
+);
+const BenchmarkOverviewRoute = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkOverviewRoute,
+  })),
+);
+const BenchmarkRunsRoute = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkRunsRoute,
+  })),
+);
+const BenchmarkTargetsRoute = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkTargetsRoute,
+  })),
+);
+const BenchmarkBlueprintsRoute = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkBlueprintsRoute,
+  })),
+);
+const BenchmarkAgentsRoute = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkAgentsRoute,
+  })),
+);
 const Infrastructure = lazy(() => import("@/pages/Infrastructure"));
 const LlmDashboard = lazy(() => import("@/pages/observability/LlmDashboard"));
 const LlmLogs = lazy(() => import("@/pages/observability/LlmLogs"));
@@ -158,7 +188,35 @@ export const ROUTE_HANDLES: Record<string, RouteHandle> = {
   },
   "/benchmarks": {
     title: "Benchmarks",
-    breadcrumbs: [{ label: "Clusters" }],
+    breadcrumbs: [{ label: "Benchmarks" }],
+  },
+  "/benchmarks/overview": {
+    title: "Overview & Fleet",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
+  },
+  "/benchmarks/runs": {
+    title: "Runs & Compare",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
+  },
+  "/benchmarks/compare": {
+    title: "Runs & Compare",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
+  },
+  "/benchmarks/groups": {
+    title: "Runs & Compare",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
+  },
+  "/benchmarks/targets": {
+    title: "Targets & Routing",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
+  },
+  "/benchmarks/blueprints": {
+    title: "Blueprints",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
+  },
+  "/benchmarks/agents": {
+    title: "Load Agents",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
   },
   "/users": {
     title: "Users",
@@ -176,6 +234,12 @@ export function getRouteHandle(pathname: string): RouteHandle | undefined {
   }
   if (pathname.startsWith("/projects/")) {
     return PROJECT_DETAIL_HANDLE;
+  }
+  if (
+    pathname.startsWith("/benchmarks/runs/") ||
+    pathname.startsWith("/benchmarks/groups/")
+  ) {
+    return ROUTE_HANDLES["/benchmarks/runs"];
   }
   return undefined;
 }
@@ -359,6 +423,53 @@ export const router = createBrowserRouter(
           path: "benchmarks",
           element: <Benchmarks />,
           handle: ROUTE_HANDLES["/benchmarks"],
+          children: [
+            {
+              index: true,
+              element: <BenchmarkIndexRedirect />,
+              handle: ROUTE_HANDLES["/benchmarks"],
+            },
+            {
+              path: "overview",
+              element: <BenchmarkOverviewRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/overview"],
+            },
+            {
+              path: "runs",
+              element: <BenchmarkRunsRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/runs"],
+            },
+            {
+              path: "runs/:runId",
+              element: <BenchmarkRunsRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/runs"],
+            },
+            {
+              path: "groups/:groupId",
+              element: <BenchmarkRunsRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/groups"],
+            },
+            {
+              path: "compare",
+              element: <BenchmarkRunsRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/compare"],
+            },
+            {
+              path: "targets",
+              element: <BenchmarkTargetsRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/targets"],
+            },
+            {
+              path: "blueprints",
+              element: <BenchmarkBlueprintsRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/blueprints"],
+            },
+            {
+              path: "agents",
+              element: <BenchmarkAgentsRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/agents"],
+            },
+          ],
         },
         {
           path: "security",

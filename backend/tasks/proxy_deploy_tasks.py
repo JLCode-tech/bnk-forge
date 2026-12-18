@@ -94,6 +94,22 @@ def deploy_proxy_task(self, proxy_id: int) -> dict:
             with entity_lock(db, table="proxy_deployments", entity_id=proxy_id, task_id=_celery_task_int(self.request.id, fallback=proxy_id)) as lock:
                 result = svc.deploy(proxy_id, lock=lock, on_status=on_status)
 
+            if str(result.status) == "failed":
+                err_msg = result.status_message or f"Deploy failed for {result.proxy_type}"
+                _publish_proxy_event(
+                    proxy_id,
+                    "proxy_deploy_failed",
+                    err_msg,
+                    status="failed",
+                    proxy_url=result.proxy_url,
+                )
+                return {
+                    "success": False,
+                    "proxy_id": proxy_id,
+                    "status": result.status,
+                    "error": err_msg,
+                }
+
             _publish_proxy_event(
                 proxy_id,
                 "proxy_deploy_complete",
@@ -193,17 +209,40 @@ def undeploy_proxy_task(self, proxy_id: int) -> dict:
             with entity_lock(db, table="proxy_deployments", entity_id=proxy_id, task_id=_celery_task_int(self.request.id, fallback=proxy_id)) as lock:
                 result = svc.undeploy(proxy_id, lock=lock, on_status=on_status)
 
+            final_status = str(result.status)
+            proxy_type = str(result.proxy_type)
+            deleted = False
+            if final_status == "uninstalled":
+                db.delete(result)
+                db.commit()
+                deleted = True
+            else:
+                _publish_proxy_event(
+                    proxy_id,
+                    "proxy_undeploy_failed",
+                    result.status_message or f"Proxy uninstall failed: {proxy_type}",
+                    status=final_status,
+                )
+                return {
+                    "success": False,
+                    "proxy_id": proxy_id,
+                    "status": final_status,
+                    "deleted": False,
+                }
+
             _publish_proxy_event(
                 proxy_id,
                 "proxy_undeploy_complete",
-                f"Proxy uninstalled: {result.proxy_type}",
-                status=result.status,
+                f"Proxy uninstalled and removed: {proxy_type}",
+                status=final_status,
+                deleted=deleted,
             )
 
             return {
                 "success": True,
                 "proxy_id": proxy_id,
-                "status": result.status,
+                "status": final_status,
+                "deleted": deleted,
             }
 
         except EntityLockError as e:
@@ -249,3 +288,53 @@ def undeploy_proxy_task(self, proxy_id: int) -> dict:
                 status="failed",
             )
             return {"success": False, "proxy_id": proxy_id, "error": str(exc)}
+
+
+@celery_app.task(bind=True, name="tasks.proxy_deploy.cleanup_target_proxies", queue="default")
+def cleanup_target_proxies_task(self, cluster_id: int, items: list[dict]) -> dict:  # noqa: ARG001
+    """Async cluster resource teardown after HTTP DELETE /targets/{id} removes the DB rows."""
+    from models import KubernetesCluster
+    from services.cluster_utils import kubeconfig_for_cluster
+    from services.helm_service import HelmService
+    from services.proxy_deploy_service import _kubectl_delete
+
+    cleaned = 0
+    with get_db_context() as db:
+        cluster = db.query(KubernetesCluster).filter(KubernetesCluster.id == cluster_id).first()
+        if not cluster:
+            return {"success": False, "cleaned": 0, "reason": "cluster_not_found"}
+        helm = HelmService(db)
+        for item in items or []:
+            ptype = str(item.get("proxy_type") or "")
+            rel = str(item.get("helm_release") or "")
+            if not rel:
+                continue
+            llm_ns = str(item.get("llm_namespace") or "default")
+            proxy_ns = str(item.get("proxy_namespace") or "perf-proxies")
+            try:
+                if ptype == "f5-bnk-epp":
+                    with kubeconfig_for_cluster(cluster, db) as kc:
+                        for res in (
+                            f"httproute/{rel}",
+                            f"inferencemodelrewrite.inference.networking.x-k8s.io/{rel}",
+                            f"f5epp.inference.k8s.f5.com/{rel}-epp",
+                            f"inferencepool.inference.networking.k8s.io/{rel}",
+                            f"inferencepool.inference.networking.x-k8s.io/{rel}",
+                        ):
+                            _kubectl_delete(kc, res, llm_ns, ignore_missing=True, context=cluster.context)
+                elif ptype == "f5-bnk":
+                    with kubeconfig_for_cluster(cluster, db) as kc:
+                        _kubectl_delete(kc, f"httproute/{rel}", llm_ns, ignore_missing=True, context=cluster.context)
+                elif ptype not in ("f5-aigateway", "direct", "external", "nodeport"):
+                    helm.uninstall_release(
+                        cluster_id=cluster_id,
+                        release_name=rel,
+                        namespace=proxy_ns,
+                        wait=False,
+                        timeout="2m",
+                        context=cluster.context,
+                    )
+                cleaned += 1
+            except Exception as exc:
+                logger.warning("Async cleanup for deleted target proxy %s/%s skipped: %s", ptype, rel, exc)
+    return {"success": True, "cleaned": cleaned}

@@ -20,8 +20,11 @@ def _target(
     target.id = target_id
     target.name = "vllm-test"
     target.llm_base_url = llm_base_url
+    target.llm_model = "Qwen/Qwen2.5-72B-Instruct"
     target.cluster_id = cluster_id
     target.llm_namespace = llm_namespace
+    target.tags = {}
+    target.proxy_deployments = []
     target.cluster = MagicMock()
     target.status = BenchmarkTargetStatus.VALIDATING
     target.validation_msg = None
@@ -35,10 +38,11 @@ class TestValidateTarget:
     def test_http_probe_success(self, mock_get):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
+        mock_resp.json.return_value = {"data": [{"id": "Qwen/Qwen2.5-72B-Instruct"}]}
         mock_get.return_value = mock_resp
 
         db = MagicMock()
-        target = _target()
+        target = _target(llm_base_url="https://llm.example.com", cluster_id=None)
         query_mock = db.query.return_value
         query_mock.options.return_value = query_mock
         query_mock.filter.return_value.first.return_value = target
@@ -51,13 +55,12 @@ class TestValidateTarget:
 
     @patch("socket.create_connection")
     @patch("requests.get")
-    def test_tcp_probe_success(self, mock_get, mock_conn):
+    def test_tcp_probe_rejected_no_false_positive(self, mock_get, mock_conn):
         mock_get.side_effect = Exception("Connection refused")
-        mock_sock = MagicMock()
-        mock_conn.return_value = mock_sock
+        mock_conn.return_value = MagicMock()
 
         db = MagicMock()
-        target = _target()
+        target = _target(llm_base_url="https://llm.example.com", cluster_id=None)
         query_mock = db.query.return_value
         query_mock.options.return_value = query_mock
         query_mock.filter.return_value.first.return_value = target
@@ -65,8 +68,8 @@ class TestValidateTarget:
         svc = BenchmarkTargetService(db)
         result = svc.validate_target(1)
 
-        assert result.status == BenchmarkTargetStatus.ACTIVE
-        assert "TCP connect OK" in result.validation_msg
+        assert result.status == BenchmarkTargetStatus.ERROR
+        mock_conn.assert_not_called()
 
     @patch("kubernetes.client.CoreV1Api")
     @patch("services.kubernetes.KubernetesService.load_kubeconfig")
@@ -108,7 +111,7 @@ class TestValidateTarget:
         result = svc.validate_target(1)
 
         assert result.status == BenchmarkTargetStatus.ACTIVE
-        assert "1 ready pod(s)" in result.validation_msg
+        assert "1/1 ready endpoint(s)" in result.validation_msg
 
     @patch("kubernetes.client.CoreV1Api")
     @patch("services.kubernetes.KubernetesService.load_kubeconfig")
@@ -142,7 +145,7 @@ class TestValidateTarget:
         result = svc.validate_target(1)
 
         assert result.status == BenchmarkTargetStatus.ERROR
-        assert "0 ready pods" in result.validation_msg
+        assert "0/1 ready endpoints" in result.validation_msg
 
     def _k8s_fallback(self, mock_get, mock_conn, llm_base_url, svc_mock=None, eps=None):
         mock_get.side_effect = Exception("Connection refused")
@@ -181,7 +184,7 @@ class TestValidateTarget:
             mock_get, mock_conn, "http://vllm.awsbnkctl-scn-aiinference:80", svc_mock=svc_mock,
         )
         assert result.status == BenchmarkTargetStatus.ERROR
-        assert "does not expose port 80" in result.validation_msg
+        assert "missing port 80" in result.validation_msg
 
     @patch("socket.create_connection")
     @patch("requests.get")
@@ -189,12 +192,12 @@ class TestValidateTarget:
         svc_mock = MagicMock()
         svc_mock.spec.selector = None
         svc_mock.spec.ports = [MagicMock(port=80)]
-        empty = MagicMock(subsets=[MagicMock(addresses=None)])
+        empty = MagicMock(subsets=[MagicMock(addresses=None, not_ready_addresses=None)])
         result, _ = self._k8s_fallback(
             mock_get, mock_conn, "http://vllm.awsbnkctl-scn-aiinference:80", svc_mock=svc_mock, eps=empty,
         )
         assert result.status == BenchmarkTargetStatus.ERROR
-        assert "no ready endpoints" in result.validation_msg
+        assert "0/0 ready endpoints" in result.validation_msg
 
         ready = MagicMock(subsets=[MagicMock(addresses=[MagicMock(ip="10.0.0.5")])])
         result, _ = self._k8s_fallback(

@@ -21,11 +21,11 @@ from datetime import datetime
 from typing import ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,253}[A-Za-z0-9])?$")
 _DEPLOYABLE_PROXY_TYPES: frozenset[str] = frozenset(
-    {"envoy", "nginx", "haproxy", "f5-bnk-epp", "envoy-ai-gateway", "llm-d-router"}
+    {"f5-bnk", "f5-bnk-epp", "f5-aigateway", "direct", "external"}
 )
 _BLOCKED_TARGET_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -252,6 +252,7 @@ class BenchmarkConfigCreate(BaseModel):
     tool: str = Field(default="aiperf", description="Benchmark tool: aiperf")
     project_id: int | None = None
     cluster_id: int | None = None
+    tags: dict | None = None
     config_json: dict = Field(..., description="Full RunConfig as JSON")
 
     @field_validator("tool")
@@ -273,6 +274,7 @@ class BenchmarkConfigUpdate(BaseModel):
     tool: str | None = None
     project_id: int | None = None
     cluster_id: int | None = None
+    tags: dict | None = None
     config_json: dict | None = None
 
     @field_validator("tool")
@@ -297,6 +299,7 @@ class BenchmarkConfigResponse(BaseModel):
     project_name: str | None = None
     cluster_id: int | None = None
     cluster_name: str | None = None
+    tags: dict | None = None
     config_json: dict
     created_by: str | None
     created_at: datetime
@@ -359,6 +362,7 @@ class BenchmarkRunResponse(BaseModel):
     is_baseline: bool = False
     is_simulated_gpu: bool = False
     kv_cache_hit_rate_delta: float | None = None
+    epp_picker_verification: dict | None = None
     # Baseline reference for this run's (target_id, scenario_key, config_id, proxy, variant_label) context —
     # populated only when a different run holds the baseline. Frontend badge logic
     # (isRegression in benchmark-utils.tsx) diffs against these.
@@ -705,6 +709,28 @@ class ProxyDeploymentResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+    @field_validator("routing_info", "helm_values", mode="before")
+    @classmethod
+    def sanitize_routing_info(cls, v: object) -> dict | None:
+        if not isinstance(v, dict):
+            return None
+        return {
+            k: val
+            for k, val in v.items()
+            if not str(k).endswith("_encrypted") and k not in ("auth_header", "virtual_key")
+        }
+
+
+class ValidationStep(BaseModel):
+    """Structured step in the 3-step target/proxy validation preflight."""
+
+    step: int
+    title: str
+    status: Literal["ok", "warn", "error", "skipped"]
+    latency_ms: float | None = None
+    detail: str
+    remediation: str | None = None
+
 
 class BenchmarkTargetResponse(BaseModel):
     """Response for a benchmark target."""
@@ -724,12 +750,46 @@ class BenchmarkTargetResponse(BaseModel):
     status: str
     last_validated: datetime | None
     validation_msg: str | None
+    steps: list[ValidationStep] = Field(default_factory=list)
+    detected_models: list[str] = Field(default_factory=list)
     tags: dict | None
     proxy_count: int = 0
     created_at: datetime
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def sanitize_target_tags(cls, v: object) -> dict | None:
+        if not isinstance(v, dict):
+            return None
+        return {
+            k: val
+            for k, val in v.items()
+            if not str(k).endswith("_encrypted") and k not in ("auth_header", "virtual_key")
+        }
+
+
+class TargetModelsResponse(BaseModel):
+    """Discovered model identifiers for a benchmark target (pod args + /v1/models)."""
+
+    target_id: int
+    configured_model: str
+    detected_models: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+
+
+class ProxyValidateResponse(BaseModel):
+    """Structured 3-step validation preflight response for a proxy route."""
+
+    proxy_id: int
+    target_id: int
+    proxy_type: str
+    status: str
+    message: str
+    steps: list[ValidationStep] = Field(default_factory=list)
+    detected_models: list[str] = Field(default_factory=list)
 
 
 class BenchmarkTargetDetailResponse(BenchmarkTargetResponse):
@@ -750,26 +810,156 @@ class BenchmarkTargetListResponse(BaseModel):
 # =============================================================================
 
 
+class F5EppPickerWeights(BaseModel):
+    """Valid linear-weighted-picker weights for F5 EPP (prefill_weight is explicitly forbidden)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prefix_weight: float | None = Field(default=None, ge=0.0, le=100.0, description="Defaults to 4.0")
+    queue_weight: float | None = Field(default=None, ge=0.0, le=100.0, description="Defaults to 2.0")
+    kv_weight: float | None = Field(default=None, ge=0.0, le=100.0, description="Defaults to 2.0")
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_prefill_weight(cls, data: object) -> object:
+        if isinstance(data, dict) and "prefill_weight" in data:
+            raise ValueError(
+                "prefill_weight is not supported by F5 EPP v0.12.x linear-weighted-picker; "
+                "use prefix_weight, queue_weight, and kv_weight"
+            )
+        return data
+
+    @model_validator(mode="after")
+    def apply_weight_defaults(self) -> "F5EppPickerWeights":
+        if self.prefix_weight is None:
+            self.prefix_weight = 4.0
+        if self.queue_weight is None:
+            self.queue_weight = 2.0
+        if self.kv_weight is None:
+            self.kv_weight = 2.0
+        return self
+
+
+class F5EppConfigUpdateRequest(BaseModel):
+    """Switch F5EPP picker (hcl-picker vs linear-weighted-picker) and optional weights."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    picker_type: Literal["hcl-picker", "linear-weighted-picker"] | None = Field(
+        default=None,
+        description="Endpoint picker plugin: 'hcl-picker' or 'linear-weighted-picker' (defaults to 'linear-weighted-picker')",
+    )
+    weights: F5EppPickerWeights | None = Field(
+        default=None,
+        description="Optional weights for linear-weighted-picker (prefix_weight, queue_weight, kv_weight)",
+    )
+    preserve_plugins: bool | None = Field(
+        default=None,
+        description="Preserve non-picker plugins in spec.eppConfig.config.plugins (defaults to True)",
+    )
+
+    @model_validator(mode="after")
+    def apply_defaults(self) -> "F5EppConfigUpdateRequest":
+        if self.picker_type is None:
+            self.picker_type = "linear-weighted-picker"
+        if self.preserve_plugins is None:
+            self.preserve_plugins = True
+        return self
+
+
+class F5EppConfigResponse(BaseModel):
+    """Current F5EPP configuration, rollout conditions, and active picker state."""
+
+    proxy_id: int
+    target_id: int
+    epp_name: str
+    namespace: str
+    engine: str
+    nats_url: str | None = None
+    config_source: str = "Generated"
+    picker_type: str = "hcl-picker"
+    picker_weights: dict[str, float] | None = None
+    conditions: dict[str, str] = Field(default_factory=dict)
+    pool_name: str | None = None
+    pool_selector_role: str | None = None
+    rolled_back: bool = False
+    message: str
+
+
+class F5EppMetricsResponse(BaseModel):
+    """Live F5EPP :9090/metrics picker execution counters."""
+
+    proxy_id: int
+    target_id: int
+    epp_name: str
+    namespace: str
+    reachable: bool
+    linear_weighted_picks: float = 0.0
+    hcl_picks: float = 0.0
+    hcl_pick_paths: dict[str, float] = Field(default_factory=dict)
+    verified_active_picker: str | None = None
+    detail: str
+
+
 class ProxyDeployRequest(BaseModel):
-    """Request to deploy a proxy to a target cluster."""
+    """Request to wire a Native F5 route, Direct K8s Service baseline, or External Proxy."""
 
     proxy_type: str = Field(
         ...,
-        description="Deployable proxy type: envoy|nginx|haproxy|f5-bnk-epp|envoy-ai-gateway|llm-d-router",
+        description="Deployable/wireable proxy type: f5-bnk|f5-bnk-epp|f5-aigateway|direct|external",
     )
-    helm_values: dict | None = None  # Custom Helm values overrides
-    helm_chart: str | None = None  # Override default chart
-    helm_version: str | None = None  # Override default chart version
+    helm_values: dict | None = None
+    helm_chart: str | None = None
+    helm_version: str | None = None
+    gateway_name: str | None = None
+    gateway_namespace: str | None = None
+    hostname: str | None = None
+    auto_patch_epp_namespaces: bool | None = Field(default=None, description="Defaults to True")
+    engine: Literal["vllm", "dynamo"] | None = None
+    nats_url: str | None = None
+    picker_type: Literal["hcl-picker", "linear-weighted-picker"] | None = None
+    picker_weights: F5EppPickerWeights | None = None
+    aigateway_name: str | None = None
+    virtual_key: str | None = None
+    virtual_key_secret: dict | None = None
+    proxy_url: str | None = None
+    external_url: str | None = None
+    service_name: str | None = None
+    service_namespace: str | None = None
+    service_port: int | None = Field(default=None, ge=1, le=65535)
+    external_type: str | None = None
+    custom_label: str | None = None
+    host_header: str | None = None
+    auth_header: str | None = None
+    bnk_version_target: str | None = Field(default=None, max_length=64, description="Defaults to 'auto'")
+
+    @model_validator(mode="after")
+    def apply_proxy_defaults(self) -> "ProxyDeployRequest":
+        if self.auto_patch_epp_namespaces is None:
+            self.auto_patch_epp_namespaces = True
+        if not self.bnk_version_target:
+            self.bnk_version_target = "auto"
+        return self
 
     @field_validator("proxy_type")
     @classmethod
     def check_deployable_proxy_type(cls, v: str) -> str:
         if v not in _DEPLOYABLE_PROXY_TYPES:
             raise ValueError(
-                f"Proxy type {v!r} is not deployable via Forge (discover existing f5-bnk/nodeport routes instead). "
-                f"Allowed: {sorted(_DEPLOYABLE_PROXY_TYPES)}"
+                f"Proxy type {v!r} is not deployable via Forge; attach existing 3rd-party proxies with "
+                f"proxy_type='external' (or auto-discover them). Allowed: {sorted(_DEPLOYABLE_PROXY_TYPES)}"
             )
         return v
+
+    @field_validator("proxy_url", "external_url")
+    @classmethod
+    def check_optional_urls(cls, v: str | None) -> str | None:
+        return validate_benchmark_target_url(v) if v is not None else None
+
+    @field_validator("hostname", "host_header")
+    @classmethod
+    def check_optional_hosts(cls, v: str | None) -> str | None:
+        return _validate_safe_host(v) if v is not None else None
 
 
 class ProxyDeploymentUpdate(BaseModel):
@@ -778,6 +968,7 @@ class ProxyDeploymentUpdate(BaseModel):
     helm_values: dict | None = None
     proxy_url: str | None = None
     external_url: str | None = None
+    routing_info: dict | None = None
     status: str | None = None
     status_message: str | None = None
 
@@ -836,6 +1027,7 @@ class TriggerRunRequest(BaseModel):
     agent_id: int | None = Field(default=None, description="Agent to run on. None = first connected agent.")
     run_label: str | None = None
     tags: dict | None = None
+    bnk_version_target: str | None = Field(default=None, max_length=64, description="Defaults to 'auto'")
     # Inline overrides (used when no config_id)
     total_requests: int | None = Field(default=None, description="Override total requests count")
     max_tokens: int | None = Field(default=None, description="Override max output tokens per request")
@@ -904,6 +1096,7 @@ class ScenarioRunRequest(BaseModel):
     agent_id: int | None = Field(default=None, description="Agent to run on. None = first connected agent.")
     run_label: str | None = None
     tags: dict | None = None
+    bnk_version_target: str | None = Field(default=None, max_length=64, description="Defaults to 'auto'")
     overrides: dict | None = Field(
         default=None,
         description="Per-child aiperf flag overrides applied to every child config (e.g. {'model': '...'}).",
@@ -1363,12 +1556,14 @@ class InClusterAgentResponse(BaseModel):
 
 
 class ClusterBenchmarkReadinessResponse(BaseModel):
-    """BNK 2.4.3 + F5EPP + AI Inference benchmark readiness snapshot for a cluster."""
+    """F5 BNK + F5EPP + AI Inference benchmark readiness snapshot for a cluster."""
 
     cluster_id: int
     cluster_name: str
     project_id: int | None = None
     bnk_version: str | None = None
+    bnk_version_source: str | None = None
+    available_bnk_versions: list[str] = Field(default_factory=list)
     has_gateway_api: bool = False
     has_inference_pool_crd: bool = False
     inference_pool_api_groups: list[str] = Field(default_factory=list)
@@ -1380,6 +1575,10 @@ class ClusterBenchmarkReadinessResponse(BaseModel):
     gpu_capacity: int = 0
     simulator_deployed: bool = False
     simulator_engine: str | None = None
+    simulator_model: str | None = None
+    simulator_model_preset: str | None = None
+    default_simulator_preset: str = "large"
+    default_simulator_model: str = "Qwen/Qwen2.5-72B-Instruct"
     supported_simulator_engines: list[str] = Field(
         default_factory=lambda: ["llm-d-sim", "nvidia-dynamo-mocker"]
     )
@@ -1390,17 +1589,84 @@ class ClusterBenchmarkReadinessResponse(BaseModel):
 
 
 SimulatorEngineType = Literal["llm-d-sim", "nvidia-dynamo-mocker"]
+SimulatorModelTier = Literal["nano", "small", "medium", "large", "frontier", "custom"]
+
+
+class SimulatorEngineCatalogItem(BaseModel):
+    """Supported CPU-only GPU simulator engine metadata."""
+
+    key: SimulatorEngineType
+    name: str
+    default_image: str
+    mode: str
+    description: str
+    supports_hardware_profile: bool = False
+    is_default: bool = False
+
+
+class SimulatorModelPresetItem(BaseModel):
+    """Calibrated ungated HuggingFace model size tier preset for realistic prefill & KV pressure."""
+
+    key: SimulatorModelTier
+    label: str
+    params_label: str
+    model: str
+    alternate_models: list[str] = Field(default_factory=list)
+    gated: bool = False
+    prefill_overhead_ms: int
+    prefill_per_token_ms: float
+    inter_token_latency_ms: int
+    time_to_first_token_ms: int
+    kv_cache_size: int
+    block_size: int = 64
+    default_hardware_profile: str
+    description: str
+    is_default: bool = False
+
+
+class SimulatorHardwareProfileItem(BaseModel):
+    """Selectable GPU hardware timing profile for NVIDIA Dynamo Mocker."""
+
+    key: str
+    gpu_family: Literal["A100", "H100", "H200", "B200"]
+    profile_id: str
+    label: str
+    is_default: bool = False
+
+
+class SimulatorPresetsResponse(BaseModel):
+    """Catalog of selectable Simulator Engines, Small-to-Frontier Model Presets, and GPU Hardware Profiles."""
+
+    default_engine: SimulatorEngineType = "llm-d-sim"
+    default_preset: SimulatorModelTier = "large"
+    default_model: str = "Qwen/Qwen2.5-72B-Instruct"
+    engines: list[SimulatorEngineCatalogItem]
+    model_presets: list[SimulatorModelPresetItem]
+    hardware_profiles: list[SimulatorHardwareProfileItem]
 
 
 class SimulatorDeployRequest(BaseModel):
-    """Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1)."""
+    """Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim or nvidia-dynamo-mocker)."""
 
     simulator_engine: SimulatorEngineType = Field(
         default="llm-d-sim",
-        description="Simulator engine: 'llm-d-sim' (v1.1.0) or 'nvidia-dynamo-mocker' (1.7.1)",
+        description="Simulator engine: 'llm-d-sim' or 'nvidia-dynamo-mocker' (ZMQ mode)",
+    )
+    model_preset: SimulatorModelTier | None = Field(
+        default=None,
+        description="Model size preset: 'nano' (0.6B), 'small' (7B), 'medium' (32B), 'large' (72B default), 'frontier' (235B MoE), or 'custom'",
     )
     replicas: int = Field(default=3, ge=1, le=16)
-    model: str = Field(default="Qwen/Qwen3-0.6B", min_length=1, max_length=255)
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        description="HuggingFace model ID (defaults to preset model, e.g. 'Qwen/Qwen2.5-72B-Instruct' for 'large')",
+    )
+    hf_token_secret_id: str | int | None = Field(
+        default=None,
+        description="Optional K8s Secret name (key HF_TOKEN) in cluster/namespace for gated custom HuggingFace models",
+    )
     image: str | None = Field(default=None, description="Override simulator image (air-gapped registries)")
     image_pull_secrets: list[str] | None = Field(default=None, description="Optional imagePullSecret names")
     gateway_name: str | None = Field(default=None, description="Existing Gateway name to attach HTTPRoutes to")
@@ -1408,17 +1674,19 @@ class SimulatorDeployRequest(BaseModel):
     deploy_f5_epp: bool = Field(default=True, description="Also deploy F5EPP + InferencePool + EPP HTTPRoute")
     auto_patch_epp_namespaces: bool = Field(
         default=False,
-        description="Explicitly opt in to patching BNK helm release eppNamespaces when forge-benchmarks is missing",
+        description="Explicitly opt in to patching BNK CNEInstance eppNamespaces when forge-benchmarks is missing",
     )
-    kv_cache_size: int = Field(default=8192, ge=64, le=1048576)
-    block_size: int = Field(default=64, ge=8, le=128)
-    time_to_first_token_ms: int = Field(default=40, ge=1, le=10000)
-    inter_token_latency_ms: int = Field(default=8, ge=1, le=2000)
+    kv_cache_size: int | None = Field(default=None, ge=64, le=1048576, description="Override KV-cache block capacity")
+    block_size: int = Field(default=64, ge=8, le=256)
+    prefill_overhead_ms: int | None = Field(default=None, ge=1, le=10000)
+    prefill_per_token_ms: float | None = Field(default=None, gt=0.0, le=500.0)
+    time_to_first_token_ms: int | None = Field(default=None, ge=1, le=10000)
+    inter_token_latency_ms: int | None = Field(default=None, ge=1, le=2000)
     speedup_ratio: float = Field(default=1.0, gt=0.0, le=100.0, description="Dynamo mocker speedup ratio")
     hardware_profile: str | None = Field(
         default=None,
         max_length=512,
-        description="Optional Dynamo planner hardware profile (e.g. 'H200_TP1P_TP1D')",
+        description="Optional Dynamo GPU hardware profile ('A100', 'H100', 'H200', 'B200', or full profile ID)",
     )
     render_url: str | None = Field(
         default=None,
@@ -1441,9 +1709,14 @@ class SimulatorDeployResponse(BaseModel):
     deployment_name: str = "forge-vllm-sim"
     service_name: str = "forge-vllm-sim"
     simulator_engine: str = "llm-d-sim"
+    model_preset: str | None = None
     replicas: int = 0
     model: str | None = None
     image: str | None = None
+    kv_cache_size: int | None = None
+    prefill_overhead_ms: int | None = None
+    prefill_per_token_ms: float | None = None
+    inter_token_latency_ms: int | None = None
     speedup_ratio: float | None = None
     hardware_profile: str | None = None
     target_id: int | None = None
@@ -1467,6 +1740,8 @@ class BenchmarkBlueprintItem(BaseModel):
     recommended_ab: bool = False
     requires_epp: bool = False
     requires_virtual_key: bool = False
+    picker_ab: bool = False
+    min_bnk_version: str | None = None
     tags: list[str] = Field(default_factory=list)
     default_overrides: dict = Field(default_factory=dict)
 
@@ -1503,10 +1778,46 @@ class RunBlueprintRequest(BaseModel):
         default=None,
         description="Simulator engine ('llm-d-sim' or 'nvidia-dynamo-mocker') when auto-deploying or tagging",
     )
+    simulator_model_preset: SimulatorModelTier | None = Field(
+        default=None,
+        description="Optional simulator model size preset ('nano'|'small'|'medium'|'large'|'frontier'|'custom') when auto_deploy_simulator=true",
+    )
+    simulator_model: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        description="Optional simulator HuggingFace model ID override when auto_deploy_simulator=true",
+    )
+    hf_token_secret_id: str | int | None = Field(default=None)
+    kv_cache_size: int | None = Field(default=None, ge=64, le=1048576)
+    prefill_overhead_ms: int | None = Field(default=None, ge=1, le=10000)
+    prefill_per_token_ms: float | None = Field(default=None, gt=0.0, le=500.0)
+    inter_token_latency_ms: int | None = Field(default=None, ge=1, le=2000)
     speedup_ratio: float | None = Field(default=None, gt=0.0, le=100.0)
     hardware_profile: str | None = Field(default=None, max_length=512)
+    bnk_version_target: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Target BNK version capability selector (defaults to 'auto', or explicit e.g. '2.4.3', '2.4.1', '2.3.0', '2.5.0')",
+    )
+    picker_weights: F5EppPickerWeights | None = Field(
+        default=None,
+        description="Optional linear-weighted-picker weights when running f5-bnk-epp-picker-ab",
+    )
+    restore_hcl_after: bool | None = Field(
+        default=None,
+        description="Restore hcl-picker (spec.eppConfig=null) after f5-bnk-epp-picker-ab finishes (defaults to True)",
+    )
     run_label: str | None = None
     overrides: dict | None = None
+
+    @model_validator(mode="after")
+    def apply_blueprint_defaults(self) -> "RunBlueprintRequest":
+        if not self.bnk_version_target:
+            self.bnk_version_target = "auto"
+        if self.restore_hcl_after is None:
+            self.restore_hcl_after = True
+        return self
 
     @field_validator("overrides")
     @classmethod
@@ -1521,6 +1832,8 @@ class RunBlueprintResponse(BaseModel):
     ab_compare: bool
     target_id: int
     agent_id: int
+    resolved_bnk_version: str | None = None
+    bnk_version_source: str | None = None
     simulator_engine: str | None = None
     run_group_ids: list[int] = Field(default_factory=list)
     run_ids: list[int] = Field(default_factory=list)
@@ -1529,3 +1842,9 @@ class RunBlueprintResponse(BaseModel):
     prefix_cache_reset: dict | None = None
     status: str
     message: str
+
+
+# Spec-aligned aliases
+DeployF5EppRequest = ProxyDeployRequest
+DeployGpuSimulatorRequest = SimulatorDeployRequest
+RunBenchmarkBlueprintRequest = RunBlueprintRequest

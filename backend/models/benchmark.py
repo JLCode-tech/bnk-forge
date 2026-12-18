@@ -188,6 +188,20 @@ class BenchmarkRun(Base):
         rj["kv_cache_hit_rate_delta"] = float(value)
         self.result_json = rj  # type: ignore[assignment]
 
+    @property
+    def epp_picker_verification(self) -> dict | None:
+        rj: dict[str, Any] = self.result_json if isinstance(self.result_json, dict) else {}
+        val = rj.get("epp_picker_verification")
+        return val if isinstance(val, dict) else None
+
+    @property
+    def metrics(self) -> dict | None:
+        return self.result_json if isinstance(self.result_json, dict) else None
+
+    @metrics.setter
+    def metrics(self, value: dict | None) -> None:
+        self.result_json = value  # type: ignore[assignment]
+
     __table_args__ = (
         Index("idx_benchmark_run_proxy_created", "proxy", "created_at"),
         Index("idx_benchmark_run_tool_proxy", "tool", "proxy"),
@@ -371,6 +385,21 @@ class BenchmarkConfig(Base):
             cfg.pop("_project_id", None)
         else:
             cfg["_project_id"] = int(value)
+        self.config_json = cfg  # type: ignore[assignment]
+
+    @property
+    def tags(self) -> dict | None:
+        cfg: dict[str, Any] = self.config_json if isinstance(self.config_json, dict) else {}
+        val = cfg.get("_tags")
+        return dict(val) if isinstance(val, dict) else None
+
+    @tags.setter
+    def tags(self, value: dict | None) -> None:
+        cfg: dict[str, Any] = dict(self.config_json) if isinstance(self.config_json, dict) else {}
+        if value is None:
+            cfg.pop("_tags", None)
+        elif isinstance(value, dict):
+            cfg["_tags"] = dict(value)
         self.config_json = cfg  # type: ignore[assignment]
 
     # Metadata
