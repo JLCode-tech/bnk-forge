@@ -681,14 +681,8 @@ function RemoteHostRow({
   const [showReadiness, setShowReadiness] = useState(false);
   const [showProvisionLog, setShowProvisionLog] = useState(false);
 
-  const hostTags = host.tags as Record<string, unknown> | null;
   const isOutboundOnly =
     host.provision_status === "self_managed" ||
-    hostTags?.mode === "incluster" ||
-    hostTags?.agent_mode === "outbound" ||
-    hostTags?.builtin === true ||
-    host.name === "forge-local" ||
-    host.name.startsWith("incluster-") ||
     !host.host_ip ||
     !host.ssh_credential_id;
 
@@ -933,6 +927,24 @@ function RemoteHostsCard({
     projectId ?? undefined,
   );
 
+  const remoteHosts = useMemo(
+    () =>
+      (hosts ?? []).filter((a) => {
+        const tags = a.tags as Record<string, unknown> | null;
+        const status = a.provision_status as string | null;
+        return (
+          !(a as { builtin?: boolean }).builtin &&
+          !isBuiltinAgent(a as unknown as BenchmarkAgent) &&
+          !a.name.startsWith("incluster-") &&
+          tags?.agent_mode !== "incluster" &&
+          tags?.mode !== "incluster" &&
+          status !== "incluster" &&
+          status !== "undeployed"
+        );
+      }),
+    [hosts],
+  );
+
   if (isLoading) {
     return (
       <SectionCard title="Remote agent hosts" compact>
@@ -945,11 +957,11 @@ function RemoteHostsCard({
     );
   }
 
-  if (!hosts || hosts.length === 0) return null;
+  if (remoteHosts.length === 0) return null;
 
   return (
     <SectionCard
-      title={`${hosts.length} remote ${hosts.length === 1 ? "host" : "hosts"}`}
+      title={`${remoteHosts.length} remote ${remoteHosts.length === 1 ? "host" : "hosts"}`}
       compact
     >
       <div className="overflow-x-auto">
@@ -965,7 +977,7 @@ function RemoteHostsCard({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {hosts.map((host) => (
+            {remoteHosts.map((host) => (
               <RemoteHostRow key={host.id} host={host} canWrite={canWrite} />
             ))}
           </TableBody>
@@ -1022,13 +1034,17 @@ export function BenchmarkAgentsTab({
       : all;
   }, [clustersData?.clusters, projectId]);
 
-  const sortedAgents = agents
-    ? [...agents].sort((a, b) => {
-        const aBuiltin = isBuiltinAgent(a) ? 0 : 1;
-        const bBuiltin = isBuiltinAgent(b) ? 0 : 1;
-        return aBuiltin - bBuiltin;
-      })
-    : [];
+  const activeAgents = useMemo(
+    () => (agents ?? []).filter((a) => a.provision_status !== "undeployed"),
+    [agents],
+  );
+  const sortedAgents = useMemo(
+    () =>
+      [...activeAgents].sort(
+        (a, b) => (isBuiltinAgent(a) ? 0 : 1) - (isBuiltinAgent(b) ? 0 : 1),
+      ),
+    [activeAgents],
+  );
 
   const targetClusterId =
     selectedClusterId ?? (deployClusterId ? Number(deployClusterId) : null);
@@ -1190,7 +1206,7 @@ export function BenchmarkAgentsTab({
               ))}
             </div>
           </SectionCard>
-        ) : !agents || agents.length === 0 ? (
+        ) : activeAgents.length === 0 ? (
           <SectionCard title="Registered test clients">
             <div className="flex items-start gap-3">
               <Server className="h-5 w-5 text-muted-foreground mt-0.5 shrink-0" />
@@ -1207,7 +1223,7 @@ export function BenchmarkAgentsTab({
           </SectionCard>
         ) : (
           <SectionCard
-            title={`${agents.length} test ${agents.length === 1 ? "client" : "clients"}`}
+            title={`${activeAgents.length} test ${activeAgents.length === 1 ? "client" : "clients"}`}
             compact
           >
             <div className="overflow-x-auto">
@@ -1230,6 +1246,7 @@ export function BenchmarkAgentsTab({
                     const tags = agent.tags as Record<string, unknown> | null;
                     const isInCluster =
                       tags?.mode === "incluster" ||
+                      tags?.agent_mode === "incluster" ||
                       agent.infra === "kubernetes";
                     const scopeLabel =
                       agent.cluster_name ||

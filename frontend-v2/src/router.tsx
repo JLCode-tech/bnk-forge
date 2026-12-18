@@ -27,6 +27,11 @@ const BenchmarkIndexRedirect = lazy(() =>
     default: m.BenchmarkIndexRedirect,
   })),
 );
+const BenchmarkLegacyRedirect = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkLegacyRedirect,
+  })),
+);
 const BenchmarkOverviewRoute = lazy(() =>
   import("@/pages/Benchmarks").then((m) => ({
     default: m.BenchmarkOverviewRoute,
@@ -419,6 +424,8 @@ export const router = createBrowserRouter(
           element: <Infrastructure />,
           handle: ROUTE_HANDLES["/infrastructure"],
         },
+        { path: "clusters/benchmarks", element: <BenchmarkLegacyRedirect /> },
+        { path: "clusters/benchmarks/*", element: <BenchmarkLegacyRedirect /> },
         {
           path: "benchmarks",
           element: <Benchmarks />,
@@ -469,6 +476,8 @@ export const router = createBrowserRouter(
               element: <BenchmarkAgentsRoute />,
               handle: ROUTE_HANDLES["/benchmarks/agents"],
             },
+            { path: "setup", element: <BenchmarkLegacyRedirect /> },
+            { path: "setup/*", element: <BenchmarkLegacyRedirect /> },
           ],
         },
         {
