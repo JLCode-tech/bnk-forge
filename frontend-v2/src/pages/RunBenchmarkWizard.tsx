@@ -4,8 +4,8 @@
  * Step 1: Pick Cluster (live readiness: BNK version, VIPs, F5EPP, GPUs, simulator, agents)
  * Step 2: Pick Agent (1-click Zero-SSH In-Cluster Agent w/ optional Multus OR External Host + scoped token)
  * Step 3: Pick Benchmark Blueprint (curated or saved profile + 1-click A/B F5EPP vs Baseline toggle)
- * Step 4: "Do you have GPUs?" — Yes (GPU / AIGateway / Custom VIP + Virtual Key + Agent validation)
- *         vs No (CPU-only GPU Simulator: llm-d-sim v1.1.0 OR nvidia-dynamo-mocker v1.7.1)
+ * Step 4: "Do you have GPUs?" — Yes (GPU / AIGateway / Custom VIP + Virtual Key + 3-Step Validate)
+ *         vs No (CPU-only GPU Simulator: llm-d-sim OR nvidia-dynamo-mocker with Small-to-Frontier presets)
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -63,16 +63,28 @@ import {
   useDiscoverTargets,
   useMintBenchmarkAgentToken,
   useRunBenchmarkBlueprint,
+  useSimulatorPresets,
   useTriggerRun,
   useRunScenario,
   useValidateBenchmarkTarget,
 } from "@/hooks/useBenchmarks";
 import { useAllClusters } from "@/hooks/useK8sClusters";
+import { useDeployableReleases } from "@/hooks/useBareMetal";
 import { useConnectivity } from "@/hooks/useConnectivity";
 import { reachabilityKey } from "@/lib/api/connectivity";
 import { useRole } from "@/hooks/useRole";
 import { parseApiError } from "@/lib/error-handler";
 import { AiperfSettingsEditor } from "./AiperfSettingsEditor";
+import {
+  checkBnkVersionSupport,
+  DEFAULT_SIMULATOR_SELECTION,
+  type SimulatorSelectionState,
+} from "./benchmark-constants";
+import {
+  BnkVersionTargetSelect,
+  SimulatorConfigFields,
+  ValidationStepsPanel,
+} from "./benchmark-utils";
 import {
   RUN_DEFAULTS,
   effectiveSettings,
@@ -80,7 +92,7 @@ import {
   type WizardStep,
 } from "./run-benchmark-wizard-logic";
 import type { SetupSection } from "./benchmark-runs-view";
-import type { BenchmarkBlueprintItem, SimulatorEngine } from "@/types";
+import type { BenchmarkBlueprintItem } from "@/types";
 
 export interface RunBenchmarkWizardLaunchResult {
   runId?: number;
@@ -96,6 +108,7 @@ interface RunBenchmarkWizardProps {
   initialReRunLast?: boolean;
   initialClusterId?: number;
   initialBlueprintKey?: string;
+  initialBnkVersionTarget?: string;
   projectId?: number | null;
 }
 
@@ -107,6 +120,7 @@ export function RunBenchmarkWizard({
   initialReRunLast,
   initialClusterId,
   initialBlueprintKey,
+  initialBnkVersionTarget,
   projectId,
 }: RunBenchmarkWizardProps) {
   const { isOperator: canWrite } = useRole();
@@ -119,13 +133,20 @@ export function RunBenchmarkWizard({
   );
   const [externalAgentId, setExternalAgentId] = useState<number | null>(null);
   const [multusNetwork, setMultusNetwork] = useState("");
+  const [showMultusInput, setShowMultusInput] = useState(false);
   const [mintedTokenCmd, setMintedTokenCmd] = useState<string | null>(null);
   const [copiedTokenCmd, setCopiedTokenCmd] = useState(false);
 
   const [blueprintKey, setBlueprintKey] = useState<string>(
-    initialBlueprintKey || "bnk-243-f5epp-prefix-cache-ab",
+    initialBlueprintKey || "f5-bnk-epp-prefix-cache-ab",
+  );
+  const [bnkVersionTarget, setBnkVersionTarget] = useState<string>(
+    initialBnkVersionTarget || "auto",
   );
   const [abCompare, setAbCompare] = useState<boolean>(true);
+  const [pickerPrefixWeight, setPickerPrefixWeight] = useState("4.0");
+  const [pickerQueueWeight, setPickerQueueWeight] = useState("2.0");
+  const [pickerKvWeight, setPickerKvWeight] = useState("2.0");
   const [runLabel, setRunLabel] = useState("");
   const [overrides, setOverrides] = useState<Record<string, unknown>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -136,18 +157,20 @@ export function RunBenchmarkWizard({
   );
   const [targetId, setTargetId] = useState<number | null>(null);
   const [customUrl, setCustomUrl] = useState("");
-  const [customModel, setCustomModel] = useState("Qwen/Qwen3-0.6B");
+  const [customModel, setCustomModel] = useState("Qwen/Qwen2.5-72B-Instruct");
   const [virtualKey, setVirtualKey] = useState("");
 
-  const [simEngine, setSimEngine] = useState<SimulatorEngine>("llm-d-sim");
-  const [speedupRatio, setSpeedupRatio] = useState("1.0");
-  const [hardwareProfile, setHardwareProfile] = useState("");
-  const [autoPatchEppNs, setAutoPatchEppNs] = useState(false);
+  const [simState, setSimState] = useState<SimulatorSelectionState>(
+    DEFAULT_SIMULATOR_SELECTION,
+  );
+  const [autoPatchEppNs, setAutoPatchEppNs] = useState(true);
 
   const [launchError, setLaunchError] = useState<string | null>(null);
   const submittingRef = useRef(false);
 
   const { data: clustersData } = useAllClusters();
+  const { data: releases = [] } = useDeployableReleases();
+  const { data: simPresetsCatalog } = useSimulatorPresets(open);
   const { states: connectivityStates } = useConnectivity();
   const clusters = useMemo(() => {
     const all = clustersData?.clusters ?? [];
@@ -192,7 +215,8 @@ export function RunBenchmarkWizard({
         readiness.simulator_engine === "nvidia-dynamo-mocker" ||
         readiness.simulator_engine === "llm-d-sim"
       ) {
-        setSimEngine(readiness.simulator_engine);
+        const eng = readiness.simulator_engine;
+        setSimState((prev) => ({ ...prev, engine: eng }));
       }
     } else if (
       readiness.gpu_capacity > 0 ||
@@ -215,8 +239,9 @@ export function RunBenchmarkWizard({
       (agents ?? []).filter((a) => {
         const tags = a.tags as Record<string, unknown> | null;
         return (
-          a.status === "connected" &&
+          (a.status === "connected" || a.status === "running") &&
           tags?.mode !== "incluster" &&
+          tags?.agent_mode !== "incluster" &&
           tags?.builtin !== true &&
           a.name !== "forge-local"
         );
@@ -229,8 +254,10 @@ export function RunBenchmarkWizard({
       (agents ?? []).find((a) => {
         const tags = a.tags as Record<string, unknown> | null;
         return (
-          a.status === "connected" &&
-          (tags?.mode === "incluster" || a.infra === "kubernetes") &&
+          (a.status === "connected" || a.status === "running") &&
+          (tags?.mode === "incluster" ||
+            tags?.agent_mode === "incluster" ||
+            a.infra === "kubernetes") &&
           (a.cluster_id == null || a.cluster_id === clusterId)
         );
       }),
@@ -402,14 +429,39 @@ export function RunBenchmarkWizard({
   );
   const changedKeys = Object.keys(overrides);
 
+  const releaseVersions = useMemo(() => {
+    const fromRel = releases
+      .filter((r) => r.is_active !== false)
+      .map((r) => r.bnk_manifest_version)
+      .filter((v): v is string => typeof v === "string" && v.length > 0);
+    return Array.from(
+      new Set([...fromRel, ...(readiness?.available_bnk_versions ?? [])]),
+    );
+  }, [releases, readiness?.available_bnk_versions]);
+
+  const bnkCapCheck = useMemo(
+    () =>
+      checkBnkVersionSupport(bnkVersionTarget, readiness?.bnk_version, {
+        requiresEpp: selectedBlueprint?.requires_epp,
+        requiresVirtualKey: selectedBlueprint?.requires_virtual_key,
+        pickerAb: selectedBlueprint?.picker_ab,
+        minBnkVersion: selectedBlueprint?.min_bnk_version,
+      }),
+    [bnkVersionTarget, readiness?.bnk_version, selectedBlueprint],
+  );
+
   const canAdvance = useMemo(() => {
     if (step === 1) return clusterId != null && !isClusterOffline(clusterId);
     if (step === 2) {
       return agentMode === "incluster" || externalAgentId != null;
     }
-    if (step === 3) return !!blueprintKey;
+    if (step === 3) return !!blueprintKey && bnkCapCheck.supported;
     if (step === 4) {
-      if (hasGpus === "no") return true;
+      if (hasGpus === "no") {
+        return (
+          simState.modelPreset !== "custom" || !!simState.customModel.trim()
+        );
+      }
       if (targetSource === "custom") {
         return !!customUrl.trim() && !!customModel.trim();
       }
@@ -423,7 +475,10 @@ export function RunBenchmarkWizard({
     agentMode,
     externalAgentId,
     blueprintKey,
+    bnkCapCheck.supported,
     hasGpus,
+    simState.modelPreset,
+    simState.customModel,
     targetSource,
     customUrl,
     customModel,
@@ -455,13 +510,22 @@ export function RunBenchmarkWizard({
         resolvedTargetId = created.id;
       }
 
-      const parsedSpeedup = parseFloat(speedupRatio);
+      const parsedSpeedup = parseFloat(simState.speedupRatio);
+      const isPickerAb = Boolean(selectedBlueprint?.picker_ab);
       const res = await runBlueprintMut.mutateAsync({
         blueprint_key: blueprintKey,
         cluster_id: clusterId,
         target_id: hasGpus === "yes" ? resolvedTargetId : undefined,
-        ab_compare: abCompare,
+        ab_compare: isPickerAb ? true : abCompare,
         reset_prefix_cache: true,
+        bnk_version_target: bnkVersionTarget,
+        picker_weights: isPickerAb
+          ? {
+              prefix_weight: parseFloat(pickerPrefixWeight) || 4.0,
+              queue_weight: parseFloat(pickerQueueWeight) || 2.0,
+              kv_weight: parseFloat(pickerKvWeight) || 2.0,
+            }
+          : undefined,
         virtual_key: virtualKey.trim() || undefined,
         agent_id:
           agentMode === "external"
@@ -470,18 +534,48 @@ export function RunBenchmarkWizard({
         auto_deploy_incluster_agent:
           agentMode === "incluster" && !inClusterConnectedAgent,
         auto_deploy_simulator: hasGpus === "no",
-        simulator_engine: hasGpus === "no" ? simEngine : undefined,
+        simulator_engine: hasGpus === "no" ? simState.engine : undefined,
+        simulator_model_preset:
+          hasGpus === "no" ? simState.modelPreset : undefined,
+        simulator_model:
+          hasGpus === "no" &&
+          simState.modelPreset === "custom" &&
+          simState.customModel.trim()
+            ? simState.customModel.trim()
+            : undefined,
+        hf_token_secret_id:
+          hasGpus === "no" &&
+          simState.modelPreset === "custom" &&
+          simState.hfTokenSecret.trim()
+            ? simState.hfTokenSecret.trim()
+            : undefined,
+        kv_cache_size:
+          hasGpus === "no"
+            ? parseInt(simState.kvCacheSize, 10) || undefined
+            : undefined,
+        prefill_overhead_ms:
+          hasGpus === "no"
+            ? parseInt(simState.prefillOverheadMs, 10) || undefined
+            : undefined,
+        prefill_per_token_ms:
+          hasGpus === "no"
+            ? parseFloat(simState.prefillPerTokenMs) || undefined
+            : undefined,
+        inter_token_latency_ms:
+          hasGpus === "no"
+            ? parseInt(simState.itlMs, 10) || undefined
+            : undefined,
         speedup_ratio:
           hasGpus === "no" &&
-          simEngine === "nvidia-dynamo-mocker" &&
+          simState.engine === "nvidia-dynamo-mocker" &&
           Number.isFinite(parsedSpeedup)
             ? parsedSpeedup
             : undefined,
         hardware_profile:
           hasGpus === "no" &&
-          simEngine === "nvidia-dynamo-mocker" &&
-          hardwareProfile.trim()
-            ? hardwareProfile.trim()
+          simState.engine === "nvidia-dynamo-mocker" &&
+          simState.hardwareProfile.trim()
+            ? simState.hardwareProfile.trim()
             : undefined,
         run_label: runLabel.trim() || undefined,
         overrides: changedKeys.length > 0 ? overrides : undefined,
@@ -801,17 +895,27 @@ export function RunBenchmarkWizard({
                       </Button>
                     )}
                   </div>
-                  <div className="space-y-1">
-                    <Label className="text-2xs text-muted-foreground">
-                      Optional Multus Network Attachment (for external TMM VLAN
-                      VIPs)
-                    </Label>
-                    <Input
-                      value={multusNetwork}
-                      onChange={(e) => setMultusNetwork(e.target.value)}
-                      placeholder="e.g. f5-utils/ext-vlan (leave blank for standard pod network)"
-                      className="h-8 text-xs font-mono"
-                    />
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-2xs text-muted-foreground hover:text-foreground"
+                      onClick={() => setShowMultusInput((v) => !v)}
+                    >
+                      {showMultusInput ? (
+                        <ChevronDown className="h-3 w-3" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3" />
+                      )}
+                      Advanced networking (Multus VLAN)
+                    </button>
+                    {showMultusInput && (
+                      <Input
+                        value={multusNetwork}
+                        onChange={(e) => setMultusNetwork(e.target.value)}
+                        placeholder="e.g. f5-utils/ext-vlan (leave blank for standard pod network)"
+                        className="h-8 text-xs font-mono"
+                      />
+                    )}
                   </div>
                 </div>
               ) : (
@@ -929,62 +1033,135 @@ export function RunBenchmarkWizard({
           {/* ────────────────────── STEP 3: PICK BLUEPRINT ────────────────────── */}
           {step === 3 && (
             <div className="space-y-3">
-              <div className="space-y-1.5">
-                <Label className="text-xs">Benchmark Blueprint</Label>
-                <Select
-                  value={blueprintKey}
-                  onValueChange={(val) => {
-                    setBlueprintKey(val);
-                    const bp = blueprints.find((b) => b.key === val);
-                    if (bp) setAbCompare(bp.recommended_ab);
-                    setOverrides({});
-                  }}
-                >
-                  <SelectTrigger data-testid="wizard-blueprint-select">
-                    <SelectValue placeholder="Select a benchmark blueprint…" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {blueprints.map((bp) => (
-                      <SelectItem key={bp.key} value={bp.key}>
-                        <span className="flex items-center gap-2">
-                          <Sparkles className="h-3 w-3 text-primary shrink-0" />
-                          <span>{bp.name}</span>
-                          <span className="text-muted-foreground text-2xs">
-                            ({bp.source === "builtin" ? bp.category : "saved"})
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                <div className="space-y-1.5">
+                  <Label className="text-xs">Benchmark Blueprint</Label>
+                  <Select
+                    value={blueprintKey}
+                    onValueChange={(val) => {
+                      setBlueprintKey(val);
+                      const bp = blueprints.find((b) => b.key === val);
+                      if (bp) setAbCompare(bp.recommended_ab);
+                      setOverrides({});
+                    }}
+                  >
+                    <SelectTrigger data-testid="wizard-blueprint-select">
+                      <SelectValue placeholder="Select a benchmark blueprint…" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {blueprints.map((bp) => (
+                        <SelectItem key={bp.key} value={bp.key}>
+                          <span className="flex items-center gap-2">
+                            <Sparkles className="h-3 w-3 text-primary shrink-0" />
+                            <span>{bp.name}</span>
+                            <span className="text-muted-foreground text-2xs">
+                              ({bp.source === "builtin" ? bp.category : "saved"})
+                            </span>
                           </span>
-                        </span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {selectedBlueprint && (
-                  <p className="text-xs text-muted-foreground">
-                    {selectedBlueprint.description}
-                  </p>
-                )}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs">BNK Target Version</Label>
+                  <BnkVersionTargetSelect
+                    value={bnkVersionTarget}
+                    onChange={setBnkVersionTarget}
+                    detectedVersion={readiness?.bnk_version}
+                    releaseVersions={releaseVersions}
+                    className="w-full"
+                  />
+                </div>
               </div>
 
-              {/* 1-Click Paired A/B Toggle */}
-              <label className="flex items-start gap-3 rounded-lg border border-primary/30 bg-primary/5 p-3 cursor-pointer">
-                <Checkbox
-                  checked={abCompare}
-                  onCheckedChange={(v) => setAbCompare(Boolean(v))}
-                  className="mt-0.5"
-                />
-                <div className="space-y-0.5 text-xs">
+              {selectedBlueprint && (
+                <p className="text-xs text-muted-foreground">
+                  {selectedBlueprint.description}
+                </p>
+              )}
+
+              {!bnkCapCheck.supported && bnkCapCheck.reason && (
+                <Alert variant="destructive">
+                  <AlertTriangle className="h-4 w-4" />
+                  <AlertDescription className="text-xs">
+                    {bnkCapCheck.reason}
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {selectedBlueprint?.picker_ab ? (
+                <div className="rounded-lg border border-info/40 bg-info/5 p-3 space-y-2 text-xs">
                   <span className="font-semibold text-foreground flex items-center gap-1.5">
-                    <GitCompare className="h-3.5 w-3.5 text-primary" />
-                    A/B: F5EPP vs Baseline TMM (Sequential Paired Run)
+                    <GitCompare className="h-3.5 w-3.5 text-info" />
+                    Sequential Picker A/B: HCL Picker vs Linear-Weighted Picker
                   </span>
                   <p className="text-2xs text-muted-foreground">
-                    Executes Arm A (cache-unaware baseline), flushes model-server
-                    KV prefix caches via{" "}
-                    <code className="font-mono">/reset_prefix_cache</code>, then
-                    executes Arm B (F5 BNK + F5EPP) for an uncontaminated
-                    comparison.
+                    Runs Arm A on <code className="font-mono">hcl-picker</code>{" "}
+                    (Generated), resets KV prefix cache, patches F5EPP to{" "}
+                    <code className="font-mono">linear-weighted-picker</code>{" "}
+                    with 4-gate rollout + <code className="font-mono">:9090/metrics</code>{" "}
+                    verification, then runs Arm B.
                   </p>
+                  <div className="grid grid-cols-3 gap-2 pt-1">
+                    <div className="space-y-1">
+                      <Label className="text-2xs">Prefix Weight</Label>
+                      <Input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        value={pickerPrefixWeight}
+                        onChange={(e) => setPickerPrefixWeight(e.target.value)}
+                        className="h-7 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-2xs">Queue Weight</Label>
+                      <Input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        value={pickerQueueWeight}
+                        onChange={(e) => setPickerQueueWeight(e.target.value)}
+                        className="h-7 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-2xs">KV Weight</Label>
+                      <Input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        value={pickerKvWeight}
+                        onChange={(e) => setPickerKvWeight(e.target.value)}
+                        className="h-7 text-xs font-mono"
+                      />
+                    </div>
+                  </div>
                 </div>
-              </label>
+              ) : (
+                <label className="flex items-start gap-3 rounded-lg border border-primary/30 bg-primary/5 p-3 cursor-pointer">
+                  <Checkbox
+                    checked={abCompare}
+                    onCheckedChange={(v) => setAbCompare(Boolean(v))}
+                    className="mt-0.5"
+                  />
+                  <div className="space-y-0.5 text-xs">
+                    <span className="font-semibold text-foreground flex items-center gap-1.5">
+                      <GitCompare className="h-3.5 w-3.5 text-primary" />
+                      A/B: F5EPP vs Baseline (Sequential Paired Run)
+                    </span>
+                    <p className="text-2xs text-muted-foreground">
+                      Executes Arm A (cache-unaware baseline), flushes
+                      model-server KV prefix caches via{" "}
+                      <code className="font-mono">/reset_prefix_cache</code>,
+                      then executes Arm B (F5 BNK + F5EPP) for an uncontaminated
+                      comparison.
+                    </p>
+                  </div>
+                </label>
+              )}
 
               <div className="space-y-1.5">
                 <Label className="text-xs text-muted-foreground">
@@ -1061,7 +1238,7 @@ export function RunBenchmarkWizard({
                     </Badge>
                   </div>
                   <p className="text-2xs text-muted-foreground">
-                    Benchmark real vLLM / NIM / SGLang pods, BNK 2.4.3{" "}
+                    Benchmark real vLLM / NIM / SGLang pods, F5 BNK{" "}
                     <code className="font-mono">AIGateway</code>, or a custom
                     Gateway VIP.
                   </p>
@@ -1191,10 +1368,20 @@ export function RunBenchmarkWizard({
                               ) : (
                                 <RefreshCw className="h-3 w-3" />
                               )}
-                              Validate from Agent
+                              Validate (3-Step)
                             </Button>
                           </div>
                         )}
+                        {selectedTargetObj &&
+                          validateTarget.data?.id === selectedTargetObj.id &&
+                          validateTarget.data.steps && (
+                            <ValidationStepsPanel
+                              steps={validateTarget.data.steps}
+                              detectedModels={
+                                validateTarget.data.detected_models
+                              }
+                            />
+                          )}
                       </div>
                     ) : (
                       <p className="text-muted-foreground">
@@ -1244,90 +1431,11 @@ export function RunBenchmarkWizard({
                 </div>
               ) : (
                 <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-3 text-xs">
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">Simulator Engine</Label>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => setSimEngine("llm-d-sim")}
-                        className={cn(
-                          "rounded-md border p-2.5 text-left space-y-1",
-                          simEngine === "llm-d-sim"
-                            ? "border-primary bg-card font-medium"
-                            : "border-border bg-card/50",
-                        )}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-foreground">
-                            Fast KV-Cache Simulator
-                          </span>
-                          <Badge variant="success" className="text-2xs">
-                            Default
-                          </Badge>
-                        </div>
-                        <p className="text-2xs text-muted-foreground">
-                          <code className="font-mono">
-                            llm-d-inference-sim v1.1.0
-                          </code>{" "}
-                          — instant startup, native ZMQ{" "}
-                          <code className="font-mono">:20080/:20081</code>{" "}
-                          KV-events,{" "}
-                          <code className="font-mono">Qwen/Qwen3-0.6B</code>.
-                        </p>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setSimEngine("nvidia-dynamo-mocker")}
-                        className={cn(
-                          "rounded-md border p-2.5 text-left space-y-1",
-                          simEngine === "nvidia-dynamo-mocker"
-                            ? "border-primary bg-card font-medium"
-                            : "border-border bg-card/50",
-                        )}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-foreground">
-                            NVIDIA Dynamo Mocker
-                          </span>
-                          <Badge variant="info" className="text-2xs">
-                            v1.7.1
-                          </Badge>
-                        </div>
-                        <p className="text-2xs text-muted-foreground">
-                          AIC hardware-calibrated KV-cache timing + ZMQ KV
-                          events with configurable speedup ratio.
-                        </p>
-                      </button>
-                    </div>
-                  </div>
-
-                  {simEngine === "nvidia-dynamo-mocker" && (
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div className="space-y-1">
-                        <Label className="text-2xs">Speedup Ratio</Label>
-                        <Input
-                          type="number"
-                          step="0.5"
-                          min="0.1"
-                          value={speedupRatio}
-                          onChange={(e) => setSpeedupRatio(e.target.value)}
-                          className="h-8 text-xs font-mono"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-2xs">
-                          Hardware Profile (optional)
-                        </Label>
-                        <Input
-                          value={hardwareProfile}
-                          onChange={(e) => setHardwareProfile(e.target.value)}
-                          placeholder="e.g. H200_TP1P_TP1D"
-                          className="h-8 text-xs font-mono"
-                        />
-                      </div>
-                    </div>
-                  )}
+                  <SimulatorConfigFields
+                    value={simState}
+                    onChange={setSimState}
+                    presetsCatalog={simPresetsCatalog}
+                  />
 
                   {readiness &&
                     readiness.has_f5_epp_crd &&
@@ -1351,7 +1459,7 @@ export function RunBenchmarkWizard({
                     <span className="text-muted-foreground">
                       {readiness?.simulator_deployed
                         ? `Simulator active (${readiness.simulator_engine ?? "llm-d-sim"})`
-                        : "Deploys 3 replicas + F5EPP + Baseline/EPP HTTPRoutes"}
+                        : "Deploys 3 replicas + F5EPP / Direct K8s Service routes"}
                     </span>
                     {canWrite && clusterId != null && (
                       <Button
@@ -1364,16 +1472,36 @@ export function RunBenchmarkWizard({
                           deploySimulator.mutate({
                             clusterId,
                             data: {
-                              simulator_engine: simEngine,
+                              simulator_engine: simState.engine,
+                              model_preset: simState.modelPreset,
+                              model:
+                                simState.modelPreset === "custom"
+                                  ? simState.customModel.trim()
+                                  : undefined,
+                              hf_token_secret_id:
+                                simState.modelPreset === "custom" &&
+                                simState.hfTokenSecret.trim()
+                                  ? simState.hfTokenSecret.trim()
+                                  : undefined,
                               auto_patch_epp_namespaces: autoPatchEppNs,
+                              kv_cache_size:
+                                parseInt(simState.kvCacheSize, 10) || undefined,
+                              prefill_overhead_ms:
+                                parseInt(simState.prefillOverheadMs, 10) ||
+                                undefined,
+                              prefill_per_token_ms:
+                                parseFloat(simState.prefillPerTokenMs) ||
+                                undefined,
+                              inter_token_latency_ms:
+                                parseInt(simState.itlMs, 10) || undefined,
                               speedup_ratio:
-                                simEngine === "nvidia-dynamo-mocker"
-                                  ? parseFloat(speedupRatio) || 1
+                                simState.engine === "nvidia-dynamo-mocker"
+                                  ? parseFloat(simState.speedupRatio) || 1
                                   : undefined,
                               hardware_profile:
-                                simEngine === "nvidia-dynamo-mocker" &&
-                                hardwareProfile.trim()
-                                  ? hardwareProfile.trim()
+                                simState.engine === "nvidia-dynamo-mocker" &&
+                                simState.hardwareProfile.trim()
+                                  ? simState.hardwareProfile.trim()
                                   : undefined,
                             },
                           })

@@ -668,9 +668,14 @@ export const queryKeys = {
       }) => ["benchmarks", "targets", "list", params] as const,
       detail: (targetId: number) =>
         ["benchmarks", "targets", "detail", targetId] as const,
+      models: (targetId: number) =>
+        ["benchmarks", "targets", targetId, "models"] as const,
       proxies: (targetId: number) =>
         ["benchmarks", "targets", targetId, "proxies"] as const,
+      eppMetrics: (targetId: number, proxyId: number) =>
+        ["benchmarks", "targets", targetId, "proxies", proxyId, "epp-metrics"] as const,
     },
+    simulatorPresets: () => ["benchmarks", "simulator-presets"] as const,
     scenarios: () => ["benchmarks", "scenarios"] as const,
     blueprints: (params?: { project_id?: number; cluster_id?: number }) =>
       params

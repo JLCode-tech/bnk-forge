@@ -53,7 +53,7 @@ import { useRole } from "@/hooks/useRole";
 import {
   AVAILABLE_PROXY_TYPES,
   PROXY_LABELS,
-  fmtLatency,
+  fmtLatencyMs,
   fmtNum,
   fmtPct,
 } from "./benchmark-constants";
@@ -385,7 +385,7 @@ export function BenchmarkRunsTab({
                       <StatusBadge status={run.status} />
                     </TableCell>
                     <TableCell className="text-right text-xs tabular-nums">
-                      {fmtLatency(run.latency_p50)}
+                      {fmtLatencyMs(run.latency_p50)}
                     </TableCell>
                     <TableCell className="text-right text-xs tabular-nums font-semibold text-foreground">
                       {fmtNum(run.overall_rps)}
