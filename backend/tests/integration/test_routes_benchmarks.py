@@ -3963,6 +3963,7 @@ class TestV4120BenchmarksPhase2Guards:
         assert rb_resp.status_code == 422 and rb_resp.json()["error"]["details"]["rolled_back"] is True
         # Dry-run + apply + auto-rollback = 3 patch_namespaced_custom_object calls, preserving custom-scorer on apply
         assert fake_custom.patch_namespaced_custom_object.call_count == 3
+        assert all("_content_type" not in c.kwargs for c in fake_custom.patch_namespaced_custom_object.call_args_list)
         applied_plugins = fake_custom.patch_namespaced_custom_object.call_args_list[1].kwargs["body"]["spec"]["eppConfig"]["config"]["plugins"]
         assert [p["type"] for p in applied_plugins] == ["custom-scorer", "linear-weighted-picker"]
 

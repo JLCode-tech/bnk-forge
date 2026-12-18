@@ -3540,6 +3540,8 @@ def inspect_f5_epp_state(
         "conditions": conditions,
         "epp_config": spec.get("eppConfig"),
         "pool_yaml": pool_yaml,
+        "generation": (epp_obj.get("metadata") or {}).get("generation") if isinstance(epp_obj.get("metadata"), dict) else None,
+        "observed_generation": status.get("observedGeneration"),
     }
 
 
@@ -3599,6 +3601,8 @@ def _watch_epp_rollout_and_conditions(
     *,
     timeout_sec: float = 180.0,
     poll_interval: float = 1.0,
+    min_epp_generation: int | None = None,
+    expected_picker: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any]]:
     """4-Gate Rollout Watch: Deployment rollout (0 CrashLoopBackOff), F5EPP 4 conditions, ConfigMap & new pod log."""
     apps = k8s_client.AppsV1Api(api_client)
@@ -3674,7 +3678,10 @@ def _watch_epp_rollout_and_conditions(
             conds = state.get("conditions") or {}
             required_conds = ("Accepted", "ResolvedRefs", "Programmed", "Available")
             conds_ok = all(conds.get(k) == "True" for k in required_conds if k in conds) and conds.get("Available") == "True"
-            if dep_ready and conds_ok:
+            obs_gen = state.get("observed_generation")
+            gen_ok = min_epp_generation is None or obs_gen is None or int(obs_gen) >= int(min_epp_generation)
+            picker_ok = expected_picker is None or state.get("picker_type") == expected_picker
+            if dep_ready and conds_ok and gen_ok and picker_ok:
                 # Gate 4: read newest Running pod log line for extra verification
                 try:
                     pods_resp = core.list_namespaced_pod(namespace, _request_timeout=6)
@@ -3791,7 +3798,7 @@ def patch_f5_epp_picker(
             }
         patch_body = {"spec": {"eppConfig": {"config": {"plugins": [*existing_plugins, picker_plugin]}}}}
 
-    # Gate 1: Server dry-run, then apply merge patch
+    # Gate 1: Server dry-run, then apply merge patch (CustomObjectsApi auto-selects application/merge-patch+json for dict bodies)
     custom.patch_namespaced_custom_object(
         group="inference.k8s.f5.com",
         version="v1alpha1",
@@ -3800,23 +3807,31 @@ def patch_f5_epp_picker(
         name=epp_name,
         body=patch_body,
         dry_run="All",
-        _content_type="application/merge-patch+json",
         _request_timeout=15,
     )
-    custom.patch_namespaced_custom_object(
+    patched_epp = custom.patch_namespaced_custom_object(
         group="inference.k8s.f5.com",
         version="v1alpha1",
         namespace=namespace,
         plural="f5-epps",
         name=epp_name,
         body=patch_body,
-        _content_type="application/merge-patch+json",
         _request_timeout=15,
+    )
+    patched_gen = (
+        ((patched_epp.get("metadata") or {}).get("generation"))
+        if isinstance(patched_epp, dict) and isinstance(patched_epp.get("metadata"), dict)
+        else None
     )
 
     # Gates 2-4: Rollout watch + CrashLoop parser check + F5EPP 4 conditions + ConfigMap/pod log
     ok, err_detail, final_state = _watch_epp_rollout_and_conditions(
-        api_client, namespace, epp_name, timeout_sec=rollout_timeout_sec
+        api_client,
+        namespace,
+        epp_name,
+        timeout_sec=rollout_timeout_sec,
+        min_epp_generation=patched_gen if isinstance(patched_gen, int) else None,
+        expected_picker=picker_type,
     )
     if not ok:
         # Automatic rollback to backup / null!
@@ -3829,7 +3844,6 @@ def patch_f5_epp_picker(
                 plural="f5-epps",
                 name=epp_name,
                 body={"spec": {"eppConfig": rollback_cfg}},
-                _content_type="application/merge-patch+json",
                 _request_timeout=15,
             )
         except Exception as rb_exc:
