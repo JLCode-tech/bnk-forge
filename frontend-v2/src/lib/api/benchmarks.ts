@@ -43,6 +43,10 @@ import type {
   ProxyDeploymentUpdate,
   ProxyDiscoveryResponse,
   ProxyTaskStatus,
+  ProxyValidateResponse,
+  F5EppConfigUpdateRequest,
+  F5EppConfigResponse,
+  F5EppMetricsResponse,
   RunBlueprintRequest,
   RunBlueprintResponse,
   RunGroupCurvesResponse,
@@ -53,6 +57,8 @@ import type {
   ScenarioRunResponse,
   SimulatorDeployRequest,
   SimulatorDeployResponse,
+  SimulatorPresetsResponse,
+  TargetModelsResponse,
   TriggerRunRequest,
   TriggerRunResponse,
 } from "@/types";
@@ -243,6 +249,11 @@ export const benchmarksApi = {
       .post<BenchmarkTarget>(`/api/benchmarks/targets/${targetId}/validate`)
       .then((res) => res.data),
 
+  getTargetModels: (targetId: number) =>
+    apiClient
+      .get<TargetModelsResponse>(`/api/benchmarks/targets/${targetId}/models`)
+      .then((res) => res.data),
+
   // ── Proxy Deployments — Phase 4b ─────────────────────────────────────
 
   listProxyDeployments: (targetId: number) =>
@@ -286,6 +297,39 @@ export const benchmarksApi = {
     apiClient
       .post<ProxyDeployment>(
         `/api/benchmarks/targets/${targetId}/proxies/${proxyId}/redeploy`,
+      )
+      .then((res) => res.data),
+
+  validateProxy: (targetId: number, proxyId: number) =>
+    apiClient
+      .post<ProxyValidateResponse>(
+        `/api/benchmarks/targets/${targetId}/proxies/${proxyId}/validate`,
+      )
+      .then((res) => res.data),
+
+  updateEppConfig: (
+    targetId: number,
+    proxyId: number,
+    data: F5EppConfigUpdateRequest,
+  ) =>
+    apiClient
+      .patch<F5EppConfigResponse>(
+        `/api/benchmarks/targets/${targetId}/proxies/${proxyId}/epp-config`,
+        data,
+      )
+      .then((res) => res.data),
+
+  resetEppConfig: (targetId: number, proxyId: number) =>
+    apiClient
+      .post<F5EppConfigResponse>(
+        `/api/benchmarks/targets/${targetId}/proxies/${proxyId}/epp-config/reset`,
+      )
+      .then((res) => res.data),
+
+  getEppMetrics: (targetId: number, proxyId: number) =>
+    apiClient
+      .get<F5EppMetricsResponse>(
+        `/api/benchmarks/targets/${targetId}/proxies/${proxyId}/epp-metrics`,
       )
       .then((res) => res.data),
 
@@ -389,6 +433,11 @@ export const benchmarksApi = {
       .delete<InClusterAgentResponse>(
         `/api/benchmarks/clusters/${clusterId}/incluster-agent`,
       )
+      .then((res) => res.data),
+
+  getSimulatorPresets: () =>
+    apiClient
+      .get<SimulatorPresetsResponse>("/api/benchmarks/simulator-presets")
       .then((res) => res.data),
 
   deploySimulator: (

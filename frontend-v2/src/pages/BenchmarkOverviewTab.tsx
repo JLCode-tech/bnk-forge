@@ -50,7 +50,12 @@ import { useProjects } from "@/hooks/useProjects";
 import { useConnectivity } from "@/hooks/useConnectivity";
 import { reachabilityKey } from "@/lib/api/connectivity";
 import { useRole } from "@/hooks/useRole";
-import { fmtPct, fmtNum, isInferenceX } from "./benchmark-constants";
+import {
+  fmtPct,
+  fmtNum,
+  fmtLatencyMs,
+  isInferenceX,
+} from "./benchmark-constants";
 import {
   ProxyBadge,
   RoutingEngineBadge,
@@ -228,7 +233,7 @@ export function BenchmarkOverviewTab({
         }
       }
       if (r.latency_p50 != null && r.latency_p50 > 0) {
-        const ms = r.latency_p50 * 1000;
+        const ms = r.latency_p50;
         if (bestLatencyMs == null || ms < bestLatencyMs) {
           bestLatencyMs = ms;
         }
@@ -237,7 +242,7 @@ export function BenchmarkOverviewTab({
 
     const avgP50Ms =
       summary?.avg_latency_p50 != null && summary.avg_latency_p50 > 0
-        ? summary.avg_latency_p50 * 1000
+        ? summary.avg_latency_p50
         : null;
 
     return {
@@ -261,7 +266,7 @@ export function BenchmarkOverviewTab({
   const targets = targetsData?.targets ?? [];
   const primaryTarget = targets[0] ?? null;
   const connectedAgents = (agents ?? []).filter(
-    (a) => a.status === "connected",
+    (a) => a.status === "connected" || a.status === "running",
   ).length;
   const totalAgents = (agents ?? []).length;
   const configCount = (configs ?? []).length;
@@ -535,7 +540,7 @@ export function BenchmarkOverviewTab({
                     .slice(0, 2);
                   const extAgentsConnected = (agents ?? []).filter(
                     (a) =>
-                      a.status === "connected" &&
+                      (a.status === "connected" || a.status === "running") &&
                       (a.cluster_id == null || a.cluster_id === c.id),
                   ).length;
                   const runsCount = runCountByCluster.get(c.id) ?? 0;
@@ -704,13 +709,28 @@ export function BenchmarkOverviewTab({
                 <button
                   key={run.id}
                   onClick={() => onGoToRun(run.id)}
-                  className="w-full flex items-center justify-between gap-2 rounded-md p-2 hover:bg-muted/40 transition-colors text-left text-xs border border-transparent hover:border-border"
+                  className="w-full flex flex-col gap-1 rounded-md p-2 hover:bg-muted/40 transition-colors text-left text-xs border border-transparent hover:border-border"
                 >
-                  <div className="flex items-center gap-2 truncate flex-1 min-w-0">
-                    <ProxyBadge proxy={run.proxy} />
-                    <span className="font-medium text-foreground truncate">
+                  <div className="flex items-center justify-between gap-2 w-full">
+                    <span className="font-medium text-foreground truncate min-w-0 flex-1">
                       #{run.id} {run.run_label || run.model}
                     </span>
+                    <div className="flex items-center gap-2.5 shrink-0 font-mono text-2xs">
+                      {run.tokens_per_sec ? (
+                        <span className="text-foreground font-semibold">
+                          {fmtNum(run.tokens_per_sec, 0)} tok/s
+                        </span>
+                      ) : run.latency_p50 ? (
+                        <span className="text-muted-foreground">
+                          {fmtLatencyMs(run.latency_p50)}
+                        </span>
+                      ) : null}
+                      <StatusBadge status={run.status} />
+                      <TimeAgo dateStr={run.created_at} />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <ProxyBadge proxy={run.proxy} />
                     <BenchmarkMethodologyBadge
                       scenarioKey={run.scenario_key}
                       tags={run.tags}
@@ -719,19 +739,6 @@ export function BenchmarkOverviewTab({
                       tags={run.tags as Record<string, unknown> | null}
                       isSimulatedGpu={run.is_simulated_gpu}
                     />
-                  </div>
-                  <div className="flex items-center gap-3 shrink-0 font-mono text-2xs">
-                    {run.tokens_per_sec ? (
-                      <span className="text-foreground font-semibold">
-                        {fmtNum(run.tokens_per_sec, 0)} tok/s
-                      </span>
-                    ) : run.latency_p50 ? (
-                      <span className="text-muted-foreground">
-                        {(run.latency_p50 * 1000).toFixed(0)} ms
-                      </span>
-                    ) : null}
-                    <StatusBadge status={run.status} />
-                    <TimeAgo dateStr={run.created_at} />
                   </div>
                 </button>
               ))}
@@ -827,7 +834,7 @@ export function BenchmarkOverviewTab({
                   <div className="flex items-center gap-1 mt-0.5 flex-wrap">
                     <RoutingEngineBadge proxy="f5-bnk-epp" />
                     <RoutingEngineBadge proxy="f5-bnk" />
-                    <RoutingEngineBadge proxy="envoy-ai-gateway" />
+                    <RoutingEngineBadge proxy="f5-aigateway" />
                   </div>
                 </div>
               </div>

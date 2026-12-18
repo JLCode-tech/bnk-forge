@@ -20,6 +20,8 @@ import {
   FileSearch,
   Cpu,
   Server,
+  Activity,
+  Sparkles,
 } from "lucide-react";
 import type { UserRole } from "@/types";
 
@@ -130,12 +132,6 @@ export const navigationSections: NavSection[] = [
         description: "Bare-metal hosts, NVIDIA BlueField DPUs & topology",
         icon: HardDrive,
       },
-      {
-        name: "Benchmarks",
-        href: "/benchmarks",
-        description: "Cluster network & data-plane performance benchmarks",
-        icon: BarChart3,
-      },
     ],
   },
   {
@@ -215,6 +211,53 @@ export const navigationSections: NavSection[] = [
         href: "/ai/logs",
         description: "AI request audit trail, latency & token telemetry",
         icon: ScrollText,
+        minRole: "viewer",
+      },
+    ],
+  },
+  {
+    label: "Benchmarks",
+    icon: BarChart3,
+    minRole: "viewer",
+    items: [
+      {
+        name: "Overview & Fleet",
+        href: "/benchmarks/overview",
+        matchPaths: ["/benchmarks/overview"],
+        description: "Multi-cluster F5 BNK readiness, KPIs & recent executions",
+        icon: LayoutDashboard,
+        minRole: "viewer",
+      },
+      {
+        name: "Runs & Compare",
+        href: "/benchmarks/runs",
+        matchPaths: ["/benchmarks/runs", "/benchmarks/compare", "/benchmarks/groups"],
+        description: "Benchmark run history, side-by-side A/B compare & load curves",
+        icon: Activity,
+        minRole: "viewer",
+      },
+      {
+        name: "Targets & Routing",
+        href: "/benchmarks/targets",
+        matchPaths: ["/benchmarks/targets"],
+        description: "LLM targets, Native F5 BNK/F5EPP/AIGateway routes & 3-step Validate",
+        icon: Zap,
+        minRole: "viewer",
+      },
+      {
+        name: "Blueprints",
+        href: "/benchmarks/blueprints",
+        matchPaths: ["/benchmarks/blueprints"],
+        description: "Curated F5 BNK/F5EPP/AIGateway blueprints & saved aiperf profiles",
+        icon: Sparkles,
+        minRole: "viewer",
+      },
+      {
+        name: "Load Agents",
+        href: "/benchmarks/agents",
+        matchPaths: ["/benchmarks/agents"],
+        description: "Zero-SSH In-Cluster Load Agents & external SSH load generators",
+        icon: Server,
         minRole: "viewer",
       },
     ],

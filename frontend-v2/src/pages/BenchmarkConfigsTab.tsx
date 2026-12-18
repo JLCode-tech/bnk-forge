@@ -1,9 +1,9 @@
 /**
  * BenchmarkConfigsTab — Cluster-Agnostic Benchmark Blueprints Catalog + Saved Profiles.
  *
- * Surfaces GET /api/benchmarks/blueprints (curated seeded BNK 2.4.3 F5EPP,
- * AIGateway, AgentX, and Open-Loop Poisson blueprints) alongside user-saved
- * cluster-agnostic RunConfig profiles, with 1-click "Run on Any Cluster".
+ * Surfaces GET /api/benchmarks/blueprints (curated seeded F5 BNK, F5EPP,
+ * AIGateway, AgentX, Picker A/B, and Open-Loop Poisson blueprints) alongside
+ * user-saved cluster-agnostic RunConfig profiles, with 1-click "Run on Any Cluster".
  */
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -49,8 +49,14 @@ import {
   useUpdateBenchmarkConfig,
 } from "@/hooks/useBenchmarks";
 import { useRole } from "@/hooks/useRole";
-import { downloadJson } from "./benchmark-constants";
-import { ProxyBadge } from "./benchmark-utils";
+import {
+  downloadJson,
+  checkBnkVersionSupport,
+} from "./benchmark-constants";
+import {
+  ProxyBadge,
+  BnkVersionTargetSelect,
+} from "./benchmark-utils";
 import {
   AiperfSettingsEditor,
   type AiperfSettings,
@@ -213,12 +219,20 @@ function ConfigDialog({
 export interface BenchmarkConfigsTabProps {
   projectId?: number | null;
   selectedClusterId?: number;
+  bnkVersionTarget?: string;
+  onBnkVersionTargetChange?: (ver: string) => void;
+  detectedBnkVersion?: string | null;
+  releaseVersions?: string[];
   onRunBlueprint?: (blueprintKey: string) => void;
 }
 
 export function BenchmarkConfigsTab({
   projectId,
   selectedClusterId,
+  bnkVersionTarget = "auto",
+  onBnkVersionTargetChange,
+  detectedBnkVersion,
+  releaseVersions = [],
   onRunBlueprint,
 }: BenchmarkConfigsTabProps = {}) {
   const { isOperator: canWrite } = useRole();
@@ -264,20 +278,30 @@ export function BenchmarkConfigsTab({
             Cluster-Agnostic Benchmark Blueprints
           </h3>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Portable workload blueprints that bind to any cluster, BNK 2.4.3
-            F5EPP / AIGateway target, or CPU-only GPU simulator at launch.
+            Portable workload blueprints that bind to any cluster, F5 BNK
+            F5EPP / AI Gateway target, or CPU-only GPU simulator at launch.
           </p>
         </div>
-        {canWrite && (
-          <Button
-            size="sm"
-            onClick={() => setCreateOpen(true)}
-            className="gap-1.5"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            New Config
-          </Button>
-        )}
+        <div className="flex items-center gap-2 flex-wrap">
+          {onBnkVersionTargetChange && (
+            <BnkVersionTargetSelect
+              value={bnkVersionTarget}
+              onChange={onBnkVersionTargetChange}
+              detectedVersion={detectedBnkVersion}
+              releaseVersions={releaseVersions}
+            />
+          )}
+          {canWrite && (
+            <Button
+              size="sm"
+              onClick={() => setCreateOpen(true)}
+              className="gap-1.5"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New Config
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* Curated Seeded Blueprints Catalog */}
@@ -287,69 +311,105 @@ export function BenchmarkConfigsTab({
           compact
         >
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {curatedBlueprints.map((bp: BenchmarkBlueprintItem) => (
-              <div
-                key={bp.key}
-                data-testid={`blueprint-card-${bp.key}`}
-                className="rounded-lg border border-border bg-card/60 p-3.5 flex flex-col justify-between gap-3"
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                      <Sparkles className="h-3.5 w-3.5 text-primary shrink-0" />
-                      {bp.name}
-                    </span>
-                    <Badge variant="outline" className="text-2xs shrink-0">
-                      {bp.category}
-                    </Badge>
+            {curatedBlueprints.map((bp: BenchmarkBlueprintItem) => {
+              const capCheck = checkBnkVersionSupport(
+                bnkVersionTarget,
+                detectedBnkVersion,
+                {
+                  requiresEpp: bp.requires_epp,
+                  requiresVirtualKey: bp.requires_virtual_key,
+                  pickerAb: bp.picker_ab,
+                  minBnkVersion: bp.min_bnk_version,
+                },
+              );
+              return (
+                <div
+                  key={bp.key}
+                  data-testid={`blueprint-card-${bp.key}`}
+                  className="rounded-lg border border-border bg-card/60 p-3.5 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                        <Sparkles className="h-3.5 w-3.5 text-primary shrink-0" />
+                        {bp.name}
+                      </span>
+                      <Badge variant="outline" className="text-2xs shrink-0">
+                        {bp.category}
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-muted-foreground leading-relaxed">
+                      {bp.description}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1 pt-1">
+                      {bp.picker_ab && (
+                        <Badge
+                          variant="outline"
+                          className="text-2xs border-info/40 bg-info/10 text-info gap-1"
+                        >
+                          <GitCompare className="h-2.5 w-2.5" />
+                          HCL vs Linear Picker A/B
+                        </Badge>
+                      )}
+                      {bp.recommended_ab && !bp.picker_ab && (
+                        <Badge
+                          variant="outline"
+                          className="text-2xs border-primary/40 bg-primary/10 text-primary gap-1"
+                        >
+                          <GitCompare className="h-2.5 w-2.5" />
+                          Paired A/B Ready
+                        </Badge>
+                      )}
+                      {bp.requires_epp && (
+                        <Badge variant="info" className="text-2xs">
+                          F5EPP
+                        </Badge>
+                      )}
+                      {bp.requires_virtual_key && (
+                        <Badge variant="outline" className="text-2xs gap-1">
+                          <KeyRound className="h-2.5 w-2.5" />
+                          Virtual Key
+                        </Badge>
+                      )}
+                      {bp.min_bnk_version && (
+                        <Badge
+                          variant="outline"
+                          className="text-2xs font-mono"
+                        >
+                          BNK {bp.min_bnk_version}+
+                        </Badge>
+                      )}
+                      {(bp.tags ?? []).slice(0, 3).map((tag) => (
+                        <Badge key={tag} variant="muted" className="text-2xs">
+                          {tag}
+                        </Badge>
+                      ))}
+                    </div>
+                    {!capCheck.supported && capCheck.reason && (
+                      <p className="text-2xs text-warning pt-1">
+                        {capCheck.reason}
+                      </p>
+                    )}
                   </div>
-                  <p className="text-xs text-muted-foreground leading-relaxed">
-                    {bp.description}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-1 pt-1">
-                    {bp.recommended_ab && (
-                      <Badge
-                        variant="outline"
-                        className="text-2xs border-primary/40 bg-primary/10 text-primary gap-1"
-                      >
-                        <GitCompare className="h-2.5 w-2.5" />
-                        Paired A/B Ready
-                      </Badge>
-                    )}
-                    {bp.requires_epp && (
-                      <Badge variant="info" className="text-2xs">
-                        F5EPP
-                      </Badge>
-                    )}
-                    {bp.requires_virtual_key && (
-                      <Badge variant="outline" className="text-2xs gap-1">
-                        <KeyRound className="h-2.5 w-2.5" />
-                        Virtual Key
-                      </Badge>
-                    )}
-                    {(bp.tags ?? []).slice(0, 3).map((tag) => (
-                      <Badge key={tag} variant="muted" className="text-2xs">
-                        {tag}
-                      </Badge>
-                    ))}
-                  </div>
-                </div>
 
-                {canWrite && onRunBlueprint && (
-                  <div className="pt-2 border-t border-border/60 flex justify-end">
-                    <Button
-                      size="sm"
-                      variant="default"
-                      className="h-7 text-xs gap-1.5"
-                      onClick={() => onRunBlueprint(bp.key)}
-                    >
-                      <Play className="h-3 w-3" />
-                      Run on Any Cluster
-                    </Button>
-                  </div>
-                )}
-              </div>
-            ))}
+                  {canWrite && onRunBlueprint && (
+                    <div className="pt-2 border-t border-border/60 flex justify-end">
+                      <Button
+                        size="sm"
+                        variant="default"
+                        className="h-7 text-xs gap-1.5"
+                        disabled={!capCheck.supported}
+                        title={capCheck.reason}
+                        onClick={() => onRunBlueprint(bp.key)}
+                      >
+                        <Play className="h-3 w-3" />
+                        Run on Any Cluster
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </SectionCard>
       )}

@@ -14,6 +14,9 @@ export const PROXY_COLORS: Record<string, string> = {
   haproxy: "#f59e0b", // amber
   "f5-bnk": "#ef4444", // red
   "f5-bnk-epp": "#b91c1c", // dark red
+  "f5-aigateway": "#e11d48", // rose
+  direct: "#0ea5e9", // sky
+  external: "#6366f1", // indigo
   nodeport: "#3b82f6", // blue
   "envoy-ai-gateway": "#ec4899", // pink
   "llm-d-router": "#06b6d4", // cyan
@@ -23,9 +26,12 @@ export const PROXY_LABELS: Record<string, string> = {
   envoy: "Envoy",
   nginx: "Nginx",
   haproxy: "HAProxy",
-  "f5-bnk": "F5 BNK (TMM LB, no EPP)",
+  "f5-bnk": "F5 BNK Baseline",
   "f5-bnk-epp": "F5 BNK + F5EPP",
-  nodeport: "NodePort (No Proxy)",
+  "f5-aigateway": "F5 AI Gateway",
+  direct: "Direct K8s Service",
+  external: "External Proxy",
+  nodeport: "NodePort (Direct)",
   "envoy-ai-gateway": "Envoy AI Gateway",
   "llm-d-router": "llm-d Router",
 };
@@ -86,6 +92,9 @@ export const PROXY_DEPLOY_STATUS_CONFIG: Record<
 export const AVAILABLE_PROXY_TYPES = [
   "f5-bnk-epp",
   "f5-bnk",
+  "f5-aigateway",
+  "direct",
+  "external",
   "envoy-ai-gateway",
   "llm-d-router",
   "envoy",
@@ -95,12 +104,11 @@ export const AVAILABLE_PROXY_TYPES = [
 ] as const;
 
 export const DEPLOYABLE_PROXY_TYPES = [
+  "f5-bnk",
   "f5-bnk-epp",
-  "envoy-ai-gateway",
-  "llm-d-router",
-  "envoy",
-  "nginx",
-  "haproxy",
+  "f5-aigateway",
+  "direct",
+  "external",
 ] as const;
 
 export function getRoutingEngine(proxy: string): {
@@ -115,7 +123,7 @@ export function getRoutingEngine(proxy: string): {
       shortLabel: "F5EPP",
       tag: "f5-epp",
       description:
-        "BNK 2.4.3 Endpoint Picker (F5EPP) with KV-cache prefix-aware routing",
+        "F5 BNK Endpoint Picker (F5EPP) with KV-cache prefix-aware & picker-weighted routing",
     };
   }
   if (proxy === "f5-bnk") {
@@ -125,6 +133,33 @@ export function getRoutingEngine(proxy: string): {
       tag: "f5-tmm",
       description:
         "F5 BNK TMM Layer 7 load balancing without Endpoint Picker (cache-unaware baseline)",
+    };
+  }
+  if (proxy === "f5-aigateway") {
+    return {
+      label: "F5 AI Gateway",
+      shortLabel: "F5 AIGW",
+      tag: "f5-aigw",
+      description:
+        "F5 BNK AIGateway with AITenant Virtual Key governance and model routing",
+    };
+  }
+  if (proxy === "direct") {
+    return {
+      label: "Direct K8s Service Baseline",
+      shortLabel: "K8s Direct",
+      tag: "direct",
+      description:
+        "Zero-Helm in-cluster Kubernetes Service ClusterIP baseline",
+    };
+  }
+  if (proxy === "external") {
+    return {
+      label: "Attached External Proxy",
+      shortLabel: "External",
+      tag: "external",
+      description:
+        "Customer-managed proxy Service or external gateway URL",
     };
   }
   if (proxy === "envoy-ai-gateway") {
@@ -289,6 +324,101 @@ export function fmtLatency(s: number | null | undefined): string {
   if (s < 0.001) return `${(s * 1_000_000).toFixed(0)}µs`;
   if (s < 1) return `${(s * 1000).toFixed(1)}ms`;
   return `${s.toFixed(2)}s`;
+}
+
+export function fmtLatencyMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  return `${ms.toFixed(1)} ms`;
+}
+
+export interface SimulatorSelectionState {
+  engine: "llm-d-sim" | "nvidia-dynamo-mocker";
+  modelPreset: "nano" | "small" | "medium" | "large" | "frontier" | "custom";
+  customModel: string;
+  hfTokenSecret: string;
+  hardwareProfile: string;
+  speedupRatio: string;
+  kvCacheSize: string;
+  prefillOverheadMs: string;
+  prefillPerTokenMs: string;
+  itlMs: string;
+}
+
+export const DEFAULT_SIMULATOR_SELECTION: SimulatorSelectionState = {
+  engine: "llm-d-sim",
+  modelPreset: "large",
+  customModel: "",
+  hfTokenSecret: "",
+  hardwareProfile: "H100",
+  speedupRatio: "1.0",
+  kvCacheSize: "4096",
+  prefillOverheadMs: "65",
+  prefillPerTokenMs: "4",
+  itlMs: "22",
+};
+
+export function parseBnkMajorMinorPatch(
+  raw?: string | null,
+): [number, number, number] | null {
+  if (!raw) return null;
+  const m = /(\d+)\.(\d+)(?:\.(\d+|x))?/.exec(raw.trim());
+  if (!m) return null;
+  const maj = Number(m[1]);
+  const min = Number(m[2]);
+  const pat = m[3] && m[3] !== "x" ? Number(m[3]) : 0;
+  return [maj, min, pat];
+}
+
+export function checkBnkVersionSupport(
+  bnkTarget: string,
+  detectedClusterVersion: string | null | undefined,
+  opts: {
+    requiresEpp?: boolean;
+    requiresVirtualKey?: boolean;
+    pickerAb?: boolean;
+    minBnkVersion?: string | null;
+  },
+): { supported: boolean; effectiveVersion: string | null; reason?: string } {
+  const effective =
+    bnkTarget && bnkTarget !== "auto"
+      ? bnkTarget
+      : (detectedClusterVersion ?? null);
+  const verTuple = parseBnkMajorMinorPatch(effective);
+  if (!verTuple) {
+    return { supported: true, effectiveVersion: effective };
+  }
+  const [maj, min, pat] = verTuple;
+  if (
+    (maj < 2 || (maj === 2 && min < 4)) &&
+    (opts.requiresEpp || opts.requiresVirtualKey || opts.pickerAb)
+  ) {
+    return {
+      supported: false,
+      effectiveVersion: effective,
+      reason: `BNK ${effective} supports TMM Baseline routing only; F5EPP and AIGateway require BNK 2.4+.`,
+    };
+  }
+  const minTuple = parseBnkMajorMinorPatch(opts.minBnkVersion);
+  if (
+    minTuple &&
+    (maj < minTuple[0] ||
+      (maj === minTuple[0] && min < minTuple[1]) ||
+      (maj === minTuple[0] && min === minTuple[1] && pat < minTuple[2]))
+  ) {
+    return {
+      supported: false,
+      effectiveVersion: effective,
+      reason: `Requires BNK ${opts.minBnkVersion}+ (selected/detected BNK ${effective}).`,
+    };
+  }
+  if (opts.pickerAb && maj === 2 && min === 4 && pat < 3) {
+    return {
+      supported: false,
+      effectiveVersion: effective,
+      reason: `linear-weighted-picker A/B requires BNK 2.4.3+ (selected/detected BNK ${effective}).`,
+    };
+  }
+  return { supported: true, effectiveVersion: effective };
 }
 
 export function fmtNum(n: number | null | undefined, decimals = 1): string {

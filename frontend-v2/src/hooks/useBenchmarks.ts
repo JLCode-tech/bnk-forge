@@ -25,6 +25,7 @@ import type {
   BenchmarkWSMessage,
   ClusterBenchmarkReadinessResponse,
   DiscoverTargetsRequest,
+  F5EppConfigUpdateRequest,
   InClusterAgentDeployRequest,
   ProxyDeployRequest,
   ProxyDeploymentUpdate,
@@ -635,20 +636,38 @@ export const useValidateBenchmarkTarget = () => {
   const queryClient = useQueryClient();
   return useAppMutation({
     mutationFn: (targetId: number) => api.validateTarget(targetId),
-    onSuccess: (_, targetId) => {
+    onSuccess: (result, targetId) => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.benchmarks.targets.detail(targetId),
       });
       queryClient.invalidateQueries({
         queryKey: queryKeys.benchmarks.targets.all,
       });
-      notify.success("Target validation complete", undefined, {
-        category: "general",
-      });
+      if (result?.status === "error") {
+        notify.error(
+          result.validation_msg || "Target validation failed",
+          undefined,
+          { category: "general" },
+        );
+      } else {
+        notify.success(
+          result?.validation_msg || "Target validation complete",
+          undefined,
+          { category: "general" },
+        );
+      }
     },
     onError: (error) => notifyError(error),
   });
 };
+
+export const useTargetModels = (targetId: number | undefined, enabled = true) =>
+  useQuery({
+    queryKey: queryKeys.benchmarks.targets.models(targetId!),
+    queryFn: () => api.getTargetModels(targetId!),
+    enabled: !!targetId && enabled,
+    staleTime: 30_000,
+  });
 
 // ============================================================================
 // Proxy Deployment Queries / Mutations (Phase 4b + Phase 4c polling)
@@ -690,8 +709,14 @@ export const useDeployProxy = () => {
           queryKey: queryKeys.benchmarks.targets.detail(variables.targetId),
         }),
       ]);
+      const isInstant =
+        variables.data.proxy_type === "direct" ||
+        variables.data.proxy_type === "external" ||
+        _result?.status === "ready";
       notify.success(
-        `Deploying ${variables.data.proxy_type} proxy — Helm install in progress`,
+        isInstant
+          ? `Wired ${variables.data.proxy_type} route`
+          : `Wiring ${variables.data.proxy_type} route on cluster`,
         undefined,
         { category: "deployment" },
       );
@@ -743,13 +768,120 @@ export const useDeleteProxyDeployment = () => {
           queryKey: queryKeys.benchmarks.targets.detail(variables.targetId),
         }),
       ]);
-      notify.success("Proxy removal initiated", undefined, {
+      notify.success("Proxy route removed", undefined, {
         category: "deployment",
       });
     },
     onError: (error) => notifyError(error),
   });
 };
+
+export const useValidateProxyRoute = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: ({
+      targetId,
+      proxyId,
+    }: {
+      targetId: number;
+      proxyId: number;
+    }) => api.validateProxy(targetId, proxyId),
+    onSuccess: (result, variables) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.proxies(variables.targetId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.detail(variables.targetId),
+      });
+      if (result.status === "error") {
+        notify.error(result.message || "Proxy route validation failed", undefined, {
+          category: "general",
+        });
+      } else {
+        notify.success(result.message || "Proxy route validated", undefined, {
+          category: "general",
+        });
+      }
+    },
+    onError: (error) => notifyError(error),
+  });
+};
+
+export const useUpdateF5EppConfig = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: ({
+      targetId,
+      proxyId,
+      data,
+    }: {
+      targetId: number;
+      proxyId: number;
+      data: F5EppConfigUpdateRequest;
+    }) => api.updateEppConfig(targetId, proxyId, data),
+    onSuccess: (result, variables) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.proxies(variables.targetId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.detail(variables.targetId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.eppMetrics(
+          variables.targetId,
+          variables.proxyId,
+        ),
+      });
+      notify.success(result.message || "Updated F5EPP picker configuration", undefined, {
+        category: "deployment",
+      });
+    },
+    onError: (error) => notifyError(error),
+  });
+};
+
+export const useResetF5EppConfig = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: ({
+      targetId,
+      proxyId,
+    }: {
+      targetId: number;
+      proxyId: number;
+    }) => api.resetEppConfig(targetId, proxyId),
+    onSuccess: (result, variables) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.proxies(variables.targetId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.detail(variables.targetId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.eppMetrics(
+          variables.targetId,
+          variables.proxyId,
+        ),
+      });
+      notify.success(result.message || "Reset F5EPP picker to Generated default", undefined, {
+        category: "deployment",
+      });
+    },
+    onError: (error) => notifyError(error),
+  });
+};
+
+export const useF5EppMetrics = (
+  targetId: number | undefined,
+  proxyId: number | undefined,
+  enabled = true,
+) =>
+  useQuery({
+    queryKey: queryKeys.benchmarks.targets.eppMetrics(targetId!, proxyId!),
+    queryFn: () => api.getEppMetrics(targetId!, proxyId!),
+    enabled: !!targetId && !!proxyId && enabled,
+    staleTime: 15_000,
+  });
 
 export const useRedeployProxy = () => {
   const queryClient = useQueryClient();
@@ -1009,6 +1141,14 @@ export const useUndeployInClusterAgent = () => {
     onError: (error) => notifyError(error),
   });
 };
+
+export const useSimulatorPresets = (enabled = true) =>
+  useQuery({
+    queryKey: queryKeys.benchmarks.simulatorPresets(),
+    queryFn: () => api.getSimulatorPresets(),
+    enabled,
+    staleTime: 5 * 60_000,
+  });
 
 export const useDeployGpuSimulator = () => {
   const queryClient = useQueryClient();
