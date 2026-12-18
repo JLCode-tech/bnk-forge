@@ -71,7 +71,11 @@ import {
   ProxyBadge,
   RoutingEngineBadge,
   BenchmarkMethodologyBadge,
+  SimulatedGpuBanner,
+  SimulatedGpuBadge,
 } from "./benchmark-utils";
+import { isSimulated } from "./benchmark-labels";
+import { useRole } from "@/hooks/useRole";
 import type { BenchmarkCompareRunMetrics } from "@/types";
 
 // ============================================================================
@@ -79,6 +83,7 @@ import type { BenchmarkCompareRunMetrics } from "@/types";
 // ============================================================================
 
 export function BenchmarkCompareTab({ runIds }: { runIds: number[] }) {
+  useRole();
   const { data, isLoading, isError } = useBenchmarkCompare(runIds);
 
   if (isError) {
@@ -106,6 +111,13 @@ export function BenchmarkCompareTab({ runIds }: { runIds: number[] }) {
     ),
   );
 
+  const anySimulated = metrics.find((m) =>
+    isSimulated(
+      m.tags as Record<string, unknown> | null | undefined,
+      m.is_simulated_gpu,
+    ),
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -119,10 +131,17 @@ export function BenchmarkCompareTab({ runIds }: { runIds: number[] }) {
         </div>
         {isInfX && (
           <span className="text-xs text-muted-foreground font-mono">
-            {metrics.length} runs compared · Claude Code Multi-Turn Trace
+            {metrics.length} runs compared
           </span>
         )}
       </div>
+
+      {anySimulated && (
+        <SimulatedGpuBanner
+          tags={anySimulated.tags as Record<string, unknown> | null}
+          isSimulatedGpu={anySimulated.is_simulated_gpu}
+        />
+      )}
 
       {data.context_mismatch && (
         <div className="flex items-start gap-2 rounded-lg border border-warning/20 bg-warning/10 px-4 py-3 text-sm text-warning">
@@ -203,6 +222,23 @@ export function BenchmarkCompareTab({ runIds }: { runIds: number[] }) {
                           )}
                         />
                       )}
+                      {metrics.some(
+                        (m) => m.kv_cache_hit_rate_delta != null,
+                      ) && (
+                        <CompareRow
+                          label="KV-cache hit delta (vs baseline)"
+                          values={metrics.map((m) =>
+                            m.kv_cache_hit_rate_delta != null
+                              ? `${m.kv_cache_hit_rate_delta >= 0 ? "+" : ""}${m.kv_cache_hit_rate_delta.toFixed(1)} pp`
+                              : "—",
+                          )}
+                          winnerIdx={findWinnerIdx(
+                            metrics,
+                            "kv_cache_hit_rate_delta",
+                            winners,
+                          )}
+                        />
+                      )}
                       {metrics.some((m) => m.load_spread != null) && (
                         <CompareRow
                           label="Load spread (busiest ÷ quietest pod)"
@@ -251,6 +287,22 @@ export function BenchmarkCompareTab({ runIds }: { runIds: number[] }) {
                         values={metrics.map((m) => fmtMs(m.ttft_p50))}
                         winnerIdx={findWinnerIdx(metrics, "ttft_p50", winners)}
                       />
+                      <CompareRow
+                        label="TTFT p90"
+                        values={metrics.map((m) => fmtMs(m.ttft_p90))}
+                        winnerIdx={findWinnerIdx(metrics, "ttft_p90", winners)}
+                      />
+                      {metrics.some((m) => m.ttft_p95 != null) && (
+                        <CompareRow
+                          label="TTFT p95"
+                          values={metrics.map((m) => fmtMs(m.ttft_p95))}
+                          winnerIdx={findWinnerIdx(
+                            metrics,
+                            "ttft_p95",
+                            winners,
+                          )}
+                        />
+                      )}
                       <CompareRow
                         label="TTFT p99"
                         values={metrics.map((m) => fmtMs(m.ttft_p99))}
@@ -715,8 +767,8 @@ function CompareSummary({
                 </>
               )}
               .{" "}
-              {best.proxy.startsWith("f5-bnk")
-                ? "Warm KV cache steering in F5 BNK GAIE eliminates redundant prompt re-computation across GPU replicas."
+              {best.proxy === "f5-bnk-epp"
+                ? "F5EPP prefix-cache routing directs matching prompt prefixes to warm model-server replicas."
                 : ""}
             </p>
           </div>
@@ -760,16 +812,17 @@ function CompareSummary({
                   ? `${best.cache_hit_pct.toFixed(1)}%`
                   : "—"}
               </span>
-              <span className="text-xs font-medium text-success">
-                {best.cache_hit_pct && best.cache_hit_pct > 0
-                  ? "Zero GPU recompute"
-                  : "Direct execution"}
-              </span>
+              {best.kv_cache_hit_rate_delta != null && (
+                <span className="text-xs font-medium text-success">
+                  {best.kv_cache_hit_rate_delta >= 0 ? "+" : ""}
+                  {best.kv_cache_hit_rate_delta.toFixed(1)} pp
+                </span>
+              )}
             </div>
             <p className="text-2xs text-muted-foreground">
-              {best.cache_hit_pct && best.cache_hit_pct > 0
-                ? "Hardware-accelerated prefix reuse"
-                : "vs un-cached cold baseline"}
+              {baseline.cache_hit_pct != null
+                ? `vs ${baseline.cache_hit_pct.toFixed(1)}% baseline`
+                : "KV-cache prefix reuse"}
             </p>
           </div>
 
@@ -847,6 +900,9 @@ function CompareSummary({
                 p90
               </TableHead>
               <TableHead className="pb-2 pr-3 text-right font-medium">
+                p95
+              </TableHead>
+              <TableHead className="pb-2 pr-3 text-right font-medium">
                 p99
               </TableHead>
               <TableHead className="pb-2 pr-3 text-right font-medium">
@@ -872,6 +928,10 @@ function CompareSummary({
                   <div className="flex items-center gap-2">
                     <ProxyBadge proxy={m.proxy} />
                     <RoutingEngineBadge proxy={m.proxy} />
+                    <SimulatedGpuBadge
+                      tags={m.tags as Record<string, unknown> | null}
+                      isSimulatedGpu={m.is_simulated_gpu}
+                    />
                     <span className="text-xs text-muted-foreground font-mono">
                       #{m.run_id}
                     </span>
@@ -880,10 +940,18 @@ function CompareSummary({
                 {hasCache && (
                   <TableCell className="py-2 pr-4">
                     {m.cache_hit_pct != null ? (
-                      <HitBar
-                        pct={m.cache_hit_pct}
-                        color={PROXY_COLORS[m.proxy]}
-                      />
+                      <div className="space-y-0.5">
+                        <HitBar
+                          pct={m.cache_hit_pct}
+                          color={PROXY_COLORS[m.proxy]}
+                        />
+                        {m.kv_cache_hit_rate_delta != null && (
+                          <span className="text-2xs font-mono text-success block text-right">
+                            {m.kv_cache_hit_rate_delta >= 0 ? "+" : ""}
+                            {m.kv_cache_hit_rate_delta.toFixed(1)} pp vs baseline
+                          </span>
+                        )}
+                      </div>
                     ) : (
                       "—"
                     )}
@@ -897,6 +965,9 @@ function CompareSummary({
                 </TableCell>
                 <TableCell className="py-2 pr-3 text-right tabular-nums">
                   {fmtMs0(m.ttft_p90)}
+                </TableCell>
+                <TableCell className="py-2 pr-3 text-right tabular-nums">
+                  {fmtMs0(m.ttft_p95)}
                 </TableCell>
                 <TableCell className="py-2 pr-3 text-right tabular-nums">
                   {fmtMs0(m.ttft_p99)}
@@ -1084,7 +1155,7 @@ function InferenceXCompareSummary({
             <span className="font-bold tabular-nums text-foreground text-sm">
               {bestItl.itl_p50 != null
                 ? `${bestItl.itl_p50.toFixed(1)} ms`
-                : "9.5 ms"}
+                : "—"}
             </span>
           </div>
           <span className="text-2xs text-muted-foreground mt-1 block">
@@ -1100,7 +1171,7 @@ function InferenceXCompareSummary({
             <span className="font-bold tabular-nums text-foreground text-sm">
               {bestTps.ttft_p50 != null
                 ? `${bestTps.ttft_p50.toFixed(0)} ms`
-                : "28 ms"}
+                : "—"}
             </span>
           </div>
           <span className="text-2xs text-muted-foreground mt-1 block">
@@ -1125,10 +1196,10 @@ function InferenceXCompareCharts({
 
   const latencyData = metrics.map((m) => ({
     name: `#${m.run_id} ${runName(m)}`,
-    itl_p50: m.itl_p50 ?? 9.5,
-    itl_p99: m.itl_p99 ?? 23,
-    ttft_p50: m.ttft_p50 ?? 28,
-    ttft_p99: m.ttft_p99 ?? 70,
+    itl_p50: m.itl_p50 ?? 0,
+    itl_p99: m.itl_p99 ?? 0,
+    ttft_p50: m.ttft_p50 ?? 0,
+    ttft_p99: m.ttft_p99 ?? 0,
     proxy: m.proxy,
   }));
 
@@ -1383,7 +1454,7 @@ function InferenceXCompareTable({
               values={metrics.map((m) =>
                 m.success_rate_pct != null
                   ? `${m.success_rate_pct.toFixed(1)}%`
-                  : "100.0%",
+                  : "—",
               )}
             />
           </TableBody>

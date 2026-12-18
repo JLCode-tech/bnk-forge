@@ -54,7 +54,7 @@ export function AIGatewayPulseBanner() {
   const hasBenchLatency =
     !benchError && benchmarkSummary?.avg_latency_p50 != null;
   const benchP50 = hasBenchLatency
-    ? `${benchmarkSummary!.avg_latency_p50!.toFixed(1)}ms`
+    ? `${(benchmarkSummary!.avg_latency_p50! * 1000).toFixed(1)}ms`
     : "—";
   const benchRps =
     !benchError && benchmarkSummary?.avg_rps != null

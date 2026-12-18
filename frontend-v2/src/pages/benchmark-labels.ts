@@ -10,27 +10,52 @@ type Tags = Record<string, unknown> | null | undefined;
 type Config = Record<string, unknown> | null | undefined;
 
 /** Proxies that forward without an endpoint picker. */
-export const PLAIN_PROXIES = new Set(["haproxy", "nginx", "envoy", "nodeport"]);
+export const PLAIN_PROXIES = new Set([
+  "haproxy",
+  "nginx",
+  "envoy",
+  "nodeport",
+  "f5-bnk",
+]);
 
 /** "Simulated Llama-3.3-70B × 4" or "vllm-openai (real model) × 4". */
 export function modelServerLabel(tags: Tags): string | null {
-  const server = tags?.model_server;
+  const server = tags?.model_server ?? tags?.simulator_engine;
   if (typeof server !== "string") return null;
   const replicas =
     typeof tags?.model_server_replicas === "number"
       ? ` × ${tags.model_server_replicas}`
       : "";
-  if (server === "llm-d-inference-sim") {
+  if (
+    server === "llm-d-inference-sim" ||
+    server === "llm-d-sim" ||
+    server === "nvidia-dynamo-mocker"
+  ) {
     const model = String(tags?.sim_model ?? tags?.sim_profile ?? "model")
       .split("/")
       .pop();
-    return `Simulated ${model}${replicas}`;
+    const engineSuffix =
+      server === "nvidia-dynamo-mocker" ? " (Dynamo Mocker)" : "";
+    return `Simulated ${model}${engineSuffix}${replicas}`;
   }
   return `${server} (real model)${replicas}`;
 }
 
-export function isSimulated(tags: Tags): boolean {
-  return tags?.model_server === "llm-d-inference-sim";
+export function isSimulated(
+  tags: Tags,
+  isSimulatedGpu?: boolean | null,
+): boolean {
+  if (isSimulatedGpu) return true;
+  if (!tags) return false;
+  if (tags.is_simulated_gpu === true || tags.is_simulated_gpu === "true") {
+    return true;
+  }
+  const server = String(tags.model_server ?? tags.simulator_engine ?? "");
+  return (
+    server === "llm-d-inference-sim" ||
+    server === "llm-d-sim" ||
+    server === "nvidia-dynamo-mocker"
+  );
 }
 
 /** The endpoint picker the run went through, or how a plain proxy balances. */

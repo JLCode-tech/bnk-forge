@@ -17,7 +17,7 @@ import {
   useCallback,
   useMemo,
 } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -255,12 +255,12 @@ function DiagnosticsView({
           </p>
           <p className="text-xs mt-2 text-muted-foreground">
             Next step: validate proxy behavior in{" "}
-            <a
-              href="/benchmarks"
+            <Link
+              to={clusterId ? `/benchmarks?cluster=${clusterId}` : "/benchmarks"}
               className="font-medium underline-offset-2 hover:underline text-primary"
             >
               Performance Benchmarks
-            </a>
+            </Link>
             .
           </p>
         </div>

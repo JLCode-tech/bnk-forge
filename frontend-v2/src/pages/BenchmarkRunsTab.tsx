@@ -49,13 +49,21 @@ import {
   useUnsetBenchmarkRunBaseline,
 } from "@/hooks/useBenchmarks";
 import { useDebounce } from "@/hooks/useDebounce";
-import { fmtLatency, fmtNum, fmtPct } from "./benchmark-constants";
+import { useRole } from "@/hooks/useRole";
+import {
+  AVAILABLE_PROXY_TYPES,
+  PROXY_LABELS,
+  fmtLatency,
+  fmtNum,
+  fmtPct,
+} from "./benchmark-constants";
 import {
   StatusBadge,
   ProxyBadge,
   RoutingEngineBadge,
   RegressionBadge,
   BenchmarkMethodologyBadge,
+  SimulatedGpuBadge,
 } from "./benchmark-utils";
 
 const PAGE_SIZE = 25;
@@ -84,6 +92,7 @@ interface RunsTabProps {
   onViewTrends?: () => void;
   onViewCurves?: () => void;
   selectedClusterId?: number;
+  projectId?: number | null;
 }
 
 export function BenchmarkRunsTab({
@@ -100,7 +109,9 @@ export function BenchmarkRunsTab({
   onViewTrends,
   onViewCurves,
   selectedClusterId,
+  projectId,
 }: RunsTabProps) {
+  const { isOperator: canWrite } = useRole();
   const [sort, setSort] = useState<{ key: SortKey; order: "asc" | "desc" }>({
     key: "created_at",
     order: "desc",
@@ -110,7 +121,7 @@ export function BenchmarkRunsTab({
   // Any filter / search / sort change starts again from the first page.
   useEffect(
     () => setPage(0),
-    [proxyFilter, statusFilter, search, selectedClusterId, sort],
+    [proxyFilter, statusFilter, search, selectedClusterId, projectId, sort],
   );
 
   // Search, sort and paging run server-side so they cover every run, not just one page.
@@ -118,6 +129,7 @@ export function BenchmarkRunsTab({
     proxy: proxyFilter || undefined,
     status: statusFilter || undefined,
     cluster_id: selectedClusterId,
+    project_id: projectId ?? undefined,
     q: search || undefined,
     sort: sort.key,
     order: sort.order,
@@ -200,16 +212,16 @@ export function BenchmarkRunsTab({
           value={proxyFilter || "all"}
           onValueChange={(v) => onProxyFilterChange(v === "all" ? "" : v)}
         >
-          <SelectTrigger className="w-36">
+          <SelectTrigger className="w-48">
             <SelectValue placeholder="All proxies" />
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All proxies</SelectItem>
-            <SelectItem value="envoy">Envoy</SelectItem>
-            <SelectItem value="nginx">Nginx</SelectItem>
-            <SelectItem value="haproxy">HAProxy</SelectItem>
-            <SelectItem value="f5-bnk">F5 BNK</SelectItem>
-            <SelectItem value="nodeport">NodePort</SelectItem>
+            {AVAILABLE_PROXY_TYPES.map((ptype) => (
+              <SelectItem key={ptype} value={ptype}>
+                {PROXY_LABELS[ptype] || ptype}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
         <Select
@@ -262,8 +274,8 @@ export function BenchmarkRunsTab({
             <BarChart3 className="h-12 w-12 mx-auto text-muted-foreground mb-3" />
             <p className="text-foreground">No benchmark runs found</p>
             <p className="text-xs text-muted-foreground mt-1">
-              Run aiperf profile, then push the JSON result — see the Agents tab
-              for instructions.
+              Launch a benchmark blueprint or adjust the scope and proxy filters
+              above.
             </p>
           </div>
         </SectionCard>
@@ -309,7 +321,11 @@ export function BenchmarkRunsTab({
                         </span>
                         <ProxyBadge proxy={run.proxy} />
                         <RoutingEngineBadge proxy={run.proxy} />
-                        {run.status === "completed" && (
+                        <SimulatedGpuBadge
+                          tags={run.tags as Record<string, unknown> | null}
+                          isSimulatedGpu={run.is_simulated_gpu}
+                        />
+                        {canWrite && run.status === "completed" && (
                           <Button
                             size="icon"
                             variant="ghost"
@@ -345,12 +361,19 @@ export function BenchmarkRunsTab({
                       </div>
                     </TableCell>
                     <TableCell>
-                      <span
-                        className="text-xs font-mono text-muted-foreground truncate max-w-[120px] block"
-                        title={run.cluster_name ?? "Fleet Aggregate"}
-                      >
-                        {run.cluster_name ?? "Fleet Aggregate"}
-                      </span>
+                      <div className="max-w-[150px]">
+                        <span
+                          className="text-xs font-mono text-foreground/80 truncate block"
+                          title={run.cluster_name ?? "—"}
+                        >
+                          {run.cluster_name ?? "—"}
+                        </span>
+                        {projectId == null && run.project_name && (
+                          <span className="text-2xs text-muted-foreground truncate block">
+                            {run.project_name}
+                          </span>
+                        )}
+                      </div>
                     </TableCell>
                     <TableCell>
                       <BenchmarkMethodologyBadge
@@ -401,7 +424,7 @@ export function BenchmarkRunsTab({
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="flex items-center justify-end gap-1">
-                        {run.status === "running" && (
+                        {canWrite && run.status === "running" && (
                           <Button
                             size="icon"
                             variant="ghost"
@@ -412,7 +435,7 @@ export function BenchmarkRunsTab({
                             <XCircle className="h-3.5 w-3.5" />
                           </Button>
                         )}
-                        {run.status !== "running" && (
+                        {canWrite && run.status !== "running" && (
                           <Button
                             size="icon"
                             variant="ghost"
