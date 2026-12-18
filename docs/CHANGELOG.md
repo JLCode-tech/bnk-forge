@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.12.1 (2026-12-18) — patch bump
+
+- Merge pull request #82 from JLCode-tech/staging
+- fix(benchmarks): drop unsupported _content_type on F5EPP merge-patch and relay check_target_result across workers (#81)
+
 ## v4.12.0 (2026-12-18) — minor bump
 
 - Merge pull request #80 from JLCode-tech/staging
