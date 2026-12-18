@@ -35,7 +35,7 @@ from services.bare_metal.ssh_session import SSHSession
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BENCHMARK_AGENT_IMAGE = "ghcr.io/jlcode-tech/bnk-forge-agent:4.10.1"
+DEFAULT_BENCHMARK_AGENT_IMAGE = "ghcr.io/jlcode-tech/bnk-forge-agent:4.11.0"
 INCLUSTER_AGENT_NAMESPACE = "forge-benchmarks"
 INCLUSTER_AGENT_DEPLOYMENT = "f5-benchmark-agent"
 INCLUSTER_AGENT_SECRET = "f5-benchmark-agent-secret"
