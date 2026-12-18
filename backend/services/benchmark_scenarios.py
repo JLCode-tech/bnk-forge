@@ -588,8 +588,16 @@ def list_scenarios() -> list[dict]:
 
 
 def get_scenario(scenario_key: str) -> ScenarioPreset:
-    """Return a scenario preset by key, or raise KeyError."""
-    return SCENARIO_PRESETS[scenario_key]
+    """Return a scenario preset by key (supporting legacy blueprint/scenario aliases), or raise KeyError."""
+    if scenario_key in SCENARIO_PRESETS:
+        return SCENARIO_PRESETS[scenario_key]
+    canonical = LEGACY_SCENARIO_ALIASES.get(scenario_key, scenario_key)
+    if canonical in SCENARIO_PRESETS:
+        return SCENARIO_PRESETS[canonical]
+    for bp in BENCHMARK_BLUEPRINTS:
+        if bp.slug == canonical and bp.scenario_key in SCENARIO_PRESETS:
+            return SCENARIO_PRESETS[bp.scenario_key]
+    raise KeyError(scenario_key)
 
 
 def _check_steps(preset: ScenarioPreset, steps: list[float]) -> list[float]:
@@ -619,7 +627,7 @@ def expand_scenario(
 
     Immutable: returns fresh dicts; never mutates the registry presets.
     """
-    preset = SCENARIO_PRESETS[scenario_key]
+    preset = get_scenario(scenario_key)
     overrides = overrides or {}
     if steps is not None:
         steps = _check_steps(preset, steps)
@@ -643,7 +651,7 @@ def expand_scenario(
             **variant,
             "url": base_url,
             "endpoint": endpoint,
-            "_scenario_key": scenario_key,
+            "_scenario_key": preset.key,
         }
         config.update(safe_overrides)
         # What is being tested comes from the target/proxy, never from overrides.
@@ -671,8 +679,16 @@ def expand_scenario(
 
 
 # ---------------------------------------------------------------------------
-# Curated Cluster-Agnostic Benchmark Blueprints (v4.11.0)
+# Curated Version-Neutral Benchmark Blueprints
 # ---------------------------------------------------------------------------
+
+LEGACY_SCENARIO_ALIASES: dict[str, str] = {
+    "bnk-243-f5epp-prefix-cache-ab": "f5-bnk-epp-prefix-cache-ab",
+    "bnk-243-f5epp-agentic-multiturn": "f5-bnk-epp-agentic-multiturn",
+    "bnk-243-f5epp-poisson-sweep": "f5-bnk-epp-poisson-sweep",
+    "bnk-243-aigateway-virtual-key": "f5-bnk-aigateway-virtual-key",
+}
+
 
 @dataclass(frozen=True)
 class BlueprintPreset:
@@ -684,6 +700,8 @@ class BlueprintPreset:
     recommended_ab: bool = False
     requires_epp: bool = False
     requires_virtual_key: bool = False
+    picker_ab: bool = False
+    min_bnk_version: str | None = None
     tags: tuple[str, ...] = ()
     default_overrides: dict = field(default_factory=dict)
 
@@ -698,6 +716,8 @@ class BlueprintPreset:
             "recommended_ab": self.recommended_ab,
             "requires_epp": self.requires_epp,
             "requires_virtual_key": self.requires_virtual_key,
+            "picker_ab": self.picker_ab,
+            "min_bnk_version": self.min_bnk_version,
             "tags": list(self.tags),
             "default_overrides": dict(self.default_overrides),
         }
@@ -705,22 +725,39 @@ class BlueprintPreset:
 
 BENCHMARK_BLUEPRINTS: tuple[BlueprintPreset, ...] = (
     BlueprintPreset(
-        slug="bnk-243-f5epp-prefix-cache-ab",
-        name="BNK 2.4.3 F5EPP Prefix-Cache A/B",
+        slug="f5-bnk-epp-prefix-cache-ab",
+        name="F5 BNK EPP Prefix-Cache A/B",
         description=(
-            "Paired A/B benchmark (Baseline round-robin Service vs BNK 2.4.3 F5EPP InferencePool) "
+            "Paired A/B benchmark (Baseline round-robin Service vs F5 BNK EPP InferencePool) "
             "with 80% shared system-prompt prefixes across 20 groups to measure TTFT reduction and KV-cache hit delta."
         ),
         category="f5-epp",
         scenario_key="prefix-cache",
         recommended_ab=True,
         requires_epp=True,
-        tags=("bnk-2.4.3", "f5-epp", "prefix-cache", "ab-compare"),
+        min_bnk_version="2.4.0",
+        tags=("f5-bnk", "f5-epp", "prefix-cache", "ab-compare"),
         default_overrides={"tokenizer": SYNTHETIC_MODEL},
     ),
     BlueprintPreset(
-        slug="bnk-243-f5epp-agentic-multiturn",
-        name="BNK 2.4.3 F5EPP Agentic Multi-Turn KV Locality",
+        slug="f5-bnk-epp-picker-ab",
+        name="F5 BNK EPP Picker A/B: HCL vs Linear-Weighted",
+        description=(
+            "Sequential A/B benchmark on the same F5EPP route comparing default HCL picker (Generated) "
+            "against Linear-Weighted Picker (prefix/queue/KV weights) with KV-cache reset and :9090/metrics verification."
+        ),
+        category="f5-epp",
+        scenario_key="prefix-cache",
+        recommended_ab=True,
+        requires_epp=True,
+        picker_ab=True,
+        min_bnk_version="2.4.3",
+        tags=("f5-bnk", "f5-epp", "picker-ab", "hcl-picker", "linear-weighted-picker"),
+        default_overrides={"tokenizer": SYNTHETIC_MODEL},
+    ),
+    BlueprintPreset(
+        slug="f5-bnk-epp-agentic-multiturn",
+        name="F5 BNK EPP Agentic Multi-Turn KV Locality",
         description=(
             "4-turn conversational workload with growing shared context (500 -> 1500 prefix tokens) "
             "testing F5EPP replica locality and KV-cache retention vs baseline routing."
@@ -729,12 +766,13 @@ BENCHMARK_BLUEPRINTS: tuple[BlueprintPreset, ...] = (
         scenario_key="multi-turn",
         recommended_ab=True,
         requires_epp=True,
-        tags=("bnk-2.4.3", "f5-epp", "multi-turn", "kv-locality"),
+        min_bnk_version="2.4.0",
+        tags=("f5-bnk", "f5-epp", "multi-turn", "kv-locality"),
         default_overrides={"tokenizer": SYNTHETIC_MODEL},
     ),
     BlueprintPreset(
-        slug="bnk-243-f5epp-poisson-sweep",
-        name="BNK 2.4.3 F5EPP Open-Loop Poisson Rate Sweep",
+        slug="f5-bnk-epp-poisson-sweep",
+        name="F5 BNK EPP Open-Loop Poisson Rate Sweep",
         description=(
             "MLPerf/GAIE-standard open-loop Poisson QPS sweep (1-16 req/s) with 80% shared prefix "
             "and TTFT<=2000ms / ITL<=200ms goodput SLAs."
@@ -743,20 +781,22 @@ BENCHMARK_BLUEPRINTS: tuple[BlueprintPreset, ...] = (
         scenario_key="poisson-rate-prefix",
         recommended_ab=True,
         requires_epp=True,
-        tags=("bnk-2.4.3", "f5-epp", "open-loop", "goodput"),
+        min_bnk_version="2.4.0",
+        tags=("f5-bnk", "f5-epp", "open-loop", "goodput"),
         default_overrides={"tokenizer": SYNTHETIC_MODEL},
     ),
     BlueprintPreset(
-        slug="bnk-243-aigateway-virtual-key",
-        name="BNK 2.4.3 AIGateway Virtual-Key Throughput",
+        slug="f5-bnk-aigateway-virtual-key",
+        name="F5 AI Gateway Virtual-Key Throughput",
         description=(
-            "Validates BNK 2.4.3 AIGateway / AppPolicy / AIModel governance, token-budget enforcement, "
+            "Validates F5 BNK AI Gateway / AppPolicy / AIModel governance, token-budget enforcement, "
             "and throughput using an AITenant virtual Bearer key."
         ),
         category="ai-gateway",
         scenario_key="baseline",
         requires_virtual_key=True,
-        tags=("bnk-2.4.3", "aigateway", "virtual-key", "governance"),
+        min_bnk_version="2.4.0",
+        tags=("f5-bnk", "aigateway", "virtual-key", "governance"),
         default_overrides={"tokenizer": SYNTHETIC_MODEL},
     ),
     BlueprintPreset(
@@ -785,6 +825,8 @@ def list_blueprints(saved_configs: list | None = None) -> list[dict]:
     items = [bp.to_dict() for bp in BENCHMARK_BLUEPRINTS]
     for cfg in saved_configs or []:
         cfg_json = getattr(cfg, "config_json", None) or {}
+        cfg_tags = getattr(cfg, "tags", None)
+        bnk_ver = cfg_tags.get("bnk_version_target") if isinstance(cfg_tags, dict) else None
         items.append(
             {
                 "key": f"config:{cfg.id}",
@@ -796,7 +838,9 @@ def list_blueprints(saved_configs: list | None = None) -> list[dict]:
                 "source": "saved_config",
                 "recommended_ab": False,
                 "requires_epp": cfg_json.get("_proxy_type") == "f5-bnk-epp",
-                "requires_virtual_key": False,
+                "requires_virtual_key": cfg_json.get("_proxy_type") == "f5-aigateway",
+                "picker_ab": False,
+                "min_bnk_version": bnk_ver,
                 "tags": ["saved-profile"],
                 "default_overrides": {},
             }
@@ -805,8 +849,9 @@ def list_blueprints(saved_configs: list | None = None) -> list[dict]:
 
 
 def get_blueprint(blueprint_key: str, saved_configs: list | None = None) -> dict | None:
-    """Resolve a blueprint by key (either built-in or 'config:<id>')."""
+    """Resolve a blueprint by key (supporting legacy bnk-243-* aliases and 'config:<id>')."""
+    canonical = LEGACY_SCENARIO_ALIASES.get(blueprint_key, blueprint_key)
     for item in list_blueprints(saved_configs):
-        if item["key"] == blueprint_key:
+        if item["key"] == canonical:
             return item
     return None

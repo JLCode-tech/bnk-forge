@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "BNK-Forge API",
-    "version": "4.10.1"
+    "version": "4.11.2"
   },
   "paths": {
     "/": {
@@ -32487,7 +32487,7 @@
     "/api/benchmarks/targets/{target_id}/validate": {
       "post": {
         "summary": "Validate Benchmark Target",
-        "description": "Test connectivity to the target's LLM endpoint (from connected agent first, then Forge/K8s).",
+        "description": "Run structured 3-step validation preflight on a target (K8s Service, Gateway/EPP, Load Agent /v1/models).",
         "operationId": "validate_benchmark_target_api_benchmarks_targets__target_id__validate_post",
         "parameters": [
           {
@@ -32507,6 +32507,46 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BenchmarkTargetResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/targets/{target_id}/models": {
+      "get": {
+        "summary": "Discover Benchmark Target Models",
+        "description": "Discover model identifiers served by a target (pod args + cluster-matched /v1/models).",
+        "operationId": "discover_benchmark_target_models_api_benchmarks_targets__target_id__models_get",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Target Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetModelsResponse"
                 }
               }
             }
@@ -32648,7 +32688,7 @@
       },
       "post": {
         "summary": "Deploy Proxy",
-        "description": "Deploy a proxy to a target cluster.",
+        "description": "Wire a Native F5 route (`f5-bnk`, `f5-bnk-epp`, `f5-aigateway`), `direct` baseline, or `external` proxy.",
         "operationId": "deploy_proxy_api_benchmarks_targets__target_id__proxies_post",
         "parameters": [
           {
@@ -32802,7 +32842,7 @@
       },
       "delete": {
         "summary": "Delete Proxy Deployment",
-        "description": "Undeploy (Helm uninstall) a proxy, then delete the record.",
+        "description": "Single-click proxy delete: immediate DB delete for virtual/discovered/failed-unwired rows; async K8s cleanup + delete for managed routes.",
         "operationId": "delete_proxy_deployment_api_benchmarks_targets__target_id__proxies__proxy_id__delete",
         "parameters": [
           {
@@ -32825,11 +32865,217 @@
           }
         ],
         "responses": {
-          "202": {
+          "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/validate": {
+      "post": {
+        "summary": "Validate Proxy Deployment Route",
+        "description": "Run structured 3-step validation preflight on a specific proxy route.",
+        "operationId": "validate_proxy_deployment_route_api_benchmarks_targets__target_id__proxies__proxy_id__validate_post",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Target Id"
+            }
+          },
+          {
+            "name": "proxy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Proxy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyValidateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-config": {
+      "patch": {
+        "summary": "Update F5 Epp Picker Config",
+        "description": "Safely switch F5EPP picker (`hcl-picker` vs `linear-weighted-picker`) with 4-gate rollout & auto-rollback.",
+        "operationId": "update_f5_epp_picker_config_api_benchmarks_targets__target_id__proxies__proxy_id__epp_config_patch",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Target Id"
+            }
+          },
+          {
+            "name": "proxy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Proxy Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/F5EppConfigUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/F5EppConfigResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-config/reset": {
+      "post": {
+        "summary": "Reset F5 Epp Picker Config",
+        "description": "Reset F5EPP picker override back to Generated (`hcl-picker`) with 4-gate rollout verification.",
+        "operationId": "reset_f5_epp_picker_config_api_benchmarks_targets__target_id__proxies__proxy_id__epp_config_reset_post",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Target Id"
+            }
+          },
+          {
+            "name": "proxy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Proxy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/F5EppConfigResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-metrics": {
+      "get": {
+        "summary": "Get F5 Epp Picker Metrics",
+        "description": "Scrape F5EPP `:9090/metrics` via K8s Service proxy and return active picker counters.",
+        "operationId": "get_f5_epp_picker_metrics_api_benchmarks_targets__target_id__proxies__proxy_id__epp_metrics_get",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Target Id"
+            }
+          },
+          {
+            "name": "proxy_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Proxy Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/F5EppMetricsResponse"
+                }
               }
             }
           },
@@ -32947,7 +33193,7 @@
     "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/run": {
       "post": {
         "summary": "Trigger Benchmark Run",
-        "description": "Trigger a benchmark run against a deployed proxy.\n\nBuilds a RunConfig from the proxy's target info + config preset,\ncreates a BenchmarkRun row, and sends the run command to a\nconnected agent via WebSocket.\n\nPhase 4d: Full run orchestration flow.",
+        "description": "Trigger a benchmark run against a deployed proxy.",
         "operationId": "trigger_benchmark_run_api_benchmarks_targets__target_id__proxies__proxy_id__run_post",
         "parameters": [
           {
@@ -33353,7 +33599,7 @@
     "/api/benchmarks/clusters/{cluster_id}/readiness": {
       "get": {
         "summary": "Get Cluster Benchmark Readiness Route",
-        "description": "Inspect BNK 2.4.3 F5EPP + InferencePool + AIGateway CRDs, GPU capacity, simulator, and in-cluster agent.",
+        "description": "Inspect F5 BNK F5EPP + InferencePool + AIGateway CRDs, BNK version, GPU capacity, simulator, and load agent.",
         "operationId": "get_cluster_benchmark_readiness_route_api_benchmarks_clusters__cluster_id__readiness_get",
         "parameters": [
           {
@@ -33390,10 +33636,29 @@
         }
       }
     },
+    "/api/benchmarks/simulator-presets": {
+      "get": {
+        "summary": "Get Simulator Presets Route",
+        "description": "Return selectable CPU Simulator Engines, Small-to-Frontier Model Presets (Large 72B default), and GPU Hardware Profiles.",
+        "operationId": "get_simulator_presets_route_api_benchmarks_simulator_presets_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimulatorPresetsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/benchmarks/clusters/{cluster_id}/simulator": {
       "post": {
         "summary": "Deploy Cluster Gpu Simulator",
-        "description": "Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1).",
+        "description": "Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim or nvidia-dynamo-mocker, Large 72B default).",
         "operationId": "deploy_cluster_gpu_simulator_api_benchmarks_clusters__cluster_id__simulator_post",
         "parameters": [
           {
@@ -33488,7 +33753,7 @@
     "/api/benchmarks/blueprints": {
       "get": {
         "summary": "List Benchmark Blueprints",
-        "description": "List curated cluster-agnostic BNK 2.4.3 / F5EPP blueprints plus user-saved profiles.",
+        "description": "List curated version-aware F5 BNK / F5EPP / AI Gateway blueprints plus user-saved profiles.",
         "operationId": "list_benchmark_blueprints_api_benchmarks_blueprints_get",
         "parameters": [
           {
@@ -33555,7 +33820,7 @@
     "/api/benchmarks/run-blueprint": {
       "post": {
         "summary": "Run Benchmark Blueprint",
-        "description": "Run a curated or saved blueprint (single-arm or paired Baseline vs F5EPP A/B).",
+        "description": "Run a curated or saved blueprint (single-arm, paired Baseline vs F5EPP A/B, or HCL vs Linear-Weighted Picker A/B).",
         "operationId": "run_benchmark_blueprint_api_benchmarks_run_blueprint_post",
         "requestBody": {
           "content": {
@@ -41167,6 +41432,22 @@
             "title": "Requires Virtual Key",
             "default": false
           },
+          "picker_ab": {
+            "type": "boolean",
+            "title": "Picker Ab",
+            "default": false
+          },
+          "min_bnk_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Bnk Version"
+          },
           "tags": {
             "items": {
               "type": "string"
@@ -41816,6 +42097,18 @@
             ],
             "title": "Cluster Id"
           },
+          "tags": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tags"
+          },
           "config_json": {
             "additionalProperties": true,
             "type": "object",
@@ -41899,6 +42192,18 @@
               }
             ],
             "title": "Cluster Name"
+          },
+          "tags": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tags"
           },
           "config_json": {
             "additionalProperties": true,
@@ -41997,6 +42302,18 @@
               }
             ],
             "title": "Cluster Id"
+          },
+          "tags": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tags"
           },
           "config_json": {
             "anyOf": [
@@ -42552,6 +42869,18 @@
             ],
             "title": "Kv Cache Hit Rate Delta"
           },
+          "epp_picker_verification": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epp Picker Verification"
+          },
           "baseline_latency_p99": {
             "anyOf": [
               {
@@ -43030,6 +43359,18 @@
               }
             ],
             "title": "Kv Cache Hit Rate Delta"
+          },
+          "epp_picker_verification": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epp Picker Verification"
           },
           "baseline_latency_p99": {
             "anyOf": [
@@ -43526,6 +43867,20 @@
             ],
             "title": "Validation Msg"
           },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationStep"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "detected_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Detected Models"
+          },
           "tags": {
             "anyOf": [
               {
@@ -43709,6 +44064,20 @@
               }
             ],
             "title": "Validation Msg"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationStep"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "detected_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Detected Models"
           },
           "tags": {
             "anyOf": [
@@ -48517,6 +48886,24 @@
             ],
             "title": "Bnk Version"
           },
+          "bnk_version_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Version Source"
+          },
+          "available_bnk_versions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Available Bnk Versions"
+          },
           "has_gateway_api": {
             "type": "boolean",
             "title": "Has Gateway Api",
@@ -48589,6 +48976,38 @@
             ],
             "title": "Simulator Engine"
           },
+          "simulator_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simulator Model"
+          },
+          "simulator_model_preset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simulator Model Preset"
+          },
+          "default_simulator_preset": {
+            "type": "string",
+            "title": "Default Simulator Preset",
+            "default": "large"
+          },
+          "default_simulator_model": {
+            "type": "string",
+            "title": "Default Simulator Model",
+            "default": "Qwen/Qwen2.5-72B-Instruct"
+          },
           "supported_simulator_engines": {
             "items": {
               "type": "string"
@@ -48623,7 +49042,7 @@
           "recommended_action"
         ],
         "title": "ClusterBenchmarkReadinessResponse",
-        "description": "BNK 2.4.3 + F5EPP + AI Inference benchmark readiness snapshot for a cluster."
+        "description": "F5 BNK + F5EPP + AI Inference benchmark readiness snapshot for a cluster."
       },
       "ClusterConnectionTestResponse": {
         "properties": {
@@ -58834,6 +59253,278 @@
         ],
         "title": "F5EgressPolicyAssociation"
       },
+      "F5EppConfigResponse": {
+        "properties": {
+          "proxy_id": {
+            "type": "integer",
+            "title": "Proxy Id"
+          },
+          "target_id": {
+            "type": "integer",
+            "title": "Target Id"
+          },
+          "epp_name": {
+            "type": "string",
+            "title": "Epp Name"
+          },
+          "namespace": {
+            "type": "string",
+            "title": "Namespace"
+          },
+          "engine": {
+            "type": "string",
+            "title": "Engine"
+          },
+          "nats_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nats Url"
+          },
+          "config_source": {
+            "type": "string",
+            "title": "Config Source",
+            "default": "Generated"
+          },
+          "picker_type": {
+            "type": "string",
+            "title": "Picker Type",
+            "default": "hcl-picker"
+          },
+          "picker_weights": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "number"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Picker Weights"
+          },
+          "conditions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Conditions"
+          },
+          "pool_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pool Name"
+          },
+          "pool_selector_role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pool Selector Role"
+          },
+          "rolled_back": {
+            "type": "boolean",
+            "title": "Rolled Back",
+            "default": false
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "proxy_id",
+          "target_id",
+          "epp_name",
+          "namespace",
+          "engine",
+          "message"
+        ],
+        "title": "F5EppConfigResponse",
+        "description": "Current F5EPP configuration, rollout conditions, and active picker state."
+      },
+      "F5EppConfigUpdateRequest": {
+        "properties": {
+          "picker_type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "hcl-picker",
+                  "linear-weighted-picker"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Picker Type",
+            "description": "Endpoint picker plugin: 'hcl-picker' or 'linear-weighted-picker' (defaults to 'linear-weighted-picker')"
+          },
+          "weights": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/F5EppPickerWeights"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional weights for linear-weighted-picker (prefix_weight, queue_weight, kv_weight)"
+          },
+          "preserve_plugins": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preserve Plugins",
+            "description": "Preserve non-picker plugins in spec.eppConfig.config.plugins (defaults to True)"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "F5EppConfigUpdateRequest",
+        "description": "Switch F5EPP picker (hcl-picker vs linear-weighted-picker) and optional weights."
+      },
+      "F5EppMetricsResponse": {
+        "properties": {
+          "proxy_id": {
+            "type": "integer",
+            "title": "Proxy Id"
+          },
+          "target_id": {
+            "type": "integer",
+            "title": "Target Id"
+          },
+          "epp_name": {
+            "type": "string",
+            "title": "Epp Name"
+          },
+          "namespace": {
+            "type": "string",
+            "title": "Namespace"
+          },
+          "reachable": {
+            "type": "boolean",
+            "title": "Reachable"
+          },
+          "linear_weighted_picks": {
+            "type": "number",
+            "title": "Linear Weighted Picks",
+            "default": 0.0
+          },
+          "hcl_picks": {
+            "type": "number",
+            "title": "Hcl Picks",
+            "default": 0.0
+          },
+          "hcl_pick_paths": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "type": "object",
+            "title": "Hcl Pick Paths"
+          },
+          "verified_active_picker": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified Active Picker"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "proxy_id",
+          "target_id",
+          "epp_name",
+          "namespace",
+          "reachable",
+          "detail"
+        ],
+        "title": "F5EppMetricsResponse",
+        "description": "Live F5EPP :9090/metrics picker execution counters."
+      },
+      "F5EppPickerWeights": {
+        "properties": {
+          "prefix_weight": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 100.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefix Weight",
+            "description": "Defaults to 4.0"
+          },
+          "queue_weight": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 100.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Weight",
+            "description": "Defaults to 2.0"
+          },
+          "kv_weight": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 100.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Weight",
+            "description": "Defaults to 2.0"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "F5EppPickerWeights",
+        "description": "Valid linear-weighted-picker weights for F5 EPP (prefill_weight is explicitly forbidden)."
+      },
       "F5FirewallRule": {
         "properties": {
           "name": {
@@ -68740,7 +69431,7 @@
           "proxy_type": {
             "type": "string",
             "title": "Proxy Type",
-            "description": "Deployable proxy type: envoy|nginx|haproxy|f5-bnk-epp|envoy-ai-gateway|llm-d-router"
+            "description": "Deployable/wireable proxy type: f5-bnk|f5-bnk-epp|f5-aigateway|direct|external"
           },
           "helm_values": {
             "anyOf": [
@@ -68775,6 +69466,250 @@
               }
             ],
             "title": "Helm Version"
+          },
+          "gateway_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gateway Name"
+          },
+          "gateway_namespace": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gateway Namespace"
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hostname"
+          },
+          "auto_patch_epp_namespaces": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Patch Epp Namespaces",
+            "description": "Defaults to True"
+          },
+          "engine": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "vllm",
+                  "dynamo"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engine"
+          },
+          "nats_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nats Url"
+          },
+          "picker_type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "hcl-picker",
+                  "linear-weighted-picker"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Picker Type"
+          },
+          "picker_weights": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/F5EppPickerWeights"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "aigateway_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aigateway Name"
+          },
+          "virtual_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Virtual Key"
+          },
+          "virtual_key_secret": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Virtual Key Secret"
+          },
+          "proxy_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proxy Url"
+          },
+          "external_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Url"
+          },
+          "service_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Name"
+          },
+          "service_namespace": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Namespace"
+          },
+          "service_port": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 65535.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Port"
+          },
+          "external_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Type"
+          },
+          "custom_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Label"
+          },
+          "host_header": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Header"
+          },
+          "auth_header": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Header"
+          },
+          "bnk_version_target": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Version Target",
+            "description": "Defaults to 'auto'"
           }
         },
         "type": "object",
@@ -68782,7 +69717,7 @@
           "proxy_type"
         ],
         "title": "ProxyDeployRequest",
-        "description": "Request to deploy a proxy to a target cluster."
+        "description": "Request to wire a Native F5 route, Direct K8s Service baseline, or External Proxy."
       },
       "ProxyDeploymentResponse": {
         "properties": {
@@ -68981,6 +69916,18 @@
               }
             ],
             "title": "External Url"
+          },
+          "routing_info": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Routing Info"
           },
           "status": {
             "anyOf": [
@@ -69686,6 +70633,54 @@
         ],
         "title": "ProxyTranslateUnmapped",
         "description": "One lossy/unsupported construct that could not be auto-translated (D-017)."
+      },
+      "ProxyValidateResponse": {
+        "properties": {
+          "proxy_id": {
+            "type": "integer",
+            "title": "Proxy Id"
+          },
+          "target_id": {
+            "type": "integer",
+            "title": "Target Id"
+          },
+          "proxy_type": {
+            "type": "string",
+            "title": "Proxy Type"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationStep"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "detected_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Detected Models"
+          }
+        },
+        "type": "object",
+        "required": [
+          "proxy_id",
+          "target_id",
+          "proxy_type",
+          "status",
+          "message"
+        ],
+        "title": "ProxyValidateResponse",
+        "description": "Structured 3-step validation preflight response for a proxy route."
       },
       "PruneItemResponse": {
         "properties": {
@@ -72202,6 +73197,106 @@
             "title": "Simulator Engine",
             "description": "Simulator engine ('llm-d-sim' or 'nvidia-dynamo-mocker') when auto-deploying or tagging"
           },
+          "simulator_model_preset": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "nano",
+                  "small",
+                  "medium",
+                  "large",
+                  "frontier",
+                  "custom"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simulator Model Preset",
+            "description": "Optional simulator model size preset ('nano'|'small'|'medium'|'large'|'frontier'|'custom') when auto_deploy_simulator=true"
+          },
+          "simulator_model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simulator Model",
+            "description": "Optional simulator HuggingFace model ID override when auto_deploy_simulator=true"
+          },
+          "hf_token_secret_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hf Token Secret Id"
+          },
+          "kv_cache_size": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1048576.0,
+                "minimum": 64.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Size"
+          },
+          "prefill_overhead_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 10000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Overhead Ms"
+          },
+          "prefill_per_token_ms": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 500.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Per Token Ms"
+          },
+          "inter_token_latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 2000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inter Token Latency Ms"
+          },
           "speedup_ratio": {
             "anyOf": [
               {
@@ -72226,6 +73321,42 @@
               }
             ],
             "title": "Hardware Profile"
+          },
+          "bnk_version_target": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Version Target",
+            "description": "Target BNK version capability selector (defaults to 'auto', or explicit e.g. '2.4.3', '2.4.1', '2.3.0', '2.5.0')"
+          },
+          "picker_weights": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/F5EppPickerWeights"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional linear-weighted-picker weights when running f5-bnk-epp-picker-ab"
+          },
+          "restore_hcl_after": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restore Hcl After",
+            "description": "Restore hcl-picker (spec.eppConfig=null) after f5-bnk-epp-picker-ab finishes (defaults to True)"
           },
           "run_label": {
             "anyOf": [
@@ -72275,6 +73406,28 @@
           "agent_id": {
             "type": "integer",
             "title": "Agent Id"
+          },
+          "resolved_bnk_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Bnk Version"
+          },
+          "bnk_version_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Version Source"
           },
           "simulator_engine": {
             "anyOf": [
@@ -74329,6 +75482,19 @@
             ],
             "title": "Tags"
           },
+          "bnk_version_target": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Version Target",
+            "description": "Defaults to 'auto'"
+          },
           "overrides": {
             "anyOf": [
               {
@@ -74876,8 +76042,28 @@
               "nvidia-dynamo-mocker"
             ],
             "title": "Simulator Engine",
-            "description": "Simulator engine: 'llm-d-sim' (v1.1.0) or 'nvidia-dynamo-mocker' (1.7.1)",
+            "description": "Simulator engine: 'llm-d-sim' or 'nvidia-dynamo-mocker' (ZMQ mode)",
             "default": "llm-d-sim"
+          },
+          "model_preset": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "nano",
+                  "small",
+                  "medium",
+                  "large",
+                  "frontier",
+                  "custom"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Preset",
+            "description": "Model size preset: 'nano' (0.6B), 'small' (7B), 'medium' (32B), 'large' (72B default), 'frontier' (235B MoE), or 'custom'"
           },
           "replicas": {
             "type": "integer",
@@ -74887,11 +76073,33 @@
             "default": 3
           },
           "model": {
-            "type": "string",
-            "maxLength": 255,
-            "minLength": 1,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Model",
-            "default": "Qwen/Qwen3-0.6B"
+            "description": "HuggingFace model ID (defaults to preset model, e.g. 'Qwen/Qwen2.5-72B-Instruct' for 'large')"
+          },
+          "hf_token_secret_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hf Token Secret Id",
+            "description": "Optional K8s Secret name (key HF_TOKEN) in cluster/namespace for gated custom HuggingFace models"
           },
           "image": {
             "anyOf": [
@@ -74953,36 +76161,81 @@
           "auto_patch_epp_namespaces": {
             "type": "boolean",
             "title": "Auto Patch Epp Namespaces",
-            "description": "Explicitly opt in to patching BNK helm release eppNamespaces when forge-benchmarks is missing",
+            "description": "Explicitly opt in to patching BNK CNEInstance eppNamespaces when forge-benchmarks is missing",
             "default": false
           },
           "kv_cache_size": {
-            "type": "integer",
-            "maximum": 1048576.0,
-            "minimum": 64.0,
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1048576.0,
+                "minimum": 64.0
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Kv Cache Size",
-            "default": 8192
+            "description": "Override KV-cache block capacity"
           },
           "block_size": {
             "type": "integer",
-            "maximum": 128.0,
+            "maximum": 256.0,
             "minimum": 8.0,
             "title": "Block Size",
             "default": 64
           },
+          "prefill_overhead_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 10000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Overhead Ms"
+          },
+          "prefill_per_token_ms": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 500.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Per Token Ms"
+          },
           "time_to_first_token_ms": {
-            "type": "integer",
-            "maximum": 10000.0,
-            "minimum": 1.0,
-            "title": "Time To First Token Ms",
-            "default": 40
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 10000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Time To First Token Ms"
           },
           "inter_token_latency_ms": {
-            "type": "integer",
-            "maximum": 2000.0,
-            "minimum": 1.0,
-            "title": "Inter Token Latency Ms",
-            "default": 8
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 2000.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inter Token Latency Ms"
           },
           "speedup_ratio": {
             "type": "number",
@@ -75003,7 +76256,7 @@
               }
             ],
             "title": "Hardware Profile",
-            "description": "Optional Dynamo planner hardware profile (e.g. 'H200_TP1P_TP1D')"
+            "description": "Optional Dynamo GPU hardware profile ('A100', 'H100', 'H200', 'B200', or full profile ID)"
           },
           "render_url": {
             "anyOf": [
@@ -75021,7 +76274,7 @@
         },
         "type": "object",
         "title": "SimulatorDeployRequest",
-        "description": "Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1)."
+        "description": "Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim or nvidia-dynamo-mocker)."
       },
       "SimulatorDeployResponse": {
         "properties": {
@@ -75053,6 +76306,17 @@
             "title": "Simulator Engine",
             "default": "llm-d-sim"
           },
+          "model_preset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Preset"
+          },
           "replicas": {
             "type": "integer",
             "title": "Replicas",
@@ -75079,6 +76343,50 @@
               }
             ],
             "title": "Image"
+          },
+          "kv_cache_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Cache Size"
+          },
+          "prefill_overhead_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Overhead Ms"
+          },
+          "prefill_per_token_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Per Token Ms"
+          },
+          "inter_token_latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inter Token Latency Ms"
           },
           "speedup_ratio": {
             "anyOf": [
@@ -75158,6 +76466,248 @@
         ],
         "title": "SimulatorDeployResponse",
         "description": "Response from deploying or undeploying the CPU-only GPU simulator."
+      },
+      "SimulatorEngineCatalogItem": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": [
+              "llm-d-sim",
+              "nvidia-dynamo-mocker"
+            ],
+            "title": "Key"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "default_image": {
+            "type": "string",
+            "title": "Default Image"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "supports_hardware_profile": {
+            "type": "boolean",
+            "title": "Supports Hardware Profile",
+            "default": false
+          },
+          "is_default": {
+            "type": "boolean",
+            "title": "Is Default",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "name",
+          "default_image",
+          "mode",
+          "description"
+        ],
+        "title": "SimulatorEngineCatalogItem",
+        "description": "Supported CPU-only GPU simulator engine metadata."
+      },
+      "SimulatorHardwareProfileItem": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "gpu_family": {
+            "type": "string",
+            "enum": [
+              "A100",
+              "H100",
+              "H200",
+              "B200"
+            ],
+            "title": "Gpu Family"
+          },
+          "profile_id": {
+            "type": "string",
+            "title": "Profile Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "is_default": {
+            "type": "boolean",
+            "title": "Is Default",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "gpu_family",
+          "profile_id",
+          "label"
+        ],
+        "title": "SimulatorHardwareProfileItem",
+        "description": "Selectable GPU hardware timing profile for NVIDIA Dynamo Mocker."
+      },
+      "SimulatorModelPresetItem": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": [
+              "nano",
+              "small",
+              "medium",
+              "large",
+              "frontier",
+              "custom"
+            ],
+            "title": "Key"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "params_label": {
+            "type": "string",
+            "title": "Params Label"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "alternate_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Alternate Models"
+          },
+          "gated": {
+            "type": "boolean",
+            "title": "Gated",
+            "default": false
+          },
+          "prefill_overhead_ms": {
+            "type": "integer",
+            "title": "Prefill Overhead Ms"
+          },
+          "prefill_per_token_ms": {
+            "type": "number",
+            "title": "Prefill Per Token Ms"
+          },
+          "inter_token_latency_ms": {
+            "type": "integer",
+            "title": "Inter Token Latency Ms"
+          },
+          "time_to_first_token_ms": {
+            "type": "integer",
+            "title": "Time To First Token Ms"
+          },
+          "kv_cache_size": {
+            "type": "integer",
+            "title": "Kv Cache Size"
+          },
+          "block_size": {
+            "type": "integer",
+            "title": "Block Size",
+            "default": 64
+          },
+          "default_hardware_profile": {
+            "type": "string",
+            "title": "Default Hardware Profile"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "is_default": {
+            "type": "boolean",
+            "title": "Is Default",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "label",
+          "params_label",
+          "model",
+          "prefill_overhead_ms",
+          "prefill_per_token_ms",
+          "inter_token_latency_ms",
+          "time_to_first_token_ms",
+          "kv_cache_size",
+          "default_hardware_profile",
+          "description"
+        ],
+        "title": "SimulatorModelPresetItem",
+        "description": "Calibrated ungated HuggingFace model size tier preset for realistic prefill & KV pressure."
+      },
+      "SimulatorPresetsResponse": {
+        "properties": {
+          "default_engine": {
+            "type": "string",
+            "enum": [
+              "llm-d-sim",
+              "nvidia-dynamo-mocker"
+            ],
+            "title": "Default Engine",
+            "default": "llm-d-sim"
+          },
+          "default_preset": {
+            "type": "string",
+            "enum": [
+              "nano",
+              "small",
+              "medium",
+              "large",
+              "frontier",
+              "custom"
+            ],
+            "title": "Default Preset",
+            "default": "large"
+          },
+          "default_model": {
+            "type": "string",
+            "title": "Default Model",
+            "default": "Qwen/Qwen2.5-72B-Instruct"
+          },
+          "engines": {
+            "items": {
+              "$ref": "#/components/schemas/SimulatorEngineCatalogItem"
+            },
+            "type": "array",
+            "title": "Engines"
+          },
+          "model_presets": {
+            "items": {
+              "$ref": "#/components/schemas/SimulatorModelPresetItem"
+            },
+            "type": "array",
+            "title": "Model Presets"
+          },
+          "hardware_profiles": {
+            "items": {
+              "$ref": "#/components/schemas/SimulatorHardwareProfileItem"
+            },
+            "type": "array",
+            "title": "Hardware Profiles"
+          }
+        },
+        "type": "object",
+        "required": [
+          "engines",
+          "model_presets",
+          "hardware_profiles"
+        ],
+        "title": "SimulatorPresetsResponse",
+        "description": "Catalog of selectable Simulator Engines, Small-to-Frontier Model Presets, and GPU Hardware Profiles."
       },
       "StackInstanceCreate": {
         "properties": {
@@ -77417,6 +78967,39 @@
         "title": "TMMDebugTmctlRequest",
         "description": "Structured tmctl query \u2014 builds the command and parses tabular output."
       },
+      "TargetModelsResponse": {
+        "properties": {
+          "target_id": {
+            "type": "integer",
+            "title": "Target Id"
+          },
+          "configured_model": {
+            "type": "string",
+            "title": "Configured Model"
+          },
+          "detected_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Detected Models"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sources"
+          }
+        },
+        "type": "object",
+        "required": [
+          "target_id",
+          "configured_model"
+        ],
+        "title": "TargetModelsResponse",
+        "description": "Discovered model identifiers for a benchmark target (pod args + /v1/models)."
+      },
       "TargetOut": {
         "properties": {
           "id": {
@@ -79345,6 +80928,19 @@
             ],
             "title": "Tags"
           },
+          "bnk_version_target": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bnk Version Target",
+            "description": "Defaults to 'auto'"
+          },
           "total_requests": {
             "anyOf": [
               {
@@ -80963,6 +82559,63 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "ValidationStep": {
+        "properties": {
+          "step": {
+            "type": "integer",
+            "title": "Step"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "warn",
+              "error",
+              "skipped"
+            ],
+            "title": "Status"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "remediation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remediation"
+          }
+        },
+        "type": "object",
+        "required": [
+          "step",
+          "title",
+          "status",
+          "detail"
+        ],
+        "title": "ValidationStep",
+        "description": "Structured step in the 3-step target/proxy validation preflight."
       },
       "ValueSecretCreate": {
         "properties": {

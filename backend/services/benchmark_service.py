@@ -549,6 +549,7 @@ class BenchmarkService(BaseService):
         payload = dict(data)
         proj_id = payload.pop("project_id", None)
         clust_id = payload.pop("cluster_id", None)
+        cfg_tags = payload.pop("tags", None)
         existing = self.db.query(BenchmarkConfig).filter(BenchmarkConfig.name == payload["name"]).first()
         if existing:
             raise ConflictError("benchmark_config", f"Config with name '{payload['name']}' already exists")
@@ -558,6 +559,8 @@ class BenchmarkService(BaseService):
             config.project_id = proj_id
         if clust_id is not None:
             config.cluster_id = clust_id
+        if cfg_tags is not None:
+            config.tags = cfg_tags
         self.db.add(config)
         self.db.flush()
         return config
@@ -568,6 +571,7 @@ class BenchmarkService(BaseService):
         payload = dict(data)
         proj_id = payload.pop("project_id", None)
         clust_id = payload.pop("cluster_id", None)
+        cfg_tags = payload.pop("tags", None)
 
         if payload.get("name") and payload["name"] != config.name:
             existing = self.db.query(BenchmarkConfig).filter(BenchmarkConfig.name == payload["name"]).first()
@@ -581,6 +585,8 @@ class BenchmarkService(BaseService):
             config.project_id = proj_id
         if clust_id is not None:
             config.cluster_id = clust_id
+        if cfg_tags is not None:
+            config.tags = cfg_tags
 
         config.updated_at = datetime.now(UTC)
         self.db.flush()
@@ -815,12 +821,18 @@ class BenchmarkService(BaseService):
 
     def create_run(self, data: dict) -> BenchmarkRun:
         """Create a new benchmark run (triggered from UI)."""
-        if data.get("config_id"):
-            config = self.get_config(data["config_id"])
-            if not data.get("config_snapshot"):
-                data["config_snapshot"] = config.config_json
+        payload = dict(data)
+        bnk_target = payload.pop("bnk_version_target", None)
+        if payload.get("config_id"):
+            config = self.get_config(payload["config_id"])
+            if not payload.get("config_snapshot"):
+                payload["config_snapshot"] = config.config_json
+        if bnk_target and bnk_target != "auto":
+            tags = dict(payload.get("tags") or {})
+            tags.setdefault("bnk_version_target", bnk_target)
+            payload["tags"] = tags
 
-        run = BenchmarkRun(**data)
+        run = BenchmarkRun(**payload)
         self.db.add(run)
         self.db.flush()
         return run
@@ -2008,7 +2020,7 @@ def validate_ab_proxy_pair(baseline_deploy: ProxyDeployment, epp_deploy: ProxyDe
     ):
         raise BadRequestError(
             f"Baseline proxy '{baseline_deploy.proxy_type}' (id={baseline_deploy.id}) routes through an Endpoint Picker "
-            f"({base_epp}); select a non-EPP Service/Gateway baseline (f5-bnk or nodeport) for A/B comparison.",
+            f"({base_epp}); select a non-EPP Service/Gateway baseline (f5-bnk, direct, or nodeport) for A/B comparison.",
             code="INVALID_EPP_BASELINE",
         )
 

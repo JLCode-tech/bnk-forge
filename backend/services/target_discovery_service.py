@@ -53,9 +53,11 @@ LLM_IMAGE_PATTERNS = frozenset({
     "ollama/ollama",
     "nvcr.io/nvidia/tritonserver",
     "ghcr.io/huggingface",
+    "llm-d-inference-sim",
+    "dynamo-planner",
 })
 
-# Namespaces to skip (infrastructure, not user workloads)
+# Namespaces to skip (infrastructure, not user workloads; forge-benchmarks stays scannable for GPU simulators)
 SKIP_NAMESPACES = frozenset({
     "kube-system", "kube-public", "kube-node-lease",
     "cert-manager", "ingress-nginx", "metallb-system",
@@ -63,7 +65,6 @@ SKIP_NAMESPACES = frozenset({
     "envoy-gateway-system", "envoy-ai-gateway-system", "agentgateway-system",
     "haproxy-controller",
     "f5-bnk", "f5-cne-system", "f5-cne-core", "f5-operator", "f5-utils",
-    "forge-benchmarks",
     "local-path-storage", "calico-system", "tigera-operator",
 })
 
@@ -169,7 +170,7 @@ class TargetDiscoveryService:
 
         api_client = self.k8s.load_kubeconfig(cluster)
 
-        # 1. Scan for LLM services across all namespaces + BNK 2.4.3 AIGateway CRDs
+        # 1. Scan for LLM services across all namespaces + F5 BNK AIGateway CRDs
         discovered = self._scan_all_namespaces(api_client)
         discovered.extend(self._discover_bnk_aigateways(api_client))
 
@@ -230,8 +231,8 @@ class TargetDiscoveryService:
                             "error": str(exc),
                         })
 
-            # 6. Auto-generate BenchmarkConfigs for each target×proxy combination
-            result["created_configs"] = self._create_configs(created_targets)
+            # Do not auto-insert BenchmarkConfig rows on cluster scan (keeps Saved Profiles clean)
+            result["created_configs"] = []
 
         return result
 
@@ -282,7 +283,9 @@ class TargetDiscoveryService:
         self,
         api_client: k8s_client.ApiClient,
     ) -> list[DiscoveredLLMService]:
-        """Discover BNK 2.4.3 AIGateway (k8s.f5.com/v1) + AppPolicy / AIModel targets."""
+        """Discover F5 BNK AIGateway (k8s.f5.com/v1) + AppPolicy / AIModel targets."""
+        from services.proxy_deploy_service import _select_gateway_listener_for_namespace
+
         custom = k8s_client.CustomObjectsApi(api_client)
         found: list[DiscoveredLLMService] = []
         try:
@@ -313,6 +316,23 @@ class TargetDiscoveryService:
                 gw_index[(meta.get("namespace", "default"), meta["name"])] = gw
 
         has_virtual_keys = any(bool((t.get("spec") or {}).get("virtualKeys")) for t in aitenants)
+        vk_secret_ref: dict[str, str] | None = None
+        for tenant in aitenants:
+            t_ns = (tenant.get("metadata") or {}).get("namespace", "default")
+            for vk_entry in ((tenant.get("spec") or {}).get("virtualKeys") or []):
+                if not isinstance(vk_entry, dict):
+                    continue
+                sec_ref = vk_entry.get("secretRef") or vk_entry.get("valueFrom", {}).get("secretKeyRef")
+                if isinstance(sec_ref, dict) and sec_ref.get("name"):
+                    vk_secret_ref = {
+                        "name": str(sec_ref["name"]),
+                        "namespace": str(sec_ref.get("namespace") or t_ns),
+                        "key": str(sec_ref.get("key") or "api-key"),
+                    }
+                    break
+            if vk_secret_ref:
+                break
+
         default_model = None
         for m in aimodels:
             mspec = m.get("spec") or {}
@@ -328,31 +348,51 @@ class TargetDiscoveryService:
             ns = meta.get("namespace", "default")
             name = meta.get("name", "aigateway")
 
-            # Resolve attached Gateway via AppPolicy targetRef or Gateway in same/default namespace
+            # Resolve attached Gateway via spec.gatewayRef, AppPolicy targetRef, or Gateway in same/default namespace
             matched_gw = None
-            for pol in apppolicies:
-                pspec = pol.get("spec") or {}
-                pns = (pol.get("metadata") or {}).get("namespace", ns)
-                tref = pspec.get("targetRef") or {}
-                if tref.get("kind") == "Gateway" and tref.get("name"):
-                    matched_gw = gw_index.get((tref.get("namespace", pns), tref["name"]))
-                    if matched_gw:
-                        break
+            gw_ref = spec.get("gatewayRef")
+            if isinstance(gw_ref, dict) and gw_ref.get("name"):
+                matched_gw = gw_index.get((gw_ref.get("namespace", ns), gw_ref["name"]))
+            if not matched_gw:
+                for pol in apppolicies:
+                    pspec = pol.get("spec") or {}
+                    pns = (pol.get("metadata") or {}).get("namespace", ns)
+                    tref = pspec.get("targetRef") or {}
+                    if tref.get("kind") == "Gateway" and tref.get("name"):
+                        matched_gw = gw_index.get((tref.get("namespace", pns), tref["name"]))
+                        if matched_gw:
+                            break
             if not matched_gw and gateways:
                 matched_gw = gw_index.get((ns, name)) or gateways[0]
             if not matched_gw:
                 continue
 
-            addrs = ((matched_gw.get("status") or {}).get("addresses")) or []
+            gw_spec = matched_gw.get("spec") or {}
+            gw_meta = matched_gw.get("metadata") or {}
+            addrs = ((matched_gw.get("status") or {}).get("addresses") or []) or (gw_spec.get("addresses") or [])
             vip = addrs[0].get("value") if addrs and isinstance(addrs[0], dict) else None
             if not vip:
                 continue
-            listeners = ((matched_gw.get("spec") or {}).get("listeners")) or []
-            l0 = listeners[0] if listeners and isinstance(listeners[0], dict) else {}
+            listeners = gw_spec.get("listeners") or []
+            chosen_l, _ = _select_gateway_listener_for_namespace(
+                listeners, gw_namespace=str(gw_meta.get("namespace") or ns), route_namespace=ns
+            )
+            l0 = chosen_l or (listeners[0] if listeners and isinstance(listeners[0], dict) else {})
             port = int(l0.get("port") or 80)
             proto = str(l0.get("protocol") or "HTTP").upper()
-            scheme = "https" if proto in ("HTTPS", "TLS") else "http"
+            scheme = "https" if proto in ("HTTPS", "TLS") or port in (443, 8443) else "http"
             base_url = f"{scheme}://{vip}:{port}"
+
+            tags: dict[str, Any] = {
+                "aigateway": True,
+                "aigateway_name": name,
+                "gateway_name": gw_meta.get("name"),
+                "gateway_namespace": gw_meta.get("namespace", ns),
+                "virtual_key_required": has_virtual_keys,
+                "tls": scheme == "https",
+            }
+            if vk_secret_ref:
+                tags["virtual_key_secret"] = vk_secret_ref
 
             found.append(
                 DiscoveredLLMService(
@@ -361,15 +401,10 @@ class TargetDiscoveryService:
                     base_url=base_url,
                     port=port,
                     confidence="high",
-                    reason=f"BNK 2.4 AIGateway CRD '{ns}/{name}' on Gateway VIP {vip}",
+                    reason=f"F5 BNK AIGateway CRD '{ns}/{name}' on Gateway VIP {vip}",
                     model_hint=spec.get("defaultModel") or default_model or "gpt-4o-mini",
                     endpoint=DEFAULT_LLM_ENDPOINT,
-                    tags={
-                        "aigateway": True,
-                        "aigateway_name": name,
-                        "virtual_key_required": has_virtual_keys,
-                        "tls": scheme == "https",
-                    },
+                    tags=tags,
                 )
             )
         return found
@@ -473,8 +508,10 @@ class TargetDiscoveryService:
             if not reasons:
                 continue
 
-            port = ports[0].port
-            base_url = f"http://{name}.{namespace}:{port}"
+            chosen_port_obj = _pick_http_service_port(ports)
+            port = int(chosen_port_obj.port)
+            scheme = _infer_service_scheme(chosen_port_obj)
+            base_url = f"{scheme}://{name}.{namespace}:{port}"
 
             # Model id for OpenAI requests: prefer the backing vLLM pod's
             # --served-model-name (falling back to --model / positional), e.g.
@@ -663,104 +700,39 @@ class TargetDiscoveryService:
 
         return created
 
-    # ------------------------------------------------------------------
-    # Auto-generate BenchmarkConfigs
-    # ------------------------------------------------------------------
-
-    def _create_configs(
-        self,
-        targets: list[BenchmarkTarget],
-    ) -> list[dict[str, Any]]:
-        """Auto-generate BenchmarkConfig presets for each target×proxy combination.
-
-        Creates a ready-to-run config JSON that maps directly to aiperf CLI
-        options (``aiperf profile --<option>``) so the config can be used both
-        by the Forge agent and for manual CLI runs.
-
-        See: https://github.com/ai-dynamo/aiperf/blob/main/docs/cli-options.md
-        """
-        from models.benchmark import BenchmarkConfig, ProxyDeployment
-        from models.enums import ProxyDeploymentStatus
-
-        existing_names = {
-            c.name for c in self.db.query(BenchmarkConfig.name).all()
-        }
-
-        created: list[dict[str, Any]] = []
-
-        for target in targets:
-            proxies = (
-                self.db.query(ProxyDeployment)
-                .filter(
-                    ProxyDeployment.target_id == target.id,
-                    ProxyDeployment.status == ProxyDeploymentStatus.DISCOVERED,
-                )
-                .all()
-            )
-
-            for proxy in proxies:
-                config_name = f"{target.name}-{proxy.proxy_type}"
-                if config_name in existing_names:
-                    continue
-
-                base_url = proxy.external_url or proxy.proxy_url or target.llm_base_url
-
-                # Config keys map 1:1 to aiperf CLI flags:
-                #   url             → --url
-                #   model           → --model
-                #   endpoint_type   → --endpoint-type
-                #   endpoint        → --endpoint (custom endpoint path)
-                #   streaming       → --streaming
-                #   request_count   → --request-count
-                #   concurrency     → --concurrency
-                #   request_timeout_seconds → --request-timeout-seconds
-                #   warmup_request_count    → --warmup-request-count
-                #   isl             → --isl (input sequence length mean)
-                #   osl             → --osl (output sequence length mean)
-                #
-                # Forge-only metadata (not aiperf flags):
-                #   _proxy_type     → proxy type label (for Forge UI)
-                #   _target_name    → target name label (for Forge UI)
-                config_json = {
-                    # aiperf CLI options
-                    "url": base_url,
-                    "model": target.llm_model,
-                    "endpoint_type": "chat",
-                    "endpoint": target.llm_endpoint or "/v1/chat/completions",
-                    "streaming": True,
-                    "request_count": 100,
-                    "concurrency": 10,
-                    "warmup_request_count": 5,
-                    "request_timeout_seconds": 600,
-                    "isl": 550,
-                    "osl": 150,
-                    # Forge metadata (prefixed with _ to distinguish from CLI args)
-                    "_proxy_type": proxy.proxy_type,
-                    "_target_name": target.name,
-                }
-
-                config = BenchmarkConfig(
-                    name=config_name,
-                    description=f"Auto-generated from cluster scan: {target.name} via {proxy.proxy_type}",
-                    tool="aiperf",
-                    config_json=config_json,
-                )
-                self.db.add(config)
-                existing_names.add(config_name)
-                created.append({
-                    "name": config_name,
-                    "target_name": target.name,
-                    "proxy_type": proxy.proxy_type,
-                })
-                logger.info("Auto-created config: %s", config_name)
-
-        self.db.flush()
-        return created
-
-
 # ---------------------------------------------------------------------------
 # Module-level helpers
 # ---------------------------------------------------------------------------
+
+
+_NON_HTTP_AUX_PORTS = frozenset({4222, 5557, 9002, 9003, 9090, 9100, 20080, 20081})
+_NON_HTTP_PORT_NAME_TOKENS = ("metric", "prom", "zmq", "kv", "grpc", "admin", "nats", "health")
+_PREFERRED_HTTP_PORT_NAMES = ("http", "https", "api", "openai", "vllm", "inference", "web")
+
+
+def _pick_http_service_port(ports: list[Any]) -> Any:
+    """Choose the HTTP/HTTPS inference port instead of blindly picking ports[0] (metrics/ZMQ)."""
+
+    def _rank(p: Any) -> tuple[int, int, int]:
+        pname = str(getattr(p, "name", "") or "").lower()
+        pnum = int(getattr(p, "port", 0) or 0)
+        is_aux = 1 if (pnum in _NON_HTTP_AUX_PORTS or any(tok in pname for tok in _NON_HTTP_PORT_NAME_TOKENS)) else 0
+        named_http = 0 if any(pname == pref or pname.startswith(f"{pref}-") for pref in _PREFERRED_HTTP_PORT_NAMES) else 1
+        known_llm = 0 if pnum in LLM_PORTS else (1 if pnum in (80, 443, 8443) else 2)
+        return (is_aux, named_http, known_llm)
+
+    return min(ports, key=_rank)
+
+
+def _infer_service_scheme(port_obj: Any) -> str:
+    """Use https:// when port is 443/8443 or named/annotated as HTTPS/TLS."""
+    pnum = int(getattr(port_obj, "port", 0) or 0)
+    pname = str(getattr(port_obj, "name", "") or "").lower()
+    app_proto = str(getattr(port_obj, "app_protocol", "") or "").lower()
+    if pnum in (443, 8443) or pname.startswith(("https", "tls")) or app_proto in ("https", "tls"):
+        return "https"
+    return "http"
+
 
 def _pod_matches_service(pod, service_name: str, svc_labels: dict[str, str]) -> bool:
     """Check if a pod likely belongs to a service (by label overlap or name prefix)."""
