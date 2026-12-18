@@ -10,30 +10,45 @@ rules:
   - apiGroups: ["k8s.f5net.com"]
     resources: ["*"]
     verbs: ["*"]
-  # F5 BNK FLO-managed CRDs (k8s.f5.com)
+  # F5 BNK FLO-managed CRDs (k8s.f5.com — includes AIGateway, AIGatewayProfile, AIModel, AIProvider, AITenant, Infra, CNEInstance)
   - apiGroups: ["k8s.f5.com"]
     resources: ["*"]
     verbs: ["*"]
-  # F5 BNK gateway extensions (gateway.k8s.f5net.com)
-  - apiGroups: ["gateway.k8s.f5net.com"]
+  # F5 BNK 2.4.x Gateway & Inference extensions
+  - apiGroups: ["gateway.k8s.f5net.com", "gateway.k8s.f5.com"]
     resources: ["*"]
     verbs: ["*"]
+  - apiGroups: ["inference.k8s.f5.com"]
+    resources: ["f5-epps", "f5-epps/status"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Gateway API + Inference Extension (GIE v1 + x-k8s.io v1alpha1/v1alpha2)
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "gatewayclasses", "httproutes", "grpcroutes", "referencegrants"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["inference.networking.k8s.io", "inference.networking.x-k8s.io"]
+    resources: ["inferencepools", "inferencepoolimports", "inferenceobjectives", "inferencemodelrewrites"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # F5 IPAM (fic.f5.com)
   - apiGroups: ["fic.f5.com"]
     resources: ["*"]
     verbs: ["*"]
-  # Gateway API
-  - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["gateways", "gatewayclasses", "httproutes", "grpcroutes", "referencegrants"]
-    verbs: ["*"]
-  # Core resources
+  # Core resources (secrets narrowed separately; pods/proxy read-only for metrics scraping)
   - apiGroups: [""]
-    resources: ["namespaces", "secrets", "configmaps", "services", "pods", "pods/log", "events", "nodes", "persistentvolumeclaims"]
+    resources: ["namespaces", "serviceaccounts", "configmaps", "services", "endpoints", "pods", "pods/log", "events", "nodes", "persistentvolumeclaims"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Workloads
+  - apiGroups: [""]
+    resources: ["pods/proxy"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "patch"]
+  # Workloads (daemonsets narrowed to read-only)
   - apiGroups: ["apps"]
-    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    resources: ["deployments", "statefulsets", "replicasets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list", "watch"]
   # Batch
   - apiGroups: ["batch"]
     resources: ["jobs", "cronjobs"]
@@ -50,11 +65,14 @@ rules:
   - apiGroups: ["k8s.cni.cncf.io"]
     resources: ["network-attachment-definitions"]
     verbs: ["get", "list", "watch", "create", "update", "delete"]
-  # CRDs (for scanning and cleanup)
+  # CRDs (read-only for scanning)
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
-    verbs: ["get", "list", "watch", "delete"]
-  # RBAC (read-only, for scanning)
+    verbs: ["get", "list", "watch"]
+  # RBAC (namespaced Role/RoleBinding for workload/EPP setup; ClusterRole read-only for scanning)
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles", "clusterrolebindings"]
     verbs: ["get", "list", "watch"]

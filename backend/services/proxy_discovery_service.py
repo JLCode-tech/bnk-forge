@@ -150,6 +150,9 @@ class ProxyDiscoveryService:
             "nginx": self._scan_nginx,
             "haproxy": self._scan_haproxy,
             "f5-bnk": self._scan_f5_bnk,
+            "f5-bnk-epp": self._scan_f5_bnk_epp,
+            "envoy-ai-gateway": self._scan_envoy_ai_gateway,
+            "llm-d-router": self._scan_llm_d_router,
             "nodeport": self._scan_nodeport,
         }
 
@@ -876,20 +879,18 @@ class ProxyDiscoveryService:
             plural="httproutes",
         )
 
-        # Find the best gateway: prefer one whose HTTPRoute backends match the target LLM
+        # Find the best gateway: prefer one whose HTTPRoute Service backendRefs match the target LLM.
+        # Note: InferencePool / F5EPP routes are discovered exclusively as 'f5-bnk-epp' so 'f5-bnk'
+        # always represents the non-EPP baseline arm in A/B comparisons.
         target_svc_name = _extract_svc_name(target.llm_base_url)
         target_svc_ns = target.llm_namespace or "default"
-        # BNK 2.4 routes through an InferencePool fronted by the F5 Endpoint Picker.
-        target_pools = _pools_selecting_service(api_client, custom, target_svc_name, target_svc_ns)
-        # Full target host (before port strip, after scheme strip) — used for VIP-match below.
-        # _extract_svc_name truncates at the first "." which destroys IP addresses; preserve
-        # the full host so "10.0.10.101" is not silently truncated to "10".
         _target_host_raw = (target.llm_base_url or "").split("//", 1)[-1].split(":")[0]
 
         proxy_url = None
         external_url = None
         best_gw_name = None
         best_gw_ns = None
+        best_scheme = "http"
         best_has_routes = False  # Track whether current pick was matched via routes
         gateway_details = []
 
@@ -918,36 +919,20 @@ class ProxyDiscoveryService:
                     }
                 )
 
-            # Check if any HTTPRoute on this gateway has a backendRef to our target LLM
+            # Check if any HTTPRoute on this gateway has a plain Service backendRef to our target LLM
             routes_to_target = _find_routes_to_backend(
                 httproutes,
                 gw_name,
                 gw_ns,
                 target_svc_name,
                 target_svc_ns,
-                frozenset(target_pools),
-            )
-            route_pools = sorted(
-                {
-                    br.get("name", "")
-                    for r in routes_to_target
-                    for rule in r.get("spec", {}).get("rules", [])
-                    for br in rule.get("backendRefs", [])
-                    if br.get("kind") == "InferencePool"
-                }
+                frozenset(),
+                only_service=True,
             )
             route_paths = [
                 {
                     "hostnames": r.get("spec", {}).get("hostnames") or [],
-                    "pool": next(
-                        (
-                            br.get("name")
-                            for rule in r.get("spec", {}).get("rules", [])
-                            for br in rule.get("backendRefs", [])
-                            if br.get("kind") == "InferencePool"
-                        ),
-                        None,
-                    ),
+                    "pool": None,
                 }
                 for r in routes_to_target
             ]
@@ -960,24 +945,25 @@ class ProxyDiscoveryService:
                     "listeners": listener_details,
                     "routes_to_target": len(routes_to_target),
                     "route_names": [r.get("metadata", {}).get("name", "") for r in routes_to_target],
-                    "pools": route_pools,
+                    "pools": [],
                     "route_paths": route_paths,
                 }
             )
 
-            # Build the proxy URL from VIP + first HTTP listener port
+            # Build the proxy URL from VIP + matched listener port & protocol
             if vip and listeners:
-                # Prefer listeners that have routes to our target; fallback to first listener
                 best_port = None
+                chosen_proto = "HTTP"
                 for listener in listeners:
                     l_name = listener.get("name", "")
                     l_port = listener.get("port")
-                    # Check if any route on this listener points to our target
+                    l_proto = str(listener.get("protocol") or "HTTP").upper()
                     for route in routes_to_target:
                         for parent in route.get("spec", {}).get("parentRefs", []):
                             section = parent.get("sectionName")
                             if section is None or section == l_name:
                                 best_port = l_port
+                                chosen_proto = l_proto
                                 break
                         if best_port:
                             break
@@ -986,20 +972,22 @@ class ProxyDiscoveryService:
 
                 if best_port is None and listeners:
                     best_port = listeners[0].get("port", 80)
+                    chosen_proto = str(listeners[0].get("protocol") or "HTTP").upper()
 
-                gw_proxy_url = f"http://{vip}:{best_port}"
+                scheme = "https" if chosen_proto in ("HTTPS", "TLS") else "http"
+                gw_proxy_url = f"{scheme}://{vip}:{best_port}"
                 gw_external_url = gw_proxy_url  # VIP is externally reachable
 
                 # Primary match: an HTTPRoute backendRef points to our LLM service.
-                # This is the highest-confidence path and takes priority.
                 if routes_to_target and not best_has_routes:
                     proxy_url = gw_proxy_url
                     external_url = gw_external_url
                     best_gw_name = gw_name
                     best_gw_ns = gw_ns
+                    best_scheme = scheme
                     best_has_routes = True
                     logger.info(
-                        "F5 BNK discovery: selected gateway '%s/%s' (VIP %s) — has route to target LLM '%s.%s'",
+                        "F5 BNK discovery: selected gateway '%s/%s' (VIP %s) — has Service route to target LLM '%s.%s'",
                         gw_ns,
                         gw_name,
                         vip,
@@ -1007,14 +995,6 @@ class ProxyDiscoveryService:
                         target_svc_ns,
                     )
                 elif not routes_to_target:
-                    # VIP-match fallback: when the target's llm_base_url is an IP
-                    # literal that equals this gateway's VIP, the BNK front-end IS
-                    # the proxy endpoint — no HTTPRoute backendRef is expected because
-                    # awsbnkctl registers the target with only llm_base_url="http://<VIP>".
-                    # This path is additive and only reached for IP-literal targets.
-                    # NOTE: we compare against _target_host_raw (the full host, e.g. "10.0.10.101")
-                    # rather than target_svc_name which _extract_svc_name truncates at the first "."
-                    # (turning "10.0.10.101" into "10" — structurally unable to match a VIP).
                     target_is_ip = False
                     try:
                         ipaddress.ip_address(_target_host_raw)
@@ -1027,6 +1007,7 @@ class ProxyDiscoveryService:
                         external_url = gw_external_url
                         best_gw_name = gw_name
                         best_gw_ns = gw_ns
+                        best_scheme = scheme
                         best_has_routes = True
                         logger.info(
                             "F5 BNK discovery: selected gateway '%s/%s' via VIP-match "
@@ -1045,10 +1026,6 @@ class ProxyDiscoveryService:
                             target_svc_ns,
                         )
 
-        # Only mark as found if a gateway actually routes to this target's LLM.
-        # F5 BNK infra may exist on the cluster, but if no gateway has an
-        # HTTPRoute with a backendRef to our LLM service, it's not a valid
-        # proxy for this specific target.
         if not best_has_routes:
             logger.info(
                 "F5 BNK discovery: infra found (%d GatewayClasses, %d gateways, %d pods) "
@@ -1066,9 +1043,13 @@ class ProxyDiscoveryService:
                     "gateway_classes": [gc.get("metadata", {}).get("name") for gc in f5_gc],
                     "gateways": gateway_details,
                     "pod_count": len(bnk_pods),
-                    "reason": f"No F5 gateway has an HTTPRoute to {target_svc_name}.{target_svc_ns}",
+                    "reason": f"No F5 gateway has a non-EPP Service HTTPRoute to {target_svc_name}.{target_svc_ns}",
                 },
             )
+
+        routing_info: dict[str, Any] = _f5_bnk_routing_info(gateway_details, best_gw_name, best_gw_ns, {})
+        if best_scheme == "https":
+            routing_info["tls"] = True
 
         return ProxyDiscoveryResult(
             "f5-bnk",
@@ -1081,9 +1062,215 @@ class ProxyDiscoveryService:
                 "gateways": gateway_details,
                 "pod_count": len(bnk_pods),
                 "matched_gateway": best_gw_name,
-                "routing_info": _f5_bnk_routing_info(gateway_details, best_gw_name, best_gw_ns, target_pools),
+                "routing_info": routing_info,
             },
         )
+
+    def _scan_f5_bnk_epp(
+        self,
+        api_client: k8s_client.ApiClient,
+        target: BenchmarkTarget,
+    ) -> ProxyDiscoveryResult:
+        """Detect BNK 2.4.3 F5 Endpoint Picker (F5EPP + InferencePool) routes to this target."""
+        custom = k8s_client.CustomObjectsApi(api_client)
+        gateway_classes = _safe_list_cluster_custom(
+            custom, group="gateway.networking.k8s.io", version="v1", plural="gatewayclasses"
+        )
+        f5_gc = [
+            gc
+            for gc in gateway_classes
+            if isinstance(gc, dict)
+            and any(
+                m in ((gc.get("spec") or {}).get("controllerName") or "").lower()
+                for m in ("f5", "bigip", "bnk", "cne")
+            )
+        ]
+        if not f5_gc:
+            return ProxyDiscoveryResult("f5-bnk-epp")
+
+        target_svc_name = _extract_svc_name(target.llm_base_url or "")
+        target_svc_ns = target.llm_namespace or "default"
+        target_pools = _pools_selecting_service(api_client, custom, target_svc_name, target_svc_ns)
+        if not target_pools:
+            return ProxyDiscoveryResult(
+                "f5-bnk-epp",
+                found=False,
+                details={"reason": f"No InferencePool selects pods of {target_svc_name}.{target_svc_ns}"},
+            )
+
+        gateways = _safe_list_all_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="gateways")
+        httproutes = _safe_list_all_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="httproutes")
+        f5_gc_names = {(gc.get("metadata") or {}).get("name") for gc in f5_gc}
+        f5_gateways = [
+            gw for gw in gateways if isinstance(gw, dict) and (gw.get("spec") or {}).get("gatewayClassName") in f5_gc_names
+        ]
+
+        for gw in f5_gateways:
+            gw_name = (gw.get("metadata") or {}).get("name", "")
+            gw_ns = (gw.get("metadata") or {}).get("namespace", "")
+            listeners = (gw.get("spec") or {}).get("listeners") or []
+            addrs = ((gw.get("status") or {}).get("addresses") or []) or ((gw.get("spec") or {}).get("addresses") or [])
+            vip = addrs[0].get("value") if addrs and isinstance(addrs[0], dict) else None
+            if not vip or not listeners:
+                continue
+
+            epp_routes = _find_routes_to_backend(
+                httproutes, gw_name, gw_ns, target_svc_name, target_svc_ns, frozenset(target_pools), only_pool=True
+            )
+            if not epp_routes:
+                continue
+
+            # Prefer route backed by an InferencePool that has a bound F5EPP
+            chosen_route = epp_routes[0]
+            chosen_pool = None
+            for r in epp_routes:
+                for rule in (r.get("spec") or {}).get("rules") or []:
+                    for br in rule.get("backendRefs") or []:
+                        if br.get("kind") == "InferencePool" and br.get("name") in target_pools:
+                            chosen_pool = br.get("name")
+                            if target_pools.get(chosen_pool):
+                                chosen_route = r
+                                break
+
+            l0 = listeners[0] if isinstance(listeners[0], dict) else {}
+            port = l0.get("port", 80)
+            proto = str(l0.get("protocol") or "HTTP").upper()
+            for listener in listeners:
+                if not isinstance(listener, dict):
+                    continue
+                for parent in (chosen_route.get("spec") or {}).get("parentRefs") or []:
+                    sec = parent.get("sectionName")
+                    if sec is None or sec == listener.get("name"):
+                        port = listener.get("port", port)
+                        proto = str(listener.get("protocol") or "HTTP").upper()
+                        break
+
+            scheme = "https" if proto in ("HTTPS", "TLS") else "http"
+            url = f"{scheme}://{vip}:{port}"
+            epp_name = target_pools.get(chosen_pool or "")
+            info: dict[str, Any] = {
+                "epp": (
+                    f"F5 Endpoint Picker (F5EPP {epp_name}, InferencePool {chosen_pool})"
+                    if epp_name
+                    else f"InferencePool {chosen_pool}"
+                ),
+            }
+            hostnames = (chosen_route.get("spec") or {}).get("hostnames") or []
+            if hostnames:
+                info["host_header"] = hostnames[0]
+            if scheme == "https":
+                info["tls"] = True
+
+            return ProxyDiscoveryResult(
+                "f5-bnk-epp",
+                found=True,
+                proxy_url=url,
+                external_url=url,
+                namespace=target_svc_ns,
+                details={
+                    "matched_gateway": gw_name,
+                    "inference_pool": chosen_pool,
+                    "f5_epp": epp_name,
+                    "routing_info": info,
+                },
+            )
+
+        return ProxyDiscoveryResult(
+            "f5-bnk-epp",
+            found=False,
+            details={"reason": f"No F5 Gateway HTTPRoute targets an InferencePool for {target_svc_name}.{target_svc_ns}"},
+        )
+
+    def _scan_envoy_ai_gateway(
+        self,
+        api_client: k8s_client.ApiClient,
+        target: BenchmarkTarget,
+    ) -> ProxyDiscoveryResult:
+        """Detect Envoy AI Gateway (aigateway.envoyproxy.io) routing to this target."""
+        apps = k8s_client.AppsV1Api(api_client)
+        custom = k8s_client.CustomObjectsApi(api_client)
+        deploys = _safe_list_namespaced_deployments(apps, "envoy-ai-gateway-system")
+        if not deploys:
+            return ProxyDiscoveryResult("envoy-ai-gateway")
+
+        target_svc_name = _extract_svc_name(target.llm_base_url or "")
+        target_svc_ns = target.llm_namespace or "default"
+        target_pools = _pools_selecting_service(api_client, custom, target_svc_name, target_svc_ns)
+        ai_routes = _safe_list_all_custom(
+            custom, group="aigateway.envoyproxy.io", version="v1alpha1", plural="aigatewayroutes"
+        )
+        matched = False
+        for r in ai_routes:
+            if not isinstance(r, dict) or (r.get("metadata") or {}).get("namespace") != target_svc_ns:
+                continue
+            for rule in (r.get("spec") or {}).get("rules") or []:
+                for br in rule.get("backendRefs") or []:
+                    bname = br.get("name", "")
+                    if bname == target_svc_name or bname in target_pools:
+                        matched = True
+                        break
+        if not matched:
+            return ProxyDiscoveryResult("envoy-ai-gateway", found=False)
+
+        core = k8s_client.CoreV1Api(api_client)
+        proxy_url, external_url = self._find_proxy_service(
+            core, "envoy-gateway-system", label_selector="app.kubernetes.io/component=proxy"
+        )
+        return ProxyDiscoveryResult(
+            "envoy-ai-gateway",
+            found=bool(proxy_url),
+            proxy_url=proxy_url,
+            external_url=external_url,
+            namespace="envoy-ai-gateway-system",
+            details={"routing_info": {"epp": "Envoy AI Gateway"}},
+        )
+
+    def _scan_llm_d_router(
+        self,
+        api_client: k8s_client.ApiClient,
+        target: BenchmarkTarget,
+    ) -> ProxyDiscoveryResult:
+        """Detect llm-d-router (agentgateway + GAIE InferencePool) routing to this target."""
+        custom = k8s_client.CustomObjectsApi(api_client)
+        gateway_classes = _safe_list_cluster_custom(
+            custom, group="gateway.networking.k8s.io", version="v1", plural="gatewayclasses"
+        )
+        agw_gc = {
+            (gc.get("metadata") or {}).get("name")
+            for gc in gateway_classes
+            if isinstance(gc, dict) and "agentgateway" in ((gc.get("spec") or {}).get("controllerName") or "").lower()
+        }
+        if not agw_gc:
+            return ProxyDiscoveryResult("llm-d-router")
+
+        target_svc_name = _extract_svc_name(target.llm_base_url or "")
+        target_svc_ns = target.llm_namespace or "default"
+        target_pools = _pools_selecting_service(api_client, custom, target_svc_name, target_svc_ns)
+        if not target_pools:
+            return ProxyDiscoveryResult("llm-d-router", found=False)
+
+        gateways = _safe_list_all_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="gateways")
+        httproutes = _safe_list_all_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="httproutes")
+        for gw in gateways:
+            if not isinstance(gw, dict) or (gw.get("spec") or {}).get("gatewayClassName") not in agw_gc:
+                continue
+            gw_name = (gw.get("metadata") or {}).get("name", "")
+            gw_ns = (gw.get("metadata") or {}).get("namespace", "")
+            routes = _find_routes_to_backend(
+                httproutes, gw_name, gw_ns, target_svc_name, target_svc_ns, frozenset(target_pools), only_pool=True
+            )
+            if routes:
+                core = k8s_client.CoreV1Api(api_client)
+                proxy_url, external_url = self._find_service_by_name_pattern(core, gw_name, namespace=gw_ns)
+                return ProxyDiscoveryResult(
+                    "llm-d-router",
+                    found=bool(proxy_url),
+                    proxy_url=proxy_url,
+                    external_url=external_url,
+                    namespace=gw_ns,
+                    details={"routing_info": {"epp": "llm-d-router (precise prefix-cache scorer)"}},
+                )
+        return ProxyDiscoveryResult("llm-d-router", found=False)
 
     def _scan_nodeport(
         self,
@@ -1565,7 +1752,8 @@ def _safe_list_cluster_custom(
             plural=plural,
             _request_timeout=10,
         )
-        return resp.get("items", [])
+        items = resp.get("items", []) if isinstance(resp, dict) else []
+        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
     except ApiException as e:
         if e.status == 404:
             return []  # CRD not installed
@@ -1591,7 +1779,8 @@ def _safe_list_all_custom(
             plural=plural,
             _request_timeout=10,
         )
-        return resp.get("items", [])
+        items = resp.get("items", []) if isinstance(resp, dict) else []
+        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
     except ApiException as e:
         if e.status == 404:
             return []
@@ -1636,20 +1825,18 @@ def _find_routes_to_backend(
     target_svc_name: str,
     target_svc_ns: str,
     target_pools: frozenset[str] = frozenset(),
+    *,
+    only_service: bool = False,
+    only_pool: bool = False,
 ) -> list[dict]:
-    """Find HTTPRoutes that reference a gateway AND have a backendRef to the target service.
-
-    Same matching logic as topology.py _match_routes_to_listener, but also
-    checks backendRefs to find routes that actually route to our LLM service:
-    the Service itself, or an InferencePool in ``target_pools`` (pools in the
-    Service's namespace that select its pods, see ``_pools_selecting_service``).
-    """
+    """Find HTTPRoutes that reference a gateway AND have a backendRef to the target service or InferencePool."""
     matched = []
     for route in httproutes:
+        if not isinstance(route, dict):
+            continue
         route_spec = route.get("spec", {})
         route_ns = route.get("metadata", {}).get("namespace", "")
 
-        # Check parentRefs — does this route attach to our gateway?
         parents_match = False
         for parent in route_spec.get("parentRefs", []):
             parent_ns = parent.get("namespace", route_ns)
@@ -1660,18 +1847,22 @@ def _find_routes_to_backend(
         if not parents_match:
             continue
 
-        # Check backendRefs — does any rule route to our target LLM service?
         for rule in route_spec.get("rules", []):
             for br in rule.get("backendRefs", []):
+                br_kind = br.get("kind") or "Service"
+                if only_service and br_kind == "InferencePool":
+                    continue
+                if only_pool and br_kind != "InferencePool":
+                    continue
                 br_name = br.get("name", "")
                 br_ns = br.get("namespace", route_ns)
-                wanted = target_pools if br.get("kind") == "InferencePool" else {target_svc_name}
+                wanted = target_pools if br_kind == "InferencePool" else {target_svc_name}
                 if br_name in wanted and br_ns == target_svc_ns:
                     matched.append(route)
                     break
             else:
                 continue
-            break  # Found a match in this route, move to next route
+            break
 
     return matched
 
@@ -2053,27 +2244,40 @@ def _pools_selecting_service(
 ) -> dict[str, str | None]:
     """InferencePools in ``namespace`` that select the pods of Service ``svc_name``.
 
-    Maps each pool name to the F5EPP serving it (BNK 2.4's F5 Endpoint Picker),
-    or None. A pool selects the Service's pods when its matchLabels are a subset
-    of the Service selector.
+    Scans both ``inference.networking.k8s.io/v1`` and ``inference.networking.x-k8s.io/v1alpha1|v1alpha2``
+    and maps each pool name to the BNK 2.4 ``F5EPP`` serving it (or None).
     """
     try:
         svc = k8s_client.CoreV1Api(api_client).read_namespaced_service(svc_name, namespace, _request_timeout=10)
     except Exception:
         return {}
-    selector = (svc.spec.selector or {}) if svc.spec else {}
-    pools = {}
-    for pool in _safe_list_all_custom(
-        custom, group="inference.networking.k8s.io", version="v1", plural="inferencepools"
+    raw_svc_sel = (svc.spec.selector or {}) if getattr(svc, "spec", None) else {}
+    if not isinstance(raw_svc_sel, dict) or not raw_svc_sel:
+        return {}
+    selector = {str(k): str(v) for k, v in raw_svc_sel.items()}
+
+    pools: dict[str, str | None] = {}
+    for group, version in (
+        ("inference.networking.k8s.io", "v1"),
+        ("inference.networking.x-k8s.io", "v1alpha2"),
+        ("inference.networking.x-k8s.io", "v1alpha1"),
     ):
-        meta = pool.get("metadata", {})
-        labels = ((pool.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
-        if meta.get("namespace") == namespace and labels and labels.items() <= selector.items():
-            pools[meta.get("name", "")] = None
+        for pool in _safe_list_all_custom(custom, group=group, version=version, plural="inferencepools"):
+            meta = pool.get("metadata") or {}
+            if meta.get("namespace") != namespace:
+                continue
+            raw_sel = (pool.get("spec") or {}).get("selector") or {}
+            if not isinstance(raw_sel, dict):
+                continue
+            labels = raw_sel.get("matchLabels") if isinstance(raw_sel.get("matchLabels"), dict) else raw_sel
+            str_labels = {str(k): str(v) for k, v in labels.items() if isinstance(v, (str, int, bool))}
+            if str_labels and str_labels.items() <= selector.items():
+                pools.setdefault(meta.get("name", ""), None)
+
     for epp in _safe_list_all_custom(custom, group="inference.k8s.f5.com", version="v1alpha1", plural="f5-epps"):
-        pool = ((epp.get("spec") or {}).get("poolRef") or {}).get("name")
-        if epp.get("metadata", {}).get("namespace") == namespace and pool in pools:
-            pools[pool] = epp["metadata"].get("name")
+        pool_name = ((epp.get("spec") or {}).get("poolRef") or {}).get("name")
+        if (epp.get("metadata") or {}).get("namespace") == namespace and pool_name in pools:
+            pools[pool_name] = (epp.get("metadata") or {}).get("name")
     return pools
 
 

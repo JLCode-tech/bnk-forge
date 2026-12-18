@@ -9,12 +9,11 @@ Helm operations shell out to the helm CLI.
 """
 
 import asyncio
+import ipaddress
 import logging
 import os
-import subprocess
-import json
-import time
-from typing import Any, Callable, Coroutine, Dict, List, Optional
+from typing import Any, Callable, Coroutine, Dict, Optional
+from urllib.parse import urlparse
 
 import re
 
@@ -72,6 +71,146 @@ def _validate_cli_arg(name: str, value: Optional[str]) -> None:
 
 
 _HELM_TIMEOUT_RE = re.compile(r"^\d+[smh](\d+[smh])*$")
+_K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
+_HELM_REPO_CHART_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+ALLOWED_MANIFEST_KINDS = frozenset({
+    "Namespace",
+    "ServiceAccount",
+    "Role",
+    "RoleBinding",
+    "ConfigMap",
+    "Secret",
+    "Service",
+    "PersistentVolumeClaim",
+    "Deployment",
+    "StatefulSet",
+    "Pod",
+    "Job",
+    "GatewayClass",
+    "Gateway",
+    "HTTPRoute",
+    "GRPCRoute",
+    "ReferenceGrant",
+    "L4Route",
+    "AppPolicy",
+    "GatewaySettings",
+    "AIGateway",
+    "AIGatewayProfile",
+    "AITenant",
+    "AIProvider",
+    "AIModel",
+    "F5EPP",
+    "InferencePool",
+    "InferencePoolImport",
+    "InferenceObjective",
+    "InferenceModelRewrite",
+    "CNEInstance",
+    "F5SPKIngressTCP",
+    "F5SPKIngressUDP",
+    "F5SPKVlan",
+    "F5SPKStaticRoute",
+    "F5BigDnsCache",
+    "Infra",
+    "Certificate",
+    "Issuer",
+    "ClusterIssuer",
+    "NetworkAttachmentDefinition",
+    "EnvoyProxy",
+    "ClientTrafficPolicy",
+    "BackendTrafficPolicy",
+    "AgentgatewayParameters",
+})
+
+FORBIDDEN_MANIFEST_NAMESPACES = frozenset({
+    "kube-system",
+    "kube-public",
+    "kube-node-lease",
+})
+
+
+def _validate_manifest_security(manifest: Dict[str, Any], ns: str) -> None:
+    """Enforce kind allowlist, namespace guard, and baseline PodSecurity checks."""
+    kind = str(manifest.get("kind") or "")
+    if kind not in ALLOWED_MANIFEST_KINDS:
+        raise ValueError(f"Disallowed manifest kind '{kind}'")
+
+    if kind != "Namespace":
+        if not ns or ns in FORBIDDEN_MANIFEST_NAMESPACES or ns.startswith("openshift-"):
+            raise ValueError(f"Manifest namespace '{ns}' is forbidden")
+        if not _K8S_NAME_RE.match(ns):
+            raise ValueError(f"Invalid namespace '{ns}'")
+
+    spec = manifest.get("spec") or {}
+    pod_spec = None
+    if kind == "Pod":
+        pod_spec = spec
+    elif kind in ("Deployment", "StatefulSet", "Job"):
+        pod_spec = ((spec.get("template") or {}).get("spec")) or {}
+
+    if isinstance(pod_spec, dict):
+        for flag in ("hostNetwork", "hostPID", "hostIPC"):
+            if pod_spec.get(flag) is True:
+                raise ValueError(f"PodSecurity violation: {flag}=true is forbidden")
+        for vol in pod_spec.get("volumes") or []:
+            if isinstance(vol, dict) and "hostPath" in vol:
+                raise ValueError("PodSecurity violation: hostPath volumes are forbidden")
+        containers = list(pod_spec.get("containers") or []) + list(pod_spec.get("initContainers") or [])
+        for ctr in containers:
+            if not isinstance(ctr, dict):
+                continue
+            sc = ctr.get("securityContext") or {}
+            if sc.get("privileged") is True:
+                raise ValueError("PodSecurity violation: privileged container is forbidden")
+            if sc.get("allowPrivilegeEscalation") is True:
+                raise ValueError("PodSecurity violation: allowPrivilegeEscalation=true is forbidden")
+
+
+def _validate_ssrf_host(host: str, field_name: str) -> None:
+    """Reject loopback, link-local/metadata, cluster-internal, or userinfo hosts."""
+    h = (host or "").strip().lower()
+    if not h or "@" in h or ".." in h:
+        raise ValueError(f"Invalid {field_name}: '{host}'")
+    if h in ("localhost", "metadata.google.internal") or h.endswith((".svc", ".cluster.local", ".internal")):
+        raise ValueError(f"Disallowed internal host in {field_name}: '{host}'")
+    try:
+        ip = ipaddress.ip_address(h)
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ValueError(f"Disallowed IP in {field_name}: '{host}'")
+    except ValueError as exc:
+        if "Disallowed" in str(exc):
+            raise
+
+
+def _validate_helm_chart_ref(chart_ref: str) -> None:
+    """Allow only oci://, https://, or <repo>/<chart> references; reject SSRF/file paths."""
+    _validate_cli_arg("chart_ref", chart_ref)
+    if any(ch.isspace() for ch in chart_ref) or "@" in chart_ref or ".." in chart_ref:
+        raise ValueError(f"Invalid chart_ref '{chart_ref}'")
+    if "://" in chart_ref:
+        parsed = urlparse(chart_ref)
+        if parsed.scheme not in ("oci", "https"):
+            raise ValueError(f"Disallowed chart_ref scheme '{parsed.scheme}': only oci:// or https:// permitted")
+        if parsed.username or parsed.password or not parsed.hostname:
+            raise ValueError(f"Invalid chart_ref URL '{chart_ref}'")
+        _validate_ssrf_host(parsed.hostname, "chart_ref")
+        return
+    if chart_ref.startswith(("/", "./")) or not _HELM_REPO_CHART_RE.match(chart_ref):
+        raise ValueError(f"Invalid chart_ref '{chart_ref}': expected oci://, https://, or <repo>/<chart>")
+
+
+def _validate_helm_registry_url(login_url: str) -> None:
+    """Validate registry login host/URL against SSRF and scheme abuse."""
+    _validate_cli_arg("registry_url", login_url)
+    if not login_url or any(ch.isspace() for ch in login_url) or "@" in login_url or ".." in login_url:
+        raise ValueError(f"Invalid registry_url '{login_url}'")
+    if "://" in login_url:
+        parsed = urlparse(login_url)
+        if parsed.scheme != "https":
+            raise ValueError(f"Disallowed registry_url scheme '{parsed.scheme}'")
+        _validate_ssrf_host(parsed.hostname or "", "registry_url")
+    else:
+        _validate_ssrf_host(login_url.split("/")[0].split(":")[0], "registry_url")
 
 
 def _validate_helm_timeout(value: Optional[str]) -> None:
@@ -144,8 +283,9 @@ class CommandHandlers:
                 await on_output(f"Applying {kind}/{name} in {ns}...")
 
             try:
-                # Ensure namespace is set
-                if "namespace" not in manifest.get("metadata", {}):
+                _validate_manifest_security(manifest, ns)
+                # Ensure namespace is set on namespaced kinds
+                if kind != "Namespace" and "namespace" not in manifest.get("metadata", {}):
                     manifest.setdefault("metadata", {})["namespace"] = default_ns
 
                 # Server-side apply
@@ -307,7 +447,7 @@ class CommandHandlers:
             return {"success": False, "error_message": "chart_ref and release_name are required"}
 
         # Validate all values that will be interpolated into CLI commands
-        _validate_cli_arg("chart_ref", chart_ref)
+        _validate_helm_chart_ref(chart_ref)
         _validate_cli_arg("release_name", release_name)
         _validate_cli_arg("namespace", namespace)
         _validate_cli_arg("version", version)
@@ -316,7 +456,7 @@ class CommandHandlers:
         # OCI registry login if needed
         if registry_auth:
             login_url = registry_auth.get("url", "")
-            _validate_cli_arg("registry_url", login_url)
+            _validate_helm_registry_url(login_url)
             _validate_cli_arg("registry_username", registry_auth.get("username"))
 
             if on_output:
@@ -342,7 +482,7 @@ class CommandHandlers:
                     "error_message": f"Helm registry login failed: {stderr.decode()}",
                 }
             if on_output:
-                await on_output(f"  ✓ Registry login successful")
+                await on_output("  ✓ Registry login successful")
 
         # Write values to temp file
         import tempfile
@@ -708,6 +848,8 @@ class CommandHandlers:
           api_version: str    — optional API version
         """
         kind = payload.get("kind", "pods")
+        if kind in ("pods/metrics", "pod_metrics"):
+            return await self.scrape_pod_metrics(payload, on_output)
         namespace = payload.get("namespace", "")
         label_selector = payload.get("label_selector", "")
 
@@ -776,6 +918,59 @@ class CommandHandlers:
 
             return {"success": True, "logs": logs, "lines": len(logs.splitlines())}
 
+        except Exception as e:
+            return {"success": False, "error_message": str(e)}
+
+    # ------------------------------------------------------------------
+    # scrape_pod_metrics — narrow Prometheus /metrics proxy read
+    # ------------------------------------------------------------------
+
+    async def scrape_pod_metrics(
+        self,
+        payload: Dict[str, Any],
+        on_output: Optional[OutputCallback] = None,
+    ) -> Dict[str, Any]:
+        """Scrape read-only Prometheus /metrics from workload pods via pods/proxy."""
+        namespace = str(payload.get("namespace") or "default").strip()
+        pod_name = str(payload.get("pod_name") or "").strip()
+        label_selector = str(payload.get("label_selector") or "").strip()
+        port = payload.get("port", 8000)
+
+        if not namespace or namespace in FORBIDDEN_MANIFEST_NAMESPACES or namespace.startswith("openshift-"):
+            return {"success": False, "error_message": f"Disallowed namespace '{namespace}'"}
+        if not _K8S_NAME_RE.match(namespace):
+            return {"success": False, "error_message": f"Invalid namespace '{namespace}'"}
+        try:
+            port_num = int(port)
+            if not (1 <= port_num <= 65535):
+                raise ValueError("port out of range")
+        except (TypeError, ValueError):
+            return {"success": False, "error_message": f"Invalid port '{port}'"}
+
+        api = await self._get_api()
+        try:
+            if pod_name:
+                if not _K8S_NAME_RE.match(pod_name):
+                    return {"success": False, "error_message": f"Invalid pod_name '{pod_name}'"}
+                pods = await api.async_get("pods", pod_name, namespace=namespace)
+            elif label_selector:
+                pods = await api.async_get("pods", namespace=namespace, label_selector=label_selector)
+            else:
+                return {"success": False, "error_message": "pod_name or label_selector is required"}
+
+            metrics_by_pod: Dict[str, Dict[str, Any]] = {}
+            for p in (pods or []):
+                p_name = p.metadata.get("name", "")
+                if not p_name or p.status.get("phase") != "Running":
+                    continue
+                url_path = f"/api/v1/namespaces/{namespace}/pods/{p_name}:{port_num}/proxy/metrics"
+                async with api.call_api("GET", url=url_path) as resp:
+                    resp.raise_for_status()
+                    metrics_by_pod[p_name] = {
+                        "metrics": resp.text,
+                        "node": p.spec.get("nodeName"),
+                    }
+            return {"success": True, "pods": metrics_by_pod, "count": len(metrics_by_pod)}
         except Exception as e:
             return {"success": False, "error_message": str(e)}
 

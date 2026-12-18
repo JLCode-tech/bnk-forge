@@ -14,10 +14,153 @@ Covers:
   - Comparison and summary
 """
 
+import ipaddress
+import os
+import re
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,253}[A-Za-z0-9])?$")
+_DEPLOYABLE_PROXY_TYPES: frozenset[str] = frozenset(
+    {"envoy", "nginx", "haproxy", "f5-bnk-epp", "envoy-ai-gateway", "llm-d-router"}
+)
+_BLOCKED_TARGET_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "host.docker.internal",
+        "gateway.docker.internal",
+        "metadata.google.internal",
+        "metadata",
+        "docker-socket-proxy",
+        "bnk-forge",
+        "bnk-forge-backend",
+        "bnk-forge-frontend",
+        "redis",
+        "postgres",
+        "celery-worker",
+        "kubernetes.default",
+        "kubernetes.default.svc",
+        "kubernetes.default.svc.cluster.local",
+    }
+)
+_DEFAULT_BLOCKED_CIDRS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("172.17.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+
+
+def _validate_safe_host(value: str | None) -> str | None:
+    if value is None:
+        return None
+    v = value.strip()
+    if not v:
+        raise ValueError("Host value must not be empty")
+    if len(v) > 255 or any(ch.isspace() for ch in v):
+        raise ValueError(f"Invalid host value: {value!r}")
+    try:
+        ipaddress.ip_address(v)
+        return v
+    except ValueError:
+        pass
+    if not _SAFE_HOST_RE.match(v) or ".." in v:
+        raise ValueError(f"Invalid hostname or IP address: {value!r}")
+    return v
+
+
+def _validate_tool_aiperf(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if value != "aiperf":
+        raise ValueError(f"Unsupported benchmark tool {value!r}; only 'aiperf' is supported.")
+    return value
+
+
+def validate_benchmark_target_url(url: str) -> str:
+    """Validate benchmark/proxy/trace target URLs against SSRF to loopback, IMDS, and Forge internals."""
+    if not url or not isinstance(url, str):
+        raise ValueError("Target URL must be a non-empty string")
+    raw = url.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ValueError("Target URL must not contain whitespace or control characters")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Target URL scheme must be http or https (got {parsed.scheme!r})")
+    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
+        raise ValueError("Target URL must not contain userinfo credentials")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Target URL must include a valid hostname or IP")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Target URL has an invalid port: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Target URL port must be between 1 and 65535 (got {port})")
+
+    if (
+        host in _BLOCKED_TARGET_HOSTNAMES
+        or host.endswith(".localhost")
+        or host.endswith(".docker.internal")
+        or host.startswith("bnk-forge-")
+        or host.startswith("bnk-forge.")
+    ):
+        raise ValueError(f"Target URL host {host!r} is forbidden (loopback/internal service)")
+
+    ext_url = os.environ.get("FORGE_EXTERNAL_URL", "").strip()
+    if ext_url:
+        ext_parsed = urlparse(ext_url)
+        ext_host = (ext_parsed.hostname or "").strip().lower()
+        ext_port = ext_parsed.port or (443 if ext_parsed.scheme == "https" else 80)
+        eff_port = port or (443 if parsed.scheme == "https" else 80)
+        if ext_host and host == ext_host and eff_port == ext_port:
+            raise ValueError("Target URL must not point to Forge's own external endpoint")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return raw
+
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        raise ValueError(f"Target URL IP {host!r} is forbidden (loopback/link-local/metadata)")
+
+    extra_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = list(_DEFAULT_BLOCKED_CIDRS)
+    for env_name in ("ARTIFACT_NETWORK_SUBNET", "SOCKET_PROXY_NETWORK_SUBNET", "FORGE_SSRF_BLOCKED_CIDRS"):
+        raw_cidrs = os.environ.get(env_name, "")
+        for item in raw_cidrs.split(","):
+            cidr = item.strip()
+            if not cidr:
+                continue
+            try:
+                extra_cidrs.append(ipaddress.ip_network(cidr, strict=False))
+            except ValueError:
+                continue
+
+    for net in extra_cidrs:
+        if ip.version == net.version and ip in net:
+            raise ValueError(f"Target URL IP {host!r} falls within forbidden network {net}")
+
+    return raw
+
+
+def _validate_config_json_urls(v: dict | None) -> dict | None:
+    if v is None:
+        return None
+    for key in ("url", "base_url", "trace_url"):
+        val = v.get(key)
+        if isinstance(val, str) and val.strip():
+            validate_benchmark_target_url(val)
+    return v
 
 # =============================================================================
 # Result Ingestion — what aiperf CLI pushes via ForgeCollector.push_result()
@@ -106,8 +249,20 @@ class BenchmarkConfigCreate(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=255)
     description: str | None = None
-    tool: str = Field(default="aiperf", description="Benchmark tool: aiperf | llm-bench")
+    tool: str = Field(default="aiperf", description="Benchmark tool: aiperf")
+    project_id: int | None = None
+    cluster_id: int | None = None
     config_json: dict = Field(..., description="Full RunConfig as JSON")
+
+    @field_validator("tool")
+    @classmethod
+    def check_tool(cls, v: str) -> str:
+        return _validate_tool_aiperf(v) or "aiperf"
+
+    @field_validator("config_json")
+    @classmethod
+    def check_config_urls(cls, v: dict) -> dict:
+        return _validate_config_json_urls(v) or {}
 
 
 class BenchmarkConfigUpdate(BaseModel):
@@ -116,7 +271,19 @@ class BenchmarkConfigUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
     tool: str | None = None
+    project_id: int | None = None
+    cluster_id: int | None = None
     config_json: dict | None = None
+
+    @field_validator("tool")
+    @classmethod
+    def check_tool(cls, v: str | None) -> str | None:
+        return _validate_tool_aiperf(v)
+
+    @field_validator("config_json")
+    @classmethod
+    def check_config_urls(cls, v: dict | None) -> dict | None:
+        return _validate_config_json_urls(v)
 
 
 class BenchmarkConfigResponse(BaseModel):
@@ -126,6 +293,10 @@ class BenchmarkConfigResponse(BaseModel):
     name: str
     description: str | None
     tool: str
+    project_id: int | None = None
+    project_name: str | None = None
+    cluster_id: int | None = None
+    cluster_name: str | None = None
     config_json: dict
     created_by: str | None
     created_at: datetime
@@ -152,6 +323,16 @@ class BenchmarkRunCreate(BaseModel):
     tags: dict | None = None
     config_snapshot: dict | None = None  # RunConfig JSON if not using saved config
 
+    @field_validator("tool")
+    @classmethod
+    def check_tool(cls, v: str) -> str:
+        return _validate_tool_aiperf(v) or "aiperf"
+
+    @field_validator("base_url")
+    @classmethod
+    def check_base_url(cls, v: str) -> str:
+        return validate_benchmark_target_url(v)
+
 
 class BenchmarkRunResponse(BaseModel):
     """Response for a benchmark run (list view)."""
@@ -166,13 +347,18 @@ class BenchmarkRunResponse(BaseModel):
     config_id: int | None
     agent_id: int | None
     target_id: int | None
+    cluster_id: int | None = None
     cluster_name: str | None = None
+    project_id: int | None = None
+    project_name: str | None = None
     proxy_deployment_id: int | None
     scenario_key: str | None = None
     variant_label: str | None = None
     status: str
     error_message: str | None
     is_baseline: bool = False
+    is_simulated_gpu: bool = False
+    kv_cache_hit_rate_delta: float | None = None
     # Baseline reference for this run's (target_id, scenario_key, config_id, proxy, variant_label) context —
     # populated only when a different run holds the baseline. Frontend badge logic
     # (isRegression in benchmark-utils.tsx) diffs against these.
@@ -243,7 +429,7 @@ class BenchmarkAgentUpdate(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    name: str | None = Field(None, min_length=1, max_length=255)
+    name: str | None = Field(None, min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._-]+$")
     hostname: str | None = None
     ip_address: str | None = None
     host_ip: str | None = None
@@ -252,6 +438,11 @@ class BenchmarkAgentUpdate(BaseModel):
     infra: str | None = None
     tags: dict | None = None
     capabilities: dict | None = None
+
+    @field_validator("host_ip", "ip_address", "hostname")
+    @classmethod
+    def check_host_fields(cls, v: str | None) -> str | None:
+        return _validate_safe_host(v)
 
 
 class BenchmarkAgentResponse(BaseModel):
@@ -264,6 +455,8 @@ class BenchmarkAgentResponse(BaseModel):
     host_ip: str | None = None
     project_id: int | None = None
     project_name: str | None = None
+    cluster_id: int | None = None
+    cluster_name: str | None = None
     connected_projects: list[str] | None = None
     infra: str | None = None
     managed: bool | None = False
@@ -369,6 +562,8 @@ class BenchmarkCompareRunMetrics(BaseModel):
     effective_concurrency: float | None = None
     # What the router did, from the model-server pods (result_json.model_server).
     cache_hit_pct: float | None = None
+    kv_cache_hit_rate_delta: float | None = None
+    is_simulated_gpu: bool = False
     load_spread: float | None = None
     max_share_pct: float | None = None
     preemptions: float | None = None
@@ -463,6 +658,11 @@ class BenchmarkTargetCreate(BaseModel):
     proxy_namespace: str = Field(default="perf-proxies", max_length=255)
     tags: dict | None = None
 
+    @field_validator("llm_base_url")
+    @classmethod
+    def check_llm_base_url(cls, v: str) -> str:
+        return validate_benchmark_target_url(v)
+
 
 class BenchmarkTargetUpdate(BaseModel):
     """Update a benchmark target."""
@@ -476,6 +676,11 @@ class BenchmarkTargetUpdate(BaseModel):
     llm_endpoint: str | None = None
     proxy_namespace: str | None = None
     tags: dict | None = None
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def check_llm_base_url(cls, v: str | None) -> str | None:
+        return validate_benchmark_target_url(v) if v is not None else None
 
 
 class ProxyDeploymentResponse(BaseModel):
@@ -509,6 +714,8 @@ class BenchmarkTargetResponse(BaseModel):
     description: str | None
     cluster_id: int
     cluster_name: str | None = None
+    project_id: int | None = None
+    project_name: str | None = None
     llm_base_url: str
     llm_model: str
     llm_namespace: str
@@ -548,11 +755,21 @@ class ProxyDeployRequest(BaseModel):
 
     proxy_type: str = Field(
         ...,
-        description="Proxy type: envoy|nginx|haproxy|f5-bnk|nodeport|envoy-ai-gateway|llm-d-router",
+        description="Deployable proxy type: envoy|nginx|haproxy|f5-bnk-epp|envoy-ai-gateway|llm-d-router",
     )
     helm_values: dict | None = None  # Custom Helm values overrides
     helm_chart: str | None = None  # Override default chart
     helm_version: str | None = None  # Override default chart version
+
+    @field_validator("proxy_type")
+    @classmethod
+    def check_deployable_proxy_type(cls, v: str) -> str:
+        if v not in _DEPLOYABLE_PROXY_TYPES:
+            raise ValueError(
+                f"Proxy type {v!r} is not deployable via Forge (discover existing f5-bnk/nodeport routes instead). "
+                f"Allowed: {sorted(_DEPLOYABLE_PROXY_TYPES)}"
+            )
+        return v
 
 
 class ProxyDeploymentUpdate(BaseModel):
@@ -564,24 +781,47 @@ class ProxyDeploymentUpdate(BaseModel):
     status: str | None = None
     status_message: str | None = None
 
+    @field_validator("proxy_url", "external_url")
+    @classmethod
+    def check_urls(cls, v: str | None) -> str | None:
+        return validate_benchmark_target_url(v) if v is not None else None
+
 
 # =============================================================================
 # Run Orchestration (Phase 4d)
 # =============================================================================
 
+_FORBIDDEN_OVERRIDE_KEYS_DEFAULT: frozenset[str] = frozenset(
+    {"trace_url", "input_file", "artifact_dir", "output_artifact_dir", "public_dataset", "scenario"}
+)
+_OVERRIDE_CAPS: dict[str, tuple[float, float]] = {
+    "concurrency": (1, 500),
+    "request_rate": (0.01, 500),
+    "benchmark_duration": (1, 1800),
+    "workers_max": (1, 32),
+    "request_count": (1, 50000),
+}
 
-def reject_internal_override_keys(v: dict | None, forbidden: frozenset[str] = frozenset({"trace_url"})) -> dict | None:
-    """Overrides may tune aiperf, not pick what the agent fetches: ``trace_url``
-    and any ``_``-prefixed (Forge-internal) key are server-side only (SSRF defence)."""
+
+def reject_internal_override_keys(
+    v: dict | None,
+    forbidden: frozenset[str] = _FORBIDDEN_OVERRIDE_KEYS_DEFAULT,
+) -> dict | None:
+    """Overrides may tune aiperf, not pick what the agent fetches or exhaust agent resources."""
     if v is None:
         return v
     bad = (forbidden & v.keys()) | {k for k in v if k.startswith("_")}
     if bad:
         raise ValueError(
             f"Override key(s) not permitted: {sorted(bad)}. "
-            "Keys 'trace_url' and any key starting with '_' are reserved for "
+            "Dataset/filesystem/internal keys and any key starting with '_' are reserved for "
             "server-side use and cannot be supplied by callers."
         )
+    for key, (low, high) in _OVERRIDE_CAPS.items():
+        if key in v and v[key] is not None:
+            val = v[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not (low <= float(val) <= high):
+                raise ValueError(f"Override {key!r}={val!r} out of bounds ({low}..{high})")
     return v
 
 
@@ -678,7 +918,7 @@ class ScenarioRunRequest(BaseModel):
     # Keys that callers must never be allowed to override — they control which
     # dataset/endpoint the agent fetches and must be set exclusively by the
     # server-side preset, not user-supplied input (SSRF defence).
-    _FORBIDDEN_OVERRIDE_KEYS: ClassVar[frozenset[str]] = frozenset({"trace_url"})
+    _FORBIDDEN_OVERRIDE_KEYS: ClassVar[frozenset[str]] = _FORBIDDEN_OVERRIDE_KEYS_DEFAULT
 
     @field_validator("overrides")
     @classmethod
@@ -700,6 +940,8 @@ class RunGroupChildSummary(BaseModel):
     tokens_per_sec: float | None = None
     # What the router did and what it bought (ms; see run_point_metrics).
     cache_hit_pct: float | None = None
+    kv_cache_hit_rate_delta: float | None = None
+    is_simulated_gpu: bool = False
     ttft_avg: float | None = None
     ttft_p50: float | None = None
     ttft_p99: float | None = None
@@ -715,7 +957,11 @@ class RunGroupSummary(BaseModel):
     run_label: str | None
     status: str
     target_id: int | None
+    cluster_id: int | None = None
     cluster_name: str | None = None
+    project_id: int | None = None
+    project_name: str | None = None
+    kv_cache_hit_rate_delta: float | None = None
     proxy: str | None
     model: str | None
     total_runs: int
@@ -880,6 +1126,8 @@ class DiscoveredLLMServiceItem(BaseModel):
     model_hint: str | None = None
     gpu_count: int = 0
     image: str | None = None
+    endpoint: str = "/v1/chat/completions"
+    tags: dict = Field(default_factory=dict)
 
 
 class CreatedTargetItem(BaseModel):
@@ -939,7 +1187,7 @@ class BenchmarkAgentHostCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._-]+$")
     project_id: int = Field(..., description="FK to projects.id — host is scoped to this project")
     host_ip: str | None = Field(
-        default=None, max_length=45, description="Host IP address or hostname (optional for outbound agents)"
+        default=None, max_length=255, description="Host IP address or hostname (optional for outbound agents)"
     )
     ssh_credential_id: int | None = Field(
         default=None, description="FK to ssh_credentials.id — credential for SSH access (optional for outbound agents)"
@@ -964,6 +1212,11 @@ class BenchmarkAgentHostCreate(BaseModel):
     setup_mode: str | None = Field(default="systemd", description="Deployment setup mode: systemd | cli | managed")
     tags: dict | None = Field(default=None, description="Optional custom tags")
     capabilities: dict | None = Field(default=None, description="Optional custom capabilities")
+
+    @field_validator("host_ip")
+    @classmethod
+    def check_host_ip(cls, v: str | None) -> str | None:
+        return _validate_safe_host(v)
 
 
 class BenchmarkAgentHostResponse(BaseModel):
@@ -1074,3 +1327,205 @@ class ImportAwsJumphostRequest(BaseModel):
 
     project_id: int = Field(..., description="FK to projects.id")
     module_id: int = Field(..., description="ProjectModule whose infra key to import")
+
+
+# =============================================================================
+# v4.11.0 In-Cluster Benchmark Agent, Readiness, GPU Simulator & Blueprints
+# =============================================================================
+
+
+class InClusterAgentDeployRequest(BaseModel):
+    """Deploy a zero-SSH in-cluster benchmark agent Deployment into forge-benchmarks."""
+
+    image: str | None = Field(default=None, description="Override benchmark agent container image")
+    image_pull_secrets: list[str] | None = Field(default=None, description="Optional imagePullSecret names")
+    multus_network: str | None = Field(
+        default=None,
+        description="Optional Multus network attachment (e.g. 'f5-utils/ext-vlan') for TMM VIP access",
+    )
+    forge_url: str | None = Field(default=None, description="Optional override for FORGE_EXTERNAL_URL")
+
+
+class InClusterAgentResponse(BaseModel):
+    """Response from deploying or undeploying an in-cluster benchmark agent."""
+
+    agent_id: int | None = None
+    agent_name: str
+    cluster_id: int
+    cluster_name: str
+    namespace: str = "forge-benchmarks"
+    deployment_name: str = "f5-benchmark-agent"
+    image: str | None = None
+    status: str
+    openshift_compatible: bool = True
+    multus_network: str | None = None
+    message: str
+
+
+class ClusterBenchmarkReadinessResponse(BaseModel):
+    """BNK 2.4.3 + F5EPP + AI Inference benchmark readiness snapshot for a cluster."""
+
+    cluster_id: int
+    cluster_name: str
+    project_id: int | None = None
+    bnk_version: str | None = None
+    has_gateway_api: bool = False
+    has_inference_pool_crd: bool = False
+    inference_pool_api_groups: list[str] = Field(default_factory=list)
+    has_f5_epp_crd: bool = False
+    has_aigateway_crd: bool = False
+    f5_epps: list[dict] = Field(default_factory=list)
+    inference_pools: list[dict] = Field(default_factory=list)
+    ai_gateways: list[dict] = Field(default_factory=list)
+    gpu_capacity: int = 0
+    simulator_deployed: bool = False
+    simulator_engine: str | None = None
+    supported_simulator_engines: list[str] = Field(
+        default_factory=lambda: ["llm-d-sim", "nvidia-dynamo-mocker"]
+    )
+    incluster_agent_deployed: bool = False
+    incluster_agent_connected: bool = False
+    epp_ready: bool = False
+    recommended_action: str
+
+
+SimulatorEngineType = Literal["llm-d-sim", "nvidia-dynamo-mocker"]
+
+
+class SimulatorDeployRequest(BaseModel):
+    """Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1)."""
+
+    simulator_engine: SimulatorEngineType = Field(
+        default="llm-d-sim",
+        description="Simulator engine: 'llm-d-sim' (v1.1.0) or 'nvidia-dynamo-mocker' (1.7.1)",
+    )
+    replicas: int = Field(default=3, ge=1, le=16)
+    model: str = Field(default="Qwen/Qwen3-0.6B", min_length=1, max_length=255)
+    image: str | None = Field(default=None, description="Override simulator image (air-gapped registries)")
+    image_pull_secrets: list[str] | None = Field(default=None, description="Optional imagePullSecret names")
+    gateway_name: str | None = Field(default=None, description="Existing Gateway name to attach HTTPRoutes to")
+    gateway_namespace: str | None = Field(default=None, description="Existing Gateway namespace")
+    deploy_f5_epp: bool = Field(default=True, description="Also deploy F5EPP + InferencePool + EPP HTTPRoute")
+    auto_patch_epp_namespaces: bool = Field(
+        default=False,
+        description="Explicitly opt in to patching BNK helm release eppNamespaces when forge-benchmarks is missing",
+    )
+    kv_cache_size: int = Field(default=8192, ge=64, le=1048576)
+    block_size: int = Field(default=64, ge=8, le=128)
+    time_to_first_token_ms: int = Field(default=40, ge=1, le=10000)
+    inter_token_latency_ms: int = Field(default=8, ge=1, le=2000)
+    speedup_ratio: float = Field(default=1.0, gt=0.0, le=100.0, description="Dynamo mocker speedup ratio")
+    hardware_profile: str | None = Field(
+        default=None,
+        max_length=512,
+        description="Optional Dynamo planner hardware profile (e.g. 'H200_TP1P_TP1D')",
+    )
+    render_url: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Optional tokenizer render URL for exact HF block-hash parity on llm-d-sim",
+    )
+
+    @field_validator("render_url")
+    @classmethod
+    def check_render_url(cls, v: str | None) -> str | None:
+        return validate_benchmark_target_url(v) if v is not None else None
+
+
+class SimulatorDeployResponse(BaseModel):
+    """Response from deploying or undeploying the CPU-only GPU simulator."""
+
+    cluster_id: int
+    cluster_name: str
+    namespace: str = "forge-benchmarks"
+    deployment_name: str = "forge-vllm-sim"
+    service_name: str = "forge-vllm-sim"
+    simulator_engine: str = "llm-d-sim"
+    replicas: int = 0
+    model: str | None = None
+    image: str | None = None
+    speedup_ratio: float | None = None
+    hardware_profile: str | None = None
+    target_id: int | None = None
+    baseline_proxy_id: int | None = None
+    epp_proxy_id: int | None = None
+    is_simulated_gpu: bool = True
+    status: str
+    message: str
+
+
+class BenchmarkBlueprintItem(BaseModel):
+    """Curated or user-saved benchmark blueprint profile."""
+
+    key: str
+    name: str
+    description: str
+    category: str
+    scenario_key: str | None = None
+    config_id: int | None = None
+    source: str = "builtin"
+    recommended_ab: bool = False
+    requires_epp: bool = False
+    requires_virtual_key: bool = False
+    tags: list[str] = Field(default_factory=list)
+    default_overrides: dict = Field(default_factory=dict)
+
+
+class BenchmarkBlueprintListResponse(BaseModel):
+    """Response from GET /api/benchmarks/blueprints."""
+
+    blueprints: list[BenchmarkBlueprintItem]
+    total: int
+
+
+class RunBlueprintRequest(BaseModel):
+    """Execute a curated or saved blueprint (single-arm or paired F5EPP vs Baseline A/B)."""
+
+    blueprint_key: str = Field(..., min_length=1, max_length=255)
+    target_id: int | None = Field(
+        default=None,
+        description="Target ID to benchmark (optional when cluster_id + auto_deploy_simulator=True)",
+    )
+    cluster_id: int | None = Field(
+        default=None,
+        description="Cluster ID when auto-provisioning simulator + target",
+    )
+    proxy_id: int | None = None
+    baseline_proxy_id: int | None = None
+    epp_proxy_id: int | None = None
+    ab_compare: bool = False
+    reset_prefix_cache: bool = True
+    virtual_key: str | None = Field(default=None, description="Optional AIGateway virtual key (Bearer token)")
+    agent_id: int | None = None
+    auto_deploy_incluster_agent: bool = False
+    auto_deploy_simulator: bool = False
+    simulator_engine: SimulatorEngineType | None = Field(
+        default=None,
+        description="Simulator engine ('llm-d-sim' or 'nvidia-dynamo-mocker') when auto-deploying or tagging",
+    )
+    speedup_ratio: float | None = Field(default=None, gt=0.0, le=100.0)
+    hardware_profile: str | None = Field(default=None, max_length=512)
+    run_label: str | None = None
+    overrides: dict | None = None
+
+    @field_validator("overrides")
+    @classmethod
+    def no_internal_keys(cls, v: dict | None) -> dict | None:
+        return reject_internal_override_keys(v)
+
+
+class RunBlueprintResponse(BaseModel):
+    """Response from POST /api/benchmarks/run-blueprint."""
+
+    blueprint_key: str
+    ab_compare: bool
+    target_id: int
+    agent_id: int
+    simulator_engine: str | None = None
+    run_group_ids: list[int] = Field(default_factory=list)
+    run_ids: list[int] = Field(default_factory=list)
+    baseline_proxy_id: int | None = None
+    candidate_proxy_id: int | None = None
+    prefix_cache_reset: dict | None = None
+    status: str
+    message: str

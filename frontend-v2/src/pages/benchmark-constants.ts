@@ -23,8 +23,8 @@ export const PROXY_LABELS: Record<string, string> = {
   envoy: "Envoy",
   nginx: "Nginx",
   haproxy: "HAProxy",
-  "f5-bnk": "F5 BNK",
-  "f5-bnk-epp": "F5 BNK + F5 EPP",
+  "f5-bnk": "F5 BNK (TMM LB, no EPP)",
+  "f5-bnk-epp": "F5 BNK + F5EPP",
   nodeport: "NodePort (No Proxy)",
   "envoy-ai-gateway": "Envoy AI Gateway",
   "llm-d-router": "llm-d Router",
@@ -84,13 +84,23 @@ export const PROXY_DEPLOY_STATUS_CONFIG: Record<
 };
 
 export const AVAILABLE_PROXY_TYPES = [
+  "f5-bnk-epp",
+  "f5-bnk",
+  "envoy-ai-gateway",
+  "llm-d-router",
   "envoy",
   "nginx",
   "haproxy",
-  "f5-bnk",
+  "nodeport",
+] as const;
+
+export const DEPLOYABLE_PROXY_TYPES = [
   "f5-bnk-epp",
   "envoy-ai-gateway",
   "llm-d-router",
+  "envoy",
+  "nginx",
+  "haproxy",
 ] as const;
 
 export function getRoutingEngine(proxy: string): {
@@ -99,12 +109,22 @@ export function getRoutingEngine(proxy: string): {
   tag: string;
   description: string;
 } {
-  if (proxy.startsWith("f5-bnk")) {
+  if (proxy === "f5-bnk-epp") {
     return {
-      label: "F5 GAIE + F5EPP",
-      shortLabel: "F5 GAIE",
-      tag: "f5",
-      description: "Hardware/BNK accelerated prefix-cache routing with F5EPP",
+      label: "F5 BNK + F5EPP",
+      shortLabel: "F5EPP",
+      tag: "f5-epp",
+      description:
+        "BNK 2.4.3 Endpoint Picker (F5EPP) with KV-cache prefix-aware routing",
+    };
+  }
+  if (proxy === "f5-bnk") {
+    return {
+      label: "F5 BNK (TMM LB, no EPP)",
+      shortLabel: "TMM LB",
+      tag: "f5-tmm",
+      description:
+        "F5 BNK TMM Layer 7 load balancing without Endpoint Picker (cache-unaware baseline)",
     };
   }
   if (proxy === "envoy-ai-gateway") {

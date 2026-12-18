@@ -72,7 +72,10 @@ import {
   RoutingEngineBadge,
   RegressionBadge,
   BenchmarkMethodologyBadge,
+  SimulatedGpuBanner,
+  SimulatedGpuBadge,
 } from "./benchmark-utils";
+import { useRole } from "@/hooks/useRole";
 import type {
   LatencyStats,
   ModelServerStats,
@@ -107,6 +110,7 @@ export function BenchmarkRunDetail({
   onBack?: () => void;
   onCompare?: (runIds: number[]) => void;
 }) {
+  const { isOperator: canWrite } = useRole();
   const { data: run, isLoading, isError } = useBenchmarkRun(runId, true);
   const { isConnected } = useBenchmarkWebSocket(
     run?.status === "running" ? runId : undefined,
@@ -195,17 +199,26 @@ export function BenchmarkRunDetail({
 
   return (
     <div className="space-y-6">
+      <SimulatedGpuBanner
+        tags={run.tags as Record<string, unknown> | null}
+        isSimulatedGpu={run.is_simulated_gpu}
+      />
+
       {/* Run Header */}
       <SectionCard>
-        <div className="flex items-start justify-between">
+        <div className="flex items-start justify-between flex-wrap gap-3">
           <div>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5 flex-wrap">
               <ProxyBadge proxy={run.proxy} />
               <RoutingEngineBadge proxy={run.proxy} />
               <BenchmarkMethodologyBadge
                 scenarioKey={run.scenario_key}
                 configSnapshot={snapshot}
                 tags={run.tags}
+              />
+              <SimulatedGpuBadge
+                tags={run.tags as Record<string, unknown> | null}
+                isSimulatedGpu={run.is_simulated_gpu}
               />
               <h2 className="text-xl font-semibold text-foreground">
                 {run.run_label || `${run.proxy} → ${run.model}`}
@@ -246,7 +259,7 @@ export function BenchmarkRunDetail({
                 Live
               </Badge>
             )}
-            {run.status === "completed" && (
+            {canWrite && run.status === "completed" && (
               <Button
                 size="sm"
                 variant="outline"
@@ -276,28 +289,36 @@ export function BenchmarkRunDetail({
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-4 mt-5 pt-5 border-t border-border">
           <MetricCard
             icon={Database}
-            label={isInfX ? "Prefix / KV Cache" : "Prefix-cache hit"}
+            label={
+              run.kv_cache_hit_rate_delta != null
+                ? "Prefix-cache hit (Δ)"
+                : "Prefix-cache hit"
+            }
             value={
               served?.totals.hit_pct != null
-                ? `${served.totals.hit_pct.toFixed(0)}%`
-                : isInfX
-                  ? "Active (KV)"
+                ? `${served.totals.hit_pct.toFixed(0)}%${
+                    run.kv_cache_hit_rate_delta != null
+                      ? ` (${run.kv_cache_hit_rate_delta >= 0 ? "+" : ""}${run.kv_cache_hit_rate_delta.toFixed(1)}pp)`
+                      : ""
+                  }`
+                : run.kv_cache_hit_rate_delta != null
+                  ? `${run.kv_cache_hit_rate_delta >= 0 ? "+" : ""}${run.kv_cache_hit_rate_delta.toFixed(1)} pp`
                   : "—"
             }
             tone="primary"
           />
           <MetricCard
             icon={Clock}
-            label={isInfX ? "TTFT Prefill avg" : "TTFT avg"}
+            label="TTFT avg"
             value={ttft?.avg != null ? `${ttft.avg.toFixed(0)} ms` : "—"}
             tone="info"
           />
           <MetricCard
             icon={Clock}
-            label={isInfX ? "TTFT Prefill p50/90/99" : "TTFT p50 / p90 / p99"}
+            label="TTFT p50 / p90 / p95 / p99"
             value={
               ttft?.p50 != null
-                ? `${ttft.p50.toFixed(0)} / ${(ttft.p90 ?? ttft.p50).toFixed(0)} / ${(ttft.p99 ?? ttft.p50).toFixed(0)} ms`
+                ? `${ttft.p50.toFixed(0)} / ${(ttft.p90 ?? ttft.p50).toFixed(0)} / ${(ttft.p95 ?? ttft.p99 ?? ttft.p50).toFixed(0)} / ${(ttft.p99 ?? ttft.p50).toFixed(0)} ms`
                 : "—"
             }
             tone="info"

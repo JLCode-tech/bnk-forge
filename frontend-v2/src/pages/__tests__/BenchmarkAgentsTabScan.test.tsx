@@ -8,14 +8,22 @@
  *  - Readiness card shows tool presence icons
  *  - Readiness card shows per-target reachability
  */
-import { describe, it, expect, vi } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks/server';
 import { render } from '@/test/test-utils';
 import { BenchmarkAgentsTab } from '@/pages/BenchmarkAgentsTab';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { useAuthStore } from '@/stores/authStore';
+import { mockUser } from '@/test/test-fixtures';
+
+beforeEach(() => {
+  act(() => {
+    useAuthStore.getState().login('mock-admin-jwt', mockUser);
+  });
+});
 
 vi.mock('react-router-dom', async () => {
   const actual = await vi.importActual('react-router-dom');

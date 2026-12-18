@@ -27,7 +27,7 @@ from models.enums import BenchmarkAgentStatus, BenchmarkRunStatus
 from services import model_server_stats
 from services.base_service import BaseService
 from services.benchmark_scenarios import expand_scenario, get_scenario
-from services.proxy_deploy_service import proxy_request_settings
+from services.proxy_deploy_service import merge_proxy_request_settings
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +268,11 @@ class BenchmarkService(BaseService):
         stats = self._model_server_stats(run)
         if stats:
             result_data["model_server"] = stats
+            hit_pct = (stats.get("totals") or {}).get("hit_pct")
+            if hit_pct is not None:
+                result_data["kv_cache_hit_rate_delta"] = hit_pct
+        if isinstance(run.tags, dict) and run.tags.get("is_simulated_gpu"):
+            result_data["is_simulated_gpu"] = True
 
         # Update the existing run
         run.status = BenchmarkRunStatus.COMPLETED if total_reqs else BenchmarkRunStatus.FAILED
@@ -515,12 +520,22 @@ class BenchmarkService(BaseService):
     # Config CRUD
     # ================================================================
 
-    def list_configs(self, tool: str | None = None) -> list[BenchmarkConfig]:
-        """List all benchmark configs, optionally filtered by tool."""
+    def list_configs(
+        self,
+        tool: str | None = None,
+        project_id: int | None = None,
+        cluster_id: int | None = None,
+    ) -> list[BenchmarkConfig]:
+        """List all benchmark configs, optionally filtered by tool, project_id, or cluster_id."""
         query = self.db.query(BenchmarkConfig)
         if tool:
             query = query.filter(BenchmarkConfig.tool == tool)
-        return query.order_by(BenchmarkConfig.name).all()
+        rows = query.order_by(BenchmarkConfig.name).all()
+        if project_id is not None:
+            rows = [c for c in rows if c.project_id in (None, project_id)]
+        if cluster_id is not None:
+            rows = [c for c in rows if c.cluster_id in (None, cluster_id)]
+        return rows
 
     def get_config(self, config_id: int) -> BenchmarkConfig:
         """Get a benchmark config by ID."""
@@ -531,11 +546,18 @@ class BenchmarkService(BaseService):
 
     def create_config(self, data: dict) -> BenchmarkConfig:
         """Create a new benchmark config."""
-        existing = self.db.query(BenchmarkConfig).filter(BenchmarkConfig.name == data["name"]).first()
+        payload = dict(data)
+        proj_id = payload.pop("project_id", None)
+        clust_id = payload.pop("cluster_id", None)
+        existing = self.db.query(BenchmarkConfig).filter(BenchmarkConfig.name == payload["name"]).first()
         if existing:
-            raise ConflictError("benchmark_config", f"Config with name '{data['name']}' already exists")
+            raise ConflictError("benchmark_config", f"Config with name '{payload['name']}' already exists")
 
-        config = BenchmarkConfig(**data)
+        config = BenchmarkConfig(**payload)
+        if proj_id is not None:
+            config.project_id = proj_id
+        if clust_id is not None:
+            config.cluster_id = clust_id
         self.db.add(config)
         self.db.flush()
         return config
@@ -543,15 +565,22 @@ class BenchmarkService(BaseService):
     def update_config(self, config_id: int, data: dict) -> BenchmarkConfig:
         """Update a benchmark config."""
         config = self.get_config(config_id)
+        payload = dict(data)
+        proj_id = payload.pop("project_id", None)
+        clust_id = payload.pop("cluster_id", None)
 
-        if data.get("name") and data["name"] != config.name:
-            existing = self.db.query(BenchmarkConfig).filter(BenchmarkConfig.name == data["name"]).first()
+        if payload.get("name") and payload["name"] != config.name:
+            existing = self.db.query(BenchmarkConfig).filter(BenchmarkConfig.name == payload["name"]).first()
             if existing:
-                raise ConflictError("benchmark_config", f"Config with name '{data['name']}' already exists")
+                raise ConflictError("benchmark_config", f"Config with name '{payload['name']}' already exists")
 
-        for key, value in data.items():
+        for key, value in payload.items():
             if value is not None:
                 setattr(config, key, value)
+        if proj_id is not None:
+            config.project_id = proj_id
+        if clust_id is not None:
+            config.cluster_id = clust_id
 
         config.updated_at = datetime.now(UTC)
         self.db.flush()
@@ -574,6 +603,7 @@ class BenchmarkService(BaseService):
         model: str | None = None,
         status: str | None = None,
         cluster_id: int | None = None,
+        project_id: int | None = None,
         q: str | None = None,
         sort: str = "created_at",
         order: str = "desc",
@@ -583,6 +613,7 @@ class BenchmarkService(BaseService):
         """List benchmark runs with optional filters, search and sort (nulls last)."""
         query = self.db.query(BenchmarkRun).options(
             joinedload(BenchmarkRun.target).joinedload(BenchmarkTarget.cluster),
+            joinedload(BenchmarkRun.agent),
         )
         if proxy:
             query = query.filter(BenchmarkRun.proxy == proxy)
@@ -592,10 +623,21 @@ class BenchmarkService(BaseService):
             query = query.filter(BenchmarkRun.model == model)
         if status:
             query = query.filter(BenchmarkRun.status == status)
-        if cluster_id:
-            query = query.join(BenchmarkTarget, BenchmarkRun.target_id == BenchmarkTarget.id).filter(
-                BenchmarkTarget.cluster_id == cluster_id
+        if cluster_id or project_id is not None:
+            from models.kubernetes import KubernetesCluster
+
+            query = query.outerjoin(BenchmarkTarget, BenchmarkRun.target_id == BenchmarkTarget.id).outerjoin(
+                KubernetesCluster, BenchmarkTarget.cluster_id == KubernetesCluster.id
             )
+            if cluster_id:
+                query = query.filter(BenchmarkTarget.cluster_id == cluster_id)
+            if project_id is not None:
+                query = query.outerjoin(BenchmarkAgent, BenchmarkRun.agent_id == BenchmarkAgent.id).filter(
+                    or_(
+                        KubernetesCluster.project_id == project_id,
+                        BenchmarkAgent.project_id == project_id,
+                    )
+                )
         if q:
             like = f"%{q}%"
             query = query.filter(
@@ -908,13 +950,9 @@ class BenchmarkService(BaseService):
         tags: dict | None = None,
         overrides: dict | None = None,
         steps: list[float] | None = None,
+        extra_headers: list[str] | None = None,
     ) -> tuple[BenchmarkRunGroup, list[BenchmarkRun]]:
-        """Expand a scenario into a parent run-group + N child runs (one per variant).
-
-        Returns the persisted group and its child runs. Child runs are created with
-        status=PENDING; the caller dispatches each child's ``config_snapshot`` to the
-        agent. Raises BadRequestError for an unknown scenario key.
-        """
+        """Expand a scenario into a parent run-group + N child runs (one per variant)."""
         try:
             preset = get_scenario(scenario_key)
         except KeyError as exc:
@@ -931,11 +969,12 @@ class BenchmarkService(BaseService):
             )
         except ValueError as exc:
             raise BadRequestError(str(exc), code="INVALID_SCENARIO_STEPS") from exc
-        if proxy_id:
-            # What is being tested comes from the proxy, never from overrides.
-            extras = proxy_request_settings(self.db.get(ProxyDeployment, proxy_id))
-            for config in child_configs:
-                config.update(extras)
+        deploy_obj = self.db.get(ProxyDeployment, proxy_id) if proxy_id else None
+        if deploy_obj or extra_headers:
+            child_configs = [
+                merge_proxy_request_settings(cfg, deploy_obj, extra_headers=extra_headers)
+                for cfg in child_configs
+            ]
 
         group = BenchmarkRunGroup(
             scenario_key=scenario_key,
@@ -999,11 +1038,29 @@ class BenchmarkService(BaseService):
             raise NotFoundError("benchmark_run_group", group_id)
         return group
 
-    def list_run_groups(self, scenario_key: str | None = None, limit: int = 100) -> tuple[list[BenchmarkRunGroup], int]:
+    def list_run_groups(
+        self,
+        scenario_key: str | None = None,
+        cluster_id: int | None = None,
+        project_id: int | None = None,
+        limit: int = 100,
+    ) -> tuple[list[BenchmarkRunGroup], int]:
         """Run-groups (sweeps), newest first."""
-        query = self.db.query(BenchmarkRunGroup)
+        query = self.db.query(BenchmarkRunGroup).options(
+            joinedload(BenchmarkRunGroup.target).joinedload(BenchmarkTarget.cluster),
+        )
         if scenario_key:
             query = query.filter(BenchmarkRunGroup.scenario_key == scenario_key)
+        if cluster_id or project_id is not None:
+            from models.kubernetes import KubernetesCluster
+
+            query = query.outerjoin(BenchmarkTarget, BenchmarkRunGroup.target_id == BenchmarkTarget.id).outerjoin(
+                KubernetesCluster, BenchmarkTarget.cluster_id == KubernetesCluster.id
+            )
+            if cluster_id:
+                query = query.filter(BenchmarkTarget.cluster_id == cluster_id)
+            if project_id is not None:
+                query = query.filter(KubernetesCluster.project_id == project_id)
         total = query.count()
         return query.order_by(desc(BenchmarkRunGroup.created_at)).limit(limit).all(), total
 
@@ -1489,9 +1546,19 @@ class BenchmarkService(BaseService):
         self.db.flush()
         return agent
 
-    def list_agents(self) -> list[BenchmarkAgent]:
-        """List all registered agents."""
-        return self.db.query(BenchmarkAgent).order_by(BenchmarkAgent.name).all()
+    def list_agents(
+        self,
+        project_id: int | None = None,
+        cluster_id: int | None = None,
+    ) -> list[BenchmarkAgent]:
+        """List registered agents, optionally filtered by project_id or cluster_id."""
+        query = self.db.query(BenchmarkAgent)
+        if project_id is not None:
+            query = query.filter(or_(BenchmarkAgent.project_id == project_id, BenchmarkAgent.project_id.is_(None)))
+        rows = query.order_by(BenchmarkAgent.name).all()
+        if cluster_id is not None:
+            rows = [a for a in rows if a.cluster_id in (None, cluster_id)]
+        return rows
 
     def get_agent(self, agent_id: int) -> BenchmarkAgent:
         """Get an agent by ID."""
@@ -1665,6 +1732,17 @@ class BenchmarkService(BaseService):
                 if vals:
                     winners[metric] = max(vals, key=lambda x: x[1])[0]
 
+        # Compute KV-cache hit-rate delta vs non-EPP baseline when both arms are present
+        non_epp_hits = [
+            m["cache_hit_pct"]
+            for m in run_metrics
+            if m.get("cache_hit_pct") is not None and m.get("proxy") in ("f5-bnk", "nodeport", "envoy", "nginx", "haproxy")
+        ]
+        baseline_hit = non_epp_hits[0] if non_epp_hits else None
+        for m in run_metrics:
+            if baseline_hit is not None and m.get("cache_hit_pct") is not None and m.get("proxy") not in ("f5-bnk", "nodeport"):
+                m["kv_cache_hit_rate_delta"] = round(m["cache_hit_pct"] - baseline_hit, 1)
+
         # Mismatch warning — comparing runs built from different configs or scenarios can
         # silently mislead (e.g., "which proxy is faster" when the workloads differ too).
         # Proxies and variants are deliberately-varied comparison dimensions on the Compare tab.
@@ -1685,46 +1763,55 @@ class BenchmarkService(BaseService):
     # Summary & Stats
     # ================================================================
 
-    def get_summary(self, cluster_id: int | None = None) -> dict:
+    def get_summary(self, cluster_id: int | None = None, project_id: int | None = None) -> dict:
         """Get dashboard summary of benchmark activity."""
+        from models.kubernetes import KubernetesCluster
+
         seven_days_ago = datetime.now(UTC) - timedelta(days=7)
         is_completed = BenchmarkRun.status == BenchmarkRunStatus.COMPLETED
 
-        agg_query = self.db.query(
-            func.count(BenchmarkRun.id).label("total_runs"),
-            func.coalesce(func.sum(case((is_completed, 1), else_=0)), 0).label("completed_runs"),
-            func.coalesce(func.sum(case((BenchmarkRun.status == BenchmarkRunStatus.FAILED, 1), else_=0)), 0).label(
-                "failed_runs"
-            ),
-            func.coalesce(func.sum(case((BenchmarkRun.status == BenchmarkRunStatus.RUNNING, 1), else_=0)), 0).label(
-                "running_count"
-            ),
-            func.avg(case((is_completed, BenchmarkRun.latency_p50), else_=None)).label("avg_p50"),
-            func.avg(case((is_completed, BenchmarkRun.overall_rps), else_=None)).label("avg_rps"),
-            func.avg(case((is_completed, BenchmarkRun.success_rate_pct), else_=None)).label("avg_success"),
-            func.max(BenchmarkRun.created_at).label("last_run_at"),
-            func.coalesce(func.sum(case((BenchmarkRun.created_at >= seven_days_ago, 1), else_=0)), 0).label(
-                "runs_last_7d"
-            ),
-        )
-        if cluster_id:
-            agg_query = agg_query.join(BenchmarkTarget, BenchmarkRun.target_id == BenchmarkTarget.id).filter(
-                BenchmarkTarget.cluster_id == cluster_id
+        def _apply_scope(q):
+            if cluster_id or project_id is not None:
+                q = q.join(BenchmarkTarget, BenchmarkRun.target_id == BenchmarkTarget.id)
+                if cluster_id:
+                    q = q.filter(BenchmarkTarget.cluster_id == cluster_id)
+                if project_id is not None:
+                    q = q.join(KubernetesCluster, BenchmarkTarget.cluster_id == KubernetesCluster.id).filter(
+                        KubernetesCluster.project_id == project_id
+                    )
+            return q
+
+        agg_query = _apply_scope(
+            self.db.query(
+                func.count(BenchmarkRun.id).label("total_runs"),
+                func.coalesce(func.sum(case((is_completed, 1), else_=0)), 0).label("completed_runs"),
+                func.coalesce(
+                    func.sum(case((BenchmarkRun.status == BenchmarkRunStatus.FAILED, 1), else_=0)), 0
+                ).label("failed_runs"),
+                func.coalesce(
+                    func.sum(case((BenchmarkRun.status == BenchmarkRunStatus.RUNNING, 1), else_=0)), 0
+                ).label("running_count"),
+                func.avg(case((is_completed, BenchmarkRun.latency_p50), else_=None)).label("avg_p50"),
+                func.avg(case((is_completed, BenchmarkRun.overall_rps), else_=None)).label("avg_rps"),
+                func.avg(case((is_completed, BenchmarkRun.success_rate_pct), else_=None)).label("avg_success"),
+                func.max(BenchmarkRun.created_at).label("last_run_at"),
+                func.coalesce(func.sum(case((BenchmarkRun.created_at >= seven_days_ago, 1), else_=0)), 0).label(
+                    "runs_last_7d"
+                ),
             )
+        )
 
         agg = agg_query.one()
 
         # Runs by proxy
-        proxy_query = self.db.query(
-            BenchmarkRun.proxy,
-            func.count(BenchmarkRun.id).label("count"),
-            func.avg(BenchmarkRun.latency_p50).label("avg_p50"),
-            func.avg(BenchmarkRun.overall_rps).label("avg_rps"),
-        ).filter(BenchmarkRun.status == BenchmarkRunStatus.COMPLETED)
-        if cluster_id:
-            proxy_query = proxy_query.join(BenchmarkTarget, BenchmarkRun.target_id == BenchmarkTarget.id).filter(
-                BenchmarkTarget.cluster_id == cluster_id
-            )
+        proxy_query = _apply_scope(
+            self.db.query(
+                BenchmarkRun.proxy,
+                func.count(BenchmarkRun.id).label("count"),
+                func.avg(BenchmarkRun.latency_p50).label("avg_p50"),
+                func.avg(BenchmarkRun.overall_rps).label("avg_rps"),
+            ).filter(BenchmarkRun.status == BenchmarkRunStatus.COMPLETED)
+        )
         proxy_stats = proxy_query.group_by(BenchmarkRun.proxy).order_by(desc("count")).all()
         runs_by_proxy = [
             {
@@ -1737,14 +1824,12 @@ class BenchmarkService(BaseService):
         ]
 
         # Runs by tool
-        tool_query = self.db.query(
-            BenchmarkRun.tool,
-            func.count(BenchmarkRun.id).label("count"),
-        )
-        if cluster_id:
-            tool_query = tool_query.join(BenchmarkTarget, BenchmarkRun.target_id == BenchmarkTarget.id).filter(
-                BenchmarkTarget.cluster_id == cluster_id
+        tool_query = _apply_scope(
+            self.db.query(
+                BenchmarkRun.tool,
+                func.count(BenchmarkRun.id).label("count"),
             )
+        )
         tool_stats = tool_query.group_by(BenchmarkRun.tool).all()
         runs_by_tool = [{"tool": row.tool, "count": row.count} for row in tool_stats]
 
@@ -1828,6 +1913,8 @@ def run_point_metrics(run: BenchmarkRun) -> dict:
     return {
         # What the router did, from the model-server pods (model_server_stats).
         "cache_hit_pct": served.get("hit_pct"),
+        "kv_cache_hit_rate_delta": run.kv_cache_hit_rate_delta,
+        "is_simulated_gpu": run.is_simulated_gpu,
         "load_spread": served.get("load_spread"),
         "max_share_pct": served.get("max_share_pct"),
         "preemptions": served.get("preemptions"),
@@ -1895,7 +1982,35 @@ def _aggregate_children(
             key = str(r.status)
             counts[key] = counts.get(key, 0) + 1
         agg["status_counts"] = counts
+    hit_vals = [
+        ((r.result_json or {}).get("model_server") or {}).get("totals", {}).get("hit_pct")
+        for r in completed
+        if isinstance(r.result_json, dict)
+    ]
+    hit_nums = [float(x) for x in hit_vals if x is not None]
+    if hit_nums:
+        agg["kv_cache_hit_rate_delta"] = round(sum(hit_nums) / len(hit_nums), 1)
     return agg
+
+
+def validate_ab_proxy_pair(baseline_deploy: ProxyDeployment, epp_deploy: ProxyDeployment) -> None:
+    """Reject A/B comparisons where the baseline arm routes through an EPP or equals the candidate arm."""
+    if baseline_deploy.id == epp_deploy.id:
+        raise BadRequestError(
+            "A/B comparison requires distinct baseline and candidate proxy deployments",
+            code="INVALID_EPP_BASELINE",
+        )
+    base_epp = str(((baseline_deploy.routing_info or {}).get("epp")) or "")
+    if (
+        baseline_deploy.proxy_type in ("f5-bnk-epp", "envoy-ai-gateway", "llm-d-router")
+        or "F5 Endpoint Picker" in base_epp
+        or ("InferencePool" in base_epp and "none" not in base_epp.lower())
+    ):
+        raise BadRequestError(
+            f"Baseline proxy '{baseline_deploy.proxy_type}' (id={baseline_deploy.id}) routes through an Endpoint Picker "
+            f"({base_epp}); select a non-EPP Service/Gateway baseline (f5-bnk or nodeport) for A/B comparison.",
+            code="INVALID_EPP_BASELINE",
+        )
 
 
 def _parse_iso(iso_str: str | None) -> datetime | None:

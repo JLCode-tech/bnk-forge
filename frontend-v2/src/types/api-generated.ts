@@ -12247,7 +12247,7 @@ export interface paths {
         put?: never;
         /**
          * Validate Benchmark Target
-         * @description Test connectivity to the target's LLM endpoint.
+         * @description Test connectivity to the target's LLM endpoint (from connected agent first, then Forge/K8s).
          */
         post: operations["validate_benchmark_target_api_benchmarks_targets__target_id__validate_post"];
         delete?: never;
@@ -12530,6 +12530,114 @@ export interface paths {
          *     agent over the existing WebSocket protocol (one aiperf invocation per child).
          */
         post: operations["run_benchmark_scenario_api_benchmarks_targets__target_id__proxies__proxy_id__run_scenario_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/clusters/{cluster_id}/incluster-agent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deploy Incluster Benchmark Agent
+         * @description Deploy a zero-SSH OpenShift restricted-v2 compatible benchmark agent Deployment in forge-benchmarks.
+         */
+        post: operations["deploy_incluster_benchmark_agent_api_benchmarks_clusters__cluster_id__incluster_agent_post"];
+        /**
+         * Undeploy Incluster Benchmark Agent
+         * @description Remove the in-cluster benchmark agent Deployment/ConfigMap/Secret from forge-benchmarks.
+         */
+        delete: operations["undeploy_incluster_benchmark_agent_api_benchmarks_clusters__cluster_id__incluster_agent_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/clusters/{cluster_id}/readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Cluster Benchmark Readiness Route
+         * @description Inspect BNK 2.4.3 F5EPP + InferencePool + AIGateway CRDs, GPU capacity, simulator, and in-cluster agent.
+         */
+        get: operations["get_cluster_benchmark_readiness_route_api_benchmarks_clusters__cluster_id__readiness_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/clusters/{cluster_id}/simulator": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deploy Cluster Gpu Simulator
+         * @description Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1).
+         */
+        post: operations["deploy_cluster_gpu_simulator_api_benchmarks_clusters__cluster_id__simulator_post"];
+        /**
+         * Undeploy Cluster Gpu Simulator
+         * @description Remove the Forge GPU simulator + its HTTPRoutes / F5EPP / InferencePool from forge-benchmarks.
+         */
+        delete: operations["undeploy_cluster_gpu_simulator_api_benchmarks_clusters__cluster_id__simulator_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/blueprints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Benchmark Blueprints
+         * @description List curated cluster-agnostic BNK 2.4.3 / F5EPP blueprints plus user-saved profiles.
+         */
+        get: operations["list_benchmark_blueprints_api_benchmarks_blueprints_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/run-blueprint": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Benchmark Blueprint
+         * @description Run a curated or saved blueprint (single-arm or paired Baseline vs F5EPP A/B).
+         */
+        post: operations["run_benchmark_blueprint_api_benchmarks_run_blueprint_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -15320,6 +15428,10 @@ export interface components {
             project_id?: number | null;
             /** Project Name */
             project_name?: string | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
+            /** Cluster Name */
+            cluster_name?: string | null;
             /** Connected Projects */
             connected_projects?: string[] | null;
             /** Infra */
@@ -15410,6 +15522,60 @@ export interface components {
             capabilities?: {
                 [key: string]: unknown;
             } | null;
+        };
+        /**
+         * BenchmarkBlueprintItem
+         * @description Curated or user-saved benchmark blueprint profile.
+         */
+        BenchmarkBlueprintItem: {
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /** Description */
+            description: string;
+            /** Category */
+            category: string;
+            /** Scenario Key */
+            scenario_key?: string | null;
+            /** Config Id */
+            config_id?: number | null;
+            /**
+             * Source
+             * @default builtin
+             */
+            source: string;
+            /**
+             * Recommended Ab
+             * @default false
+             */
+            recommended_ab: boolean;
+            /**
+             * Requires Epp
+             * @default false
+             */
+            requires_epp: boolean;
+            /**
+             * Requires Virtual Key
+             * @default false
+             */
+            requires_virtual_key: boolean;
+            /** Tags */
+            tags?: string[];
+            /** Default Overrides */
+            default_overrides?: {
+                [key: string]: unknown;
+            };
+        };
+        /**
+         * BenchmarkBlueprintListResponse
+         * @description Response from GET /api/benchmarks/blueprints.
+         */
+        BenchmarkBlueprintListResponse: {
+            /** Blueprints */
+            blueprints: components["schemas"]["BenchmarkBlueprintItem"][];
+            /** Total */
+            total: number;
         };
         /**
          * BenchmarkCompareRequest
@@ -15520,6 +15686,13 @@ export interface components {
             effective_concurrency?: number | null;
             /** Cache Hit Pct */
             cache_hit_pct?: number | null;
+            /** Kv Cache Hit Rate Delta */
+            kv_cache_hit_rate_delta?: number | null;
+            /**
+             * Is Simulated Gpu
+             * @default false
+             */
+            is_simulated_gpu: boolean;
             /** Load Spread */
             load_spread?: number | null;
             /** Max Share Pct */
@@ -15554,10 +15727,14 @@ export interface components {
             description?: string | null;
             /**
              * Tool
-             * @description Benchmark tool: aiperf | llm-bench
+             * @description Benchmark tool: aiperf
              * @default aiperf
              */
             tool: string;
+            /** Project Id */
+            project_id?: number | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
             /**
              * Config Json
              * @description Full RunConfig as JSON
@@ -15579,6 +15756,14 @@ export interface components {
             description: string | null;
             /** Tool */
             tool: string;
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Name */
+            project_name?: string | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
+            /** Cluster Name */
+            cluster_name?: string | null;
             /** Config Json */
             config_json: {
                 [key: string]: unknown;
@@ -15607,6 +15792,10 @@ export interface components {
             description?: string | null;
             /** Tool */
             tool?: string | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
             /** Config Json */
             config_json?: {
                 [key: string]: unknown;
@@ -15776,8 +15965,14 @@ export interface components {
             agent_id: number | null;
             /** Target Id */
             target_id: number | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
             /** Cluster Name */
             cluster_name?: string | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Name */
+            project_name?: string | null;
             /** Proxy Deployment Id */
             proxy_deployment_id: number | null;
             /** Scenario Key */
@@ -15793,6 +15988,13 @@ export interface components {
              * @default false
              */
             is_baseline: boolean;
+            /**
+             * Is Simulated Gpu
+             * @default false
+             */
+            is_simulated_gpu: boolean;
+            /** Kv Cache Hit Rate Delta */
+            kv_cache_hit_rate_delta?: number | null;
             /** Baseline Latency P99 */
             baseline_latency_p99?: number | null;
             /** Baseline Overall Rps */
@@ -15885,8 +16087,14 @@ export interface components {
             agent_id: number | null;
             /** Target Id */
             target_id: number | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
             /** Cluster Name */
             cluster_name?: string | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Name */
+            project_name?: string | null;
             /** Proxy Deployment Id */
             proxy_deployment_id: number | null;
             /** Scenario Key */
@@ -15902,6 +16110,13 @@ export interface components {
              * @default false
              */
             is_baseline: boolean;
+            /**
+             * Is Simulated Gpu
+             * @default false
+             */
+            is_simulated_gpu: boolean;
+            /** Kv Cache Hit Rate Delta */
+            kv_cache_hit_rate_delta?: number | null;
             /** Baseline Latency P99 */
             baseline_latency_p99?: number | null;
             /** Baseline Overall Rps */
@@ -16028,6 +16243,10 @@ export interface components {
             cluster_id: number;
             /** Cluster Name */
             cluster_name?: string | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Name */
+            project_name?: string | null;
             /** Llm Base Url */
             llm_base_url: string;
             /** Llm Model */
@@ -16094,6 +16313,10 @@ export interface components {
             cluster_id: number;
             /** Cluster Name */
             cluster_name?: string | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Name */
+            project_name?: string | null;
             /** Llm Base Url */
             llm_base_url: string;
             /** Llm Model */
@@ -17996,6 +18219,85 @@ export interface components {
             regions: components["schemas"]["CloudRegionItem"][];
         };
         /**
+         * ClusterBenchmarkReadinessResponse
+         * @description BNK 2.4.3 + F5EPP + AI Inference benchmark readiness snapshot for a cluster.
+         */
+        ClusterBenchmarkReadinessResponse: {
+            /** Cluster Id */
+            cluster_id: number;
+            /** Cluster Name */
+            cluster_name: string;
+            /** Project Id */
+            project_id?: number | null;
+            /** Bnk Version */
+            bnk_version?: string | null;
+            /**
+             * Has Gateway Api
+             * @default false
+             */
+            has_gateway_api: boolean;
+            /**
+             * Has Inference Pool Crd
+             * @default false
+             */
+            has_inference_pool_crd: boolean;
+            /** Inference Pool Api Groups */
+            inference_pool_api_groups?: string[];
+            /**
+             * Has F5 Epp Crd
+             * @default false
+             */
+            has_f5_epp_crd: boolean;
+            /**
+             * Has Aigateway Crd
+             * @default false
+             */
+            has_aigateway_crd: boolean;
+            /** F5 Epps */
+            f5_epps?: {
+                [key: string]: unknown;
+            }[];
+            /** Inference Pools */
+            inference_pools?: {
+                [key: string]: unknown;
+            }[];
+            /** Ai Gateways */
+            ai_gateways?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Gpu Capacity
+             * @default 0
+             */
+            gpu_capacity: number;
+            /**
+             * Simulator Deployed
+             * @default false
+             */
+            simulator_deployed: boolean;
+            /** Simulator Engine */
+            simulator_engine?: string | null;
+            /** Supported Simulator Engines */
+            supported_simulator_engines?: string[];
+            /**
+             * Incluster Agent Deployed
+             * @default false
+             */
+            incluster_agent_deployed: boolean;
+            /**
+             * Incluster Agent Connected
+             * @default false
+             */
+            incluster_agent_connected: boolean;
+            /**
+             * Epp Ready
+             * @default false
+             */
+            epp_ready: boolean;
+            /** Recommended Action */
+            recommended_action: string;
+        };
+        /**
          * ClusterConnectionTestResponse
          * @description Response for POST /api/k8s/clusters/{id}/test.
          */
@@ -19891,8 +20193,16 @@ export interface components {
             status: string;
             /** Target Id */
             target_id: number | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
             /** Cluster Name */
             cluster_name?: string | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Name */
+            project_name?: string | null;
+            /** Kv Cache Hit Rate Delta */
+            kv_cache_hit_rate_delta?: number | null;
             /** Proxy */
             proxy: string | null;
             /** Model */
@@ -20442,6 +20752,15 @@ export interface components {
             gpu_count: number;
             /** Image */
             image?: string | null;
+            /**
+             * Endpoint
+             * @default /v1/chat/completions
+             */
+            endpoint: string;
+            /** Tags */
+            tags?: {
+                [key: string]: unknown;
+            };
         };
         /**
          * DiscoveredNodeResponse
@@ -22845,6 +23164,69 @@ export interface components {
             /** Message */
             message: string;
         };
+        /**
+         * InClusterAgentDeployRequest
+         * @description Deploy a zero-SSH in-cluster benchmark agent Deployment into forge-benchmarks.
+         */
+        InClusterAgentDeployRequest: {
+            /**
+             * Image
+             * @description Override benchmark agent container image
+             */
+            image?: string | null;
+            /**
+             * Image Pull Secrets
+             * @description Optional imagePullSecret names
+             */
+            image_pull_secrets?: string[] | null;
+            /**
+             * Multus Network
+             * @description Optional Multus network attachment (e.g. 'f5-utils/ext-vlan') for TMM VIP access
+             */
+            multus_network?: string | null;
+            /**
+             * Forge Url
+             * @description Optional override for FORGE_EXTERNAL_URL
+             */
+            forge_url?: string | null;
+        };
+        /**
+         * InClusterAgentResponse
+         * @description Response from deploying or undeploying an in-cluster benchmark agent.
+         */
+        InClusterAgentResponse: {
+            /** Agent Id */
+            agent_id?: number | null;
+            /** Agent Name */
+            agent_name: string;
+            /** Cluster Id */
+            cluster_id: number;
+            /** Cluster Name */
+            cluster_name: string;
+            /**
+             * Namespace
+             * @default forge-benchmarks
+             */
+            namespace: string;
+            /**
+             * Deployment Name
+             * @default f5-benchmark-agent
+             */
+            deployment_name: string;
+            /** Image */
+            image?: string | null;
+            /** Status */
+            status: string;
+            /**
+             * Openshift Compatible
+             * @default true
+             */
+            openshift_compatible: boolean;
+            /** Multus Network */
+            multus_network?: string | null;
+            /** Message */
+            message: string;
+        };
         /** IngressSearchResult */
         IngressSearchResult: {
             /** Kind */
@@ -25045,7 +25427,7 @@ export interface components {
         ProxyDeployRequest: {
             /**
              * Proxy Type
-             * @description Proxy type: envoy|nginx|haproxy|f5-bnk|nodeport|envoy-ai-gateway|llm-d-router
+             * @description Deployable proxy type: envoy|nginx|haproxy|f5-bnk-epp|envoy-ai-gateway|llm-d-router
              */
             proxy_type: string;
             /** Helm Values */
@@ -26383,6 +26765,104 @@ export interface components {
             message: string;
         };
         /**
+         * RunBlueprintRequest
+         * @description Execute a curated or saved blueprint (single-arm or paired F5EPP vs Baseline A/B).
+         */
+        RunBlueprintRequest: {
+            /** Blueprint Key */
+            blueprint_key: string;
+            /**
+             * Target Id
+             * @description Target ID to benchmark (optional when cluster_id + auto_deploy_simulator=True)
+             */
+            target_id?: number | null;
+            /**
+             * Cluster Id
+             * @description Cluster ID when auto-provisioning simulator + target
+             */
+            cluster_id?: number | null;
+            /** Proxy Id */
+            proxy_id?: number | null;
+            /** Baseline Proxy Id */
+            baseline_proxy_id?: number | null;
+            /** Epp Proxy Id */
+            epp_proxy_id?: number | null;
+            /**
+             * Ab Compare
+             * @default false
+             */
+            ab_compare: boolean;
+            /**
+             * Reset Prefix Cache
+             * @default true
+             */
+            reset_prefix_cache: boolean;
+            /**
+             * Virtual Key
+             * @description Optional AIGateway virtual key (Bearer token)
+             */
+            virtual_key?: string | null;
+            /** Agent Id */
+            agent_id?: number | null;
+            /**
+             * Auto Deploy Incluster Agent
+             * @default false
+             */
+            auto_deploy_incluster_agent: boolean;
+            /**
+             * Auto Deploy Simulator
+             * @default false
+             */
+            auto_deploy_simulator: boolean;
+            /**
+             * Simulator Engine
+             * @description Simulator engine ('llm-d-sim' or 'nvidia-dynamo-mocker') when auto-deploying or tagging
+             */
+            simulator_engine?: ("llm-d-sim" | "nvidia-dynamo-mocker") | null;
+            /** Speedup Ratio */
+            speedup_ratio?: number | null;
+            /** Hardware Profile */
+            hardware_profile?: string | null;
+            /** Run Label */
+            run_label?: string | null;
+            /** Overrides */
+            overrides?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * RunBlueprintResponse
+         * @description Response from POST /api/benchmarks/run-blueprint.
+         */
+        RunBlueprintResponse: {
+            /** Blueprint Key */
+            blueprint_key: string;
+            /** Ab Compare */
+            ab_compare: boolean;
+            /** Target Id */
+            target_id: number;
+            /** Agent Id */
+            agent_id: number;
+            /** Simulator Engine */
+            simulator_engine?: string | null;
+            /** Run Group Ids */
+            run_group_ids?: number[];
+            /** Run Ids */
+            run_ids?: number[];
+            /** Baseline Proxy Id */
+            baseline_proxy_id?: number | null;
+            /** Candidate Proxy Id */
+            candidate_proxy_id?: number | null;
+            /** Prefix Cache Reset */
+            prefix_cache_reset?: {
+                [key: string]: unknown;
+            } | null;
+            /** Status */
+            status: string;
+            /** Message */
+            message: string;
+        };
+        /**
          * RunGroupChildSummary
          * @description Compact child-run summary within a run-group response.
          */
@@ -26407,6 +26887,13 @@ export interface components {
             tokens_per_sec?: number | null;
             /** Cache Hit Pct */
             cache_hit_pct?: number | null;
+            /** Kv Cache Hit Rate Delta */
+            kv_cache_hit_rate_delta?: number | null;
+            /**
+             * Is Simulated Gpu
+             * @default false
+             */
+            is_simulated_gpu: boolean;
             /** Ttft Avg */
             ttft_avg?: number | null;
             /** Ttft P50 */
@@ -26461,8 +26948,16 @@ export interface components {
             status: string;
             /** Target Id */
             target_id: number | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
             /** Cluster Name */
             cluster_name?: string | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Name */
+            project_name?: string | null;
+            /** Kv Cache Hit Rate Delta */
+            kv_cache_hit_rate_delta?: number | null;
             /** Proxy */
             proxy: string | null;
             /** Model */
@@ -26529,8 +27024,16 @@ export interface components {
             status: string;
             /** Target Id */
             target_id: number | null;
+            /** Cluster Id */
+            cluster_id?: number | null;
             /** Cluster Name */
             cluster_name?: string | null;
+            /** Project Id */
+            project_id?: number | null;
+            /** Project Name */
+            project_name?: string | null;
+            /** Kv Cache Hit Rate Delta */
+            kv_cache_hit_rate_delta?: number | null;
             /** Proxy */
             proxy: string | null;
             /** Model */
@@ -27246,6 +27749,155 @@ export interface components {
             settings?: {
                 [key: string]: components["schemas"]["SettingEntry"][];
             };
+        };
+        /**
+         * SimulatorDeployRequest
+         * @description Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1).
+         */
+        SimulatorDeployRequest: {
+            /**
+             * Simulator Engine
+             * @description Simulator engine: 'llm-d-sim' (v1.1.0) or 'nvidia-dynamo-mocker' (1.7.1)
+             * @default llm-d-sim
+             * @enum {string}
+             */
+            simulator_engine: "llm-d-sim" | "nvidia-dynamo-mocker";
+            /**
+             * Replicas
+             * @default 3
+             */
+            replicas: number;
+            /**
+             * Model
+             * @default Qwen/Qwen3-0.6B
+             */
+            model: string;
+            /**
+             * Image
+             * @description Override simulator image (air-gapped registries)
+             */
+            image?: string | null;
+            /**
+             * Image Pull Secrets
+             * @description Optional imagePullSecret names
+             */
+            image_pull_secrets?: string[] | null;
+            /**
+             * Gateway Name
+             * @description Existing Gateway name to attach HTTPRoutes to
+             */
+            gateway_name?: string | null;
+            /**
+             * Gateway Namespace
+             * @description Existing Gateway namespace
+             */
+            gateway_namespace?: string | null;
+            /**
+             * Deploy F5 Epp
+             * @description Also deploy F5EPP + InferencePool + EPP HTTPRoute
+             * @default true
+             */
+            deploy_f5_epp: boolean;
+            /**
+             * Auto Patch Epp Namespaces
+             * @description Explicitly opt in to patching BNK helm release eppNamespaces when forge-benchmarks is missing
+             * @default false
+             */
+            auto_patch_epp_namespaces: boolean;
+            /**
+             * Kv Cache Size
+             * @default 8192
+             */
+            kv_cache_size: number;
+            /**
+             * Block Size
+             * @default 64
+             */
+            block_size: number;
+            /**
+             * Time To First Token Ms
+             * @default 40
+             */
+            time_to_first_token_ms: number;
+            /**
+             * Inter Token Latency Ms
+             * @default 8
+             */
+            inter_token_latency_ms: number;
+            /**
+             * Speedup Ratio
+             * @description Dynamo mocker speedup ratio
+             * @default 1
+             */
+            speedup_ratio: number;
+            /**
+             * Hardware Profile
+             * @description Optional Dynamo planner hardware profile (e.g. 'H200_TP1P_TP1D')
+             */
+            hardware_profile?: string | null;
+            /**
+             * Render Url
+             * @description Optional tokenizer render URL for exact HF block-hash parity on llm-d-sim
+             */
+            render_url?: string | null;
+        };
+        /**
+         * SimulatorDeployResponse
+         * @description Response from deploying or undeploying the CPU-only GPU simulator.
+         */
+        SimulatorDeployResponse: {
+            /** Cluster Id */
+            cluster_id: number;
+            /** Cluster Name */
+            cluster_name: string;
+            /**
+             * Namespace
+             * @default forge-benchmarks
+             */
+            namespace: string;
+            /**
+             * Deployment Name
+             * @default forge-vllm-sim
+             */
+            deployment_name: string;
+            /**
+             * Service Name
+             * @default forge-vllm-sim
+             */
+            service_name: string;
+            /**
+             * Simulator Engine
+             * @default llm-d-sim
+             */
+            simulator_engine: string;
+            /**
+             * Replicas
+             * @default 0
+             */
+            replicas: number;
+            /** Model */
+            model?: string | null;
+            /** Image */
+            image?: string | null;
+            /** Speedup Ratio */
+            speedup_ratio?: number | null;
+            /** Hardware Profile */
+            hardware_profile?: string | null;
+            /** Target Id */
+            target_id?: number | null;
+            /** Baseline Proxy Id */
+            baseline_proxy_id?: number | null;
+            /** Epp Proxy Id */
+            epp_proxy_id?: number | null;
+            /**
+             * Is Simulated Gpu
+             * @default true
+             */
+            is_simulated_gpu: boolean;
+            /** Status */
+            status: string;
+            /** Message */
+            message: string;
         };
         /**
          * StackInstanceCreate
@@ -49056,6 +49708,10 @@ export interface operations {
         parameters: {
             query?: {
                 tool?: string | null;
+                /** @description Project ID or 'all' */
+                project_id?: string | null;
+                /** @description Cluster ID or 'all' */
+                cluster_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -49218,7 +49874,10 @@ export interface operations {
                 tool?: string | null;
                 model?: string | null;
                 status?: string | null;
-                cluster_id?: number | null;
+                /** @description Cluster ID or 'all' */
+                cluster_id?: string | null;
+                /** @description Project ID or 'all' */
+                project_id?: string | null;
                 /** @description Search run label, model or proxy */
                 q?: string | null;
                 /** @description Sort column; unknown values sort by created_at */
@@ -49441,7 +50100,12 @@ export interface operations {
     };
     list_benchmark_agents_api_benchmarks_agents_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Project ID or 'all' */
+                project_id?: string | null;
+                /** @description Cluster ID or 'all' */
+                cluster_id?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -49455,6 +50119,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BenchmarkAgentResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -50040,7 +50713,10 @@ export interface operations {
     get_benchmark_summary_api_benchmarks_summary_get: {
         parameters: {
             query?: {
-                cluster_id?: number | null;
+                /** @description Cluster ID or 'all' */
+                cluster_id?: string | null;
+                /** @description Project ID or 'all' */
+                project_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -50107,7 +50783,10 @@ export interface operations {
         parameters: {
             query?: {
                 status?: string | null;
-                cluster_id?: number | null;
+                /** @description Cluster ID or 'all' */
+                cluster_id?: string | null;
+                /** @description Project ID or 'all' */
+                project_id?: string | null;
                 /** @description Exact match filter by target name */
                 name?: string | null;
             };
@@ -50681,6 +51360,10 @@ export interface operations {
         parameters: {
             query?: {
                 scenario_key?: string | null;
+                /** @description Cluster ID or 'all' */
+                cluster_id?: string | null;
+                /** @description Project ID or 'all' */
+                project_id?: string | null;
                 limit?: number;
             };
             header?: never;
@@ -50765,6 +51448,236 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScenarioRunResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deploy_incluster_benchmark_agent_api_benchmarks_clusters__cluster_id__incluster_agent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["InClusterAgentDeployRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InClusterAgentResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    undeploy_incluster_benchmark_agent_api_benchmarks_clusters__cluster_id__incluster_agent_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InClusterAgentResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cluster_benchmark_readiness_route_api_benchmarks_clusters__cluster_id__readiness_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterBenchmarkReadinessResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deploy_cluster_gpu_simulator_api_benchmarks_clusters__cluster_id__simulator_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SimulatorDeployRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulatorDeployResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    undeploy_cluster_gpu_simulator_api_benchmarks_clusters__cluster_id__simulator_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cluster_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulatorDeployResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_benchmark_blueprints_api_benchmarks_blueprints_get: {
+        parameters: {
+            query?: {
+                /** @description Project ID or 'all' */
+                project_id?: string | null;
+                /** @description Cluster ID or 'all' */
+                cluster_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BenchmarkBlueprintListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_benchmark_blueprint_api_benchmarks_run_blueprint_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunBlueprintRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunBlueprintResponse"];
                 };
             };
             /** @description Validation Error */

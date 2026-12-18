@@ -604,7 +604,14 @@ export const queryKeys = {
     all: ["benchmarks"] as const,
     configs: {
       all: ["benchmarks", "configs"] as const,
-      list: () => ["benchmarks", "configs", "list"] as const,
+      list: (params?: {
+        tool?: string;
+        project_id?: number;
+        cluster_id?: number;
+      }) =>
+        params
+          ? (["benchmarks", "configs", "list", params] as const)
+          : (["benchmarks", "configs", "list"] as const),
       detail: (configId: number) =>
         ["benchmarks", "configs", "detail", configId] as const,
     },
@@ -616,6 +623,7 @@ export const queryKeys = {
         model?: string;
         status?: string;
         cluster_id?: number;
+        project_id?: number;
         q?: string;
         sort?: string;
         order?: "asc" | "desc";
@@ -626,6 +634,10 @@ export const queryKeys = {
         ["benchmarks", "runs", "detail", runId] as const,
     },
     agents: {
+      list: (params?: { project_id?: number; cluster_id?: number }) =>
+        params
+          ? (["benchmarks", "agents", "list", params] as const)
+          : (["benchmarks", "agents", "list"] as const),
       detail: (agentId: number) =>
         ["benchmarks", "agents", "detail", agentId] as const,
     },
@@ -642,13 +654,16 @@ export const queryKeys = {
     },
     compare: (runIds: number[]) =>
       ["benchmarks", "compare", ...runIds] as const,
-    summary: (clusterId?: number) =>
-      ["benchmarks", "summary", clusterId] as const,
+    summary: (clusterId?: number, projectId?: number) =>
+      projectId !== undefined
+        ? (["benchmarks", "summary", clusterId, projectId] as const)
+        : (["benchmarks", "summary", clusterId] as const),
     targets: {
       all: ["benchmarks", "targets"] as const,
       list: (params?: {
         status?: string;
         cluster_id?: number;
+        project_id?: number;
         name?: string;
       }) => ["benchmarks", "targets", "list", params] as const,
       detail: (targetId: number) =>
@@ -657,12 +672,27 @@ export const queryKeys = {
         ["benchmarks", "targets", targetId, "proxies"] as const,
     },
     scenarios: () => ["benchmarks", "scenarios"] as const,
+    blueprints: (params?: { project_id?: number; cluster_id?: number }) =>
+      params
+        ? (["benchmarks", "blueprints", params] as const)
+        : (["benchmarks", "blueprints"] as const),
+    readiness: {
+      all: ["benchmarks", "readiness"] as const,
+      cluster: (clusterId: number) =>
+        ["benchmarks", "readiness", clusterId] as const,
+      fleet: (clusterIds: number[]) =>
+        ["benchmarks", "readiness", "fleet", ...clusterIds] as const,
+    },
     runGroups: {
       all: ["benchmarks", "run-groups"] as const,
       detail: (groupId: number) =>
         ["benchmarks", "run-groups", "detail", groupId] as const,
-      list: (params?: { scenario_key?: string; limit?: number }) =>
-        ["benchmarks", "run-groups", "list", params] as const,
+      list: (params?: {
+        scenario_key?: string;
+        cluster_id?: number;
+        project_id?: number;
+        limit?: number;
+      }) => ["benchmarks", "run-groups", "list", params] as const,
       curves: (groupIds: number[]) =>
         ["benchmarks", "run-groups", "curves", groupIds] as const,
     },

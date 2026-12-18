@@ -17,6 +17,7 @@ import {
   TrendingDown,
   BrainCircuit,
   Activity,
+  Cpu,
 } from "lucide-react";
 import {
   PROXY_LABELS,
@@ -25,6 +26,7 @@ import {
   getRegressionStatus,
   type RegressionInput,
 } from "./benchmark-constants";
+import { isSimulated } from "./benchmark-labels";
 
 // ============================================================================
 // Badge Components
@@ -39,6 +41,7 @@ export function ProxyBadge({
   proxy: string;
   className?: string;
 }) {
+  const isF5Epp = proxy === "f5-bnk-epp";
   const isF5 = proxy.startsWith("f5-bnk");
   const label = PROXY_LABELS[proxy] || proxy;
   return (
@@ -46,9 +49,11 @@ export function ProxyBadge({
       variant="outline"
       className={cn(
         "gap-1.5 text-xs whitespace-nowrap font-medium",
-        isF5
+        isF5Epp
           ? "border-primary/40 bg-primary/10 text-primary"
-          : "border-border bg-muted/40 text-foreground",
+          : isF5
+            ? "border-warning/40 bg-warning/10 text-warning"
+            : "border-border bg-muted/40 text-foreground",
         className,
       )}
     >
@@ -66,7 +71,7 @@ export function RoutingEngineBadge({
   className?: string;
 }) {
   const engine = getRoutingEngine(proxy);
-  const isF5 = engine.tag === "f5";
+  const isF5Epp = engine.tag === "f5-epp";
   return (
     <TooltipProvider delayDuration={150}>
       <Tooltip>
@@ -74,7 +79,7 @@ export function RoutingEngineBadge({
           <span
             className={cn(
               "cursor-help inline-flex items-center px-1.5 py-0.5 rounded text-2xs font-medium border whitespace-nowrap transition-colors",
-              isF5
+              isF5Epp
                 ? "border-primary/30 bg-primary/10 text-primary font-semibold"
                 : "border-border/60 bg-muted/50 text-muted-foreground hover:text-foreground hover:border-border",
               className,
@@ -91,6 +96,74 @@ export function RoutingEngineBadge({
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
+  );
+}
+
+export function SimulatedGpuBadge({
+  tags,
+  isSimulatedGpu,
+  className,
+}: {
+  tags?: Record<string, unknown> | null;
+  isSimulatedGpu?: boolean | null;
+  className?: string;
+}) {
+  if (!isSimulated(tags, isSimulatedGpu)) return null;
+  const engine = String(
+    tags?.simulator_engine ?? tags?.model_server ?? "llm-d-sim",
+  );
+  return (
+    <Badge
+      variant="outline"
+      className={cn(
+        "border-info/40 bg-info/10 text-info gap-1 text-2xs whitespace-nowrap",
+        className,
+      )}
+      title={`Simulated GPU Timing (${engine}) — Routing & KV-Cache Behavior Validated`}
+    >
+      <Cpu className="h-3 w-3 shrink-0" />
+      Simulated GPU
+    </Badge>
+  );
+}
+
+export function SimulatedGpuBanner({
+  tags,
+  isSimulatedGpu,
+  className,
+}: {
+  tags?: Record<string, unknown> | null;
+  isSimulatedGpu?: boolean | null;
+  className?: string;
+}) {
+  if (!isSimulated(tags, isSimulatedGpu)) return null;
+  const rawEngine = String(
+    tags?.simulator_engine ?? tags?.model_server ?? "llm-d-sim",
+  );
+  const engineLabel =
+    rawEngine === "nvidia-dynamo-mocker"
+      ? "NVIDIA Dynamo Mocker v1.7.1"
+      : "llm-d-inference-sim v1.1.0";
+  return (
+    <div
+      data-testid="simulated-gpu-banner"
+      className={cn(
+        "flex items-start gap-2.5 rounded-lg border border-info/30 bg-info/10 px-4 py-2.5 text-xs text-foreground",
+        className,
+      )}
+    >
+      <Cpu className="h-4 w-4 text-info shrink-0 mt-0.5" />
+      <div>
+        <p className="font-semibold text-info">
+          Simulated GPU Timing (Routing &amp; KV-Cache Behavior Validated)
+        </p>
+        <p className="text-muted-foreground mt-0.5">
+          Served by CPU-only KV-event simulator ({engineLabel}). Prefix-cache
+          routing, ZMQ KV block-hash locality, and gateway overhead are real;
+          token generation cadence is simulated.
+        </p>
+      </div>
+    </div>
   );
 }
 

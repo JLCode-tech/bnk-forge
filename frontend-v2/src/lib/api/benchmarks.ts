@@ -20,6 +20,10 @@ import type {
   BenchmarkAgentCheckResponse,
   BenchmarkAgentConnectResponse,
   BenchmarkAgentTokenResponse,
+  BenchmarkBlueprintListResponse,
+  ClusterBenchmarkReadinessResponse,
+  InClusterAgentDeployRequest,
+  InClusterAgentResponse,
   ImportAwsJumphostRequest,
   ImportAwsJumphostResponse,
   BenchmarkCompareRequest,
@@ -39,12 +43,16 @@ import type {
   ProxyDeploymentUpdate,
   ProxyDiscoveryResponse,
   ProxyTaskStatus,
+  RunBlueprintRequest,
+  RunBlueprintResponse,
   RunGroupCurvesResponse,
   RunGroupListItem,
   RunGroupResponse,
   ScenarioCatalogResponse,
   ScenarioRunRequest,
   ScenarioRunResponse,
+  SimulatorDeployRequest,
+  SimulatorDeployResponse,
   TriggerRunRequest,
   TriggerRunResponse,
 } from "@/types";
@@ -52,7 +60,11 @@ import type {
 export const benchmarksApi = {
   // ── Configs (saved RunConfig presets) ─────────────────────────────────
 
-  listConfigs: (params?: { tool?: string }) =>
+  listConfigs: (params?: {
+    tool?: string;
+    project_id?: number;
+    cluster_id?: number;
+  }) =>
     apiClient
       .get<BenchmarkConfig[]>("/api/benchmarks/configs", { params })
       .then((res) => res.data),
@@ -85,6 +97,7 @@ export const benchmarksApi = {
     model?: string;
     status?: string;
     cluster_id?: number;
+    project_id?: number;
     q?: string;
     sort?: string;
     order?: "asc" | "desc";
@@ -133,9 +146,9 @@ export const benchmarksApi = {
 
   // ── Agents (test client machines) ────────────────────────────────────
 
-  listAgents: () =>
+  listAgents: (params?: { project_id?: number; cluster_id?: number }) =>
     apiClient
-      .get<BenchmarkAgent[]>("/api/benchmarks/agents")
+      .get<BenchmarkAgent[]>("/api/benchmarks/agents", { params })
       .then((res) => res.data),
 
   getAgent: (agentId: number) =>
@@ -182,18 +195,23 @@ export const benchmarksApi = {
       .post<BenchmarkCompareResponse>("/api/benchmarks/compare", data)
       .then((res) => res.data),
 
-  getSummary: (clusterId?: number) =>
-    apiClient
+  getSummary: (clusterId?: number, projectId?: number) => {
+    const params: Record<string, number> = {};
+    if (clusterId != null) params.cluster_id = clusterId;
+    if (projectId != null) params.project_id = projectId;
+    return apiClient
       .get<BenchmarkSummary>("/api/benchmarks/summary", {
-        params: clusterId ? { cluster_id: clusterId } : undefined,
+        params: Object.keys(params).length > 0 ? params : undefined,
       })
-      .then((res) => res.data),
+      .then((res) => res.data);
+  },
 
   // ── Targets (K8s cluster + LLM endpoint) — Phase 4b ──────────────────
 
   listTargets: (params?: {
     status?: string;
     cluster_id?: number;
+    project_id?: number;
     name?: string;
   }) =>
     apiClient
@@ -325,7 +343,12 @@ export const benchmarksApi = {
       .get<RunGroupResponse>(`/api/benchmarks/run-groups/${groupId}`)
       .then((res) => res.data),
 
-  listRunGroups: (params?: { scenario_key?: string; limit?: number }) =>
+  listRunGroups: (params?: {
+    scenario_key?: string;
+    cluster_id?: number;
+    project_id?: number;
+    limit?: number;
+  }) =>
     apiClient
       .get<{
         groups: RunGroupListItem[];
@@ -339,6 +362,63 @@ export const benchmarksApi = {
       .post<RunGroupCurvesResponse>("/api/benchmarks/run-groups/curves", {
         group_ids: groupIds,
       })
+      .then((res) => res.data),
+
+  // ── v4.11.0: Readiness, In-Cluster Agent, GPU Simulator, Blueprints ──
+
+  getClusterReadiness: (clusterId: number) =>
+    apiClient
+      .get<ClusterBenchmarkReadinessResponse>(
+        `/api/benchmarks/clusters/${clusterId}/readiness`,
+      )
+      .then((res) => res.data),
+
+  deployInClusterAgent: (
+    clusterId: number,
+    data?: InClusterAgentDeployRequest,
+  ) =>
+    apiClient
+      .post<InClusterAgentResponse>(
+        `/api/benchmarks/clusters/${clusterId}/incluster-agent`,
+        data ?? {},
+      )
+      .then((res) => res.data),
+
+  undeployInClusterAgent: (clusterId: number) =>
+    apiClient
+      .delete<InClusterAgentResponse>(
+        `/api/benchmarks/clusters/${clusterId}/incluster-agent`,
+      )
+      .then((res) => res.data),
+
+  deploySimulator: (
+    clusterId: number,
+    data?: Partial<SimulatorDeployRequest>,
+  ) =>
+    apiClient
+      .post<SimulatorDeployResponse>(
+        `/api/benchmarks/clusters/${clusterId}/simulator`,
+        data ?? {},
+      )
+      .then((res) => res.data),
+
+  undeploySimulator: (clusterId: number) =>
+    apiClient
+      .delete<SimulatorDeployResponse>(
+        `/api/benchmarks/clusters/${clusterId}/simulator`,
+      )
+      .then((res) => res.data),
+
+  listBlueprints: (params?: { project_id?: number; cluster_id?: number }) =>
+    apiClient
+      .get<BenchmarkBlueprintListResponse>("/api/benchmarks/blueprints", {
+        params,
+      })
+      .then((res) => res.data),
+
+  runBlueprint: (data: RunBlueprintRequest) =>
+    apiClient
+      .post<RunBlueprintResponse>("/api/benchmarks/run-blueprint", data)
       .then((res) => res.data),
 
   // ── Agent Hosts (Slice 1) — project-scoped managed remote hosts ──────────

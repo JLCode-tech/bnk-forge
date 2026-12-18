@@ -164,11 +164,22 @@ GIE_CRD_MANIFEST_SOURCE = os.environ.get(
 GIE_CRD_MANIFEST_URL = GIE_CRD_MANIFEST_SOURCE
 
 # GAIE Endpoint Picker (EPP) — the per-target data plane behind the AI Gateway.
-# Image pinned to the same v1.0.1 line as the GIE CRDs (ai-gateway inference-pool
-# example: examples/inference-pool/base.yaml).
-GIE_EPP_IMAGE = "registry.k8s.io/gateway-api-inference-extension/epp:v1.0.1"
+# Image pinned to the same v1.5.0 line as GIE_CRD_VERSION (env-overridable).
+GIE_EPP_IMAGE = os.environ.get("GIE_EPP_IMAGE", "registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0")
 EPP_GRPC_PORT = 9002
 EPP_HEALTH_PORT = 9003
+
+# CPU-only KV-cache-aware GPU simulator defaults (v4.11.0):
+#   1. "llm-d-sim" (default): ghcr.io/llm-d/llm-d-inference-sim:v1.1.0 (native ZMQ KV events)
+#   2. "nvidia-dynamo-mocker": nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1 (no leading 'v')
+DEFAULT_LLM_D_SIM_IMAGE = os.environ.get("LLM_D_SIM_IMAGE", "ghcr.io/llm-d/llm-d-inference-sim:v1.1.0")
+DEFAULT_NVIDIA_DYNAMO_MOCKER_IMAGE = os.environ.get(
+    "NVIDIA_DYNAMO_MOCKER_IMAGE", "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1"
+)
+DYNAMO_MOCKER_IMAGE_NAME = "dynamo-planner"
+SIMULATOR_NAMESPACE = "forge-benchmarks"
+SIMULATOR_DEPLOYMENT = "forge-vllm-sim"
+SIMULATOR_SERVICE = "forge-vllm-sim"
 
 # ---------------------------------------------------------------------------
 # llm-d-router — llm-d's router (llm-d/llm-d-router) with PRECISE (KV-event-driven)
@@ -740,21 +751,43 @@ class ProxyDeployService:
             gw = next((g for g in gateways if g["name"] == (scan.details or {}).get("matched_gateway")), None) or (gateways or [None])[0]
             if not gw:
                 raise RuntimeError("No F5 BNK Gateway with a VIP on this cluster to attach the route to")
-            port = gw["listeners"][0].get("port", 80)
+            l0 = gw["listeners"][0]
+            port = l0.get("port", 80)
+            proto = str(l0.get("protocol") or "HTTP").upper()
+            scheme = "https" if proto in ("HTTPS", "TLS") else "http"
             routing = self._discover_target_routing(cluster, target, pool_namespace, on_status)
+            auto_patch_epp = bool((deploy.helm_values or {}).get("auto_patch_epp_namespaces"))
+            pool_api_version = "inference.networking.k8s.io/v1"
 
             with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
                 if _kubectl_get_json(kubeconfig_path, ["get", "crd", "f5-epps.inference.k8s.f5.com"], context=context) is None:
                     raise RuntimeError("F5EPP CRD not installed: the F5 Endpoint Picker needs BNK 2.4")
                 cne = ((_kubectl_get_json(kubeconfig_path, ["get", "cneinstances", "-A"], context=context) or {}).get("items") or [None])[0]
-                epp_namespaces = ((cne or {}).get("spec") or {}).get("eppNamespaces") or []
-                if "All" not in epp_namespaces and pool_namespace not in epp_namespaces:
-                    raise RuntimeError(
-                        f"CNEInstance eppNamespaces does not include '{pool_namespace}', so BNK runs no F5 EPP there: "
-                        "add it (or \"All\"), e.g. awsbnkctl bnk heal --only epp-namespaces",
-                    )
-                if _gie_crds_present(kubeconfig_path, context=context):
-                    self._emit(on_status, "[1/3] GIE InferencePool CRD already present — reusing")
+                epp_namespaces = list(((cne or {}).get("spec") or {}).get("eppNamespaces") or [])
+                if cne and "All" not in epp_namespaces and pool_namespace not in epp_namespaces:
+                    if auto_patch_epp:
+                        cne_meta = cne.get("metadata") or {}
+                        patched_ns = [*epp_namespaces, pool_namespace]
+                        patch_doc = json.dumps({"spec": {"eppNamespaces": patched_ns}})
+                        subprocess.run(
+                            [
+                                "kubectl", "--kubeconfig", kubeconfig_path, *_context_args(context),
+                                "-n", cne_meta.get("namespace", "f5-cne-system"),
+                                "patch", "cneinstance", cne_meta.get("name", ""),
+                                "--type=merge", "-p", patch_doc,
+                            ],
+                            capture_output=True, text=True, timeout=30, check=True,
+                        )
+                    else:
+                        raise RuntimeError(
+                            f"CNEInstance eppNamespaces does not include '{pool_namespace}', so BNK runs no F5 EPP there: "
+                            "add it (or \"All\") via `bnkctl bnk heal --only epp-namespaces` or pass auto_patch_epp_namespaces=true",
+                        )
+                if _kubectl_get_json(kubeconfig_path, ["get", "crd", "inferencepools.inference.networking.k8s.io"], context=context) is not None:
+                    self._emit(on_status, "[1/3] GIE InferencePool CRD (k8s.io/v1) present — reusing")
+                elif _kubectl_get_json(kubeconfig_path, ["get", "crd", "inferencepools.inference.networking.x-k8s.io"], context=context) is not None:
+                    pool_api_version = "inference.networking.x-k8s.io/v1alpha1"
+                    self._emit(on_status, "[1/3] GIE InferencePool CRD (x-k8s.io/v1alpha1) present — reusing")
                 else:
                     self._emit(on_status, f"[1/3] Applying GIE CRDs ({GIE_CRD_VERSION})")
                     _kubectl_apply_url(kubeconfig_path, GIE_CRD_MANIFEST_URL, context=context, force_conflicts=False)
@@ -773,6 +806,7 @@ class ProxyDeployService:
             manifest = _build_f5_epp_manifest(
                 release, pool_namespace, routing.match_labels, routing.pod_port or _svc_port(target.llm_base_url),
                 _block_size_from_pods(pods), tokenizer, model, rewrite, gw["name"], gw["namespace"], hostname,
+                pool_api_version=pool_api_version,
             )
             with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
                 self._emit(on_status, f"[2/3] Applying F5EPP + InferencePool + HTTPRoute ({hostname}) on Gateway {gw['namespace']}/{gw['name']}")
@@ -781,15 +815,20 @@ class ProxyDeployService:
                 if not _wait_f5_epp_available(kubeconfig_path, pool_namespace, f"{release}-epp", context=context):
                     raise RuntimeError(f"F5EPP {release}-epp not Available within 5 min (see kubectl get f5-epps -n {pool_namespace})")
 
-            url = f"http://{gw['vip']}:{port}"
-            info = {
+            url = f"{scheme}://{gw['vip']}:{port}"
+            sim_engine = _simulator_engine_from_pods(pods)
+            info: dict[str, Any] = {
                 "epp": f"F5 Endpoint Picker (F5EPP {release}-epp, InferencePool {release})",
-                "model_server": "llm-d inference simulator" if routing.simulator else "vLLM",
+                "model_server": sim_engine or ("llm-d inference simulator" if routing.simulator else "vLLM"),
                 "tokens": (f"F5 tokenizer {tokenizer}" + (f" (requests for {model} rewritten to it)" if rewrite else ""))
                 if tokenizer else f"F5 auto-discovery from the model server metrics ({model})",
                 "kv_events": _f5_epp_kv_events(routing.kv_port),
                 "host_header": hostname,
             }
+            if sim_engine:
+                info["simulator_engine"] = sim_engine
+            if scheme == "https":
+                info["tls"] = True
             self._write(
                 deploy, lock, proxy_url=url, external_url=url, helm_release=release, routing_info=info,
                 status=ProxyDeploymentStatus.READY, status_message="Deployed successfully",
@@ -818,6 +857,7 @@ class ProxyDeployService:
                         f"inferencemodelrewrite.inference.networking.x-k8s.io/{release}",
                         f"f5epp.inference.k8s.f5.com/{release}-epp",
                         f"inferencepool.inference.networking.k8s.io/{release}",
+                        f"inferencepool.inference.networking.x-k8s.io/{release}",
                     ):
                         _kubectl_delete(kubeconfig_path, resource, pool_namespace, ignore_missing=True, context=cluster.context)
             self._write(
@@ -1420,7 +1460,6 @@ class ProxyDeployService:
             "envoy": self._values_envoy,
             "nginx": self._values_nginx,
             "haproxy": self._values_haproxy,
-            "f5-bnk": self._values_f5_bnk,
             "envoy-ai-gateway": self._values_envoy_ai_gateway,
             "llm-d-router": self._values_llm_d_router,
         }.get(deploy.proxy_type)
@@ -1503,23 +1542,6 @@ class ProxyDeployService:
                 f"backend llm_backend\n"
                 f"  server llm1 {backend_server}:{backend_port} check\n"
             ),
-        }
-
-    def _values_f5_bnk(self, deploy: ProxyDeployment, target: BenchmarkTarget) -> dict:
-        """F5 BNK Controller Helm values.
-
-        Configures the BIG-IP Next Kubernetes controller to route
-        to the target LLM service.
-        """
-        return {
-            "args": {
-                "bigip_url": target.llm_base_url,
-                "bigip_partition": "perf-proxies",
-            },
-            "service": {
-                "type": "NodePort",
-            },
-            "namespace": target.proxy_namespace or "perf-proxies",
         }
 
     def _values_envoy_ai_gateway(self, deploy: ProxyDeployment, target: BenchmarkTarget) -> dict:
@@ -2602,9 +2624,22 @@ def _parse_kv_events_port(container: dict) -> int | None:
             port = _port_from_kv_events_config(arg.split("=", 1)[1])
             if port is not None:
                 return port
+        if arg.startswith("--zmq-endpoint="):
+            m = re.search(r"^tcp://(?:\*|0\.0\.0\.0):(\d+)\s*$", arg.split("=", 1)[1])
+            if m:
+                return int(m.group(1))
+        if arg == "--zmq-kv-events-ports" and i + 1 < len(args) and str(args[i + 1]).isdigit():
+            return int(args[i + 1])
 
-    # Shell-wrapped form: scan the whole command line.
-    return _kv_port_from_cmdline(_container_cmdline(container))
+    # Shell-wrapped form: scan the whole command line (excluding 127.0.0.1 loopback relay endpoints).
+    cmdline = _container_cmdline(container)
+    m_zmq = re.search(r"--zmq-endpoint[=\s]+tcp://(?:\*|0\.0\.0\.0):(\d+)", cmdline)
+    if m_zmq:
+        return int(m_zmq.group(1))
+    m_dyn = re.search(r"--zmq-kv-events-ports[=\s]+(\d+)", cmdline)
+    if m_dyn:
+        return int(m_dyn.group(1))
+    return _kv_port_from_cmdline(cmdline)
 
 
 def _pod_port_from_service(svc_json: dict | None, svc_port: int, pods_json: dict | None) -> int | None:
@@ -2799,26 +2834,39 @@ def _f5_epp_kv_events(kv_port: int | None) -> str:
 def _build_f5_epp_manifest(
     release: str, namespace: str, match_labels: dict[str, str], target_port: int, block_size: int,
     tokenizer: str | None, model: str, rewrite: str | None, gw_name: str, gw_namespace: str, hostname: str,
+    pool_api_version: str = "inference.networking.k8s.io/v1",
 ) -> str:
     """F5EPP + InferencePool (+ InferenceModelRewrite) + HTTPRoute on a BNK Gateway (BNK 2.4 how-to)."""
     managed_by = {"app.kubernetes.io/managed-by": "bnk-forge"}
+    pool_group = pool_api_version.split("/", 1)[0]
     epp_spec: dict = {"poolRef": {"name": release}, "engine": "vllm", "blockSize": block_size}
     if tokenizer:
         epp_spec["tokenizer"] = {"name": tokenizer}
+    if pool_group == "inference.networking.x-k8s.io":
+        pool_spec: dict = {
+            "selector": dict(match_labels),
+            "targetPortNumber": target_port,
+            "extensionRef": {"name": f"{release}-epp", "failureMode": "FailClose"},
+        }
+    else:
+        pool_spec = {
+            "selector": {"matchLabels": dict(match_labels)},
+            "targetPorts": [{"number": target_port}],
+            "endpointPickerRef": {"name": f"{release}-epp", "port": {"number": EPP_GRPC_PORT}, "failureMode": "FailClose"},
+        }
     docs = [
         {"apiVersion": "inference.k8s.f5.com/v1alpha1", "kind": "F5EPP",
          "metadata": {"name": f"{release}-epp", "namespace": namespace, "labels": managed_by}, "spec": epp_spec},
-        {"apiVersion": "inference.networking.k8s.io/v1", "kind": "InferencePool",
+        {"apiVersion": pool_api_version, "kind": "InferencePool",
          "metadata": {"name": release, "namespace": namespace, "labels": managed_by},
-         "spec": {"selector": {"matchLabels": dict(match_labels)}, "targetPorts": [{"number": target_port}],
-                  "endpointPickerRef": {"name": f"{release}-epp", "port": {"number": EPP_GRPC_PORT}, "failureMode": "FailClose"}}},
+         "spec": pool_spec},
     ]
     if rewrite:
         # The F5 EPP looks the tokenizer up by the request's model: map the alias to the HF repo.
         docs.append({
             "apiVersion": "inference.networking.x-k8s.io/v1alpha2", "kind": "InferenceModelRewrite",
             "metadata": {"name": release, "namespace": namespace, "labels": managed_by},
-            "spec": {"poolRef": {"group": "inference.networking.k8s.io", "kind": "InferencePool", "name": release},
+            "spec": {"poolRef": {"group": pool_group, "kind": "InferencePool", "name": release},
                      "rules": [{"matches": [{"model": {"type": "Exact", "value": model}}], "targets": [{"modelRewrite": rewrite}]}]},
         })
     docs.append({
@@ -2826,7 +2874,7 @@ def _build_f5_epp_manifest(
         "metadata": {"name": release, "namespace": namespace, "labels": managed_by},
         "spec": {"parentRefs": [{"name": gw_name, "namespace": gw_namespace}], "hostnames": [hostname],
                  "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
-                            "backendRefs": [{"group": "inference.networking.k8s.io", "kind": "InferencePool",
+                            "backendRefs": [{"group": pool_group, "kind": "InferencePool",
                                              "name": release, "port": target_port}]}]},
     })
     return "\n---\n".join(yaml.safe_dump(d, sort_keys=False) for d in docs)
@@ -2856,13 +2904,24 @@ def _served_model_from_pods(pods_json: dict | None) -> str | None:
     return None
 
 
+def _simulator_engine_from_pods(pods_json: dict | None) -> str | None:
+    """Return 'llm-d-sim' or 'nvidia-dynamo-mocker' if pods run a GPU simulator, else None."""
+    for pod in ((pods_json or {}).get("items") or []):
+        labels = (pod.get("metadata") or {}).get("labels") or {}
+        if labels.get("forge.f5.com/simulator-engine"):
+            return str(labels["forge.f5.com/simulator-engine"])
+        for container in ((pod.get("spec") or {}).get("containers") or []):
+            img = str(container.get("image") or "")
+            if LLM_D_SIM_IMAGE_NAME in img:
+                return "llm-d-sim"
+            if DYNAMO_MOCKER_IMAGE_NAME in img:
+                return "nvidia-dynamo-mocker"
+    return None
+
+
 def _is_llm_d_simulator(pods_json: dict | None) -> bool:
-    """True if the target's model-server pods run the llm-d inference simulator."""
-    return any(
-        LLM_D_SIM_IMAGE_NAME in str(container.get("image") or "")
-        for pod in ((pods_json or {}).get("items") or [])
-        for container in ((pod.get("spec") or {}).get("containers") or [])
-    )
+    """True if the target's model-server pods run llm-d-inference-sim or nvidia-dynamo-mocker."""
+    return _simulator_engine_from_pods(pods_json) is not None
 
 
 def _render_endpoint_available(
@@ -3033,24 +3092,64 @@ def proxy_request_settings(deploy: ProxyDeployment | None) -> dict:
     return {"header": [f"Host:{host}"], "host_header": host} if host else {}
 
 
+def merge_proxy_request_settings(
+    config: dict,
+    deploy: ProxyDeployment | None,
+    *,
+    extra_headers: list[str] | None = None,
+) -> dict:
+    """Merge proxy Host header and optional extra headers (e.g. AIGateway virtual key) without clobbering."""
+    merged = dict(config)
+    existing_raw = merged.get("header") or []
+    headers: list[str] = (
+        [str(h) for h in existing_raw] if isinstance(existing_raw, list) else [str(existing_raw)]
+    )
+    seen_lower = {h.split(":", 1)[0].strip().lower() for h in headers if ":" in h}
+
+    p_settings = proxy_request_settings(deploy)
+    if p_settings.get("host_header"):
+        merged["host_header"] = p_settings["host_header"]
+        if "host" not in seen_lower:
+            headers.append(f"Host:{p_settings['host_header']}")
+            seen_lower.add("host")
+
+    for hdr in extra_headers or []:
+        if not hdr or ":" not in hdr:
+            continue
+        h_name = hdr.split(":", 1)[0].strip().lower()
+        headers = [h for h in headers if h.split(":", 1)[0].strip().lower() != h_name]
+        headers.append(hdr)
+        seen_lower.add(h_name)
+
+    if headers:
+        merged["header"] = headers
+    return merged
+
+
 def router_tags(deploy: ProxyDeployment | None) -> dict:
     """How the proxy picks a pod, recorded on each run: its endpoint picker and KV-event feed."""
     info = (deploy.routing_info or {}) if deploy else {}
-    return {k: info[src] for k, src in (("router", "epp"), ("router_kv_events", "kv_events")) if info.get(src)}
+    out = {k: info[src] for k, src in (("router", "epp"), ("router_kv_events", "kv_events")) if info.get(src)}
+    if info.get("simulator_engine"):
+        out["simulator_engine"] = info["simulator_engine"]
+    if info.get("tls"):
+        out["tls"] = True
+    return out
 
 
 def model_server_tags(db: Any, target: BenchmarkTarget) -> dict:
-    """What the target's model-server pods are, recorded on each benchmark run.
-
-    Best effort (never fails a run): the engine (the llm-d simulator or the image
-    name), the pod count, and the simulated profile/model awsbnkctl annotates on
-    its simulator pods (``awsbnkctl.io/sim-profile``, ``awsbnkctl.io/sim-model``).
-    """
+    """What the target's model-server pods are, recorded on each benchmark run."""
+    target_tags = target.tags if isinstance(getattr(target, "tags", None), dict) else {}
+    base_tags: dict[str, Any] = {}
+    if target_tags.get("is_simulated_gpu"):
+        base_tags["is_simulated_gpu"] = True
+    if target_tags.get("simulator_engine"):
+        base_tags["simulator_engine"] = target_tags["simulator_engine"]
     try:
         from models import KubernetesCluster
         cluster = db.get(KubernetesCluster, target.cluster_id) if target.cluster_id else None
         if cluster is None:
-            return {}
+            return base_tags
         core = k8s_client.CoreV1Api(KubernetesService(db).load_kubeconfig(cluster))
         namespace = target.llm_namespace or "default"
         svc = core.read_namespaced_service(_svc_name(target.llm_base_url), namespace, _request_timeout=10)
@@ -3059,16 +3158,629 @@ def model_server_tags(db: Any, target: BenchmarkTarget) -> dict:
                 if p.status and p.status.phase == "Running"] if selector else []
     except Exception as exc:  # recording is informational only
         logger.debug("model server lookup for target %s failed: %s", target.id, exc)
-        return {}
+        return base_tags
     if not pods:
-        return {}
-    image = (pods[0].spec.containers[0].image or "") if pods[0].spec.containers else ""
-    annotations = pods[0].metadata.annotations or {}
+        return base_tags
+    images = [getattr(c, "image", None) or "" for c in (pods[0].spec.containers or [])]
+    joined_img = " ".join(images)
+    annotations = getattr(pods[0].metadata, "annotations", None) or {}
+    pod_labels = getattr(pods[0].metadata, "labels", None) or {}
+    if pod_labels.get("forge.f5.com/simulator-engine"):
+        base_tags.setdefault("simulator_engine", pod_labels["forge.f5.com/simulator-engine"])
+        base_tags.setdefault("is_simulated_gpu", True)
+    if LLM_D_SIM_IMAGE_NAME in joined_img or pod_labels.get("forge.f5.com/simulator-engine") == "llm-d-sim":
+        ms_name = "llm-d-inference-sim"
+    elif DYNAMO_MOCKER_IMAGE_NAME in joined_img or pod_labels.get("forge.f5.com/simulator-engine") == "nvidia-dynamo-mocker":
+        ms_name = "nvidia-dynamo-mocker"
+        base_tags.setdefault("simulator_engine", "nvidia-dynamo-mocker")
+        base_tags.setdefault("is_simulated_gpu", True)
+    else:
+        ms_name = (images[0] if images else "").rsplit("/", 1)[-1].split(":")[0]
     tags = {
-        "model_server": "llm-d-inference-sim" if LLM_D_SIM_IMAGE_NAME in image else image.rsplit("/", 1)[-1].split(":")[0],
+        **base_tags,
+        "model_server": ms_name,
         "model_server_replicas": len(pods),
     }
     for key in ("sim-profile", "sim-model"):
         if annotations.get(f"awsbnkctl.io/{key}"):
             tags[key.replace("-", "_")] = annotations[f"awsbnkctl.io/{key}"]
     return tags
+
+
+def reset_model_server_prefix_cache(db: Session, target: BenchmarkTarget) -> dict[str, Any]:
+    """Best-effort KV prefix-cache reset between A/B benchmark arms."""
+    from models import KubernetesCluster
+
+    cluster = db.get(KubernetesCluster, target.cluster_id) if target.cluster_id else None
+    if cluster is None:
+        return {"reset": False, "method": "skipped", "reason": "no_cluster"}
+    namespace = target.llm_namespace or "default"
+    svc_name = _svc_name(target.llm_base_url or "")
+    svc_port = _svc_port(target.llm_base_url or "")
+    try:
+        api_client = KubernetesService(db).load_kubeconfig(cluster)
+        core = k8s_client.CoreV1Api(api_client)
+        svc = core.read_namespaced_service(svc_name, namespace, _request_timeout=10)
+        selector = ",".join(f"{k}={v}" for k, v in (svc.spec.selector or {}).items())
+        pods = (
+            [
+                p
+                for p in core.list_namespaced_pod(namespace, label_selector=selector, _request_timeout=10).items
+                if p.status and p.status.phase == "Running"
+            ]
+            if selector
+            else []
+        )
+        reset_pods: list[str] = []
+        for pod in pods:
+            try:
+                api_client.call_api(
+                    f"/api/v1/namespaces/{namespace}/pods/{pod.metadata.name}:{svc_port}/proxy/reset_prefix_cache",
+                    "POST",
+                    response_type="str",
+                    _request_timeout=5,
+                )
+                reset_pods.append(pod.metadata.name)
+            except Exception:
+                continue
+        if reset_pods:
+            return {"reset": True, "method": "http_endpoint", "pods": reset_pods}
+        # Simulator fallback: patch Forge-managed simulator deployment annotation if in forge-benchmarks
+        if namespace == SIMULATOR_NAMESPACE and svc_name == SIMULATOR_SERVICE:
+            apps = k8s_client.AppsV1Api(api_client)
+            apps.patch_namespaced_deployment(
+                SIMULATOR_DEPLOYMENT,
+                SIMULATOR_NAMESPACE,
+                {"spec": {"template": {"metadata": {"annotations": {"forge.f5.com/cache-reset-at": datetime.now(UTC).isoformat()}}}}},
+                _request_timeout=10,
+            )
+            return {"reset": True, "method": "pod_roll", "pods": [p.metadata.name for p in pods]}
+    except Exception as exc:
+        logger.debug("Prefix cache reset skipped for target %s: %s", target.id, exc)
+        return {"reset": False, "method": "skipped", "reason": str(exc)[:200]}
+    return {"reset": False, "method": "unsupported", "pods": []}
+
+
+def build_simulator_manifests(
+    *,
+    simulator_engine: str = "llm-d-sim",
+    replicas: int = 3,
+    model: str = "Qwen/Qwen3-0.6B",
+    image: str | None = None,
+    image_pull_secrets: list[str] | None = None,
+    kv_cache_size: int = 8192,
+    block_size: int = 64,
+    time_to_first_token_ms: int = 40,
+    inter_token_latency_ms: int = 8,
+    speedup_ratio: float = 1.0,
+    hardware_profile: str | None = None,
+    render_url: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Build OpenShift restricted-v2 compliant K8s manifests for llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1."""
+    if simulator_engine not in ("llm-d-sim", "nvidia-dynamo-mocker"):
+        raise BadRequestError(f"Unsupported simulator_engine: {simulator_engine!r}")
+
+    effective_image = (
+        image
+        or (DEFAULT_NVIDIA_DYNAMO_MOCKER_IMAGE if simulator_engine == "nvidia-dynamo-mocker" else DEFAULT_LLM_D_SIM_IMAGE)
+    ).strip()
+
+    labels = {
+        "app": SIMULATOR_SERVICE,
+        "app.kubernetes.io/name": SIMULATOR_SERVICE,
+        "app.kubernetes.io/managed-by": "bnk-forge",
+        "forge.f5.com/simulator-engine": simulator_engine,
+    }
+    downward_env = [
+        {"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
+        {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+        {"name": "POD_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
+        {"name": "HOME", "value": "/tmp"},
+        {"name": "HF_HOME", "value": "/tmp/.cache"},
+    ]
+    container_sec_ctx = {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+
+    if simulator_engine == "nvidia-dynamo-mocker":
+        dyn_env = [*downward_env, {"name": "DYN_FILE_KV", "value": "/tmp/dynamo-kv"}]
+        mocker_cmd = [
+            "python3", "-m", "dynamo.mocker",
+            "--model-path", model,
+            "--discovery-backend", "file",
+            "--block-size", str(block_size),
+            "--num-gpu-blocks-override", str(kv_cache_size),
+            "--speedup-ratio", str(speedup_ratio),
+            "--event-plane", "zmq",
+            "--zmq-kv-events-ports", str(F5_EPP_KV_EVENTS_PORT),
+        ]
+        if hardware_profile:
+            prof_path = (
+                hardware_profile
+                if "/" in hardware_profile
+                else f"/workspace/components/src/dynamo/planner/tests/data/profiling_results/{hardware_profile}"
+            )
+            mocker_cmd.extend(["--planner-profile-data", prof_path])
+
+        containers = [
+            {
+                "name": "dynamo-frontend",
+                "image": effective_image,
+                "imagePullPolicy": "IfNotPresent",
+                "command": ["python3", "-m", "dynamo.frontend", "--http-port", "8000", "--discovery-backend", "file"],
+                "env": dyn_env,
+                "ports": [{"name": "http", "containerPort": 8000, "protocol": "TCP"}],
+                "securityContext": container_sec_ctx,
+                "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
+                "volumeMounts": [
+                    {"name": "dynamo-kv", "mountPath": "/tmp/dynamo-kv"},
+                    {"name": "tmp", "mountPath": "/tmp"},
+                ],
+            },
+            {
+                "name": "dynamo-mocker",
+                "image": effective_image,
+                "imagePullPolicy": "IfNotPresent",
+                "command": mocker_cmd,
+                "env": dyn_env,
+                "ports": [{"name": "kv-events", "containerPort": F5_EPP_KV_EVENTS_PORT, "protocol": "TCP"}],
+                "securityContext": container_sec_ctx,
+                "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
+                "volumeMounts": [
+                    {"name": "dynamo-kv", "mountPath": "/tmp/dynamo-kv"},
+                    {"name": "tmp", "mountPath": "/tmp"},
+                ],
+            },
+        ]
+        volumes = [{"name": "dynamo-kv", "emptyDir": {}}, {"name": "tmp", "emptyDir": {}}]
+    else:
+        sim_args = [
+            f"--model={model}",
+            "--port=8000",
+            "--enable-kvcache=true",
+            f"--kv-cache-size={kv_cache_size}",
+            f"--block-size={block_size}",
+            f"--zmq-endpoint=tcp://*:{F5_EPP_KV_EVENTS_PORT}",
+            f"--kv-events-replay-endpoint=tcp://*:{F5_EPP_KV_EVENTS_PORT + 1}",
+            f"--time-to-first-token={time_to_first_token_ms}",
+            f"--inter-token-latency={inter_token_latency_ms}",
+        ]
+        if render_url:
+            sim_args.append(f"--render-url={render_url}")
+        containers = [
+            {
+                "name": "llm-d-sim",
+                "image": effective_image,
+                "imagePullPolicy": "IfNotPresent",
+                "args": sim_args,
+                "env": downward_env,
+                "ports": [
+                    {"name": "http", "containerPort": 8000, "protocol": "TCP"},
+                    {"name": "kv-events", "containerPort": F5_EPP_KV_EVENTS_PORT, "protocol": "TCP"},
+                    {"name": "kv-replay", "containerPort": F5_EPP_KV_EVENTS_PORT + 1, "protocol": "TCP"},
+                ],
+                "securityContext": container_sec_ctx,
+                "resources": {"requests": {"cpu": "200m", "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "1Gi"}},
+                "volumeMounts": [{"name": "tmp", "mountPath": "/tmp"}],
+            }
+        ]
+        volumes = [{"name": "tmp", "emptyDir": {}}]
+
+    pod_spec: dict[str, Any] = {
+        "automountServiceAccountToken": False,
+        "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": containers,
+        "volumes": volumes,
+    }
+    if image_pull_secrets:
+        pod_spec["imagePullSecrets"] = [{"name": s} for s in image_pull_secrets]
+
+    manifests = [
+        {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": SIMULATOR_NAMESPACE, "labels": {"app.kubernetes.io/managed-by": "bnk-forge"}},
+        },
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": SIMULATOR_DEPLOYMENT, "namespace": SIMULATOR_NAMESPACE, "labels": labels},
+            "spec": {
+                "replicas": replicas,
+                "selector": {"matchLabels": {"app": SIMULATOR_SERVICE}},
+                "template": {"metadata": {"labels": labels}, "spec": pod_spec},
+            },
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": SIMULATOR_SERVICE, "namespace": SIMULATOR_NAMESPACE, "labels": labels},
+            "spec": {
+                "type": "ClusterIP",
+                "selector": {"app": SIMULATOR_SERVICE},
+                "ports": [
+                    {"name": "http", "port": 8000, "targetPort": 8000, "protocol": "TCP"},
+                    {"name": "kv-events", "port": F5_EPP_KV_EVENTS_PORT, "targetPort": F5_EPP_KV_EVENTS_PORT, "protocol": "TCP"},
+                ],
+            },
+        },
+    ]
+    return manifests, effective_image
+
+
+def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any]) -> dict[str, Any]:
+    """Deploy CPU-only KV-cache-aware GPU simulator + Target + Baseline & F5EPP ProxyDeployments."""
+    from services.benchmark_agent_provision_service import apply_cluster_manifests
+
+    cluster = KubernetesService(db).get_cluster(cluster_id)
+    sim_engine = req_data.get("simulator_engine") or "llm-d-sim"
+    replicas = int(req_data.get("replicas") or 3)
+    model = str(req_data.get("model") or "Qwen/Qwen3-0.6B")
+    block_size = int(req_data.get("block_size") or 64)
+    speedup_ratio = float(req_data.get("speedup_ratio") or 1.0)
+    hardware_profile = req_data.get("hardware_profile")
+
+    manifests, effective_image = build_simulator_manifests(
+        simulator_engine=sim_engine,
+        replicas=replicas,
+        model=model,
+        image=req_data.get("image"),
+        image_pull_secrets=req_data.get("image_pull_secrets"),
+        kv_cache_size=int(req_data.get("kv_cache_size") or 8192),
+        block_size=block_size,
+        time_to_first_token_ms=int(req_data.get("time_to_first_token_ms") or 40),
+        inter_token_latency_ms=int(req_data.get("inter_token_latency_ms") or 8),
+        speedup_ratio=speedup_ratio,
+        hardware_profile=hardware_profile,
+        render_url=req_data.get("render_url"),
+    )
+
+    # Check if an F5 BNK Gateway is present on the cluster to wire baseline + F5EPP HTTPRoutes
+    gw_info: dict[str, Any] | None = None
+    has_f5_epp_crd = False
+    pool_api_version = "inference.networking.k8s.io/v1"
+    try:
+        api_client = KubernetesService(db).load_kubeconfig(cluster)
+        custom = k8s_client.CustomObjectsApi(api_client)
+        from services.proxy_discovery_service import _safe_list_all_custom, _safe_list_cluster_custom
+
+        gcs = _safe_list_cluster_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="gatewayclasses")
+        f5_gc_names = {
+            (gc.get("metadata") or {}).get("name")
+            for gc in gcs
+            if any(m in ((gc.get("spec") or {}).get("controllerName") or "").lower() for m in ("f5", "bigip", "bnk", "cne"))
+        }
+        gws = _safe_list_all_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="gateways")
+        for gw in gws:
+            meta = gw.get("metadata") or {}
+            spec = gw.get("spec") or {}
+            if req_data.get("gateway_name") and meta.get("name") != req_data["gateway_name"]:
+                continue
+            if req_data.get("gateway_namespace") and meta.get("namespace") != req_data["gateway_namespace"]:
+                continue
+            if not req_data.get("gateway_name") and f5_gc_names and spec.get("gatewayClassName") not in f5_gc_names:
+                continue
+            addrs = ((gw.get("status") or {}).get("addresses") or []) or (spec.get("addresses") or [])
+            vip = addrs[0].get("value") if addrs and isinstance(addrs[0], dict) else None
+            listeners = spec.get("listeners") or []
+            if vip and listeners:
+                l0 = listeners[0] if isinstance(listeners[0], dict) else {}
+                proto = str(l0.get("protocol") or "HTTP").upper()
+                gw_info = {
+                    "name": meta.get("name"),
+                    "namespace": meta.get("namespace", "default"),
+                    "vip": vip,
+                    "port": int(l0.get("port") or 80),
+                    "scheme": "https" if proto in ("HTTPS", "TLS") else "http",
+                }
+                break
+        crds = _safe_list_cluster_custom(custom, group="apiextensions.k8s.io", version="v1", plural="customresourcedefinitions")
+        crd_names = {(c.get("metadata") or {}).get("name") for c in crds}
+        has_f5_epp_crd = "f5-epps.inference.k8s.f5.com" in crd_names
+        if "inferencepools.inference.networking.k8s.io" not in crd_names and "inferencepools.inference.networking.x-k8s.io" in crd_names:
+            pool_api_version = "inference.networking.x-k8s.io/v1alpha1"
+    except Exception as exc:
+        logger.debug("Gateway/CRD inspection during simulator deploy on cluster %s: %s", cluster.id, exc)
+
+    baseline_host = f"sim-baseline-c{cluster.id}.forge.local"
+    epp_release = f"sim-epp-c{cluster.id}"
+    epp_host = f"{epp_release}.forge.local"
+    if gw_info:
+        manifests.append({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": f"sim-baseline-c{cluster.id}", "namespace": SIMULATOR_NAMESPACE, "labels": {"app.kubernetes.io/managed-by": "bnk-forge"}},
+            "spec": {
+                "parentRefs": [{"name": gw_info["name"], "namespace": gw_info["namespace"]}],
+                "hostnames": [baseline_host],
+                "rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
+                    "backendRefs": [{"kind": "Service", "name": SIMULATOR_SERVICE, "port": 8000}],
+                }],
+            },
+        })
+        if req_data.get("deploy_f5_epp", True) and has_f5_epp_crd:
+            epp_docs = list(yaml.safe_load_all(_build_f5_epp_manifest(
+                epp_release, SIMULATOR_NAMESPACE, {"app": SIMULATOR_SERVICE}, 8000,
+                block_size, model if "/" in model else None, model, None,
+                gw_info["name"], gw_info["namespace"], epp_host, pool_api_version=pool_api_version,
+            )))
+            manifests.extend(d for d in epp_docs if isinstance(d, dict))
+
+    apply_cluster_manifests(db, cluster, manifests, namespace=SIMULATOR_NAMESPACE)
+
+    svc_url = f"http://{SIMULATOR_SERVICE}.{SIMULATOR_NAMESPACE}.svc.cluster.local:8000"
+    target_name = f"gpu-sim-{cluster.name}"[:250]
+    target = (
+        db.query(BenchmarkTarget)
+        .filter(BenchmarkTarget.cluster_id == cluster.id, BenchmarkTarget.llm_namespace == SIMULATOR_NAMESPACE)
+        .first()
+    )
+    target_tags = {
+        "is_simulated_gpu": True,
+        "simulator_engine": sim_engine,
+        "replicas": replicas,
+        "speedup_ratio": speedup_ratio,
+        "hardware_profile": hardware_profile,
+        "upstream_service": SIMULATOR_SERVICE,
+        "upstream_port": 8000,
+    }
+    if not target:
+        target = BenchmarkTarget(
+            name=target_name,
+            description=f"Simulated GPU pool ({sim_engine}, {replicas} replicas) on {cluster.name}",
+            cluster_id=cluster.id,
+            llm_base_url=svc_url,
+            llm_model=model,
+            llm_namespace=SIMULATOR_NAMESPACE,
+            llm_endpoint="/v1/chat/completions",
+            proxy_namespace="perf-proxies",
+            status="ready",
+            tags=target_tags,
+        )
+        db.add(target)
+        db.flush()
+    else:
+        target.llm_base_url = svc_url
+        target.llm_model = model
+        target.status = "ready"
+        target.tags = {**(target.tags if isinstance(target.tags, dict) else {}), **target_tags}
+        db.flush()
+
+    def _upsert_proxy(ptype: str, purl: str, rinfo: dict[str, Any], rel: str | None = None) -> ProxyDeployment:
+        row = (
+            db.query(ProxyDeployment)
+            .filter(ProxyDeployment.target_id == target.id, ProxyDeployment.proxy_type == ptype)
+            .first()
+        )
+        if not row:
+            row = ProxyDeployment(
+                target_id=target.id,
+                proxy_type=ptype,
+                helm_release=rel,
+                proxy_url=purl,
+                external_url=purl,
+                routing_info=rinfo,
+                status=ProxyDeploymentStatus.READY,
+                status_message="Configured by Forge GPU Simulator",
+                deployed_at=datetime.now(UTC),
+            )
+            db.add(row)
+            db.flush()
+        else:
+            row.proxy_url = purl
+            row.external_url = purl
+            row.helm_release = rel or row.helm_release
+            row.routing_info = rinfo
+            row.status = ProxyDeploymentStatus.READY
+            row.deployed_at = datetime.now(UTC)
+            db.flush()
+        return row
+
+    if gw_info:
+        gw_url = f"{gw_info['scheme']}://{gw_info['vip']}:{gw_info['port']}"
+        base_rinfo: dict[str, Any] = {
+            "epp": "none (baseline round-robin Service)",
+            "host_header": baseline_host,
+            "simulator_engine": sim_engine,
+            **({"tls": True} if gw_info["scheme"] == "https" else {}),
+        }
+        base_proxy = _upsert_proxy("f5-bnk", gw_url, base_rinfo, rel=f"sim-baseline-c{cluster.id}")
+    else:
+        base_proxy = _upsert_proxy(
+            "f5-bnk",
+            svc_url,
+            {"epp": "none (direct ClusterIP baseline)", "simulator_engine": sim_engine},
+        )
+
+    epp_proxy = None
+    if gw_info and req_data.get("deploy_f5_epp", True) and has_f5_epp_crd:
+        gw_url = f"{gw_info['scheme']}://{gw_info['vip']}:{gw_info['port']}"
+        epp_rinfo: dict[str, Any] = {
+            "epp": f"F5 Endpoint Picker (F5EPP {epp_release}-epp, InferencePool {epp_release})",
+            "host_header": epp_host,
+            "kv_events": f"ZMQ :{F5_EPP_KV_EVENTS_PORT}",
+            "simulator_engine": sim_engine,
+            **({"tls": True} if gw_info["scheme"] == "https" else {}),
+        }
+        epp_proxy = _upsert_proxy("f5-bnk-epp", gw_url, epp_rinfo, rel=epp_release)
+
+    db.commit()
+    return {
+        "cluster_id": cluster.id,
+        "cluster_name": cluster.name,
+        "namespace": SIMULATOR_NAMESPACE,
+        "deployment_name": SIMULATOR_DEPLOYMENT,
+        "service_name": SIMULATOR_SERVICE,
+        "simulator_engine": sim_engine,
+        "replicas": replicas,
+        "model": model,
+        "image": effective_image,
+        "speedup_ratio": speedup_ratio if sim_engine == "nvidia-dynamo-mocker" else None,
+        "hardware_profile": hardware_profile,
+        "target_id": target.id,
+        "baseline_proxy_id": base_proxy.id,
+        "epp_proxy_id": epp_proxy.id if epp_proxy else None,
+        "is_simulated_gpu": True,
+        "status": "deployed",
+        "message": f"Deployed {sim_engine} ({replicas} replicas) in {SIMULATOR_NAMESPACE} on {cluster.name}",
+    }
+
+
+def undeploy_gpu_simulator(db: Session, cluster_id: int) -> dict[str, Any]:
+    """Remove the Forge GPU simulator + its HTTPRoutes / F5EPP / InferencePool from forge-benchmarks."""
+    from services.benchmark_agent_provision_service import delete_cluster_manifests
+
+    cluster = KubernetesService(db).get_cluster(cluster_id)
+    epp_release = f"sim-epp-c{cluster.id}"
+    manifests = [
+        {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": {"name": f"sim-baseline-c{cluster.id}", "namespace": SIMULATOR_NAMESPACE}},
+        {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": {"name": epp_release, "namespace": SIMULATOR_NAMESPACE}},
+        {"apiVersion": "inference.k8s.f5.com/v1alpha1", "kind": "F5EPP", "metadata": {"name": f"{epp_release}-epp", "namespace": SIMULATOR_NAMESPACE}},
+        {"apiVersion": "inference.networking.k8s.io/v1", "kind": "InferencePool", "metadata": {"name": epp_release, "namespace": SIMULATOR_NAMESPACE}},
+        {"apiVersion": "v1", "kind": "Service", "metadata": {"name": SIMULATOR_SERVICE, "namespace": SIMULATOR_NAMESPACE}},
+        {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": SIMULATOR_DEPLOYMENT, "namespace": SIMULATOR_NAMESPACE}},
+    ]
+    delete_cluster_manifests(db, cluster, manifests, namespace=SIMULATOR_NAMESPACE)
+
+    targets = (
+        db.query(BenchmarkTarget)
+        .filter(BenchmarkTarget.cluster_id == cluster.id, BenchmarkTarget.llm_namespace == SIMULATOR_NAMESPACE)
+        .all()
+    )
+    for t in targets:
+        db.query(ProxyDeployment).filter(ProxyDeployment.target_id == t.id).delete(synchronize_session=False)
+        db.delete(t)
+    db.commit()
+
+    return {
+        "cluster_id": cluster.id,
+        "cluster_name": cluster.name,
+        "namespace": SIMULATOR_NAMESPACE,
+        "deployment_name": SIMULATOR_DEPLOYMENT,
+        "service_name": SIMULATOR_SERVICE,
+        "simulator_engine": "llm-d-sim",
+        "replicas": 0,
+        "is_simulated_gpu": True,
+        "status": "undeployed",
+        "message": f"Removed GPU simulator from {cluster.name}/{SIMULATOR_NAMESPACE}",
+    }
+
+
+def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, Any]:
+    """Inspect a cluster's BNK 2.4.3 F5EPP + AI Inference CRDs, GPU capacity, simulator, and in-cluster agent."""
+    from models.benchmark import BenchmarkAgent
+    from models.enums import BenchmarkAgentStatus
+    from services.benchmark_agent_provision_service import INCLUSTER_AGENT_DEPLOYMENT, INCLUSTER_AGENT_NAMESPACE
+    from services.proxy_discovery_service import _safe_list_all_custom, _safe_list_cluster_custom
+
+    cluster = KubernetesService(db).get_cluster(cluster_id)
+    agent_row = db.query(BenchmarkAgent).filter(BenchmarkAgent.name == f"incluster-cluster-{cluster.id}").first()
+    agent_connected = bool(agent_row and agent_row.status in (BenchmarkAgentStatus.CONNECTED, BenchmarkAgentStatus.BUSY))
+    agent_deployed = bool(agent_row and agent_row.provision_status == "incluster")
+
+    has_gw = False
+    pool_groups: list[str] = []
+    has_f5_epp_crd = False
+    has_aigw_crd = False
+    f5_epps: list[dict] = []
+    pools: list[dict] = []
+    aigws: list[dict] = []
+    gpu_cap = 0
+    sim_deployed = False
+    sim_engine: str | None = None
+
+    sim_target = (
+        db.query(BenchmarkTarget)
+        .filter(BenchmarkTarget.cluster_id == cluster.id, BenchmarkTarget.llm_namespace == SIMULATOR_NAMESPACE)
+        .first()
+    )
+    if sim_target and isinstance(sim_target.tags, dict):
+        sim_engine = sim_target.tags.get("simulator_engine")
+
+    try:
+        api_client = KubernetesService(db).load_kubeconfig(cluster)
+        custom = k8s_client.CustomObjectsApi(api_client)
+        core = k8s_client.CoreV1Api(api_client)
+        apps = k8s_client.AppsV1Api(api_client)
+
+        crds = _safe_list_cluster_custom(
+            custom, group="apiextensions.k8s.io", version="v1", plural="customresourcedefinitions"
+        )
+        crd_names = {(c.get("metadata") or {}).get("name") for c in crds}
+        has_gw = "gateways.gateway.networking.k8s.io" in crd_names
+        if "inferencepools.inference.networking.k8s.io" in crd_names:
+            pool_groups.append("inference.networking.k8s.io/v1")
+        if "inferencepools.inference.networking.x-k8s.io" in crd_names:
+            pool_groups.append("inference.networking.x-k8s.io/v1alpha1")
+        has_f5_epp_crd = "f5-epps.inference.k8s.f5.com" in crd_names
+        has_aigw_crd = "aigateways.k8s.f5.com" in crd_names
+
+        if has_f5_epp_crd:
+            for item in _safe_list_all_custom(custom, group="inference.k8s.f5.com", version="v1alpha1", plural="f5-epps"):
+                meta = item.get("metadata") or {}
+                conds = (item.get("status") or {}).get("conditions") or []
+                avail = any(c.get("type") == "Available" and c.get("status") == "True" for c in conds)
+                f5_epps.append({"name": meta.get("name"), "namespace": meta.get("namespace"), "available": avail})
+
+        for grp_ver in pool_groups:
+            grp, ver = grp_ver.split("/", 1)
+            for item in _safe_list_all_custom(custom, group=grp, version=ver, plural="inferencepools"):
+                meta = item.get("metadata") or {}
+                pools.append({"name": meta.get("name"), "namespace": meta.get("namespace"), "api_version": grp_ver})
+
+        if has_aigw_crd:
+            for item in _safe_list_all_custom(custom, group="k8s.f5.com", version="v1", plural="aigateways"):
+                meta = item.get("metadata") or {}
+                aigws.append({"name": meta.get("name"), "namespace": meta.get("namespace")})
+
+        for node in core.list_node(_request_timeout=10).items or []:
+            cap = (node.status.capacity or {}) if node.status else {}
+            raw_gpu = cap.get("nvidia.com/gpu") or "0"
+            if str(raw_gpu).isdigit():
+                gpu_cap += int(raw_gpu)
+
+        for dep in apps.list_namespaced_deployment(INCLUSTER_AGENT_NAMESPACE, _request_timeout=10).items or []:
+            dname = dep.metadata.name
+            if dname == SIMULATOR_DEPLOYMENT:
+                sim_deployed = True
+                sim_engine = (dep.metadata.labels or {}).get("forge.f5.com/simulator-engine") or sim_engine or "llm-d-sim"
+            elif dname == INCLUSTER_AGENT_DEPLOYMENT:
+                agent_deployed = True
+    except Exception as exc:
+        logger.debug("Cluster benchmark readiness live scan skipped/partial for cluster %s: %s", cluster.id, exc)
+
+    epp_ready = bool(has_f5_epp_crd and pool_groups and (gpu_cap > 0 or sim_deployed))
+    if not agent_deployed and not agent_connected:
+        rec = "Deploy In-Cluster Benchmark Agent (zero SSH required)"
+    elif gpu_cap == 0 and not sim_deployed:
+        rec = "Deploy 1-Click CPU-Only GPU Simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1)"
+    elif has_f5_epp_crd and not f5_epps:
+        rec = "Deploy F5EPP + InferencePool route or run BNK 2.4.3 F5EPP Prefix-Cache A/B blueprint"
+    else:
+        rec = "Ready to run BNK 2.4.3 F5EPP A/B benchmark blueprint"
+
+    return {
+        "cluster_id": cluster.id,
+        "cluster_name": cluster.name,
+        "project_id": cluster.project_id,
+        "bnk_version": getattr(cluster, "bnk_version", None),
+        "has_gateway_api": has_gw,
+        "has_inference_pool_crd": bool(pool_groups),
+        "inference_pool_api_groups": pool_groups,
+        "has_f5_epp_crd": has_f5_epp_crd,
+        "has_aigateway_crd": has_aigw_crd,
+        "f5_epps": f5_epps,
+        "inference_pools": pools,
+        "ai_gateways": aigws,
+        "gpu_capacity": gpu_cap,
+        "simulator_deployed": sim_deployed,
+        "simulator_engine": sim_engine,
+        "supported_simulator_engines": ["llm-d-sim", "nvidia-dynamo-mocker"],
+        "incluster_agent_deployed": agent_deployed,
+        "incluster_agent_connected": agent_connected,
+        "epp_ready": epp_ready,
+        "recommended_action": rec,
+    }

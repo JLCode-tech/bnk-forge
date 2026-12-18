@@ -899,7 +899,7 @@ export default function LlmDashboard() {
 
   const benchP50 =
     benchmarkSummary?.avg_latency_p50 != null
-      ? `${benchmarkSummary.avg_latency_p50.toFixed(1)}ms`
+      ? `${(benchmarkSummary.avg_latency_p50 * 1000).toFixed(1)}ms`
       : "—";
   const benchRps =
     benchmarkSummary?.avg_rps != null

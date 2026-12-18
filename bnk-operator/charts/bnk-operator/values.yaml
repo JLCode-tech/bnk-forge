@@ -121,22 +121,32 @@ llmMetrics:
   # Scrape interval in seconds (minimum 15).
   intervalSeconds: 30
 
-# Additional environment variables
-extraEnv: []
+# Additional environment variables (OpenShift restricted-v2 writable /tmp paths by default)
+extraEnv:
+  - name: HOME
+    value: "/tmp"
+  - name: HELM_CACHE_HOME
+    value: "/tmp/.helm/cache"
+  - name: HELM_CONFIG_HOME
+    value: "/tmp/.helm/config"
+  - name: HELM_DATA_HOME
+    value: "/tmp/.helm/data"
 
 # Pod annotations
 podAnnotations: {}
 
-# Pod security context
+# Pod security context (OpenShift restricted-v2 compliant: no pinned runAsUser/fsGroup)
 podSecurityContext:
   runAsNonRoot: true
-  runAsUser: 1000
-  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
 
 # Container security context
 securityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
+  seccompProfile:
+    type: RuntimeDefault
   capabilities:
     drop:
       - ALL

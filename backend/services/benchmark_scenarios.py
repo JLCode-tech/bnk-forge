@@ -21,8 +21,8 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-# Default synthetic model + sweep used by most scenarios.
-SYNTHETIC_MODEL = "meta-llama/Llama-3.1-70B-Instruct"
+# Default synthetic model + sweep used by most scenarios (ungated public HF tokenizer).
+SYNTHETIC_MODEL = "NousResearch/Meta-Llama-3-8B-Instruct"
 DEFAULT_SWEEP: tuple[int, ...] = (50, 100, 150, 200)
 
 # Heavy (concurrency, ISL) pairs from the real comparison harness
@@ -625,16 +625,19 @@ def expand_scenario(
         steps = _check_steps(preset, steps)
 
     # Belt-and-suspenders SSRF guard: strip keys that select or affect the
-    # fetched dataset (trace_url, public_dataset, scenario) and any _-prefixed
-    # internal keys before merging caller-supplied overrides. The schema-layer validator
-    # (ScenarioRunRequest.no_internal_keys) is the first line of defence; this
-    # ensures the preset's own settings always win even if overrides somehow
-    # bypass validation (e.g. internal callers, future code paths).
-    _FORBIDDEN = frozenset({"trace_url", "public_dataset", "scenario"})
+    # fetched dataset (trace_url, public_dataset, scenario, filesystem paths) and any _-prefixed
+    # internal keys before merging caller-supplied overrides.
+    _FORBIDDEN = frozenset(
+        {"trace_url", "input_file", "artifact_dir", "output_artifact_dir", "public_dataset", "scenario"}
+    )
     safe_overrides = {k: v for k, v in overrides.items() if k not in _FORBIDDEN and not k.startswith("_")}
 
     child_configs: list[dict] = []
     for variant in preset.variants(steps):
+        if variant.get("trace_url"):
+            from schemas.benchmarks import validate_benchmark_target_url
+
+            validate_benchmark_target_url(str(variant["trace_url"]))
         config = {
             **preset.base_flags,
             **variant,
@@ -665,3 +668,145 @@ def expand_scenario(
         child_configs.append(config)
 
     return child_configs
+
+
+# ---------------------------------------------------------------------------
+# Curated Cluster-Agnostic Benchmark Blueprints (v4.11.0)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class BlueprintPreset:
+    slug: str
+    name: str
+    description: str
+    category: str
+    scenario_key: str
+    recommended_ab: bool = False
+    requires_epp: bool = False
+    requires_virtual_key: bool = False
+    tags: tuple[str, ...] = ()
+    default_overrides: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "key": self.slug,
+            "name": self.name,
+            "description": self.description,
+            "category": self.category,
+            "scenario_key": self.scenario_key,
+            "source": "builtin",
+            "recommended_ab": self.recommended_ab,
+            "requires_epp": self.requires_epp,
+            "requires_virtual_key": self.requires_virtual_key,
+            "tags": list(self.tags),
+            "default_overrides": dict(self.default_overrides),
+        }
+
+
+BENCHMARK_BLUEPRINTS: tuple[BlueprintPreset, ...] = (
+    BlueprintPreset(
+        slug="bnk-243-f5epp-prefix-cache-ab",
+        name="BNK 2.4.3 F5EPP Prefix-Cache A/B",
+        description=(
+            "Paired A/B benchmark (Baseline round-robin Service vs BNK 2.4.3 F5EPP InferencePool) "
+            "with 80% shared system-prompt prefixes across 20 groups to measure TTFT reduction and KV-cache hit delta."
+        ),
+        category="f5-epp",
+        scenario_key="prefix-cache",
+        recommended_ab=True,
+        requires_epp=True,
+        tags=("bnk-2.4.3", "f5-epp", "prefix-cache", "ab-compare"),
+        default_overrides={"tokenizer": SYNTHETIC_MODEL},
+    ),
+    BlueprintPreset(
+        slug="bnk-243-f5epp-agentic-multiturn",
+        name="BNK 2.4.3 F5EPP Agentic Multi-Turn KV Locality",
+        description=(
+            "4-turn conversational workload with growing shared context (500 -> 1500 prefix tokens) "
+            "testing F5EPP replica locality and KV-cache retention vs baseline routing."
+        ),
+        category="f5-epp",
+        scenario_key="multi-turn",
+        recommended_ab=True,
+        requires_epp=True,
+        tags=("bnk-2.4.3", "f5-epp", "multi-turn", "kv-locality"),
+        default_overrides={"tokenizer": SYNTHETIC_MODEL},
+    ),
+    BlueprintPreset(
+        slug="bnk-243-f5epp-poisson-sweep",
+        name="BNK 2.4.3 F5EPP Open-Loop Poisson Rate Sweep",
+        description=(
+            "MLPerf/GAIE-standard open-loop Poisson QPS sweep (1-16 req/s) with 80% shared prefix "
+            "and TTFT<=2000ms / ITL<=200ms goodput SLAs."
+        ),
+        category="f5-epp",
+        scenario_key="poisson-rate-prefix",
+        recommended_ab=True,
+        requires_epp=True,
+        tags=("bnk-2.4.3", "f5-epp", "open-loop", "goodput"),
+        default_overrides={"tokenizer": SYNTHETIC_MODEL},
+    ),
+    BlueprintPreset(
+        slug="bnk-243-aigateway-virtual-key",
+        name="BNK 2.4.3 AIGateway Virtual-Key Throughput",
+        description=(
+            "Validates BNK 2.4.3 AIGateway / AppPolicy / AIModel governance, token-budget enforcement, "
+            "and throughput using an AITenant virtual Bearer key."
+        ),
+        category="ai-gateway",
+        scenario_key="baseline",
+        requires_virtual_key=True,
+        tags=("bnk-2.4.3", "aigateway", "virtual-key", "governance"),
+        default_overrides={"tokenizer": SYNTHETIC_MODEL},
+    ),
+    BlueprintPreset(
+        slug="gateway-http-latency-smoke",
+        name="Gateway HTTP Latency Smoke/Throughput",
+        description=(
+            "Fast 64-request concurrency=16 smoke benchmark for immediate end-to-end Gateway VIP, "
+            "TLS/Host-header, and model-server health verification on any cloud or simulator."
+        ),
+        category="smoke",
+        scenario_key="baseline",
+        tags=("smoke", "quick", "multi-cloud"),
+        default_overrides={
+            "tokenizer": SYNTHETIC_MODEL,
+            "concurrency": 16,
+            "request_count": 64,
+            "synthetic_input_tokens_mean": 128,
+            "output_tokens_mean": 32,
+        },
+    ),
+)
+
+
+def list_blueprints(saved_configs: list | None = None) -> list[dict]:
+    """Return built-in cluster-agnostic blueprints plus any user-saved BenchmarkConfig profiles."""
+    items = [bp.to_dict() for bp in BENCHMARK_BLUEPRINTS]
+    for cfg in saved_configs or []:
+        cfg_json = getattr(cfg, "config_json", None) or {}
+        items.append(
+            {
+                "key": f"config:{cfg.id}",
+                "name": cfg.name,
+                "description": cfg.description or f"Saved {cfg.tool} profile #{cfg.id}",
+                "category": "saved",
+                "scenario_key": cfg_json.get("_scenario_key"),
+                "config_id": cfg.id,
+                "source": "saved_config",
+                "recommended_ab": False,
+                "requires_epp": cfg_json.get("_proxy_type") == "f5-bnk-epp",
+                "requires_virtual_key": False,
+                "tags": ["saved-profile"],
+                "default_overrides": {},
+            }
+        )
+    return items
+
+
+def get_blueprint(blueprint_key: str, saved_configs: list | None = None) -> dict | None:
+    """Resolve a blueprint by key (either built-in or 'config:<id>')."""
+    for item in list_blueprints(saved_configs):
+        if item["key"] == blueprint_key:
+            return item
+    return None

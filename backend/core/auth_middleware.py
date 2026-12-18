@@ -181,10 +181,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
                 payload = decode_token(token)  # Will raise UnauthorizedError if invalid
                 # Agent tokens carry role="agent" and represent benchmark runner daemons,
-                # restricted strictly to /api/benchmarks/agents/ agent endpoints.
+                # restricted strictly to agent registration and result ingestion endpoints.
                 if payload.get("role") == "agent":
-                    if not path.startswith("/api/benchmarks/agents/"):
+                    result_paths = {"/api/benchmarks/results", "/api/benchmarks/results/aiperf"}
+                    allowed_agent_paths = {"/api/benchmarks/agents", *result_paths}
+                    if path not in allowed_agent_paths and not path.startswith("/api/benchmarks/agents/"):
                         raise UnauthorizedError("Agent tokens are not authorized for non-agent API endpoints")
+                    if path in result_paths and payload.get("agent_id") is None:
+                        raise UnauthorizedError("Result ingestion requires an agent_id-bound agent token")
                 else:
                     jwt_user = await run_in_threadpool(token_user_state, token)
                     if jwt_user is None:
