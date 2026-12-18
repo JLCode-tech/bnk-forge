@@ -3354,16 +3354,22 @@ def build_simulator_manifests(
         ]
         volumes = [{"name": "dynamo-kv", "emptyDir": {}}, {"name": "tmp", "emptyDir": {}}]
     else:
+        prefill_overhead_ms = max(5, time_to_first_token_ms // 2)
         sim_args = [
             f"--model={model}",
             "--port=8000",
             "--enable-kvcache=true",
             f"--kv-cache-size={kv_cache_size}",
             f"--block-size={block_size}",
+            "--hash-seed=forge-kv-seed",
+            "--max-model-len=16384",
+            "--max-num-seqs=64",
+            "--kv-event-flush-interval=50ms",
             f"--zmq-endpoint=tcp://*:{F5_EPP_KV_EVENTS_PORT}",
             f"--kv-events-replay-endpoint=tcp://*:{F5_EPP_KV_EVENTS_PORT + 1}",
-            f"--time-to-first-token={time_to_first_token_ms}",
-            f"--inter-token-latency={inter_token_latency_ms}",
+            f"--prefill-overhead={prefill_overhead_ms}ms",
+            "--prefill-time-per-token=2ms",
+            f"--inter-token-latency={inter_token_latency_ms}ms",
         ]
         if render_url:
             sim_args.append(f"--render-url={render_url}")
@@ -3443,6 +3449,7 @@ def _discover_benchmark_crd_names(api_client: Any) -> set[str]:
             raw = api_client.call_api(
                 f"/apis/{group}/{ver}",
                 "GET",
+                auth_settings=["BearerToken"],
                 response_type="object",
                 _return_http_data_only=True,
                 _request_timeout=8,
@@ -3487,7 +3494,7 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
     sim_engine = req_data.get("simulator_engine") or "llm-d-sim"
     replicas = int(req_data.get("replicas") or 3)
     model = str(req_data.get("model") or "Qwen/Qwen3-0.6B")
-    block_size = int(req_data.get("block_size") or 64)
+    block_size = int(req_data.get("block_size") or 16)
     speedup_ratio = float(req_data.get("speedup_ratio") or 1.0)
     hardware_profile = req_data.get("hardware_profile")
 
@@ -3574,6 +3581,14 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
                     sec_name = str((ref.get("name") if isinstance(ref, dict) else "") or "").strip()
                     if not sec_name or sec_name in seen_secrets:
                         continue
+                    try:
+                        existing_dst = core.read_namespaced_secret(sec_name, SIMULATOR_NAMESPACE, _request_timeout=8)
+                        dst_labels = (existing_dst.metadata.labels or {}) if existing_dst and existing_dst.metadata else {}
+                        if dst_labels.get("forge.f5.com/copied-pull-secret") != "true":
+                            seen_secrets.add(sec_name)
+                            continue
+                    except Exception:
+                        pass
                     try:
                         src_sec = core.read_namespaced_secret(sec_name, cne_ns, _request_timeout=8)
                         copied_pull_secrets.append(
@@ -3809,7 +3824,7 @@ def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, A
 
     cluster = KubernetesService(db).get_cluster(cluster_id)
     agent_row = db.query(BenchmarkAgent).filter(BenchmarkAgent.name == f"incluster-cluster-{cluster.id}").first()
-    agent_connected = bool(agent_row and agent_row.status in (BenchmarkAgentStatus.CONNECTED, BenchmarkAgentStatus.BUSY))
+    agent_connected = bool(agent_row and agent_row.status in (BenchmarkAgentStatus.CONNECTED, BenchmarkAgentStatus.RUNNING))
     agent_deployed = bool(agent_row and agent_row.provision_status == "incluster")
 
     has_gw = False
