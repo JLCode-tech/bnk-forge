@@ -192,11 +192,21 @@ function CurveChart({
 export function BenchmarkCurvesView({
   groupIds,
   onGroupIdsChange,
+  selectedClusterId,
+  projectId,
 }: {
   groupIds: number[];
   onGroupIdsChange: (ids: number[]) => void;
+  selectedClusterId?: number;
+  projectId?: number | null;
 }) {
-  const { data: list, isLoading: listLoading } = useRunGroups();
+  const scopeParams = useMemo(() => {
+    const p: { cluster_id?: number; project_id?: number } = {};
+    if (selectedClusterId != null) p.cluster_id = selectedClusterId;
+    if (projectId != null) p.project_id = projectId;
+    return Object.keys(p).length > 0 ? p : undefined;
+  }, [selectedClusterId, projectId]);
+  const { data: list, isLoading: listLoading } = useRunGroups(scopeParams);
   const { data: curves, isLoading: curvesLoading } =
     useRunGroupCurves(groupIds);
   const [referenceId, setReferenceId] = useState<number | null>(null);
@@ -272,6 +282,7 @@ export function BenchmarkCurvesView({
               <TableRow>
                 <TableHead className="w-8" />
                 <TableHead>Scenario</TableHead>
+                <TableHead>Cluster</TableHead>
                 <TableHead>Proxy</TableHead>
                 <TableHead>Label</TableHead>
                 <TableHead className="text-right">Points</TableHead>
@@ -293,6 +304,9 @@ export function BenchmarkCurvesView({
                   </TableCell>
                   <TableCell className="text-sm">
                     {g.scenario_name ?? g.scenario_key}
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground font-mono">
+                    {g.cluster_name ?? "—"}
                   </TableCell>
                   <TableCell>
                     {g.proxy ? <ProxyBadge proxy={g.proxy} /> : "—"}

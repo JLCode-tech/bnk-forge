@@ -74,8 +74,15 @@ import {
   useClusterNamespaces,
   useClusterResources,
 } from "@/hooks/useK8sResources";
-import { AVAILABLE_PROXY_TYPES } from "./benchmark-constants";
-import { ProxyBadge, RoutingEngineBadge } from "./benchmark-utils";
+import { useConnectivity } from "@/hooks/useConnectivity";
+import { reachabilityKey } from "@/lib/api/connectivity";
+import { useRole } from "@/hooks/useRole";
+import { DEPLOYABLE_PROXY_TYPES, PROXY_LABELS } from "./benchmark-constants";
+import {
+  ProxyBadge,
+  RoutingEngineBadge,
+  SimulatedGpuBadge,
+} from "./benchmark-utils";
 import { BenchmarkRunGroupView } from "./BenchmarkRunGroupView";
 import type { BenchmarkTargetDetail } from "@/types";
 
@@ -134,14 +141,22 @@ function proxyDeployBadge(status: string) {
 
 export interface BenchmarkTargetsTabProps {
   selectedClusterId?: number;
+  projectId?: number | null;
 }
 
 export function BenchmarkTargetsTab({
   selectedClusterId,
+  projectId,
 }: BenchmarkTargetsTabProps = {}) {
-  const { data: targetsData, isLoading } = useBenchmarkTargets(
-    selectedClusterId ? { cluster_id: selectedClusterId } : undefined,
-  );
+  const { isOperator: canWrite } = useRole();
+  const { states: connectivityStates } = useConnectivity();
+  const targetParams = useMemo(() => {
+    const p: { cluster_id?: number; project_id?: number } = {};
+    if (selectedClusterId != null) p.cluster_id = selectedClusterId;
+    if (projectId != null) p.project_id = projectId;
+    return Object.keys(p).length > 0 ? p : undefined;
+  }, [selectedClusterId, projectId]);
+  const { data: targetsData, isLoading } = useBenchmarkTargets(targetParams);
   const [selectedTargetId, setSelectedTargetId] = useState<number | null>(null);
   const { data: targetDetail } = useBenchmarkTarget(
     selectedTargetId ?? undefined,
@@ -184,7 +199,21 @@ export function BenchmarkTargetsTab({
 
   // K8s discovery hooks for the form
   const { data: clustersData } = useAllClusters();
-  const clusters = clustersData?.clusters ?? [];
+  const clusters = useMemo(() => {
+    const all = clustersData?.clusters ?? [];
+    return projectId != null
+      ? all.filter((c) => c.project_id === projectId)
+      : all;
+  }, [clustersData?.clusters, projectId]);
+
+  const isClusterOffline = (cid: number | string) => {
+    const id = Number(cid);
+    return (
+      id > 0 &&
+      connectivityStates[reachabilityKey("cluster", id)]?.state ===
+        "unreachable"
+    );
+  };
 
   // Scan Cluster state
   const [showScanDialog, setShowScanDialog] = useState(false);
@@ -201,10 +230,13 @@ export function BenchmarkTargetsTab({
   const [formLlmModel, setFormLlmModel] = useState("");
   const [formLlmNamespace, setFormLlmNamespace] = useState("");
   const [formProxyNamespace, setFormProxyNamespace] = useState("perf-proxies");
+  const [useCustomUrl, setUseCustomUrl] = useState(false);
 
-  // Fetch namespaces + services when a cluster is selected
+  const formClusterOffline = isClusterOffline(formClusterId);
+
+  // Fetch namespaces + services when a REACHABLE cluster is selected
   const { data: nsData } = useClusterNamespaces(Number(formClusterId) || 0, {
-    enabled: !!formClusterId,
+    enabled: !!formClusterId && !formClusterOffline,
   });
   const namespaces = nsData?.namespaces ?? [];
 
@@ -212,7 +244,7 @@ export function BenchmarkTargetsTab({
     Number(formClusterId) || 0,
     "service",
     formLlmNamespace ? { namespace: formLlmNamespace } : undefined,
-    { enabled: !!formClusterId && !!formLlmNamespace },
+    { enabled: !!formClusterId && !!formLlmNamespace && !formClusterOffline },
   );
 
   // Build service URL options from discovered services
@@ -232,11 +264,16 @@ export function BenchmarkTargetsTab({
   const resetForm = () => {
     setFormName("");
     setFormDescription("");
-    setFormClusterId(selectedClusterId ? String(selectedClusterId) : "");
+    setFormClusterId(
+      selectedClusterId && !isClusterOffline(selectedClusterId)
+        ? String(selectedClusterId)
+        : "",
+    );
     setFormLlmBaseUrl("");
     setFormLlmModel("");
     setFormLlmNamespace("");
     setFormProxyNamespace("perf-proxies");
+    setUseCustomUrl(false);
   };
 
   const targets = targetsData?.targets ?? [];
@@ -262,7 +299,7 @@ export function BenchmarkTargetsTab({
     const proxies =
       (targetDetail as BenchmarkTargetDetail).proxy_deployments ?? [];
     const deployedTypes = new Set(proxies.map((p) => p.proxy_type));
-    const availableTypes = AVAILABLE_PROXY_TYPES.filter(
+    const availableTypes = DEPLOYABLE_PROXY_TYPES.filter(
       (t) => !deployedTypes.has(t),
     );
 
@@ -285,41 +322,47 @@ export function BenchmarkTargetsTab({
               {targetDetail.name}
             </h3>
             <Badge variant={tBadge.variant}>{tBadge.label}</Badge>
+            <SimulatedGpuBadge
+              tags={targetDetail.tags as Record<string, unknown> | null}
+              isSimulatedGpu={targetDetail.is_simulated_gpu}
+            />
           </div>
-          <div className="flex gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={isVal}
-              onClick={() => validateTarget.mutate(targetDetail.id)}
-            >
-              {isVal ? (
-                <Loader2 className="h-4 w-4 mr-1 animate-spin" />
-              ) : (
-                <RefreshCw className="h-4 w-4 mr-1" />
-              )}
-              Validate
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="text-destructive hover:bg-destructive/10"
-              onClick={() => {
-                if (
-                  confirm(
-                    `Delete target "${targetDetail.name}" and all associated proxy deployments?`,
-                  )
-                ) {
-                  deleteTarget.mutate(targetDetail.id, {
-                    onSuccess: () => setSelectedTargetId(null),
-                  });
-                }
-              }}
-            >
-              <Trash2 className="h-4 w-4 mr-1" />
-              Delete
-            </Button>
-          </div>
+          {canWrite && (
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isVal}
+                onClick={() => validateTarget.mutate(targetDetail.id)}
+              >
+                {isVal ? (
+                  <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-4 w-4 mr-1" />
+                )}
+                Validate
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="text-destructive hover:bg-destructive/10"
+                onClick={() => {
+                  if (
+                    confirm(
+                      `Delete target "${targetDetail.name}" and all associated proxy deployments?`,
+                    )
+                  ) {
+                    deleteTarget.mutate(targetDetail.id, {
+                      onSuccess: () => setSelectedTargetId(null),
+                    });
+                  }
+                }}
+              >
+                <Trash2 className="h-4 w-4 mr-1" />
+                Delete
+              </Button>
+            </div>
+          )}
         </div>
 
         {/* Target Info */}
@@ -385,63 +428,65 @@ export function BenchmarkTargetsTab({
             <h4 className="text-sm font-semibold text-foreground">
               Proxy deployments ({proxies.length})
             </h4>
-            <div className="flex gap-2 items-center flex-wrap">
-              {scenarios.length > 0 && (
-                <Select
-                  value={selectedScenarioKey}
-                  onValueChange={setSelectedScenarioKey}
-                >
-                  <SelectTrigger className="h-7 w-auto min-w-[210px] max-w-[320px] text-xs [&>span]:truncate">
-                    <SelectValue placeholder="Select scenario…" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {scenarios.map((s) => (
-                      <SelectItem
-                        key={s.key}
-                        value={s.key}
-                        className="text-xs whitespace-nowrap"
-                      >
-                        <span className="flex items-center gap-2 whitespace-nowrap">
-                          <span>{s.name}</span>
-                          {s.trace_driven && (
-                            <Badge
-                              variant="outline"
-                              className="h-4 px-1 text-2xs border-info text-info shrink-0"
-                            >
-                              trace
-                            </Badge>
-                          )}
-                          <span className="text-muted-foreground shrink-0">
-                            ({s.child_run_count} runs)
+            {canWrite && (
+              <div className="flex gap-2 items-center flex-wrap">
+                {scenarios.length > 0 && (
+                  <Select
+                    value={selectedScenarioKey}
+                    onValueChange={setSelectedScenarioKey}
+                  >
+                    <SelectTrigger className="h-7 w-auto min-w-[210px] max-w-[320px] text-xs [&>span]:truncate">
+                      <SelectValue placeholder="Select scenario…" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {scenarios.map((s) => (
+                        <SelectItem
+                          key={s.key}
+                          value={s.key}
+                          className="text-xs whitespace-nowrap"
+                        >
+                          <span className="flex items-center gap-2 whitespace-nowrap">
+                            <span>{s.name}</span>
+                            {s.trace_driven && (
+                              <Badge
+                                variant="outline"
+                                className="h-4 px-1 text-2xs border-info text-info shrink-0"
+                              >
+                                trace
+                              </Badge>
+                            )}
+                            <span className="text-muted-foreground shrink-0">
+                              ({s.child_run_count} runs)
+                            </span>
                           </span>
-                        </span>
-                      </SelectItem>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+                {availableTypes.length > 0 && (
+                  <div className="flex gap-1 flex-wrap">
+                    {availableTypes.map((ptype) => (
+                      <Button
+                        key={ptype}
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={() =>
+                          deployProxy.mutate({
+                            targetId: selectedTargetId,
+                            data: { proxy_type: ptype },
+                          })
+                        }
+                      >
+                        <Plus className="h-3 w-3 mr-1" />
+                        {PROXY_LABELS[ptype] || ptype}
+                      </Button>
                     ))}
-                  </SelectContent>
-                </Select>
-              )}
-              {availableTypes.length > 0 && (
-                <div className="flex gap-1 flex-wrap">
-                  {availableTypes.map((ptype) => (
-                    <Button
-                      key={ptype}
-                      variant="outline"
-                      size="sm"
-                      className="h-7 text-xs"
-                      onClick={() =>
-                        deployProxy.mutate({
-                          targetId: selectedTargetId,
-                          data: { proxy_type: ptype },
-                        })
-                      }
-                    >
-                      <Plus className="h-3 w-3 mr-1" />
-                      {ptype}
-                    </Button>
-                  ))}
-                </div>
-              )}
-            </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {proxies.length === 0 ? (
@@ -451,25 +496,26 @@ export function BenchmarkTargetsTab({
                 <p className="text-sm text-foreground mb-3">
                   No proxies found yet.
                 </p>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => discoverProxies.mutate(selectedTargetId)}
-                  disabled={discoverProxies.isPending}
-                >
-                  {discoverProxies.isPending ? (
-                    <Loader2 className="h-4 w-4 mr-1 animate-spin" />
-                  ) : (
-                    <Search className="h-4 w-4 mr-1" />
-                  )}
-                  {discoverProxies.isPending
-                    ? "Scanning cluster..."
-                    : "Discover existing proxies"}
-                </Button>
+                {canWrite && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => discoverProxies.mutate(selectedTargetId)}
+                    disabled={discoverProxies.isPending}
+                  >
+                    {discoverProxies.isPending ? (
+                      <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                    ) : (
+                      <Search className="h-4 w-4 mr-1" />
+                    )}
+                    {discoverProxies.isPending
+                      ? "Scanning cluster..."
+                      : "Discover existing proxies"}
+                  </Button>
+                )}
                 <p className="text-xs text-muted-foreground mt-3">
-                  Scans the cluster for envoy, nginx, haproxy, F5 BNK, and
-                  nodeport access. You can also deploy a new proxy manually
-                  above.
+                  Scans the cluster for F5 BNK + F5EPP, F5 BNK TMM, Envoy AI
+                  Gateway, llm-d Router, Envoy, Nginx, HAProxy, and NodePort.
                 </p>
               </div>
             </SectionCard>
@@ -504,6 +550,7 @@ export function BenchmarkTargetsTab({
                           {pBadge.label}
                         </Badge>
                       </div>
+                      {canWrite && (
                       <div className="flex items-center gap-1">
                         {canRun && (
                           <TooltipProvider delayDuration={200}>
@@ -660,6 +707,7 @@ export function BenchmarkTargetsTab({
                           <Trash2 className="h-3 w-3" />
                         </Button>
                       </div>
+                      )}
                     </div>
                     <div className="space-y-1 text-xs">
                       {proxy.helm_chart && (
@@ -738,31 +786,35 @@ export function BenchmarkTargetsTab({
           K8s clusters + LLM endpoints used as benchmark targets. Deploy proxies
           and trigger tests.
         </p>
-        <div className="flex gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setScanClusterId(
-                selectedClusterId ? String(selectedClusterId) : "",
-              );
-              setShowScanDialog(true);
-            }}
-          >
-            <Search className="h-4 w-4 mr-1" />
-            Scan cluster
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => {
-              resetForm();
-              setShowCreateDialog(true);
-            }}
-          >
-            <Plus className="h-4 w-4 mr-1" />
-            Add target
-          </Button>
-        </div>
+        {canWrite && (
+          <div className="flex gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setScanClusterId(
+                  selectedClusterId && !isClusterOffline(selectedClusterId)
+                    ? String(selectedClusterId)
+                    : "",
+                );
+                setShowScanDialog(true);
+              }}
+            >
+              <Search className="h-4 w-4 mr-1" />
+              Scan cluster
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                resetForm();
+                setShowCreateDialog(true);
+              }}
+            >
+              <Plus className="h-4 w-4 mr-1" />
+              Add target
+            </Button>
+          </div>
+        )}
       </div>
 
       {targets.length === 0 ? (
@@ -773,34 +825,38 @@ export function BenchmarkTargetsTab({
               No benchmark targets
             </h3>
             <p className="text-sm text-muted-foreground max-w-md mx-auto mb-4">
-              Scan a cluster to auto-discover LLM services and proxies, or add a
-              target manually.
+              Scan a cluster to auto-discover LLM services and BNK 2.4.3
+              AIGateway / F5EPP endpoints, or add a target manually.
             </p>
-            <div className="flex gap-2 justify-center">
-              <Button
-                size="sm"
-                onClick={() => {
-                  setScanClusterId(
-                    selectedClusterId ? String(selectedClusterId) : "",
-                  );
-                  setShowScanDialog(true);
-                }}
-              >
-                <Search className="h-4 w-4 mr-1" />
-                Scan cluster
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  resetForm();
-                  setShowCreateDialog(true);
-                }}
-              >
-                <Plus className="h-4 w-4 mr-1" />
-                Add manually
-              </Button>
-            </div>
+            {canWrite && (
+              <div className="flex gap-2 justify-center">
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setScanClusterId(
+                      selectedClusterId && !isClusterOffline(selectedClusterId)
+                        ? String(selectedClusterId)
+                        : "",
+                    );
+                    setShowScanDialog(true);
+                  }}
+                >
+                  <Search className="h-4 w-4 mr-1" />
+                  Scan cluster
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    resetForm();
+                    setShowCreateDialog(true);
+                  }}
+                >
+                  <Plus className="h-4 w-4 mr-1" />
+                  Add manually
+                </Button>
+              </div>
+            )}
           </div>
         </SectionCard>
       ) : (
@@ -839,13 +895,26 @@ export function BenchmarkTargetsTab({
                       }}
                     >
                       <TableCell className="font-medium text-foreground">
-                        {target.name}
+                        <div className="flex items-center gap-1.5">
+                          <span>{target.name}</span>
+                          <SimulatedGpuBadge
+                            tags={target.tags as Record<string, unknown> | null}
+                            isSimulatedGpu={target.is_simulated_gpu}
+                          />
+                        </div>
                       </TableCell>
                       <TableCell>
-                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground/90">
-                          <Server className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                          {clusterName}
-                        </span>
+                        <div>
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground/90">
+                            <Server className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                            {clusterName}
+                          </span>
+                          {projectId == null && target.project_name && (
+                            <span className="block text-2xs text-muted-foreground pl-5">
+                              {target.project_name}
+                            </span>
+                          )}
+                        </div>
                       </TableCell>
                       <TableCell className="font-mono text-xs text-foreground/80">
                         {target.llm_base_url}
@@ -867,19 +936,21 @@ export function BenchmarkTargetsTab({
                         <TimeAgo dateStr={target.created_at} />
                       </TableCell>
                       <TableCell>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-6 w-6 p-0 text-muted-foreground hover:text-destructive"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (confirm(`Delete target "${target.name}"?`)) {
-                              deleteTarget.mutate(target.id);
-                            }
-                          }}
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </Button>
+                        {canWrite && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 w-6 p-0 text-muted-foreground hover:text-destructive"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (confirm(`Delete target "${target.name}"?`)) {
+                                deleteTarget.mutate(target.id);
+                              }
+                            }}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        )}
                       </TableCell>
                     </TableRow>
                   );
@@ -938,34 +1009,55 @@ export function BenchmarkTargetsTab({
                   />
                 </SelectTrigger>
                 <SelectContent>
-                  {clusters.map((c) => (
-                    <SelectItem key={c.id} value={String(c.id)}>
-                      {c.name} {c.status !== "active" && `(${c.status})`}
-                    </SelectItem>
-                  ))}
+                  {clusters.map((c) => {
+                    const offline = isClusterOffline(c.id);
+                    return (
+                      <SelectItem
+                        key={c.id}
+                        value={String(c.id)}
+                        disabled={offline}
+                      >
+                        {c.name}
+                        {offline
+                          ? " (Offline — Unreachable)"
+                          : c.status !== "active"
+                            ? ` (${c.status})`
+                            : ""}
+                      </SelectItem>
+                    );
+                  })}
                 </SelectContent>
               </Select>
             </div>
 
             {/* LLM Namespace dropdown */}
             <div>
-              <Label>LLM Service Namespace</Label>
+              <Label>
+                LLM Service Namespace{" "}
+                {useCustomUrl && (
+                  <span className="text-muted-foreground font-normal">
+                    (optional for custom VIP)
+                  </span>
+                )}
+              </Label>
               <Select
                 value={formLlmNamespace}
                 onValueChange={(val) => {
                   setFormLlmNamespace(val);
-                  setFormLlmBaseUrl("");
+                  if (!useCustomUrl) setFormLlmBaseUrl("");
                 }}
-                disabled={!formClusterId}
+                disabled={!formClusterId || formClusterOffline}
               >
                 <SelectTrigger>
                   <SelectValue
                     placeholder={
                       !formClusterId
                         ? "Select a cluster first"
-                        : namespaces.length === 0
-                          ? "Loading..."
-                          : "Select namespace"
+                        : formClusterOffline
+                          ? "Cluster unreachable"
+                          : namespaces.length === 0
+                            ? "Select or enter custom URL below"
+                            : "Select namespace"
                     }
                   />
                 </SelectTrigger>
@@ -979,10 +1071,32 @@ export function BenchmarkTargetsTab({
               </Select>
             </div>
 
-            {/* LLM Service dropdown */}
+            {/* LLM Service / Custom VIP URL */}
             <div>
-              <Label>LLM Service (Base URL)</Label>
-              {serviceOptions.length > 0 ? (
+              <div className="flex items-center justify-between mb-1">
+                <Label>LLM Endpoint / Gateway VIP (Base URL)</Label>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={!useCustomUrl ? "secondary" : "ghost"}
+                    className="h-6 px-2 text-2xs"
+                    onClick={() => setUseCustomUrl(false)}
+                  >
+                    K8s Service
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={useCustomUrl ? "secondary" : "ghost"}
+                    className="h-6 px-2 text-2xs"
+                    onClick={() => setUseCustomUrl(true)}
+                  >
+                    Custom VIP / URL
+                  </Button>
+                </div>
+              </div>
+              {!useCustomUrl && serviceOptions.length > 0 ? (
                 <Select
                   value={formLlmBaseUrl}
                   onValueChange={setFormLlmBaseUrl}
@@ -1010,18 +1124,15 @@ export function BenchmarkTargetsTab({
                 </Select>
               ) : (
                 <Input
-                  placeholder={
-                    !formLlmNamespace
-                      ? "Select namespace first"
-                      : "http://service-name.namespace:port"
-                  }
+                  placeholder="http://192.0.2.10:8080 or http://service.namespace:8000"
                   value={formLlmBaseUrl}
                   onChange={(e) => setFormLlmBaseUrl(e.target.value)}
-                  disabled={!formLlmNamespace}
+                  disabled={!formClusterId}
                 />
               )}
               <p className="text-xs text-muted-foreground mt-1">
-                The upstream LLM endpoint — all proxies will route here
+                Pick an in-cluster Service or enter a custom BNK Gateway VIP /
+                AIGateway URL.
               </p>
             </div>
 
@@ -1085,9 +1196,10 @@ export function BenchmarkTargetsTab({
               disabled={
                 !formName ||
                 !formClusterId ||
+                formClusterOffline ||
                 !formLlmBaseUrl ||
                 !formLlmModel ||
-                !formLlmNamespace
+                (!useCustomUrl && !formLlmNamespace)
               }
               onClick={() => {
                 createTarget.mutate(
@@ -1097,7 +1209,7 @@ export function BenchmarkTargetsTab({
                     cluster_id: Number(formClusterId),
                     llm_base_url: formLlmBaseUrl,
                     llm_model: formLlmModel,
-                    llm_namespace: formLlmNamespace,
+                    llm_namespace: formLlmNamespace || "default",
                     llm_endpoint: "/v1/chat/completions",
                     proxy_namespace: formProxyNamespace,
                   },
@@ -1158,11 +1270,23 @@ export function BenchmarkTargetsTab({
                   />
                 </SelectTrigger>
                 <SelectContent>
-                  {clusters.map((c) => (
-                    <SelectItem key={c.id} value={String(c.id)}>
-                      {c.name} {c.status !== "active" && `(${c.status})`}
-                    </SelectItem>
-                  ))}
+                  {clusters.map((c) => {
+                    const offline = isClusterOffline(c.id);
+                    return (
+                      <SelectItem
+                        key={c.id}
+                        value={String(c.id)}
+                        disabled={offline}
+                      >
+                        {c.name}
+                        {offline
+                          ? " (Offline — Unreachable)"
+                          : c.status !== "active"
+                            ? ` (${c.status})`
+                            : ""}
+                      </SelectItem>
+                    );
+                  })}
                 </SelectContent>
               </Select>
             </div>

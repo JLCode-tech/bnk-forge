@@ -1,17 +1,11 @@
 /**
- * BenchmarkAgentsTab — D-020: agent list, built-in agent badge, docs.
- * Slice 1: adds "Register remote agent host" form above the Advanced accordion.
- * Slice 2: wires Scan button → POST .../scan + polls GET .../hosts/{id} for readiness.
- * Slice 5: host/jumphost picker — select from project's existing hosts instead of typing.
+ * BenchmarkAgentsTab — In-Cluster Zero-SSH Agents, Remote SSH Hosts, and Scoped Agent Tokens.
  *
- * The built-in "Forge local agent" (name=forge-local OR tags.builtin=true) is
- * surfaced at the top of the list with a "Built-in" badge and a note that it
- * is for control/demo only — real load runs on a registered remote host.
- *
- * Managed remote hosts are listed with a separate "Remote Hosts" card showing
- * provision status, Scan button, and a readiness card once scanned.
+ * Replaces legacy admin-credential / localStorage curl instructions with scoped
+ * /api/benchmarks/agents/{id}/token tokens, 1-click In-Cluster Agent deploy,
+ * explicit 403 error surfacing on host candidates, and strict canWrite gating.
  */
-import { useState, useCallback } from "react";
+import { useState, useCallback, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -21,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { TimeAgo } from "@/components/ui/TimeAgo";
 import { SectionCard } from "@/components/ui/section-card";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   Collapsible,
   CollapsibleTrigger,
@@ -66,8 +61,6 @@ import {
   ChevronDown,
   ChevronRight,
   Terminal,
-  Download,
-  Play,
   AlertCircle,
   Cpu,
   Plus,
@@ -78,6 +71,8 @@ import {
   MemoryStick,
   List,
   PenLine,
+  KeyRound,
+  Rocket,
 } from "lucide-react";
 import {
   useAgentHostCandidates,
@@ -86,11 +81,19 @@ import {
   useCreateBenchmarkAgentHost,
   useDeleteBenchmarkAgent,
   useDeleteBenchmarkAgentHost,
+  useDeployInClusterAgent,
+  useUndeployInClusterAgent,
   useImportAwsJumphost,
+  useMintBenchmarkAgentToken,
   useProvisionBenchmarkAgentHost,
   useScanBenchmarkAgentHost,
 } from "@/hooks/useBenchmarks";
+import { useAllClusters } from "@/hooks/useK8sClusters";
+import { useConnectivity } from "@/hooks/useConnectivity";
+import { reachabilityKey } from "@/lib/api/connectivity";
 import { useProjects } from "@/hooks/useProjects";
+import { useRole } from "@/hooks/useRole";
+import { parseApiError } from "@/lib/error-handler";
 import { sshCredentialsApi } from "@/lib/api/ssh-credentials";
 import type {
   AgentHostCandidate,
@@ -101,10 +104,6 @@ import type {
   BenchmarkAgentHostCreate,
 } from "@/types/benchmarks";
 
-// ============================================================================
-// Helpers
-// ============================================================================
-
 function isBuiltinAgent(agent: BenchmarkAgent): boolean {
   const tags = agent.tags as Record<string, unknown> | null;
   return (
@@ -114,11 +113,6 @@ function isBuiltinAgent(agent: BenchmarkAgent): boolean {
   );
 }
 
-// ============================================================================
-// Shared Sub-Components
-// ============================================================================
-
-/** Copyable code block — terminal convention keeps dark mono surface */
 function CodeBlock({
   children,
   className,
@@ -135,13 +129,13 @@ function CodeBlock({
 
   return (
     <div className={cn("relative group", className)}>
-      <pre className="bg-muted/60 border border-border text-foreground/90 rounded-md px-4 py-3 text-sm font-mono overflow-x-auto leading-relaxed">
+      <pre className="bg-muted/60 border border-border text-foreground/90 rounded-md px-3 py-2.5 text-xs font-mono overflow-x-auto leading-relaxed">
         {children}
       </pre>
       <Button
         size="icon"
         variant="ghost"
-        className="absolute top-2 right-2 h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-foreground"
+        className="absolute top-1.5 right-1.5 h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-foreground"
         onClick={copy}
         title="Copy to clipboard"
       >
@@ -154,45 +148,6 @@ function CodeBlock({
     </div>
   );
 }
-
-/** Collapsible section for how-to docs */
-function DocSection({
-  title,
-  icon: Icon,
-  children,
-  defaultOpen = false,
-}: {
-  title: string;
-  icon: typeof Terminal;
-  children: React.ReactNode;
-  defaultOpen?: boolean;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-
-  return (
-    <div className="rounded-md border border-border bg-card">
-      <button
-        className="w-full flex items-center gap-2 px-4 py-3 text-sm font-medium text-left text-foreground"
-        onClick={() => setOpen((o) => !o)}
-      >
-        <Icon className="h-4 w-4 text-info shrink-0" />
-        <span>{title}</span>
-        <span className="ml-auto">
-          {open ? (
-            <ChevronDown className="h-4 w-4 text-muted-foreground" />
-          ) : (
-            <ChevronRight className="h-4 w-4 text-muted-foreground" />
-          )}
-        </span>
-      </button>
-      {open && <div className="px-4 pb-4 space-y-3">{children}</div>}
-    </div>
-  );
-}
-
-// ============================================================================
-// Register Remote Host Form
-// ============================================================================
 
 const SOURCE_LABELS: Record<AgentHostCandidateSource, string> = {
   aws_jumphost: "AWS jumphosts",
@@ -208,17 +163,21 @@ const SOURCE_ORDER: AgentHostCandidateSource[] = [
   "ssh_credential",
 ];
 
-interface RegisterHostFormProps {
+function RegisterRemoteHostDialog({
+  open,
+  onClose,
+  defaultProjectId,
+}: {
   open: boolean;
   onClose: () => void;
-}
-
-function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
+  defaultProjectId?: number | null;
+}) {
+  const { isOperator: canWrite } = useRole();
   const { data: projects } = useProjects();
   const { data: sshCreds } = useQuery({
     queryKey: ["ssh-credentials", "list"],
     queryFn: sshCredentialsApi.listSSHCredentials,
-    enabled: open,
+    enabled: open && canWrite,
   });
   const createHost = useCreateBenchmarkAgentHost();
   const importJumphost = useImportAwsJumphost();
@@ -231,23 +190,37 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
     ssh_port: string;
   }>({
     name: "",
-    project_id: "",
+    project_id: defaultProjectId != null ? String(defaultProjectId) : "",
     host_ip: "",
     ssh_credential_id: "",
     ssh_port: "22",
   });
 
-  // Picker mode: true = show candidate list, false = manual fields
   const [pickerMode, setPickerMode] = useState(true);
   const projectIdNum = form.project_id
     ? parseInt(form.project_id, 10)
     : undefined;
 
-  const { data: candidatesResp, isLoading: candidatesLoading } =
-    useAgentHostCandidates(open ? projectIdNum : undefined);
+  const {
+    data: candidatesResp,
+    isLoading: candidatesLoading,
+    isError: candidatesIsError,
+    error: candidatesError,
+  } = useAgentHostCandidates(open ? projectIdNum : undefined);
   const candidates = candidatesResp?.candidates ?? [];
+  const parsedCandErr = candidatesIsError
+    ? parseApiError(candidatesError)
+    : null;
+  const errHttpStatus = (
+    candidatesError as { response?: { status?: number }; status?: number } | null
+  )?.response?.status ?? (candidatesError as { status?: number } | null)?.status;
+  const isCandidatesForbidden =
+    errHttpStatus === 403 ||
+    (parsedCandErr?.title ?? "").toLowerCase().includes("permission") ||
+    (parsedCandErr?.title ?? "").toLowerCase().includes("access denied") ||
+    (parsedCandErr?.message ?? "").toLowerCase().includes("403") ||
+    (parsedCandErr?.message ?? "").toLowerCase().includes("forbidden");
 
-  // Group candidates by source, preserving display order
   const grouped = SOURCE_ORDER.reduce<Record<string, AgentHostCandidate[]>>(
     (acc, src) => {
       const group = candidates.filter((c) => c.source === src);
@@ -266,7 +239,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
           ? String(candidate.ssh_credential_id)
           : "",
       ssh_port: String(candidate.ssh_port ?? 22),
-      // Suggest a name from the candidate label (strip IP suffix)
       name:
         f.name ||
         candidate.label
@@ -338,13 +310,12 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
         <DialogHeader>
           <DialogTitle>Register remote agent host</DialogTitle>
           <DialogDescription>
-            Register a remote server as a Forge-managed benchmark agent host.
-            Forge will SSH in and provision aiperf in a later step.
+            Register an external Linux host (Ubuntu apt or RHEL/AL2023 dnf) for
+            SSH-managed aiperf + forge_agent provisioning.
           </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {/* Name — always visible */}
           <div className="space-y-1.5">
             <Label htmlFor="host-name">Name</Label>
             <Input
@@ -356,7 +327,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
             />
           </div>
 
-          {/* Project picker */}
           <div className="space-y-1.5">
             <Label htmlFor="host-project">Project</Label>
             <Select
@@ -384,7 +354,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
             </Select>
           </div>
 
-          {/* Host selection — picker or manual toggle */}
           {form.project_id && (
             <div className="space-y-2">
               <div className="flex items-center gap-2">
@@ -422,10 +391,20 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       Loading project hosts…
                     </div>
+                  ) : candidatesIsError ? (
+                    <Alert variant="destructive" className="m-2">
+                      <AlertCircle className="h-4 w-4" />
+                      <AlertDescription className="text-xs">
+                        {isCandidatesForbidden
+                          ? "403 Forbidden: Operator or Admin role is required to list project SSH host candidates."
+                          : parsedCandErr?.message ||
+                            "Failed to load host candidates."}
+                      </AlertDescription>
+                    </Alert>
                   ) : candidates.length === 0 ? (
                     <p className="p-3 text-xs text-muted-foreground">
-                      No hosts found for this project. Use "Enter manually" to
-                      type an IP.
+                      No hosts found for this project. Use &quot;Enter
+                      manually&quot; to type an IP.
                     </p>
                   ) : (
                     <div className="divide-y divide-border">
@@ -449,18 +428,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
                                 <p className="text-[10px] text-muted-foreground font-mono">
                                   {c.host_ip}
                                 </p>
-                                {c.last_test_status && (
-                                  <Badge
-                                    variant={
-                                      c.last_test_status === "ok"
-                                        ? "success"
-                                        : "destructive"
-                                    }
-                                    className="text-[9px] px-1 py-0 h-3.5 mt-0.5"
-                                  >
-                                    {c.last_test_status}
-                                  </Badge>
-                                )}
                               </div>
                               {c.needs_credential_import ? (
                                 <Button
@@ -499,7 +466,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
                   )}
                 </div>
               ) : (
-                /* Manual fields — shown when picker is dismissed or no candidates */
                 <div className="space-y-3">
                   <div className="space-y-1.5">
                     <Label htmlFor="host-ip">Host IP</Label>
@@ -512,9 +478,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
                       }
                       required
                     />
-                    <p className="text-xs text-muted-foreground">
-                      IP address Forge will SSH to when provisioning
-                    </p>
                   </div>
 
                   <div className="space-y-1.5">
@@ -536,12 +499,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
                         ))}
                       </SelectContent>
                     </Select>
-                    {(!sshCreds || sshCreds.length === 0) && (
-                      <p className="text-xs text-warning">
-                        No SSH credentials found. Create one in Settings → SSH
-                        Credentials first.
-                      </p>
-                    )}
                   </div>
 
                   <div className="space-y-1.5">
@@ -556,31 +513,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
                         setForm((f) => ({ ...f, ssh_port: e.target.value }))
                       }
                     />
-                  </div>
-                </div>
-              )}
-
-              {/* Pre-filled summary — shown once a candidate is selected */}
-              {!pickerMode && form.host_ip && (
-                <div className="rounded-md border border-border bg-muted/20 p-2.5 text-xs space-y-1">
-                  <p className="text-muted-foreground font-medium">
-                    Pre-filled from selection:
-                  </p>
-                  <div className="font-mono text-foreground/80 space-y-0.5">
-                    <div>
-                      <span className="text-muted-foreground">IP:</span>{" "}
-                      {form.host_ip}
-                    </div>
-                    <div>
-                      <span className="text-muted-foreground">Port:</span>{" "}
-                      {form.ssh_port}
-                    </div>
-                    {form.ssh_credential_id && (
-                      <div>
-                        <span className="text-muted-foreground">Cred ID:</span>{" "}
-                        {form.ssh_credential_id}
-                      </div>
-                    )}
                   </div>
                 </div>
               )}
@@ -601,9 +533,9 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
                 !form.ssh_credential_id
               }
             >
-              {createHost.isPending ? (
+              {createHost.isPending && (
                 <Loader2 className="h-4 w-4 animate-spin mr-2" />
-              ) : null}
+              )}
               Register host
             </Button>
           </DialogFooter>
@@ -612,10 +544,6 @@ function RegisterRemoteHostDialog({ open, onClose }: RegisterHostFormProps) {
     </Dialog>
   );
 }
-
-// ============================================================================
-// Readiness Card — shown after a scan completes
-// ============================================================================
 
 const VERDICT_LABELS: Record<
   string,
@@ -644,7 +572,6 @@ function ReadinessCard({ readiness }: { readiness: AgentHostReadiness }) {
         <Badge variant={verdict.variant}>{verdict.label}</Badge>
       </div>
 
-      {/* OS / HW summary */}
       {(readiness.os.os_pretty_name || readiness.cpu || readiness.mem_gb) && (
         <div className="flex flex-wrap gap-3 text-muted-foreground">
           {readiness.os.os_pretty_name && (
@@ -669,7 +596,6 @@ function ReadinessCard({ readiness }: { readiness: AgentHostReadiness }) {
         </div>
       )}
 
-      {/* Tool presence */}
       <div className="flex flex-wrap gap-2">
         {(["python3", "pip", "aiperf", "systemctl"] as const).map((tool) => {
           const present = (tools as unknown as Record<string, boolean>)[tool];
@@ -695,7 +621,6 @@ function ReadinessCard({ readiness }: { readiness: AgentHostReadiness }) {
         )}
       </div>
 
-      {/* Target reachability */}
       {readiness.reachable_targets.length > 0 && (
         <div>
           <p className="text-muted-foreground font-medium mb-1">
@@ -710,7 +635,9 @@ function ReadinessCard({ readiness }: { readiness: AgentHostReadiness }) {
                   <XCircle className="h-3 w-3 text-destructive shrink-0" />
                 )}
                 <span
-                  className={`${t.ok ? "text-foreground/80" : "text-muted-foreground"}`}
+                  className={
+                    t.ok ? "text-foreground/80" : "text-muted-foreground"
+                  }
                 >
                   {t.name}
                 </span>
@@ -736,11 +663,13 @@ function ReadinessCard({ readiness }: { readiness: AgentHostReadiness }) {
   );
 }
 
-// ============================================================================
-// Remote Hosts List
-// ============================================================================
-
-function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
+function RemoteHostRow({
+  host,
+  canWrite,
+}: {
+  host: BenchmarkAgentHost;
+  canWrite: boolean;
+}) {
   const scanHost = useScanBenchmarkAgentHost();
   const provisionHost = useProvisionBenchmarkAgentHost();
   const deleteHost = useDeleteBenchmarkAgentHost();
@@ -752,15 +681,14 @@ function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
   const [showReadiness, setShowReadiness] = useState(false);
   const [showProvisionLog, setShowProvisionLog] = useState(false);
 
-  // Provision button is enabled when readiness verdict is ready or needs_provision
   const readinessVerdict = readiness?.verdict;
   const canProvision =
+    canWrite &&
     !isScanning &&
     !isProvisioning &&
     host.provision_status !== "provisioned" &&
     (readinessVerdict === "ready" || readinessVerdict === "needs_provision");
 
-  // Auto-show provision log while provisioning
   const showLog =
     isProvisioning || (showProvisionLog && !!host.provision_message);
 
@@ -775,6 +703,10 @@ function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
               Managed remote
             </Badge>
           </div>
+        </TableCell>
+        <TableCell className="text-xs text-muted-foreground">
+          {host.project_name ||
+            (host.project_id != null ? `Project #${host.project_id}` : "—")}
         </TableCell>
         <TableCell className="font-mono text-xs text-muted-foreground">
           {host.host_ip || "—"}
@@ -797,13 +729,12 @@ function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
             variant={
               host.provision_status === "provisioned"
                 ? "success"
-                : host.provision_status === "provisioning"
+                : host.provision_status === "provisioning" ||
+                    host.provision_status === "scanning"
                   ? "info"
-                  : host.provision_status === "scanning"
-                    ? "info"
-                    : host.provision_status === "failed"
-                      ? "destructive"
-                      : "muted"
+                  : host.provision_status === "failed"
+                    ? "destructive"
+                    : "muted"
             }
           >
             {host.provision_status ?? "unprovisioned"}
@@ -811,7 +742,6 @@ function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
         </TableCell>
         <TableCell className="text-right">
           <div className="flex items-center justify-end gap-1">
-            {/* Readiness toggle — only visible after a scan */}
             {readiness && (
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -834,7 +764,6 @@ function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
                 </TooltipContent>
               </Tooltip>
             )}
-            {/* Provision log toggle — visible when there's a message */}
             {host.provision_message && !isProvisioning && (
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -857,94 +786,99 @@ function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
                 </TooltipContent>
               </Tooltip>
             )}
-            <Tooltip>
-              <TooltipTrigger asChild>
+            {canWrite && (
+              <>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 text-muted-foreground"
+                      disabled={isScanning}
+                      title={
+                        isScanning ? "Scanning…" : "Run SSH suitability scan"
+                      }
+                      onClick={() => scanHost.mutate({ hostId: host.id })}
+                    >
+                      {isScanning ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ScanLine className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {isScanning ? "Scanning…" : "Run SSH suitability scan"}
+                  </TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className={cn(
+                          "h-7 w-7",
+                          canProvision
+                            ? "text-muted-foreground hover:text-primary"
+                            : "text-muted-foreground/40",
+                        )}
+                        disabled={!canProvision}
+                        title={
+                          isProvisioning
+                            ? "Provisioning in progress…"
+                            : canProvision
+                              ? "SSH-provision host (install aiperf + forge_agent)"
+                              : host.provision_status === "provisioned"
+                                ? "Already provisioned"
+                                : "Run a scan first to check host readiness"
+                        }
+                        onClick={() => {
+                          if (canProvision) {
+                            setShowProvisionLog(true);
+                            provisionHost.mutate(host.id);
+                          }
+                        }}
+                      >
+                        {isProvisioning ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Wrench className="h-3.5 w-3.5" />
+                        )}
+                      </Button>
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {isProvisioning
+                      ? "Provisioning in progress…"
+                      : canProvision
+                        ? "SSH-provision: install aiperf + forge_agent + systemd"
+                        : host.provision_status === "provisioned"
+                          ? "Already provisioned"
+                          : "Scan the host first"}
+                  </TooltipContent>
+                </Tooltip>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-7 w-7 text-muted-foreground"
-                  disabled={isScanning}
-                  title={isScanning ? "Scanning…" : "Run SSH suitability scan"}
-                  onClick={() => scanHost.mutate({ hostId: host.id })}
-                >
-                  {isScanning ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <ScanLine className="h-3.5 w-3.5" />
-                  )}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {isScanning ? "Scanning…" : "Run SSH suitability scan"}
-              </TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className={cn(
-                      "h-7 w-7",
-                      canProvision
-                        ? "text-muted-foreground hover:text-primary"
-                        : "text-muted-foreground/40",
-                    )}
-                    disabled={!canProvision}
-                    title={
-                      isProvisioning
-                        ? "Provisioning in progress…"
-                        : canProvision
-                          ? "SSH-provision host (install aiperf + forge_agent)"
-                          : host.provision_status === "provisioned"
-                            ? "Already provisioned"
-                            : "Run a scan first to check host readiness"
+                  className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                  onClick={() => {
+                    if (confirm(`Remove remote host "${host.name}"?`)) {
+                      deleteHost.mutate(host.id);
                     }
-                    onClick={() => {
-                      if (canProvision) {
-                        setShowProvisionLog(true);
-                        provisionHost.mutate(host.id);
-                      }
-                    }}
-                  >
-                    {isProvisioning ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Wrench className="h-3.5 w-3.5" />
-                    )}
-                  </Button>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent>
-                {isProvisioning
-                  ? "Provisioning in progress…"
-                  : canProvision
-                    ? "SSH-provision: install aiperf + forge_agent + systemd"
-                    : host.provision_status === "provisioned"
-                      ? "Already provisioned"
-                      : 'Scan the host first (readiness must be "ready" or "needs_provision")'}
-              </TooltipContent>
-            </Tooltip>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7 text-muted-foreground hover:text-destructive"
-              onClick={() => {
-                if (confirm(`Remove remote host "${host.name}"?`)) {
-                  deleteHost.mutate(host.id);
-                }
-              }}
-              title="Remove host"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </Button>
+                  }}
+                  title="Remove host"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+              </>
+            )}
           </div>
         </TableCell>
       </TableRow>
-      {/* Provision live install log — shown while provisioning or when toggled */}
       {showLog && host.provision_message && (
         <TableRow>
-          <TableCell colSpan={5} className="pb-3 pt-0">
+          <TableCell colSpan={6} className="pb-3 pt-0">
             <div className="rounded-md border border-border bg-muted/30 p-2 mt-1">
               <div className="flex items-center gap-1.5 mb-1.5">
                 {isProvisioning && (
@@ -961,10 +895,9 @@ function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
           </TableCell>
         </TableRow>
       )}
-      {/* Readiness expandable row */}
       {readiness && showReadiness && (
         <TableRow>
-          <TableCell colSpan={5} className="pb-3 pt-0">
+          <TableCell colSpan={6} className="pb-3 pt-0">
             <ReadinessCard readiness={readiness} />
           </TableCell>
         </TableRow>
@@ -973,8 +906,16 @@ function RemoteHostRow({ host }: { host: BenchmarkAgentHost }) {
   );
 }
 
-function RemoteHostsCard() {
-  const { data: hosts, isLoading } = useBenchmarkAgentHosts();
+function RemoteHostsCard({
+  projectId,
+  canWrite,
+}: {
+  projectId?: number | null;
+  canWrite: boolean;
+}) {
+  const { data: hosts, isLoading } = useBenchmarkAgentHosts(
+    projectId ?? undefined,
+  );
 
   if (isLoading) {
     return (
@@ -988,9 +929,7 @@ function RemoteHostsCard() {
     );
   }
 
-  if (!hosts || hosts.length === 0) {
-    return null;
-  }
+  if (!hosts || hosts.length === 0) return null;
 
   return (
     <SectionCard
@@ -1002,6 +941,7 @@ function RemoteHostsCard() {
           <TableHeader>
             <TableRow>
               <TableHead>Name</TableHead>
+              <TableHead>Project</TableHead>
               <TableHead>Host IP</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>Provision</TableHead>
@@ -1010,7 +950,7 @@ function RemoteHostsCard() {
           </TableHeader>
           <TableBody>
             {hosts.map((host) => (
-              <RemoteHostRow key={host.id} host={host} />
+              <RemoteHostRow key={host.id} host={host} canWrite={canWrite} />
             ))}
           </TableBody>
         </Table>
@@ -1019,19 +959,52 @@ function RemoteHostsCard() {
   );
 }
 
-// ============================================================================
-// Main Component
-// ============================================================================
+export interface BenchmarkAgentsTabProps {
+  projectId?: number | null;
+  selectedClusterId?: number;
+}
 
-export function BenchmarkAgentsTab() {
-  const { data: agents, isLoading } = useBenchmarkAgents();
+export function BenchmarkAgentsTab({
+  projectId,
+  selectedClusterId,
+}: BenchmarkAgentsTabProps = {}) {
+  const { isOperator: canWrite } = useRole();
+  const scopeParams = useMemo(() => {
+    const p: { project_id?: number; cluster_id?: number } = {};
+    if (projectId != null) p.project_id = projectId;
+    if (selectedClusterId != null) p.cluster_id = selectedClusterId;
+    return Object.keys(p).length > 0 ? p : undefined;
+  }, [projectId, selectedClusterId]);
+
+  const { data: agents, isLoading } = useBenchmarkAgents(scopeParams);
   const deleteAgent = useDeleteBenchmarkAgent();
+  const mintToken = useMintBenchmarkAgentToken();
+  const deployInCluster = useDeployInClusterAgent();
+  const undeployInCluster = useUndeployInClusterAgent();
+  const { data: clustersData } = useAllClusters();
+  const { states: connectivityStates } = useConnectivity();
+
   const forgeUrl =
     typeof window !== "undefined" ? window.location.origin : "https://forge";
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [registerOpen, setRegisterOpen] = useState(false);
+  const [deployClusterId, setDeployClusterId] = useState<string>(
+    selectedClusterId != null ? String(selectedClusterId) : "",
+  );
+  const [multusNet, setMultusNet] = useState("");
+  const [mintedTokenInfo, setMintedTokenInfo] = useState<{
+    agentName: string;
+    token: string;
+    expiresAt: string;
+  } | null>(null);
 
-  // Sort so builtin agents appear first
+  const clusters = useMemo(() => {
+    const all = clustersData?.clusters ?? [];
+    return projectId != null
+      ? all.filter((c) => c.project_id === projectId)
+      : all;
+  }, [clustersData?.clusters, projectId]);
+
   const sortedAgents = agents
     ? [...agents].sort((a, b) => {
         const aBuiltin = isBuiltinAgent(a) ? 0 : 1;
@@ -1040,36 +1013,142 @@ export function BenchmarkAgentsTab() {
       })
     : [];
 
+  const targetClusterId =
+    selectedClusterId ?? (deployClusterId ? Number(deployClusterId) : null);
+  const targetClusterOffline =
+    targetClusterId != null &&
+    connectivityStates[reachabilityKey("cluster", targetClusterId)]?.state ===
+      "unreachable";
+
   return (
     <TooltipProvider>
       <div className="space-y-6">
-        {/* Primary action — Register a remote host */}
-        <div className="flex items-center justify-between">
+        {/* Zero-SSH In-Cluster Agent + Remote SSH Host Bar */}
+        <div className="flex items-start justify-between gap-4 flex-wrap">
           <div>
             <h3 className="text-sm font-semibold text-foreground">
-              Remote agent hosts
+              Benchmark Load Agents
             </h3>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Register bare-metal or VM servers as Forge-managed benchmark
-              agents. Real load testing runs on these — the built-in Docker
-              agent is for control/demo only.
+              Deploy a zero-SSH In-Cluster Agent pod directly inside any K8s /
+              OpenShift cluster, or register an external Linux host.
             </p>
           </div>
-          <Button size="sm" onClick={() => setRegisterOpen(true)}>
-            <Plus className="h-4 w-4 mr-1.5" />
-            Register remote host
-          </Button>
+          {canWrite && (
+            <div className="flex items-center gap-2 flex-wrap">
+              {selectedClusterId == null && clusters.length > 0 && (
+                <Select
+                  value={deployClusterId}
+                  onValueChange={setDeployClusterId}
+                >
+                  <SelectTrigger className="h-8 w-44 text-xs">
+                    <SelectValue placeholder="Cluster for pod agent…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {clusters.map((c) => {
+                      const offline =
+                        connectivityStates[reachabilityKey("cluster", c.id)]
+                          ?.state === "unreachable";
+                      return (
+                        <SelectItem
+                          key={c.id}
+                          value={String(c.id)}
+                          disabled={offline}
+                          className="text-xs"
+                        >
+                          {c.name}
+                          {offline ? " (Offline)" : ""}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              )}
+              {targetClusterId != null && (
+                <Input
+                  value={multusNet}
+                  onChange={(e) => setMultusNet(e.target.value)}
+                  placeholder="Multus net (opt, e.g. f5-utils/ext-vlan)"
+                  className="h-8 w-56 text-xs font-mono"
+                />
+              )}
+              <Button
+                size="sm"
+                variant="default"
+                className="h-8 text-xs gap-1.5"
+                disabled={
+                  targetClusterId == null ||
+                  targetClusterOffline ||
+                  deployInCluster.isPending
+                }
+                onClick={() => {
+                  if (targetClusterId == null) return;
+                  deployInCluster.mutate({
+                    clusterId: targetClusterId,
+                    data: multusNet.trim()
+                      ? { multus_network: multusNet.trim() }
+                      : undefined,
+                  });
+                }}
+              >
+                {deployInCluster.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Rocket className="h-3.5 w-3.5" />
+                )}
+                Deploy In-Cluster Agent
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 text-xs gap-1.5"
+                onClick={() => setRegisterOpen(true)}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Register remote host
+              </Button>
+            </div>
+          )}
         </div>
 
-        <RegisterRemoteHostDialog
-          open={registerOpen}
-          onClose={() => setRegisterOpen(false)}
-        />
+        {canWrite && (
+          <RegisterRemoteHostDialog
+            open={registerOpen}
+            onClose={() => setRegisterOpen(false)}
+            defaultProjectId={projectId}
+          />
+        )}
 
-        {/* Remote managed hosts list */}
-        <RemoteHostsCard />
+        {mintedTokenInfo && (
+          <SectionCard
+            title={`Scoped Agent Token — ${mintedTokenInfo.agentName}`}
+            compact
+            className="border-primary/40 bg-primary/5"
+          >
+            <div className="space-y-2 text-xs">
+              <div className="flex items-center justify-between text-muted-foreground">
+                <span>
+                  Scoped{" "}
+                  <code className="font-mono text-foreground">role=agent</code>{" "}
+                  JWT (expires {mintedTokenInfo.expiresAt})
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 text-xs"
+                  onClick={() => setMintedTokenInfo(null)}
+                >
+                  Dismiss
+                </Button>
+              </div>
+              <CodeBlock>{`FORGE_URL="${forgeUrl}" FORGE_TOKEN="${mintedTokenInfo.token}" FORGE_AGENT_NAME="${mintedTokenInfo.agentName}" python3 forge_agent.py`}</CodeBlock>
+            </div>
+          </SectionCard>
+        )}
 
-        {/* Agent list (built-in + self-registered) */}
+        <RemoteHostsCard projectId={projectId} canWrite={canWrite} />
+
+        {/* Agent list */}
         {isLoading ? (
           <SectionCard title="Registered test clients" compact>
             <div className="space-y-2">
@@ -1087,9 +1166,8 @@ export function BenchmarkAgentsTab() {
                   No test clients registered
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  The built-in agent registers automatically on boot — for
-                  control and demo use only. Register a remote host above for
-                  production load testing.
+                  Deploy an In-Cluster Agent above (zero SSH) or register an
+                  external Linux host.
                 </p>
               </div>
             </div>
@@ -1105,6 +1183,7 @@ export function BenchmarkAgentsTab() {
                   <TableRow>
                     <TableHead>Name</TableHead>
                     <TableHead>Status</TableHead>
+                    <TableHead>Scope</TableHead>
                     <TableHead>Hostname</TableHead>
                     <TableHead>IP</TableHead>
                     <TableHead>Last heartbeat</TableHead>
@@ -1115,6 +1194,15 @@ export function BenchmarkAgentsTab() {
                 <TableBody>
                   {sortedAgents.map((agent) => {
                     const builtin = isBuiltinAgent(agent);
+                    const tags = agent.tags as Record<string, unknown> | null;
+                    const isInCluster =
+                      tags?.mode === "incluster" ||
+                      agent.infra === "kubernetes";
+                    const scopeLabel =
+                      agent.cluster_name ||
+                      agent.project_name ||
+                      (builtin ? "Local container" : "Global");
+
                     return (
                       <TableRow key={agent.id}>
                         <TableCell>
@@ -1139,6 +1227,14 @@ export function BenchmarkAgentsTab() {
                                 Built-in • control/demo only
                               </Badge>
                             )}
+                            {isInCluster && (
+                              <Badge
+                                variant="outline"
+                                className="text-[10px] px-1.5 py-0 border-primary/40 text-primary"
+                              >
+                                In-Cluster
+                              </Badge>
+                            )}
                           </div>
                         </TableCell>
                         <TableCell>
@@ -1153,6 +1249,9 @@ export function BenchmarkAgentsTab() {
                           >
                             {agent.status}
                           </Badge>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {scopeLabel}
                         </TableCell>
                         <TableCell className="font-mono text-xs text-muted-foreground">
                           {agent.hostname || "—"}
@@ -1188,27 +1287,75 @@ export function BenchmarkAgentsTab() {
                           )}
                         </TableCell>
                         <TableCell className="text-right">
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-muted-foreground hover:text-destructive"
-                            disabled={builtin}
-                            onClick={() => {
-                              if (
-                                !builtin &&
-                                confirm(`Deregister agent "${agent.name}"?`)
-                              ) {
-                                deleteAgent.mutate(agent.id);
-                              }
-                            }}
-                            title={
-                              builtin
-                                ? "Built-in agent cannot be deregistered"
-                                : "Deregister agent"
-                            }
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                          {canWrite && (
+                            <div className="flex items-center justify-end gap-1">
+                              {!builtin && (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-7 w-7 text-muted-foreground hover:text-primary"
+                                  title="Mint scoped agent token"
+                                  onClick={() =>
+                                    mintToken.mutate(agent.id, {
+                                      onSuccess: (res) =>
+                                        setMintedTokenInfo({
+                                          agentName: res.agent_name,
+                                          token: res.token,
+                                          expiresAt: res.expires_at,
+                                        }),
+                                    })
+                                  }
+                                >
+                                  <KeyRound className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                              {isInCluster && agent.cluster_id != null ? (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                                  title="Undeploy in-cluster agent"
+                                  onClick={() => {
+                                    if (
+                                      confirm(
+                                        `Undeploy in-cluster agent "${agent.name}"?`,
+                                      )
+                                    ) {
+                                      undeployInCluster.mutate(
+                                        agent.cluster_id!,
+                                      );
+                                    }
+                                  }}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              ) : (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                                  disabled={builtin}
+                                  onClick={() => {
+                                    if (
+                                      !builtin &&
+                                      confirm(
+                                        `Deregister agent "${agent.name}"?`,
+                                      )
+                                    ) {
+                                      deleteAgent.mutate(agent.id);
+                                    }
+                                  }}
+                                  title={
+                                    builtin
+                                      ? "Built-in agent cannot be deregistered"
+                                      : "Deregister agent"
+                                  }
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            </div>
+                          )}
                         </TableCell>
                       </TableRow>
                     );
@@ -1219,7 +1366,7 @@ export function BenchmarkAgentsTab() {
           </SectionCard>
         )}
 
-        {/* Advanced — register an external agent (collapsed by default) */}
+        {/* Concise Scoped-Token Reference (replaces legacy admin/localStorage prose) */}
         <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
           <div className="rounded-xl border border-border bg-card">
             <CollapsibleTrigger asChild>
@@ -1229,9 +1376,9 @@ export function BenchmarkAgentsTab() {
                 data-testid="advanced-agent-accordion"
               >
                 <Server className="h-4 w-4 text-muted-foreground shrink-0" />
-                Advanced — register an external agent
+                Advanced — connect a self-managed external agent
                 <span className="text-xs text-muted-foreground font-normal ml-2">
-                  Install aiperf on a remote machine and connect it to Forge
+                  Scoped agent tokens via /api/benchmarks/agents/&#123;id&#125;/token
                 </span>
                 <span className="ml-auto">
                   {advancedOpen ? (
@@ -1244,186 +1391,30 @@ export function BenchmarkAgentsTab() {
             </CollapsibleTrigger>
 
             <CollapsibleContent>
-              <div className="px-6 pb-6 space-y-3">
-                {/* Step 0: Get Bearer Token */}
-                <DocSection
-                  title="Step 0 — Get Your Bearer Token"
-                  icon={AlertCircle}
-                >
-                  <p className="text-xs text-muted-foreground">
-                    All API calls require a bearer token. Log in via the API,
-                    then copy the token from the response.
+              <div className="px-6 pb-5 space-y-3 text-xs text-muted-foreground">
+                <div>
+                  <p className="font-medium text-foreground mb-1">
+                    Step 0 — Mint a Scoped Agent Token
                   </p>
-                  <CodeBlock>{`# Login to get a bearer token\ncurl -s -X POST ${forgeUrl}/api/auth/login \\\n  -H "Content-Type: application/json" \\\n  -d '{"username": "admin", "password": "your-password"}' \\\n  | python3 -m json.tool\n\n# Copy the "token" field from the response.\n# Use it in all subsequent requests as:\n#   -H "Authorization: Bearer <paste-token-here>"`}</CodeBlock>
-                  <p className="text-xs text-muted-foreground mt-2">
-                    <span className="font-medium text-warning">Tip:</span> Save
-                    the token to a variable for convenience:
-                  </p>
-                  <CodeBlock>{`export FORGE_TOKEN=$(curl -s -X POST ${forgeUrl}/api/auth/login \\\n  -H "Content-Type: application/json" \\\n  -d '{"username": "admin", "password": "your-password"}' \\\n  | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")\n\n# Then use: -H "Authorization: Bearer $FORGE_TOKEN"`}</CodeBlock>
-                  <p className="text-xs text-muted-foreground mt-2">
-                    <span className="font-medium text-foreground/80">
-                      Or from the browser:
-                    </span>{" "}
-                    Open DevTools (F12) {"→"} Console {"→"} type{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      localStorage.getItem('auth_token')
+                  <p className="mb-2">
+                    Never use user session tokens on load generators. Click the
+                    key icon on any registered agent row above (or call{" "}
+                    <code className="font-mono text-foreground">
+                      POST /api/benchmarks/agents/&#123;id&#125;/token
+                    </code>
+                    ) to mint a least-privilege{" "}
+                    <code className="font-mono text-foreground">
+                      role=agent
                     </code>{" "}
-                    to copy the token from your current session.
+                    JWT restricted to agent heartbeats and result ingestion.
                   </p>
-                </DocSection>
-
-                {/* Step 1: Register an Agent */}
-                <DocSection title="Step 1 — Register an Agent" icon={Server}>
-                  <p className="text-xs text-muted-foreground">
-                    Register a test client machine so benchmark results can be
-                    associated with it. Optional — you can push results without
-                    an agent.
+                </div>
+                <div>
+                  <p className="font-medium text-foreground mb-1">
+                    Step 1 — Launch forge_agent with Scoped Token
                   </p>
-                  <CodeBlock>{`curl -X POST ${forgeUrl}/api/benchmarks/agents \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $FORGE_TOKEN" \\\n  -d '{\n    "name": "loadgen-01",\n    "hostname": "'$(hostname)'",\n    "ip_address": "'$(hostname -I | awk "{print \\$1}")'"\n  }'`}</CodeBlock>
-                  <p className="text-xs text-muted-foreground mt-2">
-                    The{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      name
-                    </code>{" "}
-                    field must be unique. POSTing the same name again updates
-                    the existing agent (upsert).
-                  </p>
-                </DocSection>
-
-                {/* Step 2: Install aiperf */}
-                <DocSection title="Step 2 — Install aiperf" icon={Download}>
-                  <p className="text-xs text-muted-foreground mb-2">
-                    AIPerf is an NVIDIA benchmarking tool for generative AI
-                    inference. Requires{" "}
-                    <span className="font-semibold text-warning">
-                      Python 3.10+
-                    </span>
-                    . See{" "}
-                    <a
-                      href="https://github.com/ai-dynamo/aiperf"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-primary hover:underline"
-                    >
-                      ai-dynamo/aiperf
-                    </a>{" "}
-                    docs.
-                  </p>
-                  <CodeBlock>{`# Ensure Python 3.10+\npython3 --version\n\n# Create venv and install\npython3 -m venv ~/venv-aiperf\nsource ~/venv-aiperf/bin/activate\npip install --upgrade pip\npip install aiperf\n\n# Verify\naiperf --help`}</CodeBlock>
-                  <p className="text-xs text-muted-foreground mt-2">
-                    <span className="font-medium text-warning">macOS:</span> Use{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      brew install python@3.12
-                    </code>{" "}
-                    then create venv with{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      $(brew --prefix python@3.12)/bin/python3.12 -m venv
-                      ~/venv-aiperf
-                    </code>
-                  </p>
-                </DocSection>
-
-                {/* Step 3: Run Benchmarks */}
-                <DocSection title="Step 3 — Run aiperf profile" icon={Play}>
-                  <p className="text-xs text-muted-foreground mb-2">
-                    Benchmarks an LLM endpoint. Reports TTFT, ITL, throughput,
-                    and latency percentiles. Config keys in the Configs tab map
-                    to CLI flags.
-                  </p>
-                  <CodeBlock>{`# Quick test (10 requests)\naiperf profile \\\n    --model "your-model-name" \\\n    --url http://YOUR_LLM_ENDPOINT:8000 \\\n    --endpoint-type chat \\\n    --streaming \\\n    --request-count 10 \\\n    --concurrency 2 \\\n    --ui simple`}</CodeBlock>
-                  <CodeBlock>{`# Standard benchmark (100 requests, warmup)\naiperf profile \\\n    --model "your-model-name" \\\n    --url http://YOUR_PROXY_OR_LLM:8000 \\\n    --endpoint-type chat \\\n    --streaming \\\n    --request-count 100 \\\n    --concurrency 10 \\\n    --warmup-request-count 5 \\\n    --isl 550 --osl 150`}</CodeBlock>
-                  <p className="text-xs text-muted-foreground mt-2">
-                    <span className="font-medium text-foreground/80">Tip:</span>{" "}
-                    Check model name first:{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      curl -s http://YOUR_ENDPOINT:8000/v1/models | python3 -m
-                      json.tool
-                    </code>
-                    . If the model path differs from HuggingFace repo, add{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      --tokenizer HF_ORG/MODEL_NAME
-                    </code>
-                    .
-                  </p>
-                </DocSection>
-
-                {/* Step 4: Push Results */}
-                <DocSection
-                  title="Step 4 — Push Results to Forge"
-                  icon={Terminal}
-                >
-                  <p className="text-xs text-muted-foreground mb-2">
-                    After{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      aiperf profile
-                    </code>{" "}
-                    completes, push the JSON output to Forge. Results appear in
-                    the Runs tab automatically.
-                  </p>
-                  <CodeBlock>{`# Find latest result\nls -t artifacts/*/profile_export_aiperf.json | head -1\n\n# Push to Forge\ncurl -X POST "${forgeUrl}/api/benchmarks/results/aiperf?proxy=nodeport" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $FORGE_TOKEN" \\\n  -d @artifacts/LATEST_RUN/profile_export_aiperf.json`}</CodeBlock>
-                  <p className="text-xs text-muted-foreground mt-2">
-                    <span className="font-medium text-foreground/80">
-                      Query params:
-                    </span>{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      proxy
-                    </code>{" "}
-                    (envoy/nginx/haproxy/f5-bnk/nodeport),{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      model
-                    </code>
-                    ,{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      run_label
-                    </code>
-                    ,{" "}
-                    <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                      agent_name
-                    </code>
-                  </p>
-                </DocSection>
-
-                {/* Network Requirements */}
-                <DocSection title="Network Requirements" icon={Wifi}>
-                  <div className="text-xs text-muted-foreground space-y-2">
-                    <p>
-                      <span className="font-medium text-warning">
-                        aiperf must reach the LLM endpoint.
-                      </span>{" "}
-                      ClusterIPs and BNK Gateway VIPs are typically only
-                      reachable from within the cluster.
-                    </p>
-                    <ul className="list-disc list-inside space-y-1 ml-2">
-                      <li>
-                        <span className="font-medium text-foreground/80">
-                          NodePort
-                        </span>{" "}
-                        — cluster node IP + allocated port
-                      </li>
-                      <li>
-                        <span className="font-medium text-foreground/80">
-                          SSH tunnel
-                        </span>{" "}
-                        —{" "}
-                        <code className="px-1 bg-muted/60 border border-border rounded text-foreground/80">
-                          ssh -L 8000:VIP:80 user@node
-                        </code>
-                      </li>
-                      <li>
-                        <span className="font-medium text-foreground/80">
-                          Run on cluster node
-                        </span>{" "}
-                        — direct access to all endpoints
-                      </li>
-                      <li>
-                        <span className="font-medium text-foreground/80">
-                          LoadBalancer
-                        </span>{" "}
-                        — external LB IP if available
-                      </li>
-                    </ul>
-                  </div>
-                </DocSection>
+                  <CodeBlock>{`python3 -m pip install "aiperf==0.13.0" websockets requests\nFORGE_URL="${forgeUrl}" FORGE_TOKEN="<scoped-agent-token>" FORGE_AGENT_NAME="loadgen-01" python3 forge_agent.py`}</CodeBlock>
+                </div>
               </div>
             </CollapsibleContent>
           </div>

@@ -1,12 +1,8 @@
 /**
- * Benchmarks page — run-first redesign (Overview / Runs / Setup).
+ * Benchmarks page — Overview & Fleet Readiness / Runs / Target Setup & Blueprints.
  *
- * 3 primary tabs. Overview (default landing) is the daily-use dashboard +
- * "Run benchmark" wizard entry point. Runs is UNCHANGED from the prior
- * entity-first redesign (drill-ins, trends, badges — do not regress it).
- * Setup hosts the existing Targets/Agents/Configs tab bodies, unmodified, as
- * sub-sections. Legacy ?tab=targets|agents|configs deep-links still resolve
- * to the right Setup sub-section (see derivePrimaryTabState).
+ * Enforces All Projects + All Clusters parity (live reachability badges + clearing
+ * out-of-project cluster selection) and gates all mutating CTAs behind useRole().
  */
 import { lazy, Suspense, useCallback, useState } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -30,9 +26,13 @@ import {
   LineChart,
   RefreshCw,
   Play,
+  AlertTriangle,
 } from "lucide-react";
 
-import { BenchmarkOverviewTab } from "./BenchmarkOverviewTab";
+import {
+  BenchmarkOverviewTab,
+  type WizardPresetOptions,
+} from "./BenchmarkOverviewTab";
 import type { RunBenchmarkWizardLaunchResult } from "./RunBenchmarkWizard";
 
 const BenchmarkTargetsTab = lazy(() =>
@@ -94,19 +94,39 @@ import { ClusterPicker } from "@/components/observability/pickers";
 import { CollapsibleInnerSidebar } from "@/components/layout/InnerSidebar";
 import { readClusterScope, writeClusterScope } from "@/hooks/useClusterScope";
 import { useBenchmarkSummary } from "@/hooks/useBenchmarks";
+import { useConnectivity } from "@/hooks/useConnectivity";
+import { reachabilityKey } from "@/lib/api/connectivity";
+import { useRole } from "@/hooks/useRole";
+import { STORAGE_KEYS } from "@/lib/storage-keys";
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Setup tab — Targets/Agents/Configs as sub-sections, existing components as-is
-// ──────────────────────────────────────────────────────────────────────────────
+function readInitialProjectScope(param: string | null): number | null {
+  if (param === "all") return null;
+  if (param) {
+    const parsed = Number(param);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  try {
+    const stored = localStorage.getItem(STORAGE_KEYS.PROJECT_SCOPE);
+    if (!stored || stored === "all") return null;
+    const parsed = parseInt(stored, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 function BenchmarkSetupSection({
   activeSection,
   onSectionChange,
   selectedClusterId,
+  projectId,
+  onRunBlueprint,
 }: {
   activeSection: SetupSection;
   onSectionChange: (section: SetupSection) => void;
   selectedClusterId?: number;
+  projectId?: number | null;
+  onRunBlueprint?: (blueprintKey: string) => void;
 }) {
   return (
     <Tabs
@@ -121,36 +141,42 @@ function BenchmarkSetupSection({
         tabs={[
           { key: "targets", label: "Targets", icon: Zap },
           { key: "agents", label: "Agents", icon: Server },
-          { key: "configs", label: "Configs", icon: Settings2 },
+          { key: "configs", label: "Blueprints & Configs", icon: Settings2 },
         ]}
       />
       <TabsContent value="targets" className="mt-6">
-        <BenchmarkTargetsTab selectedClusterId={selectedClusterId} />
+        <BenchmarkTargetsTab
+          selectedClusterId={selectedClusterId}
+          projectId={projectId}
+        />
       </TabsContent>
       <TabsContent value="agents" className="mt-6">
-        <BenchmarkAgentsTab />
+        <BenchmarkAgentsTab
+          selectedClusterId={selectedClusterId}
+          projectId={projectId}
+        />
       </TabsContent>
       <TabsContent value="configs" className="mt-6">
-        <BenchmarkConfigsTab />
+        <BenchmarkConfigsTab
+          selectedClusterId={selectedClusterId}
+          projectId={projectId}
+          onRunBlueprint={onRunBlueprint}
+        />
       </TabsContent>
     </Tabs>
   );
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Runs tab — list + Detail/Compare/Trends/Group drill-ins, URL-driven so
-// refresh/back preserve context. UNCHANGED behavior from the prior redesign;
-// only additive support for ?group=<id> (scenario launches from the wizard).
-// ──────────────────────────────────────────────────────────────────────────────
-
 function BenchmarkRunsSection({
   searchParams,
   setSearchParams,
   selectedClusterId,
+  projectId,
 }: {
   searchParams: URLSearchParams;
   setSearchParams: (params: URLSearchParams) => void;
   selectedClusterId?: number;
+  projectId?: number | null;
 }) {
   const [proxyFilter, setProxyFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -177,12 +203,15 @@ function BenchmarkRunsSection({
 
   const goToDetail = useCallback(
     (id: number) => {
-      const next = new URLSearchParams();
+      const next = new URLSearchParams(searchParams);
+      next.delete("group");
+      next.delete("compare");
+      next.delete("view");
       next.set("tab", "runs");
       next.set("run", String(id));
       setSearchParams(next);
     },
-    [setSearchParams],
+    [searchParams, setSearchParams],
   );
 
   const goToCompare = useCallback(
@@ -200,21 +229,28 @@ function BenchmarkRunsSection({
   );
 
   const goToTrends = useCallback(() => {
-    const next = new URLSearchParams();
+    const next = new URLSearchParams(searchParams);
+    next.delete("run");
+    next.delete("group");
+    next.delete("compare");
     next.set("tab", "runs");
     next.set("view", "trends");
     setSearchParams(next);
-  }, [setSearchParams]);
+  }, [searchParams, setSearchParams]);
 
   const goToCurves = useCallback(
     (ids: number[]) => {
-      const next = new URLSearchParams();
+      const next = new URLSearchParams(searchParams);
+      next.delete("run");
+      next.delete("group");
+      next.delete("compare");
       next.set("tab", "runs");
       next.set("view", "curves");
       if (ids.length) next.set("groups", ids.join(","));
+      else next.delete("groups");
       setSearchParams(next);
     },
-    [setSearchParams],
+    [searchParams, setSearchParams],
   );
 
   const toggleCompare = useCallback((id: number) => {
@@ -238,7 +274,13 @@ function BenchmarkRunsSection({
         />
       );
     }
-    return <BenchmarkRunDetail runId={selectedRunId} onBack={goToList} />;
+    return (
+      <BenchmarkRunDetail
+        runId={selectedRunId}
+        onBack={goToList}
+        onCompare={goToCompare}
+      />
+    );
   }
 
   if (subView === "group") {
@@ -328,6 +370,8 @@ function BenchmarkRunsSection({
         <BenchmarkCurvesView
           groupIds={curveGroupIds}
           onGroupIdsChange={goToCurves}
+          selectedClusterId={selectedClusterId}
+          projectId={projectId}
         />
       </div>
     );
@@ -345,7 +389,10 @@ function BenchmarkRunsSection({
           <ArrowLeft className="h-3.5 w-3.5" />
           Back to runs
         </Button>
-        <BenchmarkTrendsView />
+        <BenchmarkTrendsView
+          selectedClusterId={selectedClusterId}
+          projectId={projectId}
+        />
       </div>
     );
   }
@@ -365,27 +412,49 @@ function BenchmarkRunsSection({
       onViewTrends={goToTrends}
       onViewCurves={() => goToCurves([])}
       selectedClusterId={selectedClusterId}
+      projectId={projectId}
     />
   );
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Main page
-// ──────────────────────────────────────────────────────────────────────────────
-
 export default function Benchmarks() {
+  const { isOperator: canWrite } = useRole();
+  const { states: connectivityStates } = useConnectivity();
   const [searchParams, setSearchParams] = useSearchParams();
   const [wizardOpen, setWizardOpen] = useState(false);
-  const [wizardReRunLast, setWizardReRunLast] = useState(false);
+  const [wizardPreset, setWizardPreset] = useState<WizardPresetOptions>({});
+
+  const projectParam = searchParams.get("project");
+  const [projectId, setProjectId] = useState<number | null>(() =>
+    readInitialProjectScope(projectParam),
+  );
 
   const clusterParam = searchParams.get("cluster");
-  // No ?cluster= → fall back to the shared cluster scope; "all" is explicit.
   const selectedClusterId =
     clusterParam === "all"
       ? undefined
       : clusterParam
         ? Number(clusterParam)
         : (readClusterScope() ?? undefined);
+
+  const selectedClusterUnreachable =
+    selectedClusterId != null &&
+    connectivityStates[reachabilityKey("cluster", selectedClusterId)]?.state ===
+      "unreachable";
+
+  const handleProjectChange = useCallback(
+    (nextProjectId: number | null) => {
+      setProjectId(nextProjectId);
+      const next = new URLSearchParams(searchParams);
+      if (nextProjectId != null) {
+        next.set("project", String(nextProjectId));
+      } else {
+        next.delete("project");
+      }
+      setSearchParams(next);
+    },
+    [searchParams, setSearchParams],
+  );
 
   const handleClusterChange = useCallback(
     (id: number | null | undefined) => {
@@ -394,7 +463,7 @@ export default function Benchmarks() {
       if (id != null) {
         next.set("cluster", String(id));
       } else {
-        next.delete("cluster");
+        next.set("cluster", "all");
       }
       setSearchParams(next);
     },
@@ -487,24 +556,44 @@ export default function Benchmarks() {
     [searchParams, setSearchParams],
   );
 
-  const openWizard = useCallback((reRunLast = false) => {
-    setWizardReRunLast(reRunLast);
-    setWizardOpen(true);
-  }, []);
+  const openWizard = useCallback(
+    (reRunOrPreset: boolean | WizardPresetOptions = false) => {
+      if (!canWrite) return;
+      if (typeof reRunOrPreset === "boolean") {
+        setWizardPreset({
+          reRunLast: reRunOrPreset,
+          clusterId: selectedClusterId,
+        });
+      } else {
+        setWizardPreset({
+          clusterId: reRunOrPreset.clusterId ?? selectedClusterId,
+          blueprintKey: reRunOrPreset.blueprintKey,
+          reRunLast: reRunOrPreset.reRunLast,
+        });
+      }
+      setWizardOpen(true);
+    },
+    [canWrite, selectedClusterId],
+  );
 
   const handleWizardLaunched = useCallback(
     (result: RunBenchmarkWizardLaunchResult) => {
-      if (result.runId != null) {
+      if (result.compareRunIds && result.compareRunIds.length >= 2) {
+        goToCompare(result.compareRunIds);
+      } else if (result.runId != null) {
         goToRunDetail(result.runId);
       } else if (result.groupId != null) {
         goToRunGroup(result.groupId);
       }
     },
-    [goToRunDetail, goToRunGroup],
+    [goToCompare, goToRunDetail, goToRunGroup],
   );
 
   const { refresh: handleRefresh, isRefreshing } = usePageRefresh();
-  const { data: summaryData } = useBenchmarkSummary(selectedClusterId);
+  const { data: summaryData } = useBenchmarkSummary(
+    selectedClusterId,
+    projectId ?? undefined,
+  );
   const totalRuns = summaryData?.total_runs ?? 0;
 
   const activeViewMeta =
@@ -512,18 +601,18 @@ export default function Benchmarks() {
       ? {
           title: "Benchmark Runs",
           subtitle:
-            "Inspect individual runs, compare proxy profiles, and analyze performance trends.",
+            "Inspect individual runs, compare F5EPP vs baseline routing, and analyze latency curves.",
         }
       : primaryTab === "setup"
         ? {
-            title: "Target Setup & Readiness",
+            title: "Target Setup, Agents & Blueprints",
             subtitle:
-              "Configure LLM inference targets, load-test agents, and benchmark profiles.",
+              "Manage LLM targets, zero-SSH in-cluster agents, and portable benchmark blueprints.",
           }
         : {
-            title: "Overview & Trends",
+            title: "Overview & Fleet Readiness",
             subtitle:
-              "Compare proxy and load-balancer performance for LLM inference traffic.",
+              "Multi-cluster BNK 2.4.3 F5EPP readiness and live LLM inference telemetry.",
           };
 
   return (
@@ -541,7 +630,7 @@ export default function Benchmarks() {
               Benchmarks
             </h1>
             <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
-              Cluster network &amp; data-plane performance benchmarks
+              BNK 2.4.3 F5EPP, AIGateway &amp; LLM routing benchmarks
             </p>
           </div>
 
@@ -558,7 +647,7 @@ export default function Benchmarks() {
                 className="w-full justify-start gap-2 px-2.5 py-1.5 text-xs font-medium data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:shadow-none"
               >
                 <LayoutDashboard className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">Overview &amp; Trends</span>
+                <span className="truncate">Overview &amp; Fleet</span>
               </TabsTrigger>
               <TabsTrigger
                 value="runs"
@@ -580,7 +669,7 @@ export default function Benchmarks() {
                 className="w-full justify-start gap-2 px-2.5 py-1.5 text-xs font-medium data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:shadow-none"
               >
                 <Settings2 className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">Target Setup &amp; Readiness</span>
+                <span className="truncate">Setup &amp; Blueprints</span>
               </TabsTrigger>
             </TabsList>
           </div>
@@ -589,19 +678,35 @@ export default function Benchmarks() {
         {/* Right Content Pane */}
         <div className="flex-1 min-w-0 p-6 space-y-6 overflow-y-auto">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-border">
-            <div>
-              <h2 className="text-base font-semibold text-foreground">
-                {activeViewMeta.title}
-              </h2>
-              <p className="text-xs text-muted-foreground mt-0.5">
-                {activeViewMeta.subtitle}
-              </p>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-base font-semibold text-foreground">
+                    {activeViewMeta.title}
+                  </h2>
+                  {selectedClusterUnreachable && (
+                    <Badge
+                      variant="destructive"
+                      className="text-2xs gap-1"
+                      data-testid="selected-cluster-unreachable-badge"
+                    >
+                      <AlertTriangle className="h-3 w-3" />
+                      Cluster Unreachable
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {activeViewMeta.subtitle}
+                </p>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <ClusterPicker
                 value={selectedClusterId ?? null}
                 onChange={handleClusterChange}
                 showProjectSelector
+                projectId={projectId}
+                onProjectChange={handleProjectChange}
               />
               <Button
                 variant="outline"
@@ -615,15 +720,18 @@ export default function Benchmarks() {
                 />
                 Refresh
               </Button>
-              <Button
-                variant="default"
-                size="sm"
-                className="h-8 gap-1.5 text-xs"
-                onClick={() => openWizard(false)}
-              >
-                <Play className="h-3.5 w-3.5" />
-                Run Benchmark
-              </Button>
+              {canWrite && (
+                <Button
+                  variant="default"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs"
+                  disabled={selectedClusterUnreachable}
+                  onClick={() => openWizard(false)}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Run Benchmark
+                </Button>
+              )}
             </div>
           </div>
 
@@ -636,6 +744,7 @@ export default function Benchmarks() {
               onGoToCompare={goToCompare}
               onOpenWizard={openWizard}
               selectedClusterId={selectedClusterId}
+              projectId={projectId}
               onSelectCluster={handleClusterChange}
             />
           </TabsContent>
@@ -645,6 +754,7 @@ export default function Benchmarks() {
                 searchParams={searchParams}
                 setSearchParams={setSearchParams}
                 selectedClusterId={selectedClusterId}
+                projectId={projectId}
               />
             </Suspense>
           </TabsContent>
@@ -654,20 +764,25 @@ export default function Benchmarks() {
                 activeSection={setupSection}
                 onSectionChange={goToSetupSection}
                 selectedClusterId={selectedClusterId}
+                projectId={projectId}
+                onRunBlueprint={(bpKey) => openWizard({ blueprintKey: bpKey })}
               />
             </Suspense>
           </TabsContent>
         </div>
       </Tabs>
 
-      {wizardOpen && (
+      {canWrite && wizardOpen && (
         <Suspense fallback={null}>
           <RunBenchmarkWizard
             open={wizardOpen}
             onOpenChange={setWizardOpen}
             onLaunched={handleWizardLaunched}
             onGoToSetup={goToSetupSection}
-            initialReRunLast={wizardReRunLast}
+            initialReRunLast={wizardPreset.reRunLast}
+            initialClusterId={wizardPreset.clusterId}
+            initialBlueprintKey={wizardPreset.blueprintKey}
+            projectId={projectId}
           />
         </Suspense>
       )}

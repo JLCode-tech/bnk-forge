@@ -4,6 +4,7 @@
 import { useEffect, useRef, useCallback, useState } from "react";
 import {
   keepPreviousData,
+  useQueries,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -22,10 +23,14 @@ import type {
   BenchmarkTargetUpdate,
   BenchmarkTrendsParams,
   BenchmarkWSMessage,
+  ClusterBenchmarkReadinessResponse,
   DiscoverTargetsRequest,
+  InClusterAgentDeployRequest,
   ProxyDeployRequest,
   ProxyDeploymentUpdate,
+  RunBlueprintRequest,
   ScenarioRunRequest,
+  SimulatorDeployRequest,
   TriggerRunRequest,
 } from "@/types";
 import { useAppMutation } from "@/hooks/lib/useAppMutation";
@@ -34,11 +39,22 @@ import { useAppMutation } from "@/hooks/lib/useAppMutation";
 // Config Queries / Mutations
 // ============================================================================
 
-export const useBenchmarkConfigs = (tool?: string) =>
-  useQuery({
-    queryKey: queryKeys.benchmarks.configs.list(),
-    queryFn: () => api.listConfigs(tool ? { tool } : undefined),
+export const useBenchmarkConfigs = (
+  params?:
+    | string
+    | { tool?: string; project_id?: number; cluster_id?: number },
+) => {
+  const normalized =
+    typeof params === "string"
+      ? { tool: params }
+      : params && Object.values(params).some((v) => v !== undefined)
+        ? params
+        : undefined;
+  return useQuery({
+    queryKey: queryKeys.benchmarks.configs.list(normalized),
+    queryFn: () => api.listConfigs(normalized),
   });
+};
 
 export const useBenchmarkConfig = (configId: number | undefined) =>
   useQuery({
@@ -105,6 +121,7 @@ export const useBenchmarkRuns = (params?: {
   model?: string;
   status?: string;
   cluster_id?: number;
+  project_id?: number;
   q?: string;
   sort?: string;
   order?: "asc" | "desc";
@@ -249,12 +266,20 @@ export const useBenchmarkTrends = (
 // Agent Queries
 // ============================================================================
 
-export const useBenchmarkAgents = () =>
-  useQuery({
-    queryKey: ["benchmarks", "agents", "list"] as const,
-    queryFn: () => api.listAgents(),
+export const useBenchmarkAgents = (params?: {
+  project_id?: number;
+  cluster_id?: number;
+}) => {
+  const cleanParams =
+    params && (params.project_id != null || params.cluster_id != null)
+      ? params
+      : undefined;
+  return useQuery({
+    queryKey: queryKeys.benchmarks.agents.list(cleanParams),
+    queryFn: () => api.listAgents(cleanParams),
     refetchInterval: POLL_INTERVALS.STANDARD,
   });
+};
 
 export const useUpdateBenchmarkAgent = () => {
   const queryClient = useQueryClient();
@@ -508,10 +533,10 @@ export const useBenchmarkCompare = (runIds: number[]) =>
     enabled: runIds.length >= 2,
   });
 
-export const useBenchmarkSummary = (clusterId?: number) =>
+export const useBenchmarkSummary = (clusterId?: number, projectId?: number) =>
   useQuery({
-    queryKey: queryKeys.benchmarks.summary(clusterId),
-    queryFn: () => api.getSummary(clusterId),
+    queryKey: queryKeys.benchmarks.summary(clusterId, projectId),
+    queryFn: () => api.getSummary(clusterId, projectId),
     refetchInterval: POLL_INTERVALS.BACKGROUND,
   });
 
@@ -529,6 +554,7 @@ const PROXY_TRANSITIONAL_STATES = new Set([
 export const useBenchmarkTargets = (params?: {
   status?: string;
   cluster_id?: number;
+  project_id?: number;
   name?: string;
 }) =>
   useQuery({
@@ -892,12 +918,185 @@ export const useRunScenario = () => {
 
 export const useRunGroups = (params?: {
   scenario_key?: string;
+  cluster_id?: number;
+  project_id?: number;
   limit?: number;
 }) =>
   useQuery({
     queryKey: queryKeys.benchmarks.runGroups.list(params),
     queryFn: () => api.listRunGroups(params),
   });
+
+// ============================================================================
+// v4.11.0: Cluster Readiness, In-Cluster Agent, GPU Simulator, Blueprints
+// ============================================================================
+
+export const useClusterBenchmarkReadiness = (
+  clusterId: number | undefined,
+  enabled = true,
+) =>
+  useQuery({
+    queryKey: queryKeys.benchmarks.readiness.cluster(clusterId!),
+    queryFn: () => api.getClusterReadiness(clusterId!),
+    enabled: !!clusterId && enabled,
+    staleTime: 30_000,
+  });
+
+export const useMultiClusterBenchmarkReadiness = (
+  clusterIds: number[],
+  enabled = true,
+) => {
+  const queries = useQueries({
+    queries: clusterIds.map((id) => ({
+      queryKey: queryKeys.benchmarks.readiness.cluster(id),
+      queryFn: () => api.getClusterReadiness(id),
+      enabled: enabled && id > 0,
+      staleTime: 30_000,
+      retry: false,
+    })),
+  });
+  const byClusterId: Record<number, ClusterBenchmarkReadinessResponse> = {};
+  clusterIds.forEach((id, idx) => {
+    const data = queries[idx]?.data;
+    if (data) byClusterId[id] = data;
+  });
+  return {
+    byClusterId,
+    isLoading: queries.some((q) => q.isLoading),
+  };
+};
+
+export const useDeployInClusterAgent = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: ({
+      clusterId,
+      data,
+    }: {
+      clusterId: number;
+      data?: InClusterAgentDeployRequest;
+    }) => api.deployInClusterAgent(clusterId, data),
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: ["benchmarks", "agents"] });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.readiness.all,
+      });
+      notify.success(
+        `Deployed in-cluster agent "${result.agent_name}" on ${result.cluster_name}`,
+        undefined,
+        { category: "deployment" },
+      );
+    },
+    onError: (error) => notifyError(error),
+  });
+};
+
+export const useUndeployInClusterAgent = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: (clusterId: number) => api.undeployInClusterAgent(clusterId),
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: ["benchmarks", "agents"] });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.readiness.all,
+      });
+      notify.success(
+        `Removed in-cluster agent from ${result.cluster_name}`,
+        undefined,
+        { category: "deployment" },
+      );
+    },
+    onError: (error) => notifyError(error),
+  });
+};
+
+export const useDeployGpuSimulator = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: ({
+      clusterId,
+      data,
+    }: {
+      clusterId: number;
+      data?: Partial<SimulatorDeployRequest>;
+    }) => api.deploySimulator(clusterId, data),
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.all,
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.readiness.all,
+      });
+      notify.success(
+        `Deployed GPU simulator (${result.simulator_engine}) on ${result.cluster_name}`,
+        undefined,
+        { category: "deployment" },
+      );
+    },
+    onError: (error) => notifyError(error),
+  });
+};
+
+export const useUndeployGpuSimulator = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: (clusterId: number) => api.undeploySimulator(clusterId),
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.all,
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.readiness.all,
+      });
+      notify.success(
+        `Removed GPU simulator from ${result.cluster_name}`,
+        undefined,
+        { category: "deployment" },
+      );
+    },
+    onError: (error) => notifyError(error),
+  });
+};
+
+export const useBenchmarkBlueprints = (params?: {
+  project_id?: number;
+  cluster_id?: number;
+}) => {
+  const cleanParams =
+    params && (params.project_id != null || params.cluster_id != null)
+      ? params
+      : undefined;
+  return useQuery({
+    queryKey: queryKeys.benchmarks.blueprints(cleanParams),
+    queryFn: () => api.listBlueprints(cleanParams),
+  });
+};
+
+export const useRunBenchmarkBlueprint = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: (data: RunBlueprintRequest) => api.runBlueprint(data),
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.runs.all,
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.runGroups.all,
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.targets.all,
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.benchmarks.readiness.all,
+      });
+      queryClient.invalidateQueries({
+        queryKey: ["benchmarks", "agents"],
+      });
+      notify.success(result.message, undefined, { category: "general" });
+    },
+    onError: (error) => notifyError(error),
+  });
+};
 
 export const useRunGroupCurves = (groupIds: number[]) =>
   useQuery({

@@ -256,6 +256,35 @@ export const handlers = [
     () => new HttpResponse("", { status: 503 }),
   ),
 
+  http.get("*/api/benchmarks/clusters/:clusterId/readiness", ({ params }) => {
+    const cid = Number(params.clusterId) || 1;
+    return HttpResponse.json({
+      cluster_id: cid,
+      cluster_name: `cluster-${cid}`,
+      project_id: 1,
+      bnk_version: null,
+      has_gateway_api: false,
+      has_inference_pool_crd: false,
+      inference_pool_api_groups: [],
+      has_f5_epp_crd: false,
+      has_aigateway_crd: false,
+      f5_epps: [],
+      inference_pools: [],
+      ai_gateways: [],
+      gpu_capacity: 0,
+      simulator_deployed: false,
+      simulator_engine: null,
+      supported_simulator_engines: ["llm-d-sim", "nvidia-dynamo-mocker"],
+      incluster_agent_deployed: false,
+      incluster_agent_connected: false,
+      epp_ready: false,
+      recommended_action: "deploy_simulator",
+    });
+  }),
+  http.get("*/api/benchmarks/blueprints", () =>
+    HttpResponse.json({ blueprints: [], total: 0 }),
+  ),
+
   // Both the canonical /ibm/regions and the legacy /regions/ibm alias are
   // intercepted with the same handler so tests don't have to know which
   // path the frontend currently uses. Backend keeps both routes wired

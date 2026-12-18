@@ -9,6 +9,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useAllClusters } from "@/hooks/k8s/useClusterCRUD";
+import { useConnectivity } from "@/hooks/useConnectivity";
+import { reachabilityKey } from "@/lib/api/connectivity";
 import { useProjects } from "@/hooks/useProjects";
 import { STORAGE_KEYS } from "@/lib/storage-keys";
 
@@ -70,11 +72,34 @@ export function ClusterPicker({
   const { data: projects = [] } = useProjects({ enabled: showProjectSelector });
 
   const { data } = useAllClusters();
+  const { states: connectivityStates } = useConnectivity();
   const allClusters = data?.clusters ?? [];
+
+  const handleProjectSelect = (nextProjectId: number | null) => {
+    handleProjectChange(nextProjectId);
+    if (nextProjectId !== null && value != null) {
+      const current = allClusters.find((c) => c.id === value);
+      if (current && current.project_id !== nextProjectId) {
+        onChange(null);
+      }
+    }
+  };
+
   const clusters =
     showProjectSelector && selectedProjectId !== null
       ? allClusters.filter((c) => c.project_id === selectedProjectId)
       : allClusters;
+
+  const clusterDotClass = (clusterId: number, fallbackStatus?: string) => {
+    const reach = connectivityStates[reachabilityKey("cluster", clusterId)];
+    if (reach?.state === "unreachable") return "bg-destructive";
+    if (reach?.state === "reachable") return "bg-success";
+    return fallbackStatus === "active" ? "bg-success" : "bg-muted-foreground";
+  };
+
+  const isClusterUnreachable = (clusterId: number) =>
+    connectivityStates[reachabilityKey("cluster", clusterId)]?.state ===
+    "unreachable";
 
   const clusterSelect = (
     <Select
@@ -103,21 +128,27 @@ export function ClusterPicker({
             No clusters found
           </div>
         ) : (
-          clusters.map((c) => (
-            <SelectItem key={c.id} value={String(c.id)} className="text-xs">
-              <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={cn(
-                    "h-2 w-2 rounded-full flex-shrink-0",
-                    c.status === "active"
-                      ? "bg-success"
-                      : "bg-muted-foreground",
-                  )}
-                />
-                <span className="truncate">{c.name}</span>
-              </div>
-            </SelectItem>
-          ))
+          clusters.map((c) => {
+            const offline = isClusterUnreachable(c.id);
+            return (
+              <SelectItem key={c.id} value={String(c.id)} className="text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={cn(
+                      "h-2 w-2 rounded-full flex-shrink-0",
+                      clusterDotClass(c.id, c.status),
+                    )}
+                  />
+                  <span
+                    className={cn("truncate", offline && "text-muted-foreground")}
+                  >
+                    {c.name}
+                    {offline ? " (Offline)" : ""}
+                  </span>
+                </div>
+              </SelectItem>
+            );
+          })
         )}
       </SelectContent>
     </Select>
@@ -137,7 +168,7 @@ export function ClusterPicker({
               : "all"
           }
           onValueChange={(val) => {
-            handleProjectChange(val === "all" ? null : parseInt(val, 10));
+            handleProjectSelect(val === "all" ? null : parseInt(val, 10));
           }}
         >
           <SelectTrigger

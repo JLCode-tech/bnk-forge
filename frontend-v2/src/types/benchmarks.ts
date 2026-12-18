@@ -24,7 +24,7 @@ export type ProxyType =
   | "llm-d-router";
 
 /** Benchmark tool that produced results */
-export type BenchmarkTool = "aiperf" | "llm-bench";
+export type BenchmarkTool = "aiperf";
 
 export type BenchmarkRunStatus =
   | "pending"
@@ -56,6 +56,10 @@ export interface BenchmarkConfig {
   name: string;
   description: string | null;
   tool: string;
+  project_id?: number | null;
+  project_name?: string | null;
+  cluster_id?: number | null;
+  cluster_name?: string | null;
   config_json: Record<string, unknown>; // Full RunConfig
   created_by: string | null;
   created_at: string;
@@ -66,6 +70,8 @@ export interface BenchmarkConfigCreate {
   name: string;
   description?: string;
   tool?: string;
+  project_id?: number | null;
+  cluster_id?: number | null;
   config_json: Record<string, unknown>;
 }
 
@@ -73,6 +79,8 @@ export interface BenchmarkConfigUpdate {
   name?: string;
   description?: string;
   tool?: string;
+  project_id?: number | null;
+  cluster_id?: number | null;
   config_json?: Record<string, unknown>;
 }
 
@@ -91,13 +99,18 @@ export interface BenchmarkRun {
   config_id: number | null;
   agent_id: number | null;
   target_id?: number | null;
+  cluster_id?: number | null;
   cluster_name?: string | null;
+  project_id?: number | null;
+  project_name?: string | null;
   proxy_deployment_id?: number | null;
   scenario_key?: string | null;
   variant_label?: string | null;
   status: BenchmarkRunStatus;
   error_message: string | null;
   is_baseline?: boolean;
+  is_simulated_gpu?: boolean;
+  kv_cache_hit_rate_delta?: number | null;
   // Baseline reference for this run's (target, scenario/config) context — set only
   // when a different run holds the baseline. See getRegressionStatus in benchmark-utils.
   baseline_latency_p99?: number | null;
@@ -160,6 +173,8 @@ export interface BenchmarkAgent {
   host_ip?: string | null;
   project_id?: number | null;
   project_name?: string | null;
+  cluster_id?: number | null;
+  cluster_name?: string | null;
   connected_projects?: string[] | null;
   infra?: string | null;
   managed?: boolean | null;
@@ -223,6 +238,7 @@ export interface BenchmarkCompareRunMetrics {
   total_requests: number | null;
   success_rate_pct: number | null;
   latency_p50: number | null;
+  latency_p95?: number | null;
   latency_p99: number | null;
   overall_rps: number | null;
   peak_rps: number | null;
@@ -234,9 +250,11 @@ export interface BenchmarkCompareRunMetrics {
   ttft_avg: number | null;
   ttft_p50?: number | null;
   ttft_p90?: number | null;
+  ttft_p95?: number | null;
   ttft_p99?: number | null;
   itl_avg: number | null;
   itl_p50?: number | null;
+  itl_p95?: number | null;
   itl_p99?: number | null;
   tst_avg: number | null;
   osl_avg: number | null;
@@ -249,6 +267,8 @@ export interface BenchmarkCompareRunMetrics {
   requested_osl?: number | null;
   // What the router did, from the model-server pods (result_json.model_server)
   cache_hit_pct?: number | null;
+  kv_cache_hit_rate_delta?: number | null;
+  is_simulated_gpu?: boolean;
   load_spread?: number | null;
   max_share_pct?: number | null;
   preemptions?: number | null;
@@ -325,6 +345,10 @@ export interface RunGroupListItem {
   run_label: string | null;
   status: string;
   target_id: number | null;
+  cluster_id?: number | null;
+  cluster_name?: string | null;
+  project_id?: number | null;
+  project_name?: string | null;
   proxy: string | null;
   model: string | null;
   total_runs: number;
@@ -488,6 +512,9 @@ export interface BenchmarkTarget {
   description: string | null;
   cluster_id: number;
   cluster_name?: string | null;
+  project_id?: number | null;
+  project_name?: string | null;
+  is_simulated_gpu?: boolean;
   llm_base_url: string;
   llm_model: string;
   llm_namespace: string;
@@ -699,6 +726,25 @@ export type ScenarioRunResponse = components["schemas"]["ScenarioRunResponse"];
 export type RunGroupChildSummary =
   components["schemas"]["RunGroupChildSummary"];
 export type RunGroupResponse = components["schemas"]["RunGroupResponse"];
+export type ClusterBenchmarkReadinessResponse =
+  components["schemas"]["ClusterBenchmarkReadinessResponse"];
+export type BenchmarkBlueprintItem =
+  components["schemas"]["BenchmarkBlueprintItem"];
+export type BenchmarkBlueprintListResponse =
+  components["schemas"]["BenchmarkBlueprintListResponse"];
+export type RunBlueprintRequest =
+  components["schemas"]["RunBlueprintRequest"];
+export type RunBlueprintResponse =
+  components["schemas"]["RunBlueprintResponse"];
+export type InClusterAgentDeployRequest =
+  components["schemas"]["InClusterAgentDeployRequest"];
+export type InClusterAgentResponse =
+  components["schemas"]["InClusterAgentResponse"];
+export type SimulatorDeployRequest =
+  components["schemas"]["SimulatorDeployRequest"];
+export type SimulatorDeployResponse =
+  components["schemas"]["SimulatorDeployResponse"];
+export type SimulatorEngine = "llm-d-sim" | "nvidia-dynamo-mocker";
 
 // =============================================================================
 // Agent Host — Forge-managed remote benchmark host (Slice 1)

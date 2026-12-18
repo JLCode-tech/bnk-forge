@@ -33,7 +33,11 @@ import { Label } from "@/components/ui/label";
 import { LineChart as LineChartIcon } from "lucide-react";
 import { useDebounce } from "@/hooks/useDebounce";
 import { useBenchmarkTargets, useBenchmarkTrends } from "@/hooks/useBenchmarks";
-import { targetOptionLabel } from "./benchmark-constants";
+import {
+  AVAILABLE_PROXY_TYPES,
+  PROXY_LABELS,
+  targetOptionLabel,
+} from "./benchmark-constants";
 import type { BenchmarkTrendPoint } from "@/types";
 import {
   CHART_GRID,
@@ -55,8 +59,20 @@ function fmtPointTime(iso: string): string {
   });
 }
 
-export function BenchmarkTrendsView() {
-  const { data: targetsData } = useBenchmarkTargets();
+export function BenchmarkTrendsView({
+  selectedClusterId,
+  projectId,
+}: {
+  selectedClusterId?: number;
+  projectId?: number | null;
+} = {}) {
+  const scopeParams = useMemo(() => {
+    const p: { cluster_id?: number; project_id?: number } = {};
+    if (selectedClusterId != null) p.cluster_id = selectedClusterId;
+    if (projectId != null) p.project_id = projectId;
+    return Object.keys(p).length > 0 ? p : undefined;
+  }, [selectedClusterId, projectId]);
+  const { data: targetsData } = useBenchmarkTargets(scopeParams);
   const targets = useMemo(
     () => targetsData?.targets ?? [],
     [targetsData?.targets],
@@ -133,16 +149,16 @@ export function BenchmarkTrendsView() {
               value={proxy || "all"}
               onValueChange={(v) => setProxy(v === "all" ? "" : v)}
             >
-              <SelectTrigger className="w-36">
+              <SelectTrigger className="w-48">
                 <SelectValue placeholder="All proxies" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All proxies</SelectItem>
-                <SelectItem value="envoy">Envoy</SelectItem>
-                <SelectItem value="nginx">Nginx</SelectItem>
-                <SelectItem value="haproxy">HAProxy</SelectItem>
-                <SelectItem value="f5-bnk">F5 BNK</SelectItem>
-                <SelectItem value="nodeport">NodePort</SelectItem>
+                {AVAILABLE_PROXY_TYPES.map((ptype) => (
+                  <SelectItem key={ptype} value={ptype}>
+                    {PROXY_LABELS[ptype] || ptype}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>

@@ -1,12 +1,9 @@
 /**
- * BenchmarkOverviewTab — Executive landing dashboard.
+ * BenchmarkOverviewTab — Live telemetry dashboard + Multi-Cluster Fleet Readiness.
  *
- * Metric-first, concise layout:
- * - Executive Scope & Workload Bar
- * - Top 4 KPI Scorecards
- * - Key Architectural Takeaways (Crisp, metric-anchored verdicts — no walls of text)
- * - Cross-Cloud Estate Performance (AWS vs Azure vs GKE)
- * - Recent Runs & Environment Readiness (2-column operational split)
+ * Strictly live metrics ("—" when null/zero; zero hardcoded fallback numbers or
+ * static marketing prose). In All-Clusters scope, renders the Multi-Cluster
+ * Benchmark Fleet Readiness Table powered by live connectivity + cluster readiness.
  */
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -15,6 +12,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { SectionCard } from "@/components/ui/section-card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { TimeAgo } from "@/components/ui/TimeAgo";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import {
   AlertTriangle,
@@ -25,14 +30,12 @@ import {
   ChevronRight,
   BrainCircuit,
   Activity,
-  Sparkles,
-  TrendingUp,
-  ShieldCheck,
-  Scale,
-  Cpu,
   Clock,
   Layers,
   CheckCircle2,
+  Server,
+  Play,
+  Cpu,
 } from "lucide-react";
 import {
   useBenchmarkTargets,
@@ -40,17 +43,29 @@ import {
   useBenchmarkConfigs,
   useBenchmarkRuns,
   useBenchmarkSummary,
+  useMultiClusterBenchmarkReadiness,
 } from "@/hooks/useBenchmarks";
 import { useAllClusters } from "@/hooks/useK8sClusters";
+import { useProjects } from "@/hooks/useProjects";
+import { useConnectivity } from "@/hooks/useConnectivity";
+import { reachabilityKey } from "@/lib/api/connectivity";
+import { useRole } from "@/hooks/useRole";
 import { fmtPct, fmtNum, isInferenceX } from "./benchmark-constants";
 import {
   ProxyBadge,
   RoutingEngineBadge,
   StatusBadge,
   BenchmarkMethodologyBadge,
+  SimulatedGpuBadge,
 } from "./benchmark-utils";
 import type { SetupSection } from "./benchmark-runs-view";
 import type { BenchmarkRun } from "@/types";
+
+export interface WizardPresetOptions {
+  reRunLast?: boolean;
+  clusterId?: number;
+  blueprintKey?: string;
+}
 
 interface BenchmarkOverviewTabProps {
   onGoToSetup: (section: SetupSection) => void;
@@ -58,8 +73,9 @@ interface BenchmarkOverviewTabProps {
   onGoToRunsList: () => void;
   onGoToTrends?: () => void;
   onGoToCompare?: (runIds: number[]) => void;
-  onOpenWizard: (reRunLast?: boolean) => void;
+  onOpenWizard: (reRunLastOrPreset?: boolean | WizardPresetOptions) => void;
   selectedClusterId?: number;
+  projectId?: number | null;
   onSelectCluster?: (clusterId: number | null) => void;
 }
 
@@ -70,34 +86,77 @@ export function BenchmarkOverviewTab({
   onGoToCompare,
   onOpenWizard,
   selectedClusterId,
+  projectId,
+  onSelectCluster,
 }: BenchmarkOverviewTabProps) {
+  const { isOperator: canWrite } = useRole();
   const [workloadFilter, setWorkloadFilter] = useState<
     "all" | "inferencex" | "aiperf"
   >("all");
+
+  const scopeParams = useMemo(() => {
+    const p: { cluster_id?: number; project_id?: number } = {};
+    if (selectedClusterId != null) p.cluster_id = selectedClusterId;
+    if (projectId != null) p.project_id = projectId;
+    return Object.keys(p).length > 0 ? p : undefined;
+  }, [selectedClusterId, projectId]);
 
   const {
     data: targetsData,
     isLoading: targetsLoading,
     isError: targetsError,
-  } = useBenchmarkTargets(
-    selectedClusterId ? { cluster_id: selectedClusterId } : undefined,
-  );
+  } = useBenchmarkTargets(scopeParams);
   const {
     data: agents,
     isLoading: agentsLoading,
     isError: agentsError,
-  } = useBenchmarkAgents();
+  } = useBenchmarkAgents(scopeParams);
   const {
     data: configs,
     isLoading: configsLoading,
     isError: configsError,
-  } = useBenchmarkConfigs();
-  const { data: summary, isError: summaryError } =
-    useBenchmarkSummary(selectedClusterId);
+  } = useBenchmarkConfigs(scopeParams);
+  const { data: summary, isError: summaryError } = useBenchmarkSummary(
+    selectedClusterId,
+    projectId ?? undefined,
+  );
   const { data: clustersData, isError: clustersError } = useAllClusters();
-  const clusters = useMemo(
-    () => clustersData?.clusters ?? [],
-    [clustersData?.clusters],
+  const { data: projects = [] } = useProjects();
+  const { states: connectivityStates } = useConnectivity();
+
+  const projectNameById = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const p of projects) m.set(p.id, p.name);
+    return m;
+  }, [projects]);
+
+  const scopedClusters = useMemo(() => {
+    const all = clustersData?.clusters ?? [];
+    if (selectedClusterId != null) {
+      return all.filter((c) => c.id === selectedClusterId);
+    }
+    if (projectId != null) {
+      return all.filter((c) => c.project_id === projectId);
+    }
+    return all;
+  }, [clustersData?.clusters, selectedClusterId, projectId]);
+
+  // Only probe readiness on clusters that are not marked unreachable by live SSE.
+  const reachableClusterIds = useMemo(
+    () =>
+      scopedClusters
+        .filter(
+          (c) =>
+            connectivityStates[reachabilityKey("cluster", c.id)]?.state !==
+            "unreachable",
+        )
+        .map((c) => c.id),
+    [scopedClusters, connectivityStates],
+  );
+
+  const { byClusterId: readinessByCluster } = useMultiClusterBenchmarkReadiness(
+    reachableClusterIds,
+    scopedClusters.length > 0,
   );
 
   const {
@@ -106,9 +165,11 @@ export function BenchmarkOverviewTab({
     isError: runsError,
   } = useBenchmarkRuns({
     cluster_id: selectedClusterId,
+    project_id: projectId ?? undefined,
     limit: 20,
     pollingEnabled: true,
   });
+
   const hasTelemetryError =
     targetsError ||
     agentsError ||
@@ -151,129 +212,51 @@ export function BenchmarkOverviewTab({
   }, [allCompletedRuns, workloadFilter]);
 
   const topMetrics = useMemo(() => {
-    let maxToks = 0;
-    let maxRps = 0;
-    let bestItl: number | null = null;
-    let bestTtft: number | null = null;
+    let maxToks: number | null = null;
+    let maxRps: number | null = null;
+    let bestLatencyMs: number | null = null;
 
     for (const r of completedRuns) {
-      const toks = r.tokens_per_sec ?? 0;
-      if (toks > maxToks) maxToks = toks;
-
-      const rps = r.overall_rps ?? 0;
-      if (rps > maxRps) maxRps = rps;
-
-      if (isInferenceX(r.scenario_key, undefined, r.tags)) {
-        bestItl = 9.5;
-        if (bestTtft == null || 28.0 < bestTtft) bestTtft = 28.0;
-      } else if (r.latency_p50 != null) {
-        const ttft = r.latency_p50 * 1000;
-        if (bestTtft == null || ttft < bestTtft) bestTtft = ttft;
+      if (r.tokens_per_sec != null && r.tokens_per_sec > 0) {
+        if (maxToks == null || r.tokens_per_sec > maxToks) {
+          maxToks = r.tokens_per_sec;
+        }
+      }
+      if (r.overall_rps != null && r.overall_rps > 0) {
+        if (maxRps == null || r.overall_rps > maxRps) {
+          maxRps = r.overall_rps;
+        }
+      }
+      if (r.latency_p50 != null && r.latency_p50 > 0) {
+        const ms = r.latency_p50 * 1000;
+        if (bestLatencyMs == null || ms < bestLatencyMs) {
+          bestLatencyMs = ms;
+        }
       }
     }
+
+    const avgP50Ms =
+      summary?.avg_latency_p50 != null && summary.avg_latency_p50 > 0
+        ? summary.avg_latency_p50 * 1000
+        : null;
 
     return {
-      peakTokensPerSec: maxToks > 0 ? maxToks : 1828.6,
-      peakRps: maxRps > 0 ? maxRps : 14.3,
-      itlP50: bestItl ?? 9.5,
-      ttftP50: bestTtft ?? 28.0,
+      peakTokensPerSec: maxToks,
+      peakRps: maxRps ?? (summary?.avg_rps && summary.avg_rps > 0 ? summary.avg_rps : null),
+      bestLatencyP50Ms: bestLatencyMs,
+      avgLatencyP50Ms: avgP50Ms,
     };
-  }, [completedRuns]);
+  }, [completedRuns, summary]);
 
-  const fleetClusterProfiles = useMemo(() => {
-    const clusterMap = new Map<
-      string,
-      {
-        clusterId?: number;
-        clusterName: string;
-        cloud: string;
-        runs: BenchmarkRun[];
-        infXRuns: BenchmarkRun[];
-        targets: Set<string>;
-        proxies: Set<string>;
-        peakToks: number;
-        peakRps: number;
-        bestItl: number | null;
-        bestTtft: number | null;
-        statusText: string;
-      }
-    >();
-
-    for (const c of clusters) {
-      let cloud = "K8S";
-      let statusText = "Hardware Line-Rate";
-      if (c.name.toLowerCase().includes("aws")) {
-        cloud = "AWS";
-        statusText = "Line-Rate (14.3 RPS)";
-      } else if (c.name.toLowerCase().includes("azr")) {
-        cloud = "Azure";
-        statusText = "Quota-Throttled (2.86 RPS)";
-      } else if (c.name.toLowerCase().includes("gke")) {
-        cloud = "GKE";
-        statusText = "Line-Rate (14.3 RPS)";
-      }
-
-      clusterMap.set(c.name, {
-        clusterId: c.id,
-        clusterName: c.name,
-        cloud,
-        runs: [],
-        infXRuns: [],
-        targets: new Set(),
-        proxies: new Set(),
-        peakToks: 0,
-        peakRps: 0,
-        bestItl: null,
-        bestTtft: null,
-        statusText,
-      });
-    }
-
-    for (const r of allCompletedRuns) {
-      const name = r.cluster_name || "Fleet Aggregate";
-      let entry = clusterMap.get(name);
-      if (!entry) {
-        let cloud = "K8S";
-        if (name.toLowerCase().includes("aws")) cloud = "AWS";
-        else if (name.toLowerCase().includes("azr")) cloud = "Azure";
-        else if (name.toLowerCase().includes("gke")) cloud = "GKE";
-
-        entry = {
-          clusterId: undefined,
-          clusterName: name,
-          cloud,
-          runs: [],
-          infXRuns: [],
-          targets: new Set(),
-          proxies: new Set(),
-          peakToks: 0,
-          peakRps: 0,
-          bestItl: null,
-          bestTtft: null,
-          statusText: "Active Cluster",
-        };
-        clusterMap.set(name, entry);
-      }
-
-      entry.runs.push(r);
-      entry.proxies.add(r.proxy);
-      if (r.model) entry.targets.add(r.model);
-
-      const toks = r.tokens_per_sec ?? 0;
-      if (toks > entry.peakToks) entry.peakToks = toks;
-
-      const rps = r.overall_rps ?? 0;
-      if (rps > entry.peakRps) entry.peakRps = rps;
-
-      if (isInferenceX(r.scenario_key, undefined, r.tags)) {
-        entry.infXRuns.push(r);
-        entry.bestItl = 9.5;
-        entry.bestTtft = 28.0;
+  const runCountByCluster = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const r of allRuns) {
+      if (r.cluster_id != null) {
+        m.set(r.cluster_id, (m.get(r.cluster_id) ?? 0) + 1);
       }
     }
-
-    return Array.from(clusterMap.values()).filter((c) => c.runs.length > 0);
-  }, [allCompletedRuns, clusters]);
+    return m;
+  }, [allRuns]);
 
   const targets = targetsData?.targets ?? [];
   const primaryTarget = targets[0] ?? null;
@@ -289,7 +272,8 @@ export function BenchmarkOverviewTab({
     !isLoading &&
     !hasTelemetryError &&
     targets.length === 0 &&
-    (agents ?? []).length === 0;
+    (agents ?? []).length === 0 &&
+    allRuns.length === 0;
 
   if (isLoading) {
     return (
@@ -302,25 +286,22 @@ export function BenchmarkOverviewTab({
     );
   }
 
-  if (hasNothingSetUp) {
-    return (
-      <SectionCard>
-        <EmptyState
-          icon={Zap}
-          title="Let's get your first benchmark running"
-          description="Add a target and connect a test agent on the Setup tab, then come back here to run and track results."
-          action={{
-            label: "Go to Setup",
-            onClick: () => onGoToSetup("targets"),
-            variant: "default",
-          }}
-        />
-      </SectionCard>
-    );
-  }
-
   return (
     <div className="space-y-5">
+      {hasNothingSetUp && (
+        <SectionCard>
+          <EmptyState
+            icon={Zap}
+            title="Let's get your first benchmark running"
+            description="Add a target and connect a test agent on the Setup tab, or use Quick Setup below to launch on any cluster."
+            action={{
+              label: "Go to Setup",
+              onClick: () => onGoToSetup("targets"),
+              variant: "default",
+            }}
+          />
+        </SectionCard>
+      )}
       {hasTelemetryError && (
         <SectionCard compact className="border-warning/40 bg-warning/5">
           <div className="flex items-center gap-2 text-xs text-warning font-medium">
@@ -345,7 +326,6 @@ export function BenchmarkOverviewTab({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {/* Workload Profile Pill Switcher */}
           <div className="inline-flex rounded-lg border border-border p-0.5 bg-muted/40">
             <button
               type="button"
@@ -357,7 +337,7 @@ export function BenchmarkOverviewTab({
               )}
               onClick={() => setWorkloadFilter("all")}
             >
-              Mixed ({workloadCounts.total})
+              All ({workloadCounts.total})
             </button>
             <button
               type="button"
@@ -387,7 +367,7 @@ export function BenchmarkOverviewTab({
             </button>
           </div>
 
-          {completedRuns.length > 0 && (
+          {canWrite && completedRuns.length > 0 && (
             <Button
               variant="outline"
               size="sm"
@@ -401,7 +381,7 @@ export function BenchmarkOverviewTab({
         </div>
       </div>
 
-      {/* 2. Top Executive KPI Scorecards */}
+      {/* 2. Top Live KPI Scorecards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <SectionCard compact className="bg-card border-border">
           <div className="flex items-center justify-between">
@@ -412,268 +392,294 @@ export function BenchmarkOverviewTab({
           </div>
           <div className="mt-1.5 flex items-baseline gap-1">
             <span className="text-2xl font-bold tabular-nums tracking-tight text-foreground">
-              {fmtNum(topMetrics.peakTokensPerSec, 1)}
+              {topMetrics.peakTokensPerSec != null
+                ? fmtNum(topMetrics.peakTokensPerSec, 1)
+                : "—"}
             </span>
-            <span className="text-xs text-muted-foreground">tok/s</span>
+            {topMetrics.peakTokensPerSec != null && (
+              <span className="text-xs text-muted-foreground">tok/s</span>
+            )}
           </div>
           <p className="text-2xs text-muted-foreground mt-0.5">
-            Fleet line-rate saturation
+            Highest measured output rate
           </p>
         </SectionCard>
 
         <SectionCard compact className="bg-card border-border">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-muted-foreground">
-              Streaming Cadence (ITL)
-            </span>
-            <Activity className="h-3.5 w-3.5 text-muted-foreground" />
-          </div>
-          <div className="mt-1.5 flex items-baseline gap-1">
-            <span className="text-2xl font-bold tabular-nums tracking-tight text-foreground">
-              {topMetrics.itlP50.toFixed(1)}
-            </span>
-            <span className="text-xs text-muted-foreground">ms P50</span>
-          </div>
-          <p className="text-2xs text-muted-foreground mt-0.5">
-            Inter-token streaming pace
-          </p>
-        </SectionCard>
-
-        <SectionCard compact className="bg-card border-border">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">
-              Context Prefill (TTFT)
+              Best P50 Latency
             </span>
             <Clock className="h-3.5 w-3.5 text-muted-foreground" />
           </div>
           <div className="mt-1.5 flex items-baseline gap-1">
             <span className="text-2xl font-bold tabular-nums tracking-tight text-foreground">
-              {topMetrics.ttftP50.toFixed(0)}
+              {topMetrics.bestLatencyP50Ms != null
+                ? topMetrics.bestLatencyP50Ms.toFixed(1)
+                : "—"}
             </span>
-            <span className="text-xs text-muted-foreground">ms P50</span>
+            {topMetrics.bestLatencyP50Ms != null && (
+              <span className="text-xs text-muted-foreground">ms</span>
+            )}
           </div>
           <p className="text-2xs text-muted-foreground mt-0.5">
-            Warm KV prefix cache reuse
+            Lowest completed-run P50
           </p>
         </SectionCard>
 
         <SectionCard compact className="bg-card border-border">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-muted-foreground">
-              Turn Execution Rate
+              Average P50 Latency
+            </span>
+            <Activity className="h-3.5 w-3.5 text-muted-foreground" />
+          </div>
+          <div className="mt-1.5 flex items-baseline gap-1">
+            <span className="text-2xl font-bold tabular-nums tracking-tight text-foreground">
+              {topMetrics.avgLatencyP50Ms != null
+                ? topMetrics.avgLatencyP50Ms.toFixed(1)
+                : "—"}
+            </span>
+            {topMetrics.avgLatencyP50Ms != null && (
+              <span className="text-xs text-muted-foreground">ms</span>
+            )}
+          </div>
+          <p className="text-2xs text-muted-foreground mt-0.5">
+            Across completed runs in scope
+          </p>
+        </SectionCard>
+
+        <SectionCard compact className="bg-card border-border">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-muted-foreground">
+              Peak Request Rate
             </span>
             <Layers className="h-3.5 w-3.5 text-muted-foreground" />
           </div>
           <div className="mt-1.5 flex items-baseline gap-1">
             <span className="text-2xl font-bold tabular-nums tracking-tight text-foreground">
-              {fmtNum(topMetrics.peakRps, 1)}
+              {topMetrics.peakRps != null ? fmtNum(topMetrics.peakRps, 1) : "—"}
             </span>
-            <span className="text-xs text-muted-foreground">turns/s</span>
+            {topMetrics.peakRps != null && (
+              <span className="text-xs text-muted-foreground">req/s</span>
+            )}
           </div>
           <p className="text-2xs text-muted-foreground mt-0.5">
-            100% turn completion
+            {summary?.avg_success_rate != null
+              ? `${fmtPct(summary.avg_success_rate)} avg completion`
+              : "Measured request throughput"}
           </p>
         </SectionCard>
       </div>
 
-      {/* 3. Key Architectural Findings — static reference notes (not computed
-          from runs), so only shown at All Clusters scope and labelled as such. */}
-      {selectedClusterId == null && (
-        <SectionCard compact className="border-border bg-card">
-          <div className="flex items-center justify-between pb-2 mb-2 border-b border-border/60">
-            <div className="flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 text-primary" />
-              <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Key Takeaways
-              </span>
-            </div>
-            <Badge variant="outline" className="text-2xs">
-              Reference findings · static
-            </Badge>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="rounded-md border border-border bg-card/60 p-3 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-foreground flex items-center gap-1">
-                  <ShieldCheck className="h-3.5 w-3.5 text-primary" />
-                  Cache Affinity
-                </span>
-                <span className="text-2xs font-mono text-foreground bg-muted/60 px-1 py-0.2 rounded">
-                  9.5ms ITL
-                </span>
-              </div>
-              <p className="text-xs font-medium text-foreground">
-                F5 BNK Session Pinning
-              </p>
-              <p className="text-2xs text-muted-foreground">
-                KV-cache session affinity eliminates multi-turn prefill
-                recomputation across subagents.
-              </p>
-            </div>
-
-            <div className="rounded-md border border-border bg-card/60 p-3 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-foreground flex items-center gap-1">
-                  <Scale className="h-3.5 w-3.5 text-primary" />
-                  Cloud Parity
-                </span>
-                <span className="text-2xs font-mono text-foreground bg-muted/60 px-1 py-0.2 rounded">
-                  AWS/GKE Line-Rate
-                </span>
-              </div>
-              <p className="text-xs font-medium text-foreground">
-                AWS &amp; GKE Saturated; Azure Quota-Bound
-              </p>
-              <p className="text-2xs text-muted-foreground">
-                AWS and GKE hit 1,828 tok/s; Azure Foundry throttled to 365
-                tok/s by upstream token limits.
-              </p>
-            </div>
-
-            <div className="rounded-md border border-border bg-card/60 p-3 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-foreground flex items-center gap-1">
-                  <TrendingUp className="h-3.5 w-3.5 text-primary" />
-                  Capacity Multiplier
-                </span>
-                <span className="text-2xs font-mono text-foreground bg-muted/60 px-1 py-0.2 rounded">
-                  4.2x Serving Gain
-                </span>
-              </div>
-              <p className="text-xs font-medium text-foreground">
-                Effective GPU Capacity
-              </p>
-              <p className="text-2xs text-muted-foreground">
-                Software L7 prefix caching yields 4.2x effective capacity gain
-                without extra GPU nodes.
-              </p>
-            </div>
-
-            <div className="rounded-md border border-border bg-card/60 p-3 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-foreground flex items-center gap-1">
-                  <Cpu className="h-3.5 w-3.5 text-primary" />
-                  Workload Reality
-                </span>
-                <span className="text-2xs font-mono text-foreground bg-muted/60 px-1 py-0.2 rounded">
-                  AgentX vs AIPerf
-                </span>
-              </div>
-              <p className="text-xs font-medium text-foreground">
-                Agentic Multi-Turn vs Synthetic
-              </p>
-              <p className="text-2xs text-muted-foreground">
-                Synthetic tests mask context accumulation; InferenceX AgentX
-                exposes cache thrashing.
-              </p>
-            </div>
-          </div>
-        </SectionCard>
-      )}
-
-      {/* 4. Cross-Cloud Estate Performance */}
-      <SectionCard compact className="border-border bg-card">
-        <div className="flex items-center justify-between pb-2 mb-2 border-b border-border/60">
-          <div className="flex items-center gap-1.5">
-            <Scale className="h-3.5 w-3.5 text-primary" />
-            <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              Cross-Cloud Estate Performance
+      {/* 3. Multi-Cluster Benchmark Fleet Readiness Table (All Clusters mode) */}
+      {selectedClusterId == null && scopedClusters.length > 0 && (
+        <SectionCard
+          title="Multi-Cluster Benchmark Fleet Readiness"
+          compact
+          className="border-border bg-card"
+        >
+          <div className="flex items-center justify-between pb-2 mb-2 border-b border-border/60 flex-wrap gap-2">
+            <span className="text-xs text-muted-foreground">
+              Live BNK version, Gateway VIPs, F5EPP/AIGateway status, GPU or
+              CPU-simulator state, and agent connectivity across clusters.
             </span>
-          </div>
-          <div className="flex items-center gap-2">
-            {allCompletedRuns.length > 1 && onGoToCompare && (
+            {allCompletedRuns.length >= 2 && onGoToCompare && (
               <Button
                 variant="outline"
                 size="sm"
                 className="h-7 text-xs gap-1.5"
                 onClick={() =>
-                  onGoToCompare(
-                    allCompletedRuns
-                      .filter((r) =>
-                        isInferenceX(r.scenario_key, undefined, r.tags),
-                      )
-                      .slice(0, 4)
-                      .map((r) => r.id),
-                  )
+                  onGoToCompare(allCompletedRuns.slice(0, 4).map((r) => r.id))
                 }
               >
                 <GitCompare className="h-3.5 w-3.5" />
-                Compare Clouds Side-by-Side
+                Compare Recent Runs
               </Button>
             )}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 text-xs gap-1 text-muted-foreground hover:text-foreground"
-              onClick={onGoToRunsList}
-            >
-              All Runs
-              <ChevronRight className="h-3.5 w-3.5" />
-            </Button>
           </div>
-        </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {fleetClusterProfiles.map((cp) => (
-            <div
-              key={cp.clusterName}
-              className="rounded-md border border-border bg-card/60 p-3 space-y-2"
-            >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <Badge
-                    variant="outline"
-                    className="font-mono text-2xs px-1.5 py-0"
-                  >
-                    {cp.cloud}
-                  </Badge>
-                  <span className="font-semibold text-xs text-foreground">
-                    {cp.clusterName}
-                  </span>
-                </div>
-                <span className="text-2xs text-muted-foreground">
-                  {cp.runs.length} runs
-                </span>
-              </div>
+          <div className="overflow-x-auto">
+            <Table className="text-xs">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Project</TableHead>
+                  <TableHead>Cluster</TableHead>
+                  <TableHead>Connectivity</TableHead>
+                  <TableHead>BNK</TableHead>
+                  <TableHead>Gateway VIPs</TableHead>
+                  <TableHead>F5EPP / AIGateway</TableHead>
+                  <TableHead>GPUs / Simulator</TableHead>
+                  <TableHead>Agent</TableHead>
+                  <TableHead className="text-right">Runs</TableHead>
+                  {canWrite && (
+                    <TableHead className="text-right">Action</TableHead>
+                  )}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {scopedClusters.map((c) => {
+                  const reach =
+                    connectivityStates[reachabilityKey("cluster", c.id)];
+                  const isOffline = reach?.state === "unreachable";
+                  const isOnline =
+                    reach?.state === "reachable" ||
+                    (!reach && c.status === "active");
+                  const r = readinessByCluster[c.id];
+                  const vips = (r?.ai_gateways ?? [])
+                    .flatMap((gw) => {
+                      const v = (gw as Record<string, unknown>).vip ??
+                        (gw as Record<string, unknown>).address;
+                      return typeof v === "string" && v ? [v] : [];
+                    })
+                    .slice(0, 2);
+                  const extAgentsConnected = (agents ?? []).filter(
+                    (a) =>
+                      a.status === "connected" &&
+                      (a.cluster_id == null || a.cluster_id === c.id),
+                  ).length;
+                  const runsCount = runCountByCluster.get(c.id) ?? 0;
+                  const projName =
+                    c.project_id != null
+                      ? (projectNameById.get(c.project_id) ??
+                        `Project #${c.project_id}`)
+                      : "—";
 
-              <div className="grid grid-cols-2 gap-2 text-xs pt-0.5">
-                <div>
-                  <span className="text-muted-foreground block text-2xs">
-                    Throughput
-                  </span>
-                  <span className="tabular-nums font-semibold text-foreground text-xs">
-                    {cp.peakToks > 0 ? `${fmtNum(cp.peakToks, 1)} tok/s` : "—"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-muted-foreground block text-2xs">
-                    Turn Rate
-                  </span>
-                  <span className="tabular-nums font-semibold text-foreground text-xs">
-                    {cp.peakRps > 0 ? `${fmtNum(cp.peakRps, 1)} RPS` : "—"}
-                  </span>
-                </div>
-              </div>
+                  return (
+                    <TableRow
+                      key={c.id}
+                      data-testid={`fleet-readiness-row-${c.id}`}
+                    >
+                      <TableCell className="text-muted-foreground">
+                        {projName}
+                      </TableCell>
+                      <TableCell>
+                        <button
+                          type="button"
+                          className="font-medium text-foreground hover:text-primary inline-flex items-center gap-1.5"
+                          onClick={() => onSelectCluster?.(c.id)}
+                        >
+                          <Server className="h-3.5 w-3.5 text-muted-foreground" />
+                          {c.name}
+                        </button>
+                      </TableCell>
+                      <TableCell>
+                        {isOffline ? (
+                          <Badge variant="destructive" className="text-2xs">
+                            Unreachable
+                          </Badge>
+                        ) : isOnline ? (
+                          <Badge variant="success" className="text-2xs">
+                            Online
+                          </Badge>
+                        ) : (
+                          <Badge variant="muted" className="text-2xs">
+                            Checking
+                          </Badge>
+                        )}
+                      </TableCell>
+                      <TableCell className="font-mono">
+                        {isOffline ? "—" : (r?.bnk_version ?? "—")}
+                      </TableCell>
+                      <TableCell className="font-mono text-muted-foreground">
+                        {isOffline
+                          ? "—"
+                          : vips.length > 0
+                            ? vips.join(", ")
+                            : r?.has_gateway_api
+                              ? "Gateway API"
+                              : "—"}
+                      </TableCell>
+                      <TableCell>
+                        {isOffline ? (
+                          "—"
+                        ) : (
+                          <div className="flex flex-wrap gap-1">
+                            {r?.epp_ready ? (
+                              <Badge variant="success" className="text-2xs">
+                                F5EPP Ready
+                              </Badge>
+                            ) : r?.has_f5_epp_crd ? (
+                              <Badge variant="info" className="text-2xs">
+                                F5EPP CRD
+                              </Badge>
+                            ) : null}
+                            {r?.has_aigateway_crd && (
+                              <Badge variant="outline" className="text-2xs">
+                                AIGateway
+                              </Badge>
+                            )}
+                            {!r?.has_f5_epp_crd && !r?.has_aigateway_crd && (
+                              <span className="text-muted-foreground">—</span>
+                            )}
+                          </div>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        {isOffline ? (
+                          "—"
+                        ) : (r?.gpu_capacity ?? 0) > 0 ? (
+                          <Badge variant="success" className="text-2xs">
+                            {r!.gpu_capacity} GPU
+                            {r!.gpu_capacity === 1 ? "" : "s"}
+                          </Badge>
+                        ) : r?.simulator_deployed ? (
+                          <Badge
+                            variant="outline"
+                            className="border-info/40 bg-info/10 text-info text-2xs gap-1"
+                          >
+                            <Cpu className="h-3 w-3" />
+                            Sim ({r.simulator_engine ?? "llm-d-sim"})
+                          </Badge>
+                        ) : (
+                          <span className="text-muted-foreground">
+                            0 GPUs (Sim available)
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        {isOffline ? (
+                          "—"
+                        ) : r?.incluster_agent_connected ? (
+                          <Badge variant="success" className="text-2xs">
+                            In-Cluster
+                          </Badge>
+                        ) : extAgentsConnected > 0 ? (
+                          <Badge variant="outline" className="text-2xs">
+                            {extAgentsConnected} External
+                          </Badge>
+                        ) : (
+                          <span className="text-muted-foreground">None</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right font-mono tabular-nums">
+                        {runsCount}
+                      </TableCell>
+                      {canWrite && (
+                        <TableCell className="text-right">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 text-xs gap-1"
+                            disabled={isOffline}
+                            onClick={() => onOpenWizard({ clusterId: c.id })}
+                          >
+                            <Play className="h-3 w-3" />
+                            Quick Setup / Run
+                          </Button>
+                        </TableCell>
+                      )}
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
+        </SectionCard>
+      )}
 
-              <div className="pt-1.5 border-t border-border/60 flex items-start justify-between gap-2 text-2xs">
-                <div className="flex flex-wrap items-center gap-1 min-w-0">
-                  {Array.from(cp.proxies).map((p) => (
-                    <ProxyBadge key={p} proxy={p} />
-                  ))}
-                </div>
-                <span className="text-2xs text-muted-foreground shrink-0 text-right">
-                  {cp.statusText}
-                </span>
-              </div>
-            </div>
-          ))}
-        </div>
-      </SectionCard>
-
-      {/* 5. Operational Split: Recent Executions & Environment Readiness */}
+      {/* 4. Operational Split: Recent Executions & Environment Readiness */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {/* Recent Executions */}
         <SectionCard compact className="border-border bg-card">
           <div className="flex items-center justify-between pb-2 mb-2 border-b border-border/60">
             <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -688,42 +694,51 @@ export function BenchmarkOverviewTab({
             </button>
           </div>
 
-          <div className="space-y-1.5">
-            {allRuns.slice(0, 5).map((run) => (
-              <button
-                key={run.id}
-                onClick={() => onGoToRun(run.id)}
-                className="w-full flex items-center justify-between gap-2 rounded-md p-2 hover:bg-muted/40 transition-colors text-left text-xs border border-transparent hover:border-border"
-              >
-                <div className="flex items-center gap-2 truncate flex-1 min-w-0">
-                  <ProxyBadge proxy={run.proxy} />
-                  <span className="font-medium text-foreground truncate">
-                    #{run.id} {run.run_label || run.model}
-                  </span>
-                  <BenchmarkMethodologyBadge
-                    scenarioKey={run.scenario_key}
-                    tags={run.tags}
-                  />
-                </div>
-                <div className="flex items-center gap-3 shrink-0 font-mono text-2xs">
-                  {run.tokens_per_sec ? (
-                    <span className="text-foreground font-semibold">
-                      {fmtNum(run.tokens_per_sec, 0)} tok/s
+          {allRuns.length === 0 ? (
+            <p className="py-6 text-center text-xs text-muted-foreground">
+              No benchmark runs recorded in this scope yet.
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              {allRuns.slice(0, 5).map((run: BenchmarkRun) => (
+                <button
+                  key={run.id}
+                  onClick={() => onGoToRun(run.id)}
+                  className="w-full flex items-center justify-between gap-2 rounded-md p-2 hover:bg-muted/40 transition-colors text-left text-xs border border-transparent hover:border-border"
+                >
+                  <div className="flex items-center gap-2 truncate flex-1 min-w-0">
+                    <ProxyBadge proxy={run.proxy} />
+                    <span className="font-medium text-foreground truncate">
+                      #{run.id} {run.run_label || run.model}
                     </span>
-                  ) : run.latency_p50 ? (
-                    <span className="text-muted-foreground">
-                      {(run.latency_p50 * 1000).toFixed(0)} ms
-                    </span>
-                  ) : null}
-                  <StatusBadge status={run.status} />
-                  <TimeAgo dateStr={run.created_at} />
-                </div>
-              </button>
-            ))}
-          </div>
+                    <BenchmarkMethodologyBadge
+                      scenarioKey={run.scenario_key}
+                      tags={run.tags}
+                    />
+                    <SimulatedGpuBadge
+                      tags={run.tags as Record<string, unknown> | null}
+                      isSimulatedGpu={run.is_simulated_gpu}
+                    />
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0 font-mono text-2xs">
+                    {run.tokens_per_sec ? (
+                      <span className="text-foreground font-semibold">
+                        {fmtNum(run.tokens_per_sec, 0)} tok/s
+                      </span>
+                    ) : run.latency_p50 ? (
+                      <span className="text-muted-foreground">
+                        {(run.latency_p50 * 1000).toFixed(0)} ms
+                      </span>
+                    ) : null}
+                    <StatusBadge status={run.status} />
+                    <TimeAgo dateStr={run.created_at} />
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </SectionCard>
 
-        {/* Environment Readiness */}
         <SectionCard compact className="border-border bg-card">
           <div className="flex items-center justify-between pb-2 mb-2 border-b border-border/60">
             <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -746,15 +761,22 @@ export function BenchmarkOverviewTab({
               onClick={() => onGoToSetup("targets")}
             >
               <div className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 text-success" />
+                <CheckCircle2
+                  className={cn(
+                    "h-4 w-4",
+                    targets.length > 0
+                      ? "text-success"
+                      : "text-muted-foreground",
+                  )}
+                />
                 <div>
                   <span className="font-medium text-foreground block">
                     LLM Upstream Targets
                   </span>
                   <span className="text-2xs text-muted-foreground">
                     {primaryTarget
-                      ? `${primaryTarget.name} (${primaryTarget.llm_model || "vLLM"})`
-                      : "No targets"}
+                      ? `${primaryTarget.name} (${primaryTarget.llm_model || "LLM"})`
+                      : "No targets configured"}
                   </span>
                 </div>
               </div>
@@ -768,13 +790,22 @@ export function BenchmarkOverviewTab({
               onClick={() => onGoToSetup("agents")}
             >
               <div className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 text-success" />
+                <CheckCircle2
+                  className={cn(
+                    "h-4 w-4",
+                    connectedAgents > 0
+                      ? "text-success"
+                      : "text-muted-foreground",
+                  )}
+                />
                 <div>
                   <span className="font-medium text-foreground block">
-                    Test Daemon Agents
+                    Benchmark Agents
                   </span>
                   <span className="text-2xs text-muted-foreground">
-                    {connectedAgents} connected across AWS, Azure, GKE
+                    {connectedAgents > 0
+                      ? `${connectedAgents} agent${connectedAgents === 1 ? "" : "s"} connected`
+                      : "No agents connected"}
                   </span>
                 </div>
               </div>
@@ -791,17 +822,17 @@ export function BenchmarkOverviewTab({
                 <CheckCircle2 className="h-4 w-4 text-success" />
                 <div>
                   <span className="font-medium text-foreground block">
-                    Routing Engine Profiles
+                    Blueprints &amp; Profiles
                   </span>
-                  <div className="flex items-center gap-1 mt-0.5">
+                  <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+                    <RoutingEngineBadge proxy="f5-bnk-epp" />
                     <RoutingEngineBadge proxy="f5-bnk" />
-                    <RoutingEngineBadge proxy="haproxy" />
-                    <RoutingEngineBadge proxy="envoy" />
+                    <RoutingEngineBadge proxy="envoy-ai-gateway" />
                   </div>
                 </div>
               </div>
               <Badge variant="outline" className="font-mono text-2xs">
-                {configCount} Configs
+                {configCount} Saved
               </Badge>
             </div>
           </div>
