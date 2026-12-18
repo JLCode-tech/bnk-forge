@@ -12247,9 +12247,29 @@ export interface paths {
         put?: never;
         /**
          * Validate Benchmark Target
-         * @description Test connectivity to the target's LLM endpoint (from connected agent first, then Forge/K8s).
+         * @description Run structured 3-step validation preflight on a target (K8s Service, Gateway/EPP, Load Agent /v1/models).
          */
         post: operations["validate_benchmark_target_api_benchmarks_targets__target_id__validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/targets/{target_id}/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Discover Benchmark Target Models
+         * @description Discover model identifiers served by a target (pod args + cluster-matched /v1/models).
+         */
+        get: operations["discover_benchmark_target_models_api_benchmarks_targets__target_id__models_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -12325,7 +12345,7 @@ export interface paths {
         put?: never;
         /**
          * Deploy Proxy
-         * @description Deploy a proxy to a target cluster.
+         * @description Wire a Native F5 route (`f5-bnk`, `f5-bnk-epp`, `f5-aigateway`), `direct` baseline, or `external` proxy.
          */
         post: operations["deploy_proxy_api_benchmarks_targets__target_id__proxies_post"];
         delete?: never;
@@ -12354,9 +12374,89 @@ export interface paths {
         post?: never;
         /**
          * Delete Proxy Deployment
-         * @description Undeploy (Helm uninstall) a proxy, then delete the record.
+         * @description Single-click proxy delete: immediate DB delete for virtual/discovered/failed-unwired rows; async K8s cleanup + delete for managed routes.
          */
         delete: operations["delete_proxy_deployment_api_benchmarks_targets__target_id__proxies__proxy_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Validate Proxy Deployment Route
+         * @description Run structured 3-step validation preflight on a specific proxy route.
+         */
+        post: operations["validate_proxy_deployment_route_api_benchmarks_targets__target_id__proxies__proxy_id__validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update F5 Epp Picker Config
+         * @description Safely switch F5EPP picker (`hcl-picker` vs `linear-weighted-picker`) with 4-gate rollout & auto-rollback.
+         */
+        patch: operations["update_f5_epp_picker_config_api_benchmarks_targets__target_id__proxies__proxy_id__epp_config_patch"];
+        trace?: never;
+    };
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-config/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reset F5 Epp Picker Config
+         * @description Reset F5EPP picker override back to Generated (`hcl-picker`) with 4-gate rollout verification.
+         */
+        post: operations["reset_f5_epp_picker_config_api_benchmarks_targets__target_id__proxies__proxy_id__epp_config_reset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get F5 Epp Picker Metrics
+         * @description Scrape F5EPP `:9090/metrics` via K8s Service proxy and return active picker counters.
+         */
+        get: operations["get_f5_epp_picker_metrics_api_benchmarks_targets__target_id__proxies__proxy_id__epp_metrics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -12418,12 +12518,6 @@ export interface paths {
         /**
          * Trigger Benchmark Run
          * @description Trigger a benchmark run against a deployed proxy.
-         *
-         *     Builds a RunConfig from the proxy's target info + config preset,
-         *     creates a BenchmarkRun row, and sends the run command to a
-         *     connected agent via WebSocket.
-         *
-         *     Phase 4d: Full run orchestration flow.
          */
         post: operations["trigger_benchmark_run_api_benchmarks_targets__target_id__proxies__proxy_id__run_post"];
         delete?: never;
@@ -12569,9 +12663,29 @@ export interface paths {
         };
         /**
          * Get Cluster Benchmark Readiness Route
-         * @description Inspect BNK 2.4.3 F5EPP + InferencePool + AIGateway CRDs, GPU capacity, simulator, and in-cluster agent.
+         * @description Inspect F5 BNK F5EPP + InferencePool + AIGateway CRDs, BNK version, GPU capacity, simulator, and load agent.
          */
         get: operations["get_cluster_benchmark_readiness_route_api_benchmarks_clusters__cluster_id__readiness_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/benchmarks/simulator-presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Simulator Presets Route
+         * @description Return selectable CPU Simulator Engines, Small-to-Frontier Model Presets (Large 72B default), and GPU Hardware Profiles.
+         */
+        get: operations["get_simulator_presets_route_api_benchmarks_simulator_presets_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -12591,7 +12705,7 @@ export interface paths {
         put?: never;
         /**
          * Deploy Cluster Gpu Simulator
-         * @description Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1).
+         * @description Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim or nvidia-dynamo-mocker, Large 72B default).
          */
         post: operations["deploy_cluster_gpu_simulator_api_benchmarks_clusters__cluster_id__simulator_post"];
         /**
@@ -12613,7 +12727,7 @@ export interface paths {
         };
         /**
          * List Benchmark Blueprints
-         * @description List curated cluster-agnostic BNK 2.4.3 / F5EPP blueprints plus user-saved profiles.
+         * @description List curated version-aware F5 BNK / F5EPP / AI Gateway blueprints plus user-saved profiles.
          */
         get: operations["list_benchmark_blueprints_api_benchmarks_blueprints_get"];
         put?: never;
@@ -12635,7 +12749,7 @@ export interface paths {
         put?: never;
         /**
          * Run Benchmark Blueprint
-         * @description Run a curated or saved blueprint (single-arm or paired Baseline vs F5EPP A/B).
+         * @description Run a curated or saved blueprint (single-arm, paired Baseline vs F5EPP A/B, or HCL vs Linear-Weighted Picker A/B).
          */
         post: operations["run_benchmark_blueprint_api_benchmarks_run_blueprint_post"];
         delete?: never;
@@ -15560,6 +15674,13 @@ export interface components {
              * @default false
              */
             requires_virtual_key: boolean;
+            /**
+             * Picker Ab
+             * @default false
+             */
+            picker_ab: boolean;
+            /** Min Bnk Version */
+            min_bnk_version?: string | null;
             /** Tags */
             tags?: string[];
             /** Default Overrides */
@@ -15735,6 +15856,10 @@ export interface components {
             project_id?: number | null;
             /** Cluster Id */
             cluster_id?: number | null;
+            /** Tags */
+            tags?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Config Json
              * @description Full RunConfig as JSON
@@ -15764,6 +15889,10 @@ export interface components {
             cluster_id?: number | null;
             /** Cluster Name */
             cluster_name?: string | null;
+            /** Tags */
+            tags?: {
+                [key: string]: unknown;
+            } | null;
             /** Config Json */
             config_json: {
                 [key: string]: unknown;
@@ -15796,6 +15925,10 @@ export interface components {
             project_id?: number | null;
             /** Cluster Id */
             cluster_id?: number | null;
+            /** Tags */
+            tags?: {
+                [key: string]: unknown;
+            } | null;
             /** Config Json */
             config_json?: {
                 [key: string]: unknown;
@@ -15995,6 +16128,10 @@ export interface components {
             is_simulated_gpu: boolean;
             /** Kv Cache Hit Rate Delta */
             kv_cache_hit_rate_delta?: number | null;
+            /** Epp Picker Verification */
+            epp_picker_verification?: {
+                [key: string]: unknown;
+            } | null;
             /** Baseline Latency P99 */
             baseline_latency_p99?: number | null;
             /** Baseline Overall Rps */
@@ -16117,6 +16254,10 @@ export interface components {
             is_simulated_gpu: boolean;
             /** Kv Cache Hit Rate Delta */
             kv_cache_hit_rate_delta?: number | null;
+            /** Epp Picker Verification */
+            epp_picker_verification?: {
+                [key: string]: unknown;
+            } | null;
             /** Baseline Latency P99 */
             baseline_latency_p99?: number | null;
             /** Baseline Overall Rps */
@@ -16263,6 +16404,10 @@ export interface components {
             last_validated: string | null;
             /** Validation Msg */
             validation_msg: string | null;
+            /** Steps */
+            steps?: components["schemas"]["ValidationStep"][];
+            /** Detected Models */
+            detected_models?: string[];
             /** Tags */
             tags: {
                 [key: string]: unknown;
@@ -16333,6 +16478,10 @@ export interface components {
             last_validated: string | null;
             /** Validation Msg */
             validation_msg: string | null;
+            /** Steps */
+            steps?: components["schemas"]["ValidationStep"][];
+            /** Detected Models */
+            detected_models?: string[];
             /** Tags */
             tags: {
                 [key: string]: unknown;
@@ -18220,7 +18369,7 @@ export interface components {
         };
         /**
          * ClusterBenchmarkReadinessResponse
-         * @description BNK 2.4.3 + F5EPP + AI Inference benchmark readiness snapshot for a cluster.
+         * @description F5 BNK + F5EPP + AI Inference benchmark readiness snapshot for a cluster.
          */
         ClusterBenchmarkReadinessResponse: {
             /** Cluster Id */
@@ -18231,6 +18380,10 @@ export interface components {
             project_id?: number | null;
             /** Bnk Version */
             bnk_version?: string | null;
+            /** Bnk Version Source */
+            bnk_version_source?: string | null;
+            /** Available Bnk Versions */
+            available_bnk_versions?: string[];
             /**
              * Has Gateway Api
              * @default false
@@ -18277,6 +18430,20 @@ export interface components {
             simulator_deployed: boolean;
             /** Simulator Engine */
             simulator_engine?: string | null;
+            /** Simulator Model */
+            simulator_model?: string | null;
+            /** Simulator Model Preset */
+            simulator_model_preset?: string | null;
+            /**
+             * Default Simulator Preset
+             * @default large
+             */
+            default_simulator_preset: string;
+            /**
+             * Default Simulator Model
+             * @default Qwen/Qwen2.5-72B-Instruct
+             */
+            default_simulator_model: string;
             /** Supported Simulator Engines */
             supported_simulator_engines?: string[];
             /**
@@ -21629,6 +21796,126 @@ export interface components {
             /** Rules */
             rules?: components["schemas"]["F5FirewallRule"][];
             egress_status?: components["schemas"]["PolicyStatus"];
+        };
+        /**
+         * F5EppConfigResponse
+         * @description Current F5EPP configuration, rollout conditions, and active picker state.
+         */
+        F5EppConfigResponse: {
+            /** Proxy Id */
+            proxy_id: number;
+            /** Target Id */
+            target_id: number;
+            /** Epp Name */
+            epp_name: string;
+            /** Namespace */
+            namespace: string;
+            /** Engine */
+            engine: string;
+            /** Nats Url */
+            nats_url?: string | null;
+            /**
+             * Config Source
+             * @default Generated
+             */
+            config_source: string;
+            /**
+             * Picker Type
+             * @default hcl-picker
+             */
+            picker_type: string;
+            /** Picker Weights */
+            picker_weights?: {
+                [key: string]: number;
+            } | null;
+            /** Conditions */
+            conditions?: {
+                [key: string]: string;
+            };
+            /** Pool Name */
+            pool_name?: string | null;
+            /** Pool Selector Role */
+            pool_selector_role?: string | null;
+            /**
+             * Rolled Back
+             * @default false
+             */
+            rolled_back: boolean;
+            /** Message */
+            message: string;
+        };
+        /**
+         * F5EppConfigUpdateRequest
+         * @description Switch F5EPP picker (hcl-picker vs linear-weighted-picker) and optional weights.
+         */
+        F5EppConfigUpdateRequest: {
+            /**
+             * Picker Type
+             * @description Endpoint picker plugin: 'hcl-picker' or 'linear-weighted-picker' (defaults to 'linear-weighted-picker')
+             */
+            picker_type?: ("hcl-picker" | "linear-weighted-picker") | null;
+            /** @description Optional weights for linear-weighted-picker (prefix_weight, queue_weight, kv_weight) */
+            weights?: components["schemas"]["F5EppPickerWeights"] | null;
+            /**
+             * Preserve Plugins
+             * @description Preserve non-picker plugins in spec.eppConfig.config.plugins (defaults to True)
+             */
+            preserve_plugins?: boolean | null;
+        };
+        /**
+         * F5EppMetricsResponse
+         * @description Live F5EPP :9090/metrics picker execution counters.
+         */
+        F5EppMetricsResponse: {
+            /** Proxy Id */
+            proxy_id: number;
+            /** Target Id */
+            target_id: number;
+            /** Epp Name */
+            epp_name: string;
+            /** Namespace */
+            namespace: string;
+            /** Reachable */
+            reachable: boolean;
+            /**
+             * Linear Weighted Picks
+             * @default 0
+             */
+            linear_weighted_picks: number;
+            /**
+             * Hcl Picks
+             * @default 0
+             */
+            hcl_picks: number;
+            /** Hcl Pick Paths */
+            hcl_pick_paths?: {
+                [key: string]: number;
+            };
+            /** Verified Active Picker */
+            verified_active_picker?: string | null;
+            /** Detail */
+            detail: string;
+        };
+        /**
+         * F5EppPickerWeights
+         * @description Valid linear-weighted-picker weights for F5 EPP (prefill_weight is explicitly forbidden).
+         */
+        F5EppPickerWeights: {
+            /**
+             * Prefix Weight
+             * @description Defaults to 4.0
+             */
+            prefix_weight?: number | null;
+            /**
+             * Queue Weight
+             * @description Defaults to 2.0
+             */
+            queue_weight?: number | null;
+            /**
+             * Kv Weight
+             * @description Defaults to 2.0
+             */
+            kv_weight?: number | null;
         };
         /** F5FirewallRule */
         F5FirewallRule: {
@@ -25422,12 +25709,12 @@ export interface components {
         };
         /**
          * ProxyDeployRequest
-         * @description Request to deploy a proxy to a target cluster.
+         * @description Request to wire a Native F5 route, Direct K8s Service baseline, or External Proxy.
          */
         ProxyDeployRequest: {
             /**
              * Proxy Type
-             * @description Deployable proxy type: envoy|nginx|haproxy|f5-bnk-epp|envoy-ai-gateway|llm-d-router
+             * @description Deployable/wireable proxy type: f5-bnk|f5-bnk-epp|f5-aigateway|direct|external
              */
             proxy_type: string;
             /** Helm Values */
@@ -25438,6 +25725,55 @@ export interface components {
             helm_chart?: string | null;
             /** Helm Version */
             helm_version?: string | null;
+            /** Gateway Name */
+            gateway_name?: string | null;
+            /** Gateway Namespace */
+            gateway_namespace?: string | null;
+            /** Hostname */
+            hostname?: string | null;
+            /**
+             * Auto Patch Epp Namespaces
+             * @description Defaults to True
+             */
+            auto_patch_epp_namespaces?: boolean | null;
+            /** Engine */
+            engine?: ("vllm" | "dynamo") | null;
+            /** Nats Url */
+            nats_url?: string | null;
+            /** Picker Type */
+            picker_type?: ("hcl-picker" | "linear-weighted-picker") | null;
+            picker_weights?: components["schemas"]["F5EppPickerWeights"] | null;
+            /** Aigateway Name */
+            aigateway_name?: string | null;
+            /** Virtual Key */
+            virtual_key?: string | null;
+            /** Virtual Key Secret */
+            virtual_key_secret?: {
+                [key: string]: unknown;
+            } | null;
+            /** Proxy Url */
+            proxy_url?: string | null;
+            /** External Url */
+            external_url?: string | null;
+            /** Service Name */
+            service_name?: string | null;
+            /** Service Namespace */
+            service_namespace?: string | null;
+            /** Service Port */
+            service_port?: number | null;
+            /** External Type */
+            external_type?: string | null;
+            /** Custom Label */
+            custom_label?: string | null;
+            /** Host Header */
+            host_header?: string | null;
+            /** Auth Header */
+            auth_header?: string | null;
+            /**
+             * Bnk Version Target
+             * @description Defaults to 'auto'
+             */
+            bnk_version_target?: string | null;
         };
         /**
          * ProxyDeploymentResponse
@@ -25500,6 +25836,10 @@ export interface components {
             proxy_url?: string | null;
             /** External Url */
             external_url?: string | null;
+            /** Routing Info */
+            routing_info?: {
+                [key: string]: unknown;
+            } | null;
             /** Status */
             status?: string | null;
             /** Status Message */
@@ -25750,6 +26090,26 @@ export interface components {
             detail: string;
             /** Reason */
             reason: string;
+        };
+        /**
+         * ProxyValidateResponse
+         * @description Structured 3-step validation preflight response for a proxy route.
+         */
+        ProxyValidateResponse: {
+            /** Proxy Id */
+            proxy_id: number;
+            /** Target Id */
+            target_id: number;
+            /** Proxy Type */
+            proxy_type: string;
+            /** Status */
+            status: string;
+            /** Message */
+            message: string;
+            /** Steps */
+            steps?: components["schemas"]["ValidationStep"][];
+            /** Detected Models */
+            detected_models?: string[];
         };
         /**
          * PruneItemResponse
@@ -26819,10 +27179,42 @@ export interface components {
              * @description Simulator engine ('llm-d-sim' or 'nvidia-dynamo-mocker') when auto-deploying or tagging
              */
             simulator_engine?: ("llm-d-sim" | "nvidia-dynamo-mocker") | null;
+            /**
+             * Simulator Model Preset
+             * @description Optional simulator model size preset ('nano'|'small'|'medium'|'large'|'frontier'|'custom') when auto_deploy_simulator=true
+             */
+            simulator_model_preset?: ("nano" | "small" | "medium" | "large" | "frontier" | "custom") | null;
+            /**
+             * Simulator Model
+             * @description Optional simulator HuggingFace model ID override when auto_deploy_simulator=true
+             */
+            simulator_model?: string | null;
+            /** Hf Token Secret Id */
+            hf_token_secret_id?: string | number | null;
+            /** Kv Cache Size */
+            kv_cache_size?: number | null;
+            /** Prefill Overhead Ms */
+            prefill_overhead_ms?: number | null;
+            /** Prefill Per Token Ms */
+            prefill_per_token_ms?: number | null;
+            /** Inter Token Latency Ms */
+            inter_token_latency_ms?: number | null;
             /** Speedup Ratio */
             speedup_ratio?: number | null;
             /** Hardware Profile */
             hardware_profile?: string | null;
+            /**
+             * Bnk Version Target
+             * @description Target BNK version capability selector (defaults to 'auto', or explicit e.g. '2.4.3', '2.4.1', '2.3.0', '2.5.0')
+             */
+            bnk_version_target?: string | null;
+            /** @description Optional linear-weighted-picker weights when running f5-bnk-epp-picker-ab */
+            picker_weights?: components["schemas"]["F5EppPickerWeights"] | null;
+            /**
+             * Restore Hcl After
+             * @description Restore hcl-picker (spec.eppConfig=null) after f5-bnk-epp-picker-ab finishes (defaults to True)
+             */
+            restore_hcl_after?: boolean | null;
             /** Run Label */
             run_label?: string | null;
             /** Overrides */
@@ -26843,6 +27235,10 @@ export interface components {
             target_id: number;
             /** Agent Id */
             agent_id: number;
+            /** Resolved Bnk Version */
+            resolved_bnk_version?: string | null;
+            /** Bnk Version Source */
+            bnk_version_source?: string | null;
             /** Simulator Engine */
             simulator_engine?: string | null;
             /** Run Group Ids */
@@ -27509,6 +27905,11 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /**
+             * Bnk Version Target
+             * @description Defaults to 'auto'
+             */
+            bnk_version_target?: string | null;
+            /**
              * Overrides
              * @description Per-child aiperf flag overrides applied to every child config (e.g. {'model': '...'}).
              */
@@ -27752,16 +28153,21 @@ export interface components {
         };
         /**
          * SimulatorDeployRequest
-         * @description Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1).
+         * @description Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim or nvidia-dynamo-mocker).
          */
         SimulatorDeployRequest: {
             /**
              * Simulator Engine
-             * @description Simulator engine: 'llm-d-sim' (v1.1.0) or 'nvidia-dynamo-mocker' (1.7.1)
+             * @description Simulator engine: 'llm-d-sim' or 'nvidia-dynamo-mocker' (ZMQ mode)
              * @default llm-d-sim
              * @enum {string}
              */
             simulator_engine: "llm-d-sim" | "nvidia-dynamo-mocker";
+            /**
+             * Model Preset
+             * @description Model size preset: 'nano' (0.6B), 'small' (7B), 'medium' (32B), 'large' (72B default), 'frontier' (235B MoE), or 'custom'
+             */
+            model_preset?: ("nano" | "small" | "medium" | "large" | "frontier" | "custom") | null;
             /**
              * Replicas
              * @default 3
@@ -27769,9 +28175,14 @@ export interface components {
             replicas: number;
             /**
              * Model
-             * @default Qwen/Qwen3-0.6B
+             * @description HuggingFace model ID (defaults to preset model, e.g. 'Qwen/Qwen2.5-72B-Instruct' for 'large')
              */
-            model: string;
+            model?: string | null;
+            /**
+             * Hf Token Secret Id
+             * @description Optional K8s Secret name (key HF_TOKEN) in cluster/namespace for gated custom HuggingFace models
+             */
+            hf_token_secret_id?: string | number | null;
             /**
              * Image
              * @description Override simulator image (air-gapped registries)
@@ -27800,30 +28211,28 @@ export interface components {
             deploy_f5_epp: boolean;
             /**
              * Auto Patch Epp Namespaces
-             * @description Explicitly opt in to patching BNK helm release eppNamespaces when forge-benchmarks is missing
+             * @description Explicitly opt in to patching BNK CNEInstance eppNamespaces when forge-benchmarks is missing
              * @default false
              */
             auto_patch_epp_namespaces: boolean;
             /**
              * Kv Cache Size
-             * @default 8192
+             * @description Override KV-cache block capacity
              */
-            kv_cache_size: number;
+            kv_cache_size?: number | null;
             /**
              * Block Size
              * @default 64
              */
             block_size: number;
-            /**
-             * Time To First Token Ms
-             * @default 40
-             */
-            time_to_first_token_ms: number;
-            /**
-             * Inter Token Latency Ms
-             * @default 8
-             */
-            inter_token_latency_ms: number;
+            /** Prefill Overhead Ms */
+            prefill_overhead_ms?: number | null;
+            /** Prefill Per Token Ms */
+            prefill_per_token_ms?: number | null;
+            /** Time To First Token Ms */
+            time_to_first_token_ms?: number | null;
+            /** Inter Token Latency Ms */
+            inter_token_latency_ms?: number | null;
             /**
              * Speedup Ratio
              * @description Dynamo mocker speedup ratio
@@ -27832,7 +28241,7 @@ export interface components {
             speedup_ratio: number;
             /**
              * Hardware Profile
-             * @description Optional Dynamo planner hardware profile (e.g. 'H200_TP1P_TP1D')
+             * @description Optional Dynamo GPU hardware profile ('A100', 'H100', 'H200', 'B200', or full profile ID)
              */
             hardware_profile?: string | null;
             /**
@@ -27870,6 +28279,8 @@ export interface components {
              * @default llm-d-sim
              */
             simulator_engine: string;
+            /** Model Preset */
+            model_preset?: string | null;
             /**
              * Replicas
              * @default 0
@@ -27879,6 +28290,14 @@ export interface components {
             model?: string | null;
             /** Image */
             image?: string | null;
+            /** Kv Cache Size */
+            kv_cache_size?: number | null;
+            /** Prefill Overhead Ms */
+            prefill_overhead_ms?: number | null;
+            /** Prefill Per Token Ms */
+            prefill_per_token_ms?: number | null;
+            /** Inter Token Latency Ms */
+            inter_token_latency_ms?: number | null;
             /** Speedup Ratio */
             speedup_ratio?: number | null;
             /** Hardware Profile */
@@ -27898,6 +28317,134 @@ export interface components {
             status: string;
             /** Message */
             message: string;
+        };
+        /**
+         * SimulatorEngineCatalogItem
+         * @description Supported CPU-only GPU simulator engine metadata.
+         */
+        SimulatorEngineCatalogItem: {
+            /**
+             * Key
+             * @enum {string}
+             */
+            key: "llm-d-sim" | "nvidia-dynamo-mocker";
+            /** Name */
+            name: string;
+            /** Default Image */
+            default_image: string;
+            /** Mode */
+            mode: string;
+            /** Description */
+            description: string;
+            /**
+             * Supports Hardware Profile
+             * @default false
+             */
+            supports_hardware_profile: boolean;
+            /**
+             * Is Default
+             * @default false
+             */
+            is_default: boolean;
+        };
+        /**
+         * SimulatorHardwareProfileItem
+         * @description Selectable GPU hardware timing profile for NVIDIA Dynamo Mocker.
+         */
+        SimulatorHardwareProfileItem: {
+            /** Key */
+            key: string;
+            /**
+             * Gpu Family
+             * @enum {string}
+             */
+            gpu_family: "A100" | "H100" | "H200" | "B200";
+            /** Profile Id */
+            profile_id: string;
+            /** Label */
+            label: string;
+            /**
+             * Is Default
+             * @default false
+             */
+            is_default: boolean;
+        };
+        /**
+         * SimulatorModelPresetItem
+         * @description Calibrated ungated HuggingFace model size tier preset for realistic prefill & KV pressure.
+         */
+        SimulatorModelPresetItem: {
+            /**
+             * Key
+             * @enum {string}
+             */
+            key: "nano" | "small" | "medium" | "large" | "frontier" | "custom";
+            /** Label */
+            label: string;
+            /** Params Label */
+            params_label: string;
+            /** Model */
+            model: string;
+            /** Alternate Models */
+            alternate_models?: string[];
+            /**
+             * Gated
+             * @default false
+             */
+            gated: boolean;
+            /** Prefill Overhead Ms */
+            prefill_overhead_ms: number;
+            /** Prefill Per Token Ms */
+            prefill_per_token_ms: number;
+            /** Inter Token Latency Ms */
+            inter_token_latency_ms: number;
+            /** Time To First Token Ms */
+            time_to_first_token_ms: number;
+            /** Kv Cache Size */
+            kv_cache_size: number;
+            /**
+             * Block Size
+             * @default 64
+             */
+            block_size: number;
+            /** Default Hardware Profile */
+            default_hardware_profile: string;
+            /** Description */
+            description: string;
+            /**
+             * Is Default
+             * @default false
+             */
+            is_default: boolean;
+        };
+        /**
+         * SimulatorPresetsResponse
+         * @description Catalog of selectable Simulator Engines, Small-to-Frontier Model Presets, and GPU Hardware Profiles.
+         */
+        SimulatorPresetsResponse: {
+            /**
+             * Default Engine
+             * @default llm-d-sim
+             * @enum {string}
+             */
+            default_engine: "llm-d-sim" | "nvidia-dynamo-mocker";
+            /**
+             * Default Preset
+             * @default large
+             * @enum {string}
+             */
+            default_preset: "nano" | "small" | "medium" | "large" | "frontier" | "custom";
+            /**
+             * Default Model
+             * @default Qwen/Qwen2.5-72B-Instruct
+             */
+            default_model: string;
+            /** Engines */
+            engines: components["schemas"]["SimulatorEngineCatalogItem"][];
+            /** Model Presets */
+            model_presets: components["schemas"]["SimulatorModelPresetItem"][];
+            /** Hardware Profiles */
+            hardware_profiles: components["schemas"]["SimulatorHardwareProfileItem"][];
         };
         /**
          * StackInstanceCreate
@@ -28646,6 +29193,20 @@ export interface components {
              * @default blade
              */
             directory: string;
+        };
+        /**
+         * TargetModelsResponse
+         * @description Discovered model identifiers for a benchmark target (pod args + /v1/models).
+         */
+        TargetModelsResponse: {
+            /** Target Id */
+            target_id: number;
+            /** Configured Model */
+            configured_model: string;
+            /** Detected Models */
+            detected_models?: string[];
+            /** Sources */
+            sources?: string[];
         };
         /** TargetOut */
         TargetOut: {
@@ -29399,6 +29960,11 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /**
+             * Bnk Version Target
+             * @description Defaults to 'auto'
+             */
+            bnk_version_target?: string | null;
+            /**
              * Total Requests
              * @description Override total requests count
              */
@@ -29987,6 +30553,27 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /**
+         * ValidationStep
+         * @description Structured step in the 3-step target/proxy validation preflight.
+         */
+        ValidationStep: {
+            /** Step */
+            step: number;
+            /** Title */
+            title: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "warn" | "error" | "skipped";
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Detail */
+            detail: string;
+            /** Remediation */
+            remediation?: string | null;
         };
         /** ValueSecretCreate */
         ValueSecretCreate: {
@@ -50975,6 +51562,37 @@ export interface operations {
             };
         };
     };
+    discover_benchmark_target_models_api_benchmarks_targets__target_id__models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TargetModelsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     discover_targets_api_benchmarks_discover_targets_post: {
         parameters: {
             query?: never;
@@ -51186,12 +51804,144 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Successful Response */
-            202: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    validate_proxy_deployment_route_api_benchmarks_targets__target_id__proxies__proxy_id__validate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: number;
+                proxy_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyValidateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_f5_epp_picker_config_api_benchmarks_targets__target_id__proxies__proxy_id__epp_config_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: number;
+                proxy_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["F5EppConfigUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["F5EppConfigResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reset_f5_epp_picker_config_api_benchmarks_targets__target_id__proxies__proxy_id__epp_config_reset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: number;
+                proxy_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["F5EppConfigResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_f5_epp_picker_metrics_api_benchmarks_targets__target_id__proxies__proxy_id__epp_metrics_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: number;
+                proxy_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["F5EppMetricsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -51554,6 +52304,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_simulator_presets_route_api_benchmarks_simulator_presets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulatorPresetsResponse"];
                 };
             };
         };

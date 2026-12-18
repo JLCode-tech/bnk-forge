@@ -27,14 +27,14 @@ from kubernetes import client as k8s_client
 from kubernetes.client.rest import ApiException
 from sqlalchemy.orm import Session
 
-from core.errors import BadRequestError, NotFoundError, ReleaseNotFoundError
+from core.errors import AppError, BadRequestError, NotFoundError
 from models.benchmark import BenchmarkTarget, ProxyDeployment
 from models.enums import ProxyDeploymentStatus
 from services.cluster_utils import kubeconfig_for_cluster
 from services.entity_lock import EntityLock, set_locked_entity_fields
 from services.helm_service import HelmService
 from services.kubernetes_service import KubernetesService
-from services.proxy_discovery_service import _get_node_ip, _resolve_external_url
+from services.proxy_discovery_service import _resolve_external_url
 from utils.security import validate_cli_arg
 
 logger = logging.getLogger(__name__)
@@ -68,189 +68,51 @@ def _safe_release_name(proxy_type: str, target_name: str) -> str:
     prefix = candidate[: max_len - 7].rstrip("-")
     return f"{prefix}-{digest}"
 
-# ---------------------------------------------------------------------------
-# Default Helm chart references per proxy type
-# Verified against official docs as of 2026-03-13.
-# ---------------------------------------------------------------------------
-
-DEFAULT_CHARTS: dict[str, dict[str, str]] = {
-    "envoy": {
-        "chart": "oci://docker.io/envoyproxy/gateway-helm",
-        "version": "v1.7.1",
-    },
-    "nginx": {
-        "chart": "ingress-nginx/ingress-nginx",
-        "version": "4.15.0",
-    },
-    "haproxy": {
-        "chart": "haproxytech/haproxy",
-        "version": "1.28.0",
-    },
-    # F5 BNK uses Gateway API CRDs — no single chart to deploy.
-    "f5-bnk": {
-        "chart": "",
-        "version": "",
-    },
-    # Envoy AI Gateway — primary release is the AI Gateway controller. The base
-    # Envoy Gateway + AI Gateway CRD releases are deployed first (see AUX_CHARTS).
-    "envoy-ai-gateway": {
-        "chart": "oci://docker.io/envoyproxy/ai-gateway-helm",
-        "version": "v0.6.0",
-    },
-}
-
-# Classic (non-OCI) Helm repos the default charts come from. A first-time Forge
-# has none configured, so deploys add the repo before installing (OCI charts
-# need no repo). Mirrors the repo URLs in benchmark_target_service.DEFAULT_HELM_CHARTS.
-HELM_REPO_URLS: dict[str, str] = {
-    "ingress-nginx": "https://kubernetes.github.io/ingress-nginx",
-    "haproxytech": "https://haproxytech.github.io/helm-charts",
-}
-
-# ---------------------------------------------------------------------------
-# Auxiliary chart / version pins for multi-step proxy installs.
-# Verified against:
-#   ~/go/src/ai-gateway @ v0.6.0 — site/versioned_docs/version-0.6/_vars.json
-#     (aigwVersion=0.6.0, egVersion=1.7.0), manifests/charts/{ai-gateway-crds-helm,
-#     ai-gateway-helm}, manifests/envoy-gateway-values.yaml,
-#     examples/inference-pool/{envoy-gateway-values-addon.yaml,base.yaml}.
-#   ~/go/src/gateway-api-inference-extension — config/charts/inferencepool/values.yaml,
-#     config/charts/epplib/templates/_config.yaml (prefix-cache-scorer default).
-# ---------------------------------------------------------------------------
-
-# Envoy Gateway base chart (shared dependency of both AI-Gateway and GAIE flows).
-ENVOY_GATEWAY_CHART = "oci://docker.io/envoyproxy/gateway-helm"
-ENVOY_GATEWAY_VERSION = "v1.7.0"
-ENVOY_GATEWAY_NAMESPACE = "envoy-gateway-system"
-ENVOY_GATEWAY_RELEASE = "eg"
-
-# Envoy AI Gateway CRDs + controller.
-AI_GATEWAY_CRDS_CHART = "oci://docker.io/envoyproxy/ai-gateway-crds-helm"
-AI_GATEWAY_CRDS_VERSION = "v0.6.0"
-AI_GATEWAY_CRDS_RELEASE = "aieg-crd"
-AI_GATEWAY_CONTROLLER_CHART = "oci://docker.io/envoyproxy/ai-gateway-helm"
-# Controller chart version — pinned INDEPENDENTLY of the CRDs version so the two
-# can't silently diverge. Defaults to the same v0.6.0 line as the CRDs but is its
-# own env-overridable constant; never silently falls back to AI_GATEWAY_CRDS_VERSION.
-AI_GATEWAY_CONTROLLER_VERSION = os.environ.get("AI_GATEWAY_CONTROLLER_VERSION", "v0.6.0")
-AI_GATEWAY_NAMESPACE = "envoy-ai-gateway-system"
-AI_GATEWAY_CONTROLLER_DEPLOYMENT = "ai-gateway-controller"
-# The controller is a CLUSTER-WIDE SINGLETON, not per-target. Fixed release name
-# so repeat deploys reuse (and never collide with) the one control plane. Matches
-# the conventional upstream release name.
-AI_GATEWAY_CONTROLLER_RELEASE = "aieg"
-
-# GIE (Gateway API Inference Extension) CRD release manifest. Applied via kubectl
-# so the per-target InferencePool/InferenceObjective CRs validate.
-# v1.0.1 matches the EPP image referenced in the ai-gateway inference-pool example
-# (examples/inference-pool/base.yaml: registry.k8s.io/.../epp:v1.0.1).
-# Pinned to v1.5.0 to match what F5 BNK's f5-epp (built against GIE v1.5.0) installs
-# on the shared cluster — applying an OLDER version with --force-conflicts would
-# downgrade the cluster-scoped InferencePool CRD and crashloop f5-epp. Env-overridable.
-GIE_CRD_VERSION = os.environ.get("GIE_CRD_VERSION", "v1.5.0")
-
-# NETWORK / AIR-GAP DEPENDENCY: the default source is a live, version-pinned
-# (not digest-pinned) GitHub release URL fetched server-side at deploy time. This
-# hard-fails in air-gapped clusters and can fight operator-managed CRDs when
-# re-applied with --force-conflicts. Override GIE_CRD_MANIFEST_SOURCE with either
-# a different URL or a local file path (anything kubectl apply -f accepts) to
-# point at a mirror / vendored copy and remove the egress dependency.
-GIE_CRD_MANIFEST_SOURCE = os.environ.get(
-    "GIE_CRD_MANIFEST_SOURCE",
-    "https://github.com/kubernetes-sigs/gateway-api-inference-extension"
-    f"/releases/download/{GIE_CRD_VERSION}/manifests.yaml",
-)
-# Backwards-compatible alias; prefer GIE_CRD_MANIFEST_SOURCE.
-GIE_CRD_MANIFEST_URL = GIE_CRD_MANIFEST_SOURCE
-
-# GAIE Endpoint Picker (EPP) — the per-target data plane behind the AI Gateway.
-# Image pinned to the same v1.5.0 line as GIE_CRD_VERSION (env-overridable).
-GIE_EPP_IMAGE = os.environ.get("GIE_EPP_IMAGE", "registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0")
 EPP_GRPC_PORT = 9002
 EPP_HEALTH_PORT = 9003
+EPP_METRICS_PORT = 9090
+PROXY_LISTEN_PORT = 10080
 
-# CPU-only KV-cache-aware GPU simulator defaults (v4.11.0):
+# CPU-only KV-cache-aware GPU simulator defaults:
 #   1. "llm-d-sim" (default): ghcr.io/llm-d/llm-d-inference-sim:v1.1.0 (native ZMQ KV events)
-#   2. "nvidia-dynamo-mocker": nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1 (no leading 'v')
+#   2. "nvidia-dynamo-mocker": nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1 (ZMQ file-discovery mode)
 DEFAULT_LLM_D_SIM_IMAGE = os.environ.get("LLM_D_SIM_IMAGE", "ghcr.io/llm-d/llm-d-inference-sim:v1.1.0")
 DEFAULT_NVIDIA_DYNAMO_MOCKER_IMAGE = os.environ.get(
     "NVIDIA_DYNAMO_MOCKER_IMAGE", "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1"
 )
 DYNAMO_MOCKER_IMAGE_NAME = "dynamo-planner"
+LLM_D_SIM_IMAGE_NAME = "llm-d-inference-sim"
 SIMULATOR_NAMESPACE = "forge-benchmarks"
 SIMULATOR_DEPLOYMENT = "forge-vllm-sim"
 SIMULATOR_SERVICE = "forge-vllm-sim"
-
-# ---------------------------------------------------------------------------
-# llm-d-router — llm-d's router (llm-d/llm-d-router) with PRECISE (KV-event-driven)
-# prefix-cache-aware routing, per its deploy/config/epp-precise-prefix-cache-config.yaml.
-#
-# Data plane: llm-d-router's own gateway chart renders the EPP + InferencePool
-# (provider none), fronted by AGENTGATEWAY (_build_agentgateway_manifest) — NOT Envoy
-# AI Gateway. llm-d-router shares zero gateway infra with envoy-ai-gateway: it installs
-# its own agentgateway control plane (see AGENTGATEWAY_* below) and routes via the
-# `agentgateway` GatewayClass directly to the InferencePool backend.
-#
-# What the EPP needs from the model server (read from the target pods at deploy time):
-#   * tokens: vLLM's /v1/chat/completions/render endpoint. When the target doesn't
-#     serve it, the EPP falls back to llm-d's estimate tokenizer (precise scoring
-#     then degrades toward load-aware).
-#   * KV-cache events over ZMQ. vLLM (`--kv-events-config`) listens per pod and the
-#     EPP connects to each pod (awsbnkctl's llm-d simulator pods do the same through
-#     a relay sidecar).
-# ---------------------------------------------------------------------------
-LLM_D_ROUTER_CHART = "oci://ghcr.io/llm-d/charts/llm-d-router-gateway"
-LLM_D_ROUTER_VERSION = os.environ.get("LLM_D_ROUTER_VERSION", "v0.11.0")
-# Charts earlier Forge versions stored on llm-d-router rows; deploys move them to LLM_D_ROUTER_CHART.
-_LEGACY_LLM_D_ROUTER_CHARTS = frozenset({
-    "oci://registry.k8s.io/gateway-api-inference-extension/charts/inferencepool",
-})
-# EPP resources: the chart default (8 CPU / 8Gi request) does not fit typical benchmark nodes.
-LLM_D_ROUTER_EPP_RESOURCES = {"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"memory": "4Gi"}}
-# Default base ZMQ port vLLM publishes KV-cache events on — used only when
-# discovery from the target's model-server pods finds nothing.
-LLM_D_ROUTER_DEFAULT_KV_EVENTS_PORT = int(
-    os.environ.get("LLM_D_ROUTER_KV_EVENTS_PORT", "5557")
-)
-# KV-cache block size the prefix-cache token processor hashes on; matches vLLM's
-# `--block-size=64` in the llm-d guide so cache-block boundaries line up.
-LLM_D_ROUTER_KV_BLOCK_SIZE = 64
-# Image name of the llm-d inference simulator (ghcr.io/llm-d/llm-d-inference-sim).
-LLM_D_SIM_IMAGE_NAME = "llm-d-inference-sim"
-# Port the F5 EPP subscribes to on every pod for KV-cache events (replay on the next port).
 F5_EPP_KV_EVENTS_PORT = 20080
 
-# ---------------------------------------------------------------------------
-# agentgateway — the inference gateway for llm-d-router (NOT Envoy AI Gateway).
-# Verified against ~/rust/src/agentgateway: GatewayClass "agentgateway"
-# (controllerName agentgateway.dev/agentgateway), control plane = agentgateway-crds +
-# agentgateway charts with the GIE inference extension enabled.
-#
-# The data-plane Gateway Service defaults to LoadBalancer (controller/pkg/helm/
-# agentgateway/templates/service.yaml); on LB-less clusters that stays pending and the
-# Gateway never gets an address. We override it to ClusterIP via AgentgatewayParameters
-# (spec.service.spec.type) referenced from Gateway.spec.infrastructure.parametersRef —
-# the controller then reports the ClusterIP as the Gateway address.
-#
-# IMPORTANT (BNK coexistence): we deliberately do NOT apply core Gateway API CRDs. They
-# are cluster-scoped and shared with F5 BNK, which is pinned to the installed version;
-# agentgateway works against the existing Gateway API v1 (parametersRef + HTTPRoute
-# timeouts are present in the installed schema). Only the isolated `agentgateway.dev`
-# CRD group is installed.
-# ---------------------------------------------------------------------------
-AGENTGATEWAY_CRDS_CHART = "oci://cr.agentgateway.dev/charts/agentgateway-crds"
-AGENTGATEWAY_CHART = "oci://cr.agentgateway.dev/charts/agentgateway"
-AGENTGATEWAY_VERSION = os.environ.get("AGENTGATEWAY_VERSION", "v1.2.1")
-AGENTGATEWAY_NAMESPACE = "agentgateway-system"
-AGENTGATEWAY_CRDS_RELEASE = "agentgateway-crds"
-AGENTGATEWAY_RELEASE = "agentgateway"
-AGENTGATEWAY_CLASS_NAME = "agentgateway"
-AGENTGATEWAY_PARAMS_GROUP = "agentgateway.dev"
-AGENTGATEWAY_PARAMS_KIND = "AgentgatewayParameters"
-AGENTGATEWAY_PARAMS_API_VERSION = "agentgateway.dev/v1alpha1"
-
-# Proxy types whose install needs multiple ordered Helm/kubectl steps.
-_MULTI_STEP_PROXY_TYPES = frozenset({"envoy-ai-gateway", "llm-d-router"})
+# Bundled offline GIE InferencePool v1 CRD (zero runtime github.com dependency for air-gapped clusters).
+_BUNDLED_GIE_INFERENCEPOOL_CRD_YAML = """apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: inferencepools.inference.networking.k8s.io
+  annotations:
+    api-approved.kubernetes.io: https://github.com/kubernetes-sigs/gateway-api-inference-extension
+spec:
+  group: inference.networking.k8s.io
+  names:
+    kind: InferencePool
+    listKind: InferencePoolList
+    plural: inferencepools
+    singular: inferencepool
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+"""
 
 
 class TargetRouting(NamedTuple):
@@ -263,31 +125,16 @@ class TargetRouting(NamedTuple):
     served_model: str | None = None
     simulator: bool = False
 
-# Default proxy listen port inside the cluster (NodePort will be different)
-PROXY_LISTEN_PORT = 10080
-
-# Fixed NodePorts for benchmark proxies, so the cluster firewall opens exactly
-# these to the load generator (awsbnkctl jumphost) instead of the whole
-# NodePort range (clear of BNK's own fixed NodePorts, e.g. f5-spk-cwc on
-# 30881). Keep in sync with awsbnkctl bnkconst.BenchmarkProxyNodePorts.
-PROXY_NODE_PORTS: dict[str, int] = {
-    "haproxy": 30890,
-    "nginx": 30891,
-    "envoy": 30892,
-    "envoy-ai-gateway": 30893,
-    "llm-d-router": 30894,
-}
-
 
 class ProxyDeployService:
-    """Deploy / undeploy reverse-proxy Helm releases for benchmark targets."""
+    """Wire / undeploy Native F5 BNK routes, Direct K8s baselines, and External proxies."""
 
     def __init__(self, db: Session):
         self.db = db
         self.helm = HelmService(db)
 
     # ------------------------------------------------------------------
-    # Public API (called by Celery tasks)
+    # Public API (called by Celery tasks and synchronous instant arms)
     # ------------------------------------------------------------------
 
     def deploy(
@@ -297,115 +144,32 @@ class ProxyDeployService:
         lock: EntityLock | None = None,
         on_status: Any = None,
     ) -> ProxyDeployment:
-        """Deploy a proxy via Helm install/upgrade.
-
-        Args:
-            proxy_id: ProxyDeployment row ID.
-            lock: EntityLock held by the Celery task entrypoint. When provided
-                all status writes go through set_locked_entity_fields (fence-
-                protected). When None (legacy callers / tests without a lock)
-                writes fall back to plain ORM + commit.
-            on_status: Optional callback ``(msg: str) -> None`` for streaming output.
-
-        Returns:
-            Updated ProxyDeployment row.
-
-        Raises:
-            NotFoundError: If proxy_id doesn't exist.
-            BadRequestError: If target has no cluster_id.
-            RuntimeError: If Helm install fails.
-        """
+        """Deploy/wire a proxy route (`f5-bnk`, `f5-bnk-epp`, `f5-aigateway`, `direct`, `external`)."""
         deploy = self._get_deploy(proxy_id)
         target = self._get_target(deploy.target_id)
         cluster = self._get_cluster(target.cluster_id)
 
-        self._emit(on_status, f"Starting deploy: {deploy.proxy_type} → target '{target.name}'")
-
-        # Mark deploying
-        self._write(deploy, lock, status=ProxyDeploymentStatus.DEPLOYING, status_message="Helm install in progress")
+        self._emit(on_status, f"Starting wire/deploy: {deploy.proxy_type} → target '{target.name}'")
+        self._write(deploy, lock, status=ProxyDeploymentStatus.DEPLOYING, status_message="Wiring route in progress")
 
         if deploy.proxy_type == "f5-bnk-epp":
             return self._deploy_f5_epp(deploy, target, cluster, lock, on_status)
+        if deploy.proxy_type == "f5-bnk":
+            return self._deploy_f5_bnk(deploy, target, cluster, lock, on_status)
+        if deploy.proxy_type == "f5-aigateway":
+            return self._deploy_f5_aigateway(deploy, target, cluster, lock, on_status)
+        if deploy.proxy_type == "direct":
+            return self._deploy_direct(deploy, target, lock, on_status)
+        if deploy.proxy_type == "external":
+            return self._deploy_external(deploy, target, cluster, lock, on_status)
 
-        # Multi-step proxy types (base + CRDs + controller / EPP) own their own
-        # orchestration; the single-install path below doesn't fit them.
-        if deploy.proxy_type in _MULTI_STEP_PROXY_TYPES:
-            return self._deploy_multi_step(deploy, target, cluster, lock, on_status)
-
-        try:
-            values = self._build_values(deploy, target)
-            chart = deploy.helm_chart or DEFAULT_CHARTS.get(deploy.proxy_type, {}).get("chart", "")
-            version = deploy.helm_version or DEFAULT_CHARTS.get(deploy.proxy_type, {}).get("version")
-            namespace = target.proxy_namespace or "perf-proxies"
-            release = deploy.helm_release or _safe_release_name(deploy.proxy_type, target.name)
-
-            # H4: Persist the release name BEFORE install so undeploy can always
-            # find and clean leaked resources (envoy also applies Gateway/HTTPRoute
-            # post-install that would otherwise orphan on a mid-deploy failure).
-            self._write(deploy, lock, helm_release=release)
-
-            self._emit(on_status, f"Helm install: release={release} chart={chart} ns={namespace}")
-
-            self._install_with_repo(
-                on_status,
-                cluster_id=target.cluster_id,
-                release_name=release,
-                chart=chart,
-                namespace=namespace,
-                values=values,
-                version=version,
-                create_namespace=True,
-                wait=True,
-                timeout="5m",
-                context=cluster.context,
-                disable_openapi_validation=True,
-            )
-
-            # Per-proxy post-install: apply data-plane resources Helm doesn't
-            # generate (envoy gateway-helm only ships the controller; we need
-            # GatewayClass + Gateway + HTTPRoute to actually serve traffic).
-            if deploy.proxy_type == "envoy":
-                proxy_url, external_url = self._post_install_envoy(
-                    deploy, target, release, namespace, on_status,
-                )
-            else:
-                proxy_url = f"http://{release}.{namespace}:{PROXY_LISTEN_PORT}"
-                external_url = self._resolve_service_external_url(
-                    cluster, release, namespace, on_status,
-                )
-
-            self._write(
-                deploy,
-                lock,
-                proxy_url=proxy_url,
-                external_url=external_url,
-                helm_release=release,
-                helm_values=values,
-                status=ProxyDeploymentStatus.READY,
-                status_message="Deployed successfully",
-                deployed_at=datetime.now(UTC),
-            )
-
-            self._emit(on_status, f"Deploy complete: {proxy_url}")
-            return deploy
-
-        except ValueError as exc:
-            # User-level error (chart not found, release name conflict)
-            self._write(
-                deploy, lock,
-                status=ProxyDeploymentStatus.FAILED,
-                status_message=f"Helm install error: {exc}",
-            )
-            self._emit(on_status, f"Deploy FAILED (user error): {exc}")
-            raise
-        except Exception as exc:
-            self._write(
-                deploy, lock,
-                status=ProxyDeploymentStatus.FAILED,
-                status_message=f"Helm install error: {exc}",
-            )
-            self._emit(on_status, f"Deploy FAILED: {exc}")
-            raise
+        msg = (
+            f"Proxy type '{deploy.proxy_type}' is no longer deployed via 3rd-party Helm charts; "
+            "use Native F5 ('f5-bnk', 'f5-bnk-epp', 'f5-aigateway'), 'direct', or 'external'."
+        )
+        self._write(deploy, lock, status=ProxyDeploymentStatus.FAILED, status_message=msg)
+        self._emit(on_status, msg)
+        raise BadRequestError(msg, code="UNSUPPORTED_PROXY_DEPLOY")
 
     def undeploy(
         self,
@@ -414,50 +178,47 @@ class ProxyDeployService:
         lock: EntityLock | None = None,
         on_status: Any = None,
     ) -> ProxyDeployment:
-        """Undeploy a proxy via Helm uninstall.
-
-        Args:
-            proxy_id: ProxyDeployment row ID.
-            lock: EntityLock held by the Celery task entrypoint.
-            on_status: Optional callback for streaming output.
-
-        Returns:
-            Updated ProxyDeployment row.
-        """
+        """Remove Forge-managed K8s route resources or detach virtual/external proxy rows."""
         deploy = self._get_deploy(proxy_id)
         target = self._get_target(deploy.target_id)
         cluster = self._get_cluster(target.cluster_id)
 
+        rinfo = deploy.routing_info if isinstance(deploy.routing_info, dict) else {}
+        if deploy.status == ProxyDeploymentStatus.DISCOVERED or rinfo.get("is_external") or deploy.proxy_type in ("direct", "external", "nodeport"):
+            self._write(
+                deploy,
+                lock,
+                status=ProxyDeploymentStatus.UNINSTALLED,
+                status_message="Detached proxy reference (cluster resources untouched)",
+                proxy_url=None,
+                external_url=None,
+                deployed_at=None,
+            )
+            self._emit(on_status, "Detached proxy reference")
+            return deploy
+
         if deploy.proxy_type == "f5-bnk-epp":
             return self._undeploy_f5_epp(deploy, target, cluster, lock, on_status)
+        if deploy.proxy_type == "f5-bnk":
+            return self._undeploy_f5_bnk(deploy, target, cluster, lock, on_status)
+        if deploy.proxy_type == "f5-aigateway":
+            return self._undeploy_f5_aigateway(deploy, target, cluster, lock, on_status)
 
-        # Multi-step proxy types own their own teardown (aux releases + namespaces).
-        if deploy.proxy_type in _MULTI_STEP_PROXY_TYPES:
-            return self._undeploy_multi_step(deploy, target, cluster, lock, on_status)
-
+        # Historical 3rd-party Helm release fallback cleanup
         release = deploy.helm_release
         if not release:
             self._write(
-                deploy, lock,
+                deploy,
+                lock,
                 status=ProxyDeploymentStatus.UNINSTALLED,
                 status_message="No Helm release to uninstall",
             )
             return deploy
 
-        self._emit(on_status, f"Uninstalling: release={release}")
-
+        self._emit(on_status, f"Uninstalling legacy Helm release={release}")
         self._write(deploy, lock, status=ProxyDeploymentStatus.UNINSTALLING, status_message="Helm uninstall in progress")
-
         try:
             namespace = target.proxy_namespace or "perf-proxies"
-
-            # Tear down envoy data-plane resources before helm uninstall so
-            # the controller can drain in-flight reconciles cleanly.
-            if deploy.proxy_type == "envoy":
-                self._pre_uninstall_envoy(
-                    deploy, target, release, namespace, on_status,
-                )
-
             self._uninstall_release(
                 cluster_id=target.cluster_id,
                 release_name=release,
@@ -466,7 +227,6 @@ class ProxyDeployService:
                 timeout="5m",
                 context=cluster.context,
             )
-
             self._write(
                 deploy,
                 lock,
@@ -476,85 +236,23 @@ class ProxyDeployService:
                 external_url=None,
                 deployed_at=None,
             )
-
-            self._emit(on_status, "Uninstall complete")
             return deploy
-
         except Exception as exc:
             self._write(
-                deploy, lock,
+                deploy,
+                lock,
                 status=ProxyDeploymentStatus.FAILED,
                 status_message=f"Helm uninstall error: {exc}",
             )
-            self._emit(on_status, f"Uninstall FAILED: {exc}")
             raise
 
-    def _install_with_repo(self, on_status: Any, **install_kwargs: Any) -> None:
-        """``helm.install_chart`` with the chart's repo added first when missing.
-
-        A first-time Forge has no Helm repos configured; a stale local index
-        lacks newly pinned versions, so a "chart not found" refreshes the repos
-        once and retries.
-        """
-        chart = install_kwargs.get("chart") or ""
-        repo = chart.split("/", 1)[0] if "/" in chart and not chart.startswith("oci://") else None
-        if repo and repo not in {r.get("name") for r in self.helm.list_repositories()}:
-            url = HELM_REPO_URLS.get(repo)
-            if not url:
-                raise ValueError(
-                    f"Helm repo '{repo}' for chart '{chart}' is not configured and has no known URL; "
-                    f"add it under Helm repositories",
-                )
-            self._emit(on_status, f"Adding Helm repo {repo} ({url})")
-            self.helm.add_repository(repo, url)
-        try:
-            self.helm.install_chart(**install_kwargs)
-        except ValueError as exc:
-            if not repo or "Chart not found" not in str(exc):
-                raise
-            self._emit(on_status, f"Chart {chart} not in the local index; refreshing Helm repos and retrying")
-            self.helm.update_repositories()
-            self.helm.install_chart(**install_kwargs)
-
     def _uninstall_release(self, **kwargs: Any) -> None:
-        """``helm uninstall`` that treats an already-removed release as uninstalled.
-
-        A retried undeploy (e.g. after a later step failed) must not fail on it.
-        """
+        """``helm uninstall`` that treats an already-removed release as uninstalled."""
         try:
             self.helm.uninstall_release(**kwargs)
         except RuntimeError as exc:
             if "release: not found" not in str(exc):
                 raise
-
-    def _node_port_urls(
-        self, cluster: Any, node_port: int, on_status: Any = None,
-    ) -> tuple[str | None, str | None]:
-        """``(in_cluster_url, external_url)`` of the Service holding a fixed NodePort.
-
-        Gateway-API proxies (Envoy, AI Gateway, agentgateway) create their
-        data-plane Service through their controller, in its own namespace, so it
-        is found by the pinned NodePort rather than by Helm release name. The
-        in-cluster URL is the Service DNS name: for a NodePort Service the
-        Gateway status reports node IPs (often public), not a usable address.
-        """
-        try:
-            api_client = KubernetesService(self.db).load_kubeconfig(cluster)
-            core_v1 = k8s_client.CoreV1Api(api_client)
-            for _ in range(12):
-                svcs = core_v1.list_service_for_all_namespaces(_request_timeout=10).items or []
-                for s in svcs:
-                    port = next((p for p in (s.spec.ports or []) if p.node_port == node_port), None)
-                    if port is None:
-                        continue
-                    in_cluster = f"http://{s.metadata.name}.{s.metadata.namespace}:{port.port}"
-                    node_ip = _get_node_ip(core_v1)
-                    return in_cluster, (f"http://{node_ip}:{node_port}" if node_ip else None)
-                time.sleep(5)
-            self._emit(on_status, f"No Service holds NodePort {node_port}; no external URL")
-        except Exception as exc:
-            self._emit(on_status, f"Could not resolve the NodePort {node_port} URL: {exc}")
-        return None, None
 
     def _resolve_service_external_url(
         self,
@@ -617,151 +315,291 @@ class ProxyDeployService:
             return None
 
     # ------------------------------------------------------------------
-    # Envoy Gateway data-plane resources (Helm chart only ships controller)
+    # Gateway selection helper (status.addresses + spec.addresses + listener namespace check)
     # ------------------------------------------------------------------
 
-    def _post_install_envoy(
+    def _find_bnk_gateway(
         self,
-        deploy: ProxyDeployment,
-        target: BenchmarkTarget,
-        release: str,
-        namespace: str,
-        on_status: Any,
-    ) -> tuple[str, str | None]:
-        """Apply GatewayClass + Gateway + HTTPRoute, return reachable URLs.
+        api_client: Any,
+        *,
+        route_namespace: str,
+        gateway_name: str | None = None,
+        gateway_namespace: str | None = None,
+    ) -> dict[str, Any]:
+        """Locate a BNK Gateway with a VIP (status or spec) and a listener compatible with route_namespace."""
+        from services.proxy_discovery_service import _safe_list_all_custom, _safe_list_cluster_custom
 
-        Returns:
-            ``(proxy_url, external_url)``:
-            - ``proxy_url``: URL of the Envoy data-plane Service address,
-              suitable for in-cluster benchmarking.
-            - ``external_url``: same address as a full ``http://`` URL when the
-              target opts into ``tags["proxy_expose"] == "internal-nlb"`` (the
-              address is then the externally/jumphost-reachable internal-NLB
-              hostname); ``None`` for the default ClusterIP path, which is not
-              reachable outside the cluster. The benchmark resolves its
-              front-end endpoint from ``external_url`` and fail-closes when it
-              is null, so this must be populated for the internal-NLB case.
-        """
-        cluster = self._get_cluster(target.cluster_id)
-        manifest = _build_envoy_dataplane_manifest(release, namespace, target)
-        self._emit(on_status, f"Applying Gateway API resources for envoy release {release}")
+        custom = k8s_client.CustomObjectsApi(api_client)
+        gcs = _safe_list_cluster_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="gatewayclasses")
+        f5_gc_names = {
+            (gc.get("metadata") or {}).get("name")
+            for gc in gcs
+            if any(m in ((gc.get("spec") or {}).get("controllerName") or "").lower() for m in ("f5", "bigip", "bnk", "cne"))
+        }
+        gws = _safe_list_all_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="gateways")
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        disallowed_details: list[str] = []
 
-        # Internal NLBs on AWS take 2-4 minutes to provision; use a longer timeout
-        # for that path.  Keep 120s for the default ClusterIP path (materializes in
-        # seconds) so non-AWS deploys are not penalised.
-        target_tags = target.tags if isinstance(target.tags, dict) else {}
-        if target_tags.get("proxy_expose") == "internal-nlb":
-            gateway_timeout_sec = 360
-        else:
-            gateway_timeout_sec = 120
-
-        with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-            _kubectl_apply(kubeconfig_path, manifest, context=cluster.context)
-            address = _wait_for_gateway_address(
-                kubeconfig_path, namespace, release, timeout_sec=gateway_timeout_sec,
-                context=cluster.context,
+        for gw in gws:
+            meta = gw.get("metadata") or {}
+            spec = gw.get("spec") or {}
+            name = str(meta.get("name") or "")
+            gw_ns = str(meta.get("namespace") or "default")
+            if gateway_name and name != gateway_name:
+                continue
+            if gateway_namespace and gw_ns != gateway_namespace:
+                continue
+            if not gateway_name and f5_gc_names and spec.get("gatewayClassName") not in f5_gc_names:
+                continue
+            addrs = ((gw.get("status") or {}).get("addresses") or []) or (spec.get("addresses") or [])
+            vip = addrs[0].get("value") if addrs and isinstance(addrs[0], dict) else None
+            if not vip:
+                continue
+            chosen_listener, allows_ns = _select_gateway_listener_for_namespace(
+                spec.get("listeners") or [], gw_namespace=gw_ns, route_namespace=route_namespace
+            )
+            if not chosen_listener:
+                continue
+            if not allows_ns:
+                disallowed_details.append(f"{gw_ns}/{name}")
+                continue
+            proto = str(chosen_listener.get("protocol") or "HTTP").upper()
+            candidates.append(
+                (
+                    0 if gw_ns == route_namespace else 1,
+                    {
+                        "name": name,
+                        "namespace": gw_ns,
+                        "vip": vip,
+                        "port": int(chosen_listener.get("port") or 80),
+                        "scheme": "https" if proto in ("HTTPS", "TLS") else "http",
+                        "section_name": chosen_listener.get("name"),
+                    },
+                )
             )
 
-        if not address:
+        if candidates:
+            candidates.sort(key=lambda item: item[0])
+            return candidates[0][1]
+
+        if disallowed_details:
             raise RuntimeError(
-                f"Envoy Gateway '{release}' programmed but no data-plane "
-                f"address materialized within {gateway_timeout_sec}s",
+                f"BNK Gateway(s) {', '.join(disallowed_details)} restrict allowedRoutes.namespaces.from='Same' "
+                f"and cannot attach HTTPRoute in namespace '{route_namespace}'; allow 'All' namespaces on the "
+                "Gateway listener or place the target in the Gateway namespace."
             )
-        proxy_url = f"http://{address}:{PROXY_LISTEN_PORT}"
-        self._emit(on_status, f"Envoy data-plane reachable at {proxy_url}")
+        raise RuntimeError("No F5 BNK Gateway with a VIP on this cluster to attach the route to")
 
-        # external_url is the externally/jumphost-reachable front-end the
-        # benchmark drives load through: the NLB hostname for internal-nlb, a
-        # node IP on the fixed NodePort by default, none for clusterip (in-cluster
-        # only, so the benchmark fail-closes for external agents).
-        expose = target_tags.get("proxy_expose")
-        if expose == "internal-nlb":
-            external_url: str | None = f"http://{address}:{PROXY_LISTEN_PORT}"
-        elif expose == "clusterip":
-            external_url = None
-        else:
-            in_cluster_url, external_url = self._node_port_urls(cluster, PROXY_NODE_PORTS["envoy"], on_status)
-            proxy_url = in_cluster_url or proxy_url
-        return proxy_url, external_url
+    # ------------------------------------------------------------------
+    # 1. Native F5 BNK Baseline Route (f5-bnk)
+    # ------------------------------------------------------------------
 
-    def _pre_uninstall_envoy(
+    def _deploy_f5_bnk(
         self,
         deploy: ProxyDeployment,
         target: BenchmarkTarget,
-        release: str,
-        namespace: str,
+        cluster: Any,
+        lock: EntityLock | None,
         on_status: Any,
-    ) -> None:
-        """Delete Gateway API resources we created for an envoy deploy.
+    ) -> ProxyDeployment:
+        """Create a baseline HTTPRoute ({release}.forge.local -> target Service) on a chosen BNK Gateway."""
+        opts = deploy.helm_values if isinstance(deploy.helm_values, dict) else {}
+        release = deploy.helm_release or _safe_release_name(deploy.proxy_type, target.name)
+        self._write(deploy, lock, helm_release=release)
+        route_ns = _route_namespace(target)
+        applied_k8s = False
+        try:
+            svc_name = _backend_svc_name(target)
+            svc_port = _backend_svc_port(target)
+            api_client = KubernetesService(self.db).load_kubeconfig(cluster)
+            gw = self._find_bnk_gateway(
+                api_client,
+                route_namespace=route_ns,
+                gateway_name=opts.get("gateway_name"),
+                gateway_namespace=opts.get("gateway_namespace"),
+            )
+            hostname = str(opts.get("hostname") or f"{release}.forge.local")
+            parent_ref: dict[str, Any] = {"name": gw["name"], "namespace": gw["namespace"]}
+            if gw.get("section_name"):
+                parent_ref["sectionName"] = gw["section_name"]
 
-        The GatewayClass is this release's own (see ``_values_envoy``).
-        """
-        cluster = self._get_cluster(target.cluster_id)
-        self._emit(on_status, f"Deleting Gateway API resources for envoy release {release}")
-        with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-            _kubectl_delete(
-                kubeconfig_path,
-                f"httproute/{release}",
-                _route_namespace(target),
-                ignore_missing=True,
-                context=cluster.context,
+            route_doc = {
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {
+                    "name": release,
+                    "namespace": route_ns,
+                    "labels": {"app.kubernetes.io/managed-by": "bnk-forge"},
+                },
+                "spec": {
+                    "parentRefs": [parent_ref],
+                    "hostnames": [hostname],
+                    "rules": [
+                        {
+                            "matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
+                            "backendRefs": [{"kind": "Service", "name": svc_name, "port": svc_port}],
+                        }
+                    ],
+                },
+            }
+            manifest = yaml.safe_dump(route_doc, sort_keys=False)
+            with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
+                self._emit(
+                    on_status,
+                    f"Applying baseline HTTPRoute {route_ns}/{release} ({hostname}) -> {svc_name}:{svc_port} on Gateway {gw['namespace']}/{gw['name']}",
+                )
+                _kubectl_apply(kubeconfig_path, manifest, context=cluster.context)
+                applied_k8s = True
+
+            url = f"{gw['scheme']}://{gw['vip']}:{gw['port']}"
+            info: dict[str, Any] = {
+                "epp": "none (F5 BNK TMM baseline round-robin Service)",
+                "host_header": hostname,
+                "gateway_name": gw["name"],
+                "gateway_namespace": gw["namespace"],
+                "route_name": release,
+                "route_namespace": route_ns,
+            }
+            if gw.get("section_name"):
+                info["section_name"] = gw["section_name"]
+            if gw["scheme"] == "https":
+                info["tls"] = True
+
+            self._write(
+                deploy,
+                lock,
+                proxy_url=url,
+                external_url=url,
+                helm_release=release,
+                routing_info=info,
+                status=ProxyDeploymentStatus.READY,
+                status_message="Wired F5 BNK baseline HTTPRoute",
+                deployed_at=datetime.now(UTC),
             )
-            _kubectl_delete(
-                kubeconfig_path,
-                f"gateway/{release}",
-                namespace,
-                ignore_missing=True,
-                context=cluster.context,
+            self._emit(on_status, f"Wired F5 BNK baseline: {url} (Host: {hostname})")
+            return deploy
+        except Exception as exc:
+            self._write(
+                deploy,
+                lock,
+                helm_release=release if applied_k8s else None,
+                status=ProxyDeploymentStatus.FAILED,
+                status_message=f"Deploy failed: {exc}",
             )
-            _kubectl_delete(
-                kubeconfig_path,
-                f"envoyproxy.gateway.envoyproxy.io/{release}",
-                namespace,
-                ignore_missing=True,
-                context=cluster.context,
+            self._emit(on_status, f"Deploy failed: {exc}")
+            return deploy
+
+    def _undeploy_f5_bnk(
+        self,
+        deploy: ProxyDeployment,
+        target: BenchmarkTarget,
+        cluster: Any,
+        lock: EntityLock | None,
+        on_status: Any,
+    ) -> ProxyDeployment:
+        """Delete Forge-managed baseline HTTPRoute."""
+        release = deploy.helm_release
+        route_ns = ((deploy.routing_info or {}).get("route_namespace") if isinstance(deploy.routing_info, dict) else None) or _route_namespace(target)
+        self._write(deploy, lock, status=ProxyDeploymentStatus.UNINSTALLING, status_message="Removing F5 BNK HTTPRoute")
+        try:
+            if release:
+                with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
+                    _kubectl_delete(kubeconfig_path, f"httproute/{release}", route_ns, ignore_missing=True, context=cluster.context)
+            self._write(
+                deploy,
+                lock,
+                status=ProxyDeploymentStatus.UNINSTALLED,
+                status_message="Uninstalled successfully",
+                proxy_url=None,
+                external_url=None,
+                routing_info=None,
+                deployed_at=None,
             )
-            _kubectl_delete_cluster_scoped(
-                kubeconfig_path, f"gatewayclass/{release}", ignore_missing=True, context=cluster.context,
-            )
+            self._emit(on_status, "Removed F5 BNK baseline HTTPRoute")
+        except Exception as exc:
+            self._write(deploy, lock, status=ProxyDeploymentStatus.FAILED, status_message=f"Uninstall error: {exc}")
+        return deploy
 
     # ------------------------------------------------------------------
-    # F5 BNK 2.4 Endpoint Picker (f5-bnk-epp)
+    # 2. Native F5 BNK Endpoint Picker (f5-bnk-epp)
     # ------------------------------------------------------------------
 
     def _deploy_f5_epp(
-        self, deploy: ProxyDeployment, target: BenchmarkTarget, cluster: Any,
-        lock: EntityLock | None, on_status: Any,
+        self,
+        deploy: ProxyDeployment,
+        target: BenchmarkTarget,
+        cluster: Any,
+        lock: EntityLock | None,
+        on_status: Any,
     ) -> ProxyDeployment:
-        """Route the target through BNK's F5 Endpoint Picker on an existing BNK Gateway.
-
-        Applies, in the target's namespace: F5EPP + InferencePool selecting the target
-        pods (+ an InferenceModelRewrite when the served name is an alias of the
-        tokenizer's HF repo) and an HTTPRoute with its own hostname on the BNK
-        Gateway. The benchmark reaches it on the Gateway VIP with that Host header.
-        """
+        """Wire target through F5 Endpoint Picker (F5EPP + InferencePool + HTTPRoute) on a BNK Gateway."""
         context = cluster.context
+        opts = deploy.helm_values if isinstance(deploy.helm_values, dict) else {}
         release = deploy.helm_release or _safe_release_name(deploy.proxy_type, target.name)
         self._write(deploy, lock, helm_release=release)
         pool_namespace = target.llm_namespace or "default"
+        applied_k8s = False
         try:
+            engine = str(opts.get("engine") or "vllm").lower()
+            if engine not in ("vllm", "dynamo"):
+                raise RuntimeError(f"Unsupported F5EPP engine {engine!r}; must be 'vllm' or 'dynamo'")
+            nats_url = str(opts.get("nats_url") or "").strip() or None
+            if engine == "dynamo" and not nats_url:
+                raise RuntimeError("F5EPP engine='dynamo' requires a non-empty nats_url (e.g. 'nats://nats.ns.svc:4222')")
+
+            bnk_target = str(opts.get("bnk_version_target") or "auto")
+            caps = resolve_bnk_version_capabilities(self.db, cluster, bnk_target)
+            if not caps["supports_f5_epp"]:
+                raise RuntimeError(
+                    f"F5EPP requires F5 BNK 2.4+ (target/cluster resolved to BNK {caps['resolved_version'] or '<2.4'}). "
+                    "Use 'f5-bnk' TMM Baseline or 'direct' instead."
+                )
+            picker_type = str(opts.get("picker_type") or "hcl-picker")
+            picker_weights = opts.get("picker_weights") if isinstance(opts.get("picker_weights"), dict) else None
+            if engine == "dynamo" and not caps["supports_dynamo_nats"]:
+                raise RuntimeError(
+                    f"F5EPP engine='dynamo' requires BNK 2.4.3+ (resolved BNK {caps['resolved_version']})."
+                )
+            if picker_type == "linear-weighted-picker" and not caps["supports_linear_picker"]:
+                raise RuntimeError(
+                    f"F5EPP linear-weighted-picker requires BNK 2.4.3+ (resolved BNK {caps['resolved_version']})."
+                )
+
             api_client = KubernetesService(self.db).load_kubeconfig(cluster)
-            from services.proxy_discovery_service import ProxyDiscoveryService
-            scan = ProxyDiscoveryService(self.db)._scan_f5_bnk(api_client, target)
-            gateways = [g for g in (scan.details or {}).get("gateways", []) if g.get("vip") and g.get("listeners")]
-            gw = next((g for g in gateways if g["name"] == (scan.details or {}).get("matched_gateway")), None) or (gateways or [None])[0]
-            if not gw:
-                raise RuntimeError("No F5 BNK Gateway with a VIP on this cluster to attach the route to")
-            l0 = gw["listeners"][0]
-            port = l0.get("port", 80)
-            proto = str(l0.get("protocol") or "HTTP").upper()
-            scheme = "https" if proto in ("HTTPS", "TLS") else "http"
+            gw = self._find_bnk_gateway(
+                api_client,
+                route_namespace=pool_namespace,
+                gateway_name=opts.get("gateway_name"),
+                gateway_namespace=opts.get("gateway_namespace"),
+            )
+            scheme = gw["scheme"]
+            port = gw["port"]
             routing = self._discover_target_routing(cluster, target, pool_namespace, on_status)
-            auto_patch_epp = bool((deploy.helm_values or {}).get("auto_patch_epp_namespaces"))
-            pool_api_version = "inference.networking.k8s.io/v1"
+            auto_patch_epp = bool(opts.get("auto_patch_epp_namespaces", True))
+            pool_api_version = str(caps.get("preferred_pool_api") or "inference.networking.k8s.io/v1")
+            epp_api_version = "inference.k8s.f5.com/v1alpha1"
 
             with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-                if _kubectl_get_json(kubeconfig_path, ["get", "crd", "f5-epps.inference.k8s.f5.com"], context=context) is None:
-                    raise RuntimeError("F5EPP CRD not installed: the F5 Endpoint Picker needs BNK 2.4")
+                epp_crd = _kubectl_get_json(kubeconfig_path, ["get", "crd", "f5-epps.inference.k8s.f5.com"], context=context)
+                if epp_crd is None:
+                    raise RuntimeError("F5EPP CRD not installed: the F5 Endpoint Picker requires F5 BNK 2.4+")
+                if caps.get("negotiate_crd_preferred_version"):
+                    served_vers = [
+                        v.get("name")
+                        for v in ((epp_crd.get("spec") or {}).get("versions") or [])
+                        if isinstance(v, dict) and v.get("served")
+                    ]
+                    storage_ver = next(
+                        (
+                            v.get("name")
+                            for v in ((epp_crd.get("spec") or {}).get("versions") or [])
+                            if isinstance(v, dict) and v.get("storage")
+                        ),
+                        None,
+                    )
+                    chosen_ver = storage_ver or (served_vers[0] if served_vers else "v1alpha1")
+                    epp_api_version = f"inference.k8s.f5.com/{chosen_ver}"
+
                 cne = ((_kubectl_get_json(kubeconfig_path, ["get", "cneinstances", "-A"], context=context) or {}).get("items") or [None])[0]
                 epp_namespaces = list(((cne or {}).get("spec") or {}).get("eppNamespaces") or [])
                 if cne and "All" not in epp_namespaces and pool_namespace not in epp_namespaces:
@@ -781,17 +619,29 @@ class ProxyDeployService:
                     else:
                         raise RuntimeError(
                             f"CNEInstance eppNamespaces does not include '{pool_namespace}', so BNK runs no F5 EPP there: "
-                            "add it (or \"All\") via `bnkctl bnk heal --only epp-namespaces` or pass auto_patch_epp_namespaces=true",
+                            "enable auto_patch_epp_namespaces=true or add the namespace to CNEInstance.spec.eppNamespaces"
                         )
-                if _kubectl_get_json(kubeconfig_path, ["get", "crd", "inferencepools.inference.networking.k8s.io"], context=context) is not None:
+
+                v1_crd = _kubectl_get_json(kubeconfig_path, ["get", "crd", "inferencepools.inference.networking.k8s.io"], context=context)
+                x_crd = _kubectl_get_json(kubeconfig_path, ["get", "crd", "inferencepools.inference.networking.x-k8s.io"], context=context)
+                if pool_api_version.startswith("inference.networking.x-k8s.io") and x_crd is not None:
+                    x_vers = [v.get("name") for v in ((x_crd.get("spec") or {}).get("versions") or []) if isinstance(v, dict) and v.get("served")]
+                    x_ver = "v1alpha2" if "v1alpha2" in x_vers else (x_vers[0] if x_vers else "v1alpha1")
+                    pool_api_version = f"inference.networking.x-k8s.io/{x_ver}"
+                    self._emit(on_status, f"[1/3] GIE InferencePool CRD ({pool_api_version}) present — reusing")
+                elif v1_crd is not None:
+                    pool_api_version = "inference.networking.k8s.io/v1"
                     self._emit(on_status, "[1/3] GIE InferencePool CRD (k8s.io/v1) present — reusing")
-                elif _kubectl_get_json(kubeconfig_path, ["get", "crd", "inferencepools.inference.networking.x-k8s.io"], context=context) is not None:
-                    pool_api_version = "inference.networking.x-k8s.io/v1alpha1"
-                    self._emit(on_status, "[1/3] GIE InferencePool CRD (x-k8s.io/v1alpha1) present — reusing")
+                elif x_crd is not None:
+                    x_vers = [v.get("name") for v in ((x_crd.get("spec") or {}).get("versions") or []) if isinstance(v, dict) and v.get("served")]
+                    x_ver = "v1alpha2" if "v1alpha2" in x_vers else (x_vers[0] if x_vers else "v1alpha1")
+                    pool_api_version = f"inference.networking.x-k8s.io/{x_ver}"
+                    self._emit(on_status, f"[1/3] GIE InferencePool CRD ({pool_api_version}) present — reusing")
                 else:
-                    self._emit(on_status, f"[1/3] Applying GIE CRDs ({GIE_CRD_VERSION})")
-                    _kubectl_apply_url(kubeconfig_path, GIE_CRD_MANIFEST_URL, context=context, force_conflicts=False)
-                # The controller puts the CNEInstance registry pull secrets on the EPP pod.
+                    pool_api_version = "inference.networking.k8s.io/v1"
+                    self._emit(on_status, "[1/3] Applying bundled offline GIE InferencePool CRD (k8s.io/v1)")
+                    _kubectl_apply(kubeconfig_path, _BUNDLED_GIE_INFERENCEPOOL_CRD_YAML, context=context)
+
                 cne_ns = ((cne or {}).get("metadata") or {}).get("namespace", "f5-cne-system")
                 for ref in (((cne or {}).get("spec") or {}).get("registry") or {}).get("imagePullSecrets") or []:
                     _copy_secret_if_absent(kubeconfig_path, ref.get("name", ""), cne_ns, pool_namespace, context=context)
@@ -802,16 +652,35 @@ class ProxyDeployService:
             names = _served_models_from_pods(pods)
             tokenizer = next((n for n in names if "/" in n), None) or (routing.hf_model if "/" in (routing.hf_model or "") else None)
             rewrite = tokenizer if tokenizer and tokenizer in names and model != tokenizer else None
-            hostname = f"{release}.forge.local"
+            hostname = str(opts.get("hostname") or f"{release}.forge.local")
             manifest = _build_f5_epp_manifest(
-                release, pool_namespace, routing.match_labels, routing.pod_port or _svc_port(target.llm_base_url),
-                _block_size_from_pods(pods), tokenizer, model, rewrite, gw["name"], gw["namespace"], hostname,
+                release,
+                pool_namespace,
+                routing.match_labels,
+                routing.pod_port or _svc_port(target.llm_base_url),
+                _block_size_from_pods(pods),
+                tokenizer,
+                model,
+                rewrite,
+                gw["name"],
+                gw["namespace"],
+                hostname,
                 pool_api_version=pool_api_version,
+                gw_section_name=gw.get("section_name"),
+                engine=engine,
+                nats_url=nats_url,
+                picker_type=picker_type,
+                picker_weights=picker_weights,
+                epp_api_version=epp_api_version,
             )
             with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-                self._emit(on_status, f"[2/3] Applying F5EPP + InferencePool + HTTPRoute ({hostname}) on Gateway {gw['namespace']}/{gw['name']}")
+                self._emit(
+                    on_status,
+                    f"[2/3] Applying F5EPP ({engine}) + InferencePool + HTTPRoute ({hostname}) on Gateway {gw['namespace']}/{gw['name']}",
+                )
                 _kubectl_apply(kubeconfig_path, manifest, context=context)
-                self._emit(on_status, "[3/3] Waiting for the F5 EPP to become Available")
+                applied_k8s = True
+                self._emit(on_status, "[3/3] Waiting for F5 EPP to become Available")
                 if not _wait_f5_epp_available(kubeconfig_path, pool_namespace, f"{release}-epp", context=context):
                     raise RuntimeError(f"F5EPP {release}-epp not Available within 5 min (see kubectl get f5-epps -n {pool_namespace})")
 
@@ -819,25 +688,56 @@ class ProxyDeployService:
             sim_engine = _simulator_engine_from_pods(pods)
             info: dict[str, Any] = {
                 "epp": f"F5 Endpoint Picker (F5EPP {release}-epp, InferencePool {release})",
-                "model_server": sim_engine or ("llm-d inference simulator" if routing.simulator else "vLLM"),
+                "epp_name": f"{release}-epp",
+                "epp_namespace": pool_namespace,
+                "pool_name": release,
+                "engine": engine,
+                "nats_url": nats_url,
+                "config_source": "Merged" if picker_type == "linear-weighted-picker" else "Generated",
+                "picker_type": picker_type,
+                "picker_weights": picker_weights if picker_type == "linear-weighted-picker" else None,
+                "model_server": (
+                    "dynamo-mocker (ZMQ mode)"
+                    if sim_engine == "nvidia-dynamo-mocker"
+                    else (sim_engine or ("llm-d inference simulator" if routing.simulator else ("Dynamo" if engine == "dynamo" else "vLLM")))
+                ),
                 "tokens": (f"F5 tokenizer {tokenizer}" + (f" (requests for {model} rewritten to it)" if rewrite else ""))
-                if tokenizer else f"F5 auto-discovery from the model server metrics ({model})",
-                "kv_events": _f5_epp_kv_events(routing.kv_port),
+                if tokenizer
+                else f"F5 auto-discovery from the model server metrics ({model})",
+                "kv_events": f"Dynamo NATS ({nats_url})" if engine == "dynamo" else _f5_epp_kv_events(routing.kv_port),
                 "host_header": hostname,
+                "gateway_name": gw["name"],
+                "gateway_namespace": gw["namespace"],
+                "bnk_version": caps.get("resolved_version"),
             }
+            if gw.get("section_name"):
+                info["section_name"] = gw["section_name"]
             if sim_engine:
                 info["simulator_engine"] = sim_engine
             if scheme == "https":
                 info["tls"] = True
+
             self._write(
-                deploy, lock, proxy_url=url, external_url=url, helm_release=release, routing_info=info,
-                status=ProxyDeploymentStatus.READY, status_message="Deployed successfully",
+                deploy,
+                lock,
+                proxy_url=url,
+                external_url=url,
+                helm_release=release,
+                routing_info=info,
+                status=ProxyDeploymentStatus.READY,
+                status_message="Deployed successfully",
                 deployed_at=datetime.now(UTC),
             )
             self._emit(on_status, f"Deploy complete: {url} (Host: {hostname})")
             return deploy
         except Exception as exc:
-            self._write(deploy, lock, status=ProxyDeploymentStatus.FAILED, status_message=f"Deploy failed: {exc}")
+            self._write(
+                deploy,
+                lock,
+                helm_release=release if applied_k8s else None,
+                status=ProxyDeploymentStatus.FAILED,
+                status_message=f"Deploy failed: {exc}",
+            )
             self._emit(on_status, f"Deploy failed: {exc}")
             return deploy
 
@@ -870,10 +770,10 @@ class ProxyDeployService:
         return deploy
 
     # ------------------------------------------------------------------
-    # Multi-step proxy installs (envoy-ai-gateway)
+    # 3. Native F5 AI Gateway (f5-aigateway)
     # ------------------------------------------------------------------
 
-    def _deploy_multi_step(
+    def _deploy_f5_aigateway(
         self,
         deploy: ProxyDeployment,
         target: BenchmarkTarget,
@@ -881,370 +781,284 @@ class ProxyDeployService:
         lock: EntityLock | None,
         on_status: Any,
     ) -> ProxyDeployment:
-        """Deploy a proxy that needs base + CRDs + controller/EPP steps.
+        """Bind or wire F5 AI Gateway (aigateways.k8s.f5.com/v1) with encrypted Virtual Key metadata."""
+        from core.encryption import encrypt_value
+        from services.proxy_discovery_service import _safe_list_all_custom
 
-        All steps use ``helm upgrade --install`` semantics (idempotent) and the
-        kubectl applies are server-side (also idempotent). The single
-        ProxyDeployment row owns the PRIMARY release in ``helm_release``; the
-        auxiliary releases (shared Envoy Gateway, AI Gateway CRDs) live in their
-        own namespaces and are reversed in ``_undeploy_multi_step``.
-        """
-        context = cluster.context
-        namespace = target.proxy_namespace or "perf-proxies"
-        release = deploy.helm_release or _safe_release_name(deploy.proxy_type, target.name)
-
-        # H4: Persist the release name BEFORE any install step. A multi-step
-        # deploy applies per-target Gateway/HTTPRoute + InferencePool/EPP + RBAC
-        # (incl. cluster-scoped *-epp-auth ClusterRole/ClusterRoleBinding) that
-        # _undeploy_multi_step keys off ``helm_release``. If a later step fails
-        # (e.g. _wait_for_gateway_address timeout) and the row still had
-        # helm_release=None, undeploy would be a no-op and those resources would
-        # leak. Persisting up front keeps undeploy able to reach them; every
-        # apply is idempotent so a re-deploy stays safe.
-        self._write(deploy, lock, helm_release=release)
-
+        opts = deploy.helm_values if isinstance(deploy.helm_values, dict) else {}
         try:
-            if deploy.proxy_type == "envoy-ai-gateway":
-                proxy_url = self._deploy_envoy_ai_gateway(
-                    deploy, target, cluster, release, namespace, context, on_status,
+            bnk_target = str(opts.get("bnk_version_target") or "auto")
+            caps = resolve_bnk_version_capabilities(self.db, cluster, bnk_target)
+            if not caps["supports_aigateway"]:
+                raise RuntimeError(
+                    f"F5 AI Gateway requires F5 BNK 2.4+ (target/cluster resolved to BNK {caps['resolved_version'] or '<2.4'})."
                 )
-                applied_values = self._build_values(deploy, target)
-                routing_info = {"epp": f"Gateway API Inference Extension EPP {GIE_EPP_IMAGE.rsplit(':', 1)[-1]} (approximate prefix cache)"}
-            elif deploy.proxy_type == "llm-d-router":
-                # Rows created by earlier Forge versions carry the retired GIE chart.
-                if deploy.helm_chart in _LEGACY_LLM_D_ROUTER_CHARTS:
-                    self._write(deploy, lock, helm_chart=LLM_D_ROUTER_CHART, helm_version=LLM_D_ROUTER_VERSION)
-                # llm-d-router re-derives values at install time (discovered KV-events
-                # port + pod selector), so the per-type method returns the dict it
-                # actually applied for the stored snapshot.
-                proxy_url, applied_values, routing_info = self._deploy_llm_d_router(
-                    deploy, target, cluster, release, namespace, context, on_status,
-                )
-            else:  # pragma: no cover — guarded by _MULTI_STEP_PROXY_TYPES
-                raise BadRequestError(f"Unknown multi-step proxy type: {deploy.proxy_type}")
 
-            # Reachable from the external load generator on the fixed NodePort.
-            in_cluster_url, external_url = self._node_port_urls(
-                cluster, PROXY_NODE_PORTS[deploy.proxy_type], on_status,
-            )
-            proxy_url = in_cluster_url or proxy_url
+            url = str(opts.get("proxy_url") or "").strip() or None
+            aigw_name = str(opts.get("aigateway_name") or "").strip() or None
+            aigw_ns = target.llm_namespace or "default"
+            gw_name: str | None = opts.get("gateway_name")
+            gw_ns: str | None = opts.get("gateway_namespace")
+
+            if not url:
+                api_client = KubernetesService(self.db).load_kubeconfig(cluster)
+                custom = k8s_client.CustomObjectsApi(api_client)
+                aigws = _safe_list_all_custom(custom, group="k8s.f5.com", version="v1", plural="aigateways")
+                if not aigws:
+                    raise RuntimeError("No F5 AIGateway CR (aigateways.k8s.f5.com/v1) found on this cluster")
+                matched_aigw = None
+                for item in aigws:
+                    m = item.get("metadata") or {}
+                    if aigw_name and m.get("name") == aigw_name:
+                        matched_aigw = item
+                        break
+                    if not aigw_name and m.get("namespace") == target.llm_namespace:
+                        matched_aigw = item
+                        break
+                matched_aigw = matched_aigw or aigws[0]
+                aigw_meta = matched_aigw.get("metadata") or {}
+                aigw_name = str(aigw_meta.get("name") or "")
+                aigw_ns = str(aigw_meta.get("namespace") or "default")
+                gw_ref = ((matched_aigw.get("spec") or {}).get("gatewayRef")) or {}
+                if isinstance(gw_ref, dict) and gw_ref.get("name"):
+                    gw_name = gw_name or str(gw_ref.get("name"))
+                    gw_ns = gw_ns or str(gw_ref.get("namespace") or aigw_ns)
+                gw = self._find_bnk_gateway(
+                    api_client,
+                    route_namespace=aigw_ns,
+                    gateway_name=gw_name,
+                    gateway_namespace=gw_ns,
+                )
+                scheme = gw["scheme"]
+                url = f"{scheme}://{gw['vip']}:{gw['port']}"
+                gw_name = gw["name"]
+                gw_ns = gw["namespace"]
+            else:
+                scheme = "https" if url.startswith("https://") else "http"
+
+            raw_vk = str(opts.get("virtual_key") or "").strip()
+            raw_auth = str(opts.get("auth_header") or "").strip()
+            pre_enc = opts.get("auth_header_encrypted")
+            if raw_vk and not raw_auth:
+                raw_auth = raw_vk if raw_vk.lower().startswith("bearer ") else f"Bearer {raw_vk}"
+
+            vk_secret = opts.get("virtual_key_secret") if isinstance(opts.get("virtual_key_secret"), dict) else None
+            info: dict[str, Any] = {
+                "epp": f"F5 AI Gateway ({aigw_ns}/{aigw_name})" if aigw_name else "F5 AI Gateway",
+                "aigateway_name": aigw_name,
+                "aigateway_namespace": aigw_ns,
+                "gateway_name": gw_name,
+                "gateway_namespace": gw_ns,
+                "virtual_key_configured": bool(raw_auth or pre_enc or vk_secret),
+                "bnk_version": caps.get("resolved_version"),
+            }
+            if opts.get("host_header") or opts.get("hostname"):
+                info["host_header"] = str(opts.get("host_header") or opts.get("hostname"))
+            if vk_secret:
+                info["virtual_key_secret"] = {
+                    k: str(vk_secret[k]) for k in ("name", "namespace", "key") if vk_secret.get(k)
+                }
+            if raw_auth:
+                info["auth_header_encrypted"] = encrypt_value(raw_auth)
+                info["has_auth_header"] = True
+            elif pre_enc:
+                info["auth_header_encrypted"] = pre_enc
+                info["has_auth_header"] = True
+            if scheme == "https":
+                info["tls"] = True
+
+            safe_opts = {k: v for k, v in opts.items() if k not in ("virtual_key", "auth_header", "auth_header_encrypted")}
             self._write(
                 deploy,
                 lock,
-                proxy_url=proxy_url,
-                external_url=external_url,
-                helm_release=release,
-                helm_values=applied_values,
-                routing_info=routing_info,
+                proxy_url=url,
+                external_url=opts.get("external_url") or url,
+                helm_values=safe_opts or None,
+                routing_info=info,
                 status=ProxyDeploymentStatus.READY,
-                status_message="Deployed successfully",
+                status_message="Bound F5 AI Gateway route",
                 deployed_at=datetime.now(UTC),
             )
-            self._emit(on_status, f"Deploy complete: {proxy_url}")
+            self._emit(on_status, f"Bound F5 AI Gateway: {url}")
+            return deploy
+        except Exception as exc:
+            safe_opts = {k: v for k, v in opts.items() if k not in ("virtual_key", "auth_header")}
+            self._write(
+                deploy,
+                lock,
+                helm_values=safe_opts or None,
+                status=ProxyDeploymentStatus.FAILED,
+                status_message=f"Deploy failed: {exc}",
+            )
+            self._emit(on_status, f"Deploy failed: {exc}")
             return deploy
 
-        except ValueError as exc:
-            self._write(
-                deploy, lock,
-                status=ProxyDeploymentStatus.FAILED,
-                status_message=f"Helm install error: {exc}",
-            )
-            self._emit(on_status, f"Deploy FAILED (user error): {exc}")
-            raise
-        except Exception as exc:
-            self._write(
-                deploy, lock,
-                status=ProxyDeploymentStatus.FAILED,
-                status_message=f"Helm install error: {exc}",
-            )
-            self._emit(on_status, f"Deploy FAILED: {exc}")
-            raise
+    def _undeploy_f5_aigateway(
+        self,
+        deploy: ProxyDeployment,
+        target: BenchmarkTarget,  # noqa: ARG002
+        cluster: Any,  # noqa: ARG002
+        lock: EntityLock | None,
+        on_status: Any,
+    ) -> ProxyDeployment:
+        """Detach F5 AI Gateway binding without deleting shared customer AIGateway CRs."""
+        self._write(
+            deploy,
+            lock,
+            status=ProxyDeploymentStatus.UNINSTALLED,
+            status_message="Detached F5 AI Gateway binding",
+            proxy_url=None,
+            external_url=None,
+            routing_info=None,
+            deployed_at=None,
+        )
+        self._emit(on_status, "Detached F5 AI Gateway binding")
+        return deploy
 
-    def _release_exists(self, cluster_id: int, release: str, namespace: str, context: str | None) -> bool:
-        """True if a helm release already exists (used to skip singleton control-plane installs).
+    # ------------------------------------------------------------------
+    # 4. Direct K8s Service Baseline (direct)
+    # ------------------------------------------------------------------
 
-        Distinguishes a genuine "release absent" (ReleaseNotFoundError) from a
-        transient backend failure (API-server unreachable, auth expiry, helm
-        timeout). A transient error must NOT be reported as "absent" — that would
-        let _ensure_singleton_release re-run ``helm upgrade --install`` over a
-        shared control plane someone else owns. Only not-found → False; any other
-        error propagates so the deploy fails loudly instead of clobbering.
-        """
+    def _deploy_direct(
+        self,
+        deploy: ProxyDeployment,
+        target: BenchmarkTarget,
+        lock: EntityLock | None,
+        on_status: Any,
+    ) -> ProxyDeployment:
+        """Register zero-Helm Direct K8s Service Baseline (`http://{svc}.{ns}.svc.cluster.local:{port}`)."""
         try:
-            self.helm.get_release(cluster_id, release, namespace, context=context)
-            return True
-        except ReleaseNotFoundError:
-            return False
+            ns = _route_namespace(target)
+            svc_name = _backend_svc_name(target)
+            svc_port = _backend_svc_port(target)
+            scheme = "https" if target.llm_base_url.startswith("https://") or svc_port in (443, 8443) else "http"
+            direct_url = f"{scheme}://{svc_name}.{ns}.svc.cluster.local:{svc_port}"
+        except BadRequestError:
+            direct_url = target.llm_base_url
+            scheme = "https" if direct_url.startswith("https://") else "http"
 
-    def _ensure_singleton_release(
-        self,
-        *,
-        cluster_id: int,
-        release: str,
-        chart: str,
-        namespace: str,
-        values: dict,
-        version: str,
-        context: str | None,
-        on_status: Any,
-        label: str,
-    ) -> None:
-        """Install a cluster-wide singleton helm release only if it does not exist.
-
-        Reusing (rather than re-installing) an existing control plane avoids helm
-        ownership collisions with a release the user/operator already created, and
-        preserves whatever configuration that control plane was installed with.
-        """
-        if self._release_exists(cluster_id, release, namespace, context):
-            self._emit(on_status, f"{label}: '{release}' already present — reusing")
-            return
-        self._emit(on_status, f"{label}: installing '{release}' ({version})")
-        self._install_with_repo(
-            on_status,
-            cluster_id=cluster_id,
-            release_name=release,
-            chart=chart,
-            namespace=namespace,
-            values=values,
-            version=version,
-            create_namespace=True,
-            wait=True,
-            timeout="5m",
-            context=context,
-            disable_openapi_validation=True,
-        )
-
-    def _deploy_envoy_ai_gateway(
-        self,
-        deploy: ProxyDeployment,
-        target: BenchmarkTarget,
-        cluster: Any,
-        release: str,
-        namespace: str,
-        context: str | None,
-        on_status: Any,
-    ) -> str:
-        """Install Envoy AI Gateway control plane + per-target prefix-cache data plane.
-
-        Control plane (cluster-wide singletons, installed only if absent):
-          1. Envoy Gateway base (with AI Gateway extension-manager wiring) — shared
-             release ``eg`` in ``envoy-gateway-system``.
-          2. AI Gateway CRDs.
-          3. AI Gateway controller.
-
-        Per-target data plane (one set per benchmark target):
-          4. GIE CRDs (kubectl) so the InferencePool/InferenceObjective CRs validate.
-          5. InferencePool + EPP (approximate prefix-cache scorer) selecting the
-             target's vLLM pods.
-          6. Gateway + HTTPRoute backing the InferencePool. Wait for the Gateway's
-             data-plane address, then return its reachable URL.
-        """
-        # The control plane (Envoy Gateway base + AI Gateway CRDs + controller) is
-        # a cluster-wide singleton. Install each component only if absent so repeat
-        # deploys (and clusters where the operator pre-installed it) reuse the
-        # existing control plane instead of colliding with its owned resources.
-        self._ensure_singleton_release(
-            cluster_id=target.cluster_id, release=ENVOY_GATEWAY_RELEASE,
-            chart=ENVOY_GATEWAY_CHART, namespace=ENVOY_GATEWAY_NAMESPACE,
-            values=_envoy_gateway_base_values(), version=ENVOY_GATEWAY_VERSION,
-            context=context, on_status=on_status, label="[1/6] Envoy Gateway base",
-        )
-        self._ensure_singleton_release(
-            cluster_id=target.cluster_id, release=AI_GATEWAY_CRDS_RELEASE,
-            chart=AI_GATEWAY_CRDS_CHART, namespace=AI_GATEWAY_NAMESPACE,
-            values={}, version=AI_GATEWAY_CRDS_VERSION,
-            context=context, on_status=on_status, label="[2/6] AI Gateway CRDs",
-        )
-        self._ensure_singleton_release(
-            cluster_id=target.cluster_id, release=AI_GATEWAY_CONTROLLER_RELEASE,
-            chart=deploy.helm_chart or AI_GATEWAY_CONTROLLER_CHART,
-            namespace=AI_GATEWAY_NAMESPACE, values=self._build_values(deploy, target),
-            version=deploy.helm_version or AI_GATEWAY_CONTROLLER_VERSION,
-            context=context, on_status=on_status, label="[3/6] AI Gateway controller",
-        )
-
-        # Per-target data plane: GIE CRDs + InferencePool/EPP + Gateway/HTTPRoute.
-        pool_namespace = target.llm_namespace or "default"
-        gw_namespace = target.proxy_namespace or "perf-proxies"
-        # The pool selects pods, so it needs the Service's selector and the pod
-        # port behind it (e.g. Service 80 -> vLLM 8000), not the Service port.
-        routing = self._discover_target_routing(cluster, target, pool_namespace, on_status)
-        epp_manifest = _build_inference_epp_manifest(
-            release, pool_namespace, routing.match_labels, routing.pod_port or _svc_port(target.llm_base_url),
-        )
-        gateway_manifest = _build_gaie_gateway_manifest(release, gw_namespace, pool_namespace)
-
-        with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-            # Apply GIE CRDs ONLY IF ABSENT and never force-overwrite — the CRD is
-            # cluster-scoped and shared with F5 BNK's f5-epp (pinned to its own GIE
-            # version). Re-applying/force could downgrade it and crashloop f5-epp.
-            if _gie_crds_present(kubeconfig_path, context=context):
-                self._emit(on_status, "[4/6] GIE InferencePool CRD already present — reusing (not touching shared CRD)")
-            else:
-                self._emit(on_status, f"[4/6] Applying GIE CRDs ({GIE_CRD_VERSION})")
-                _kubectl_apply_url(kubeconfig_path, GIE_CRD_MANIFEST_URL, context=context, force_conflicts=False)
-
-            self._emit(on_status, f"[5/6] Applying InferencePool + EPP (release={release})")
-            _kubectl_apply(kubeconfig_path, epp_manifest, context=context)
-
-            self._emit(on_status, f"[6/6] Applying Gateway + HTTPRoute for {release}")
-            _kubectl_apply(kubeconfig_path, gateway_manifest, context=context)
-
-            address = _wait_for_gateway_address(
-                kubeconfig_path, gw_namespace, release, timeout_sec=120, context=context,
-            )
-
-        if not address:
-            raise RuntimeError(
-                f"AI Gateway '{release}' programmed but no data-plane "
-                f"address materialized within 120s",
-            )
-        proxy_url = f"http://{address}:{PROXY_LISTEN_PORT}"
-        self._emit(on_status, f"AI Gateway data-plane reachable at {proxy_url}")
-        return proxy_url
-
-    def _deploy_llm_d_router(
-        self,
-        deploy: ProxyDeployment,
-        target: BenchmarkTarget,
-        cluster: Any,
-        release: str,
-        namespace: str,
-        context: str | None,
-        on_status: Any,
-    ) -> tuple[str, dict, dict]:
-        """Install llm-d-router (precise prefix-cache) for a target.
-
-        Uses **agentgateway** as the inference gateway (not Envoy AI Gateway), so it
-        shares ZERO gateway infra with envoy-ai-gateway.
-
-        Control plane (cluster-wide singletons, installed only if absent):
-          1. agentgateway CRDs + controller (``inferenceExtension.enabled=true``) in
-             ``agentgateway-system``. Provides the ``agentgateway`` GatewayClass and the
-             InferencePool reconciler. The ``agentgateway.dev`` CRD group is isolated —
-             installing it never touches the cluster-scoped core Gateway API / GIE CRDs
-             that F5 BNK shares (BNK is pinned to the installed versions). We rely on
-             whatever Gateway API version is already on the cluster.
-
-        Per-target data plane:
-          2. GIE InferencePool CRDs — applied ONLY IF ABSENT (never bumped, to protect
-             BNK's shared CRD).
-          3. Read the target's Service and pods (selector, pod port, served model, KV
-             events, simulator) and probe its render endpoint, then helm-install the
-             llm-d-router-gateway chart (EPP + InferencePool) into the model-server
-             namespace.
-          4. agentgateway Gateway + HTTPRoute backing the InferencePool, with an
-             AgentgatewayParameters pinning the NodePort data-plane Service. Wait for
-             the Gateway address, return its URL.
-
-        Returns:
-            (proxy_url, applied_values, routing_info) — the values actually applied and
-            what the EPP routes on (shown on the proxy, read back by undeploy).
-        """
-        # 1. agentgateway control plane (cluster-wide singletons): its own CRDs +
-        #    the controller with the GIE inference extension enabled. Both installed
-        #    only if absent so repeat/other-target deploys reuse them.
-        self._ensure_singleton_release(
-            cluster_id=target.cluster_id, release=AGENTGATEWAY_CRDS_RELEASE,
-            chart=AGENTGATEWAY_CRDS_CHART, namespace=AGENTGATEWAY_NAMESPACE,
-            values={}, version=AGENTGATEWAY_VERSION,
-            context=context, on_status=on_status, label="[1/4] agentgateway CRDs",
-        )
-        self._ensure_singleton_release(
-            cluster_id=target.cluster_id, release=AGENTGATEWAY_RELEASE,
-            chart=AGENTGATEWAY_CHART, namespace=AGENTGATEWAY_NAMESPACE,
-            values={"inferenceExtension": {"enabled": True}}, version=AGENTGATEWAY_VERSION,
-            context=context, on_status=on_status, label="[1/4] agentgateway controller",
-        )
-
-        pool_namespace = target.llm_namespace or "default"
-        gw_namespace = target.proxy_namespace or "perf-proxies"
-        svc_name = _svc_name(target.llm_base_url)
-        svc_port = _svc_port(target.llm_base_url)
-
-        routing = self._discover_target_routing(cluster, target, pool_namespace, on_status)
-        target_port = routing.pod_port or svc_port
-        model = routing.served_model or target.llm_model
-        info: dict = {
-            "epp": f"llm-d-router {LLM_D_ROUTER_VERSION} (precise prefix cache)",
-            "model_server": "llm-d inference simulator" if routing.simulator else "vLLM",
+        info: dict[str, Any] = {
+            "epp": "none (Direct K8s Service ClusterIP baseline)",
+            "direct": True,
         }
-
-        with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-            # GIE InferencePool CRD: apply ONLY IF ABSENT. The CRD is cluster-scoped and
-            # shared with F5 BNK (pinned to the installed version) — re-applying could
-            # mutate it, so we never touch it when it's already present.
-            if _gie_crds_present(kubeconfig_path, context=context):
-                self._emit(on_status, "[2/4] GIE InferencePool CRD already present — reusing (not bumping shared CRD)")
-            else:
-                self._emit(on_status, f"[2/4] Applying GIE CRDs ({GIE_CRD_VERSION})")
-                _kubectl_apply_url(kubeconfig_path, GIE_CRD_MANIFEST_URL, context=context, force_conflicts=False)
-            render = _render_endpoint_available(
-                kubeconfig_path, pool_namespace, svc_name, svc_port, model, context=context,
-            )
-
-        render_url = f"http://{svc_name}.{pool_namespace}:{svc_port}" if render else None
-        info["tokens"] = (
-            f"vLLM render ({render_url})" if render_url
-            else "estimate (the model server has no /v1/chat/completions/render)"
+        if scheme == "https":
+            info["tls"] = True
+        self._write(
+            deploy,
+            lock,
+            helm_release=None,
+            proxy_url=direct_url,
+            external_url=None,
+            routing_info=info,
+            status=ProxyDeploymentStatus.READY,
+            status_message="Direct K8s Service baseline ready",
+            deployed_at=datetime.now(UTC),
         )
+        self._emit(on_status, f"Direct K8s Service baseline ready: {direct_url}")
+        return deploy
 
-        # KV-cache events: the EPP connects to each model-server pod.
-        kv_port = routing.kv_port or LLM_D_ROUTER_DEFAULT_KV_EVENTS_PORT
-        if routing.kv_port:
-            info["kv_events"] = f"per pod, EPP connects to :{kv_port}"
-        else:
-            info["kv_events"] = (
-                f"per pod on default :{kv_port}; no KV-events port found on the target pods"
+    # ------------------------------------------------------------------
+    # 5. Attach Existing Proxy URL / K8s Service (external)
+    # ------------------------------------------------------------------
+
+    def _deploy_external(
+        self,
+        deploy: ProxyDeployment,
+        target: BenchmarkTarget,
+        cluster: Any,
+        lock: EntityLock | None,
+        on_status: Any,
+    ) -> ProxyDeployment:
+        """Attach an existing cluster Service or external proxy URL as a comparator arm."""
+        from core.encryption import encrypt_value
+
+        opts = deploy.helm_values if isinstance(deploy.helm_values, dict) else {}
+        try:
+            url = str(opts.get("proxy_url") or deploy.proxy_url or "").strip() or None
+            ext_url = str(opts.get("external_url") or deploy.external_url or "").strip() or None
+            svc_name = str(opts.get("service_name") or "").strip() or None
+            svc_ns = str(opts.get("service_namespace") or target.proxy_namespace or target.llm_namespace or "default").strip()
+            svc_port = opts.get("service_port")
+
+            if not url and svc_name:
+                port_int = int(svc_port) if svc_port else 80
+                if not svc_port:
+                    try:
+                        api_client = KubernetesService(self.db).load_kubeconfig(cluster)
+                        core = k8s_client.CoreV1Api(api_client)
+                        svc_obj = core.read_namespaced_service(svc_name, svc_ns, _request_timeout=8)
+                        ports = svc_obj.spec.ports or []
+                        if ports:
+                            port_int = int(ports[0].port)
+                    except Exception:
+                        port_int = 80
+                scheme = "https" if port_int in (443, 8443) else "http"
+                url = f"{scheme}://{svc_name}.{svc_ns}.svc.cluster.local:{port_int}"
+
+            if not url and ext_url:
+                url = ext_url
+            if not url:
+                raise RuntimeError("Attach Existing Proxy requires either proxy_url/external_url or service_name")
+
+            ext_type = str(opts.get("external_type") or "custom").strip().lower()
+            custom_label = str(opts.get("custom_label") or ext_type).strip()
+            raw_vk = str(opts.get("virtual_key") or "").strip()
+            raw_auth = str(opts.get("auth_header") or "").strip()
+            pre_enc = opts.get("auth_header_encrypted")
+            if raw_vk and not raw_auth:
+                raw_auth = raw_vk if raw_vk.lower().startswith("bearer ") else f"Bearer {raw_vk}"
+            vk_secret = opts.get("virtual_key_secret") if isinstance(opts.get("virtual_key_secret"), dict) else None
+
+            info: dict[str, Any] = {
+                "epp": f"External proxy ({custom_label})",
+                "is_external": True,
+                "external_type": ext_type,
+                "custom_label": custom_label,
+            }
+            if svc_name:
+                info["service_name"] = svc_name
+                info["service_namespace"] = svc_ns
+            if opts.get("host_header") or opts.get("hostname"):
+                info["host_header"] = str(opts.get("host_header") or opts.get("hostname"))
+            if vk_secret:
+                info["virtual_key_secret"] = {
+                    k: str(vk_secret[k]) for k in ("name", "namespace", "key") if vk_secret.get(k)
+                }
+            if raw_auth:
+                info["auth_header_encrypted"] = encrypt_value(raw_auth)
+                info["has_auth_header"] = True
+            elif pre_enc:
+                info["auth_header_encrypted"] = pre_enc
+                info["has_auth_header"] = True
+            if url.startswith("https://"):
+                info["tls"] = True
+
+            safe_opts = {k: v for k, v in opts.items() if k not in ("virtual_key", "auth_header", "auth_header_encrypted")}
+            self._write(
+                deploy,
+                lock,
+                helm_release=None,
+                helm_values=safe_opts or None,
+                proxy_url=url,
+                external_url=ext_url or url,
+                routing_info=info,
+                status=ProxyDeploymentStatus.READY,
+                status_message=f"Attached existing proxy ({custom_label})",
+                deployed_at=datetime.now(UTC),
             )
-        for key in ("tokens", "kv_events"):
-            self._emit(on_status, f"[llm-d-router] {key.replace('_', ' ')}: {info[key]}")
-
-        values = _build_llm_d_router_values(
-            model_name=model,
-            target_port=target_port,
-            match_labels=routing.match_labels,
-            kv_events_port=kv_port,
-            render_url=render_url,
-        )
-        gateway_manifest = _build_agentgateway_manifest(release, gw_namespace, pool_namespace)
-        chart = deploy.helm_chart or LLM_D_ROUTER_CHART
-        version = deploy.helm_version or LLM_D_ROUTER_VERSION
-
-        # 3. Install the router chart (EPP + InferencePool) as the per-target release,
-        #    into the model-server namespace so the pool selector resolves locally and
-        #    the HTTPRoute's InferencePool backendRef is in-ns.
-        self._emit(on_status, f"[3/4] Installing {chart}:{version}: release={release} ns={pool_namespace}")
-        self._install_with_repo(
-            on_status,
-            cluster_id=target.cluster_id,
-            release_name=release,
-            chart=chart,
-            namespace=pool_namespace,
-            values=values,
-            version=version,
-            create_namespace=True,
-            wait=True,
-            timeout="5m",
-            context=context,
-            disable_openapi_validation=True,
-        )
-
-        with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-            self._emit(on_status, f"[4/4] Applying Gateway + HTTPRoute for {release}")
-            _kubectl_apply(kubeconfig_path, gateway_manifest, context=context)
-            address = _wait_for_gateway_address(
-                kubeconfig_path, gw_namespace, release, timeout_sec=120, context=context,
+            self._emit(on_status, f"Attached existing proxy ({custom_label}): {url}")
+            return deploy
+        except Exception as exc:
+            safe_opts = {k: v for k, v in opts.items() if k not in ("virtual_key", "auth_header")}
+            self._write(
+                deploy,
+                lock,
+                helm_values=safe_opts or None,
+                status=ProxyDeploymentStatus.FAILED,
+                status_message=f"Attach failed: {exc}",
             )
-
-        if not address:
-            raise RuntimeError(
-                f"llm-d-router Gateway '{release}' programmed but no data-plane "
-                f"address materialized within 120s",
-            )
-        proxy_url = f"http://{address}:{PROXY_LISTEN_PORT}"
-        self._emit(on_status, f"llm-d-router data-plane reachable at {proxy_url}")
-        return proxy_url, values, info
+            self._emit(on_status, f"Attach failed: {exc}")
+            return deploy
 
     def _discover_target_routing(
         self,
@@ -1302,117 +1116,6 @@ class ProxyDeployService:
 
         return TargetRouting(match_labels, kv_port, hf_model, pod_port, served_model, simulator)
 
-    def _undeploy_multi_step(
-        self,
-        deploy: ProxyDeployment,
-        target: BenchmarkTarget,
-        cluster: Any,
-        lock: EntityLock | None,
-        on_status: Any,
-    ) -> ProxyDeployment:
-        """Reverse a multi-step install: per-target data plane only.
-
-        Shared infrastructure (Envoy Gateway base release ``eg``, AI Gateway CRDs
-        ``aieg-crd``, AI Gateway controller ``aieg``, GatewayClass ``eg``, GIE CRDs)
-        is a cluster-wide singleton and is NEVER uninstalled here — other deploys
-        depend on it.
-        """
-        context = cluster.context
-        release = deploy.helm_release
-        self._emit(on_status, f"Uninstalling multi-step proxy: release={release}")
-        self._write(
-            deploy, lock,
-            status=ProxyDeploymentStatus.UNINSTALLING,
-            status_message="Helm uninstall in progress",
-        )
-
-        try:
-            if deploy.proxy_type == "envoy-ai-gateway" and release:
-                # Delete only the per-target data plane (Gateway/HTTPRoute +
-                # InferencePool/EPP and its RBAC). The control plane singletons
-                # (eg / aieg-crd / aieg) are preserved.
-                pool_namespace = target.llm_namespace or "default"
-                gw_namespace = target.proxy_namespace or "perf-proxies"
-                with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-                    # Namespaced resources.
-                    for resource, ns in (
-                        (f"clienttrafficpolicy/{release}-long-streams", gw_namespace),
-                        (f"backendtrafficpolicy/{release}-long-streams-backend", pool_namespace),
-                        (f"httproute/{release}", pool_namespace),
-                        (f"gateway/{release}", gw_namespace),
-                        (f"envoyproxy.gateway.envoyproxy.io/{release}", gw_namespace),
-                        (f"inferencepool.inference.networking.k8s.io/{release}", pool_namespace),
-                        (f"inferenceobjective/{release}", pool_namespace),
-                        (f"deployment/{release}-epp", pool_namespace),
-                        (f"service/{release}-epp", pool_namespace),
-                        (f"serviceaccount/{release}-epp", pool_namespace),
-                        (f"configmap/{release}-epp-config", pool_namespace),
-                        (f"role/{release}-epp-pod-read", pool_namespace),
-                        (f"rolebinding/{release}-epp-pod-read", pool_namespace),
-                    ):
-                        _kubectl_delete(
-                            kubeconfig_path, resource, ns,
-                            ignore_missing=True, context=context,
-                        )
-                    # Cluster-scoped resources (no namespace; release-prefixed names).
-                    for resource in (
-                        f"clusterrole/{release}-epp-auth",
-                        f"clusterrolebinding/{release}-epp-auth",
-                    ):
-                        _kubectl_delete_cluster_scoped(
-                            kubeconfig_path, resource,
-                            ignore_missing=True, context=context,
-                        )
-
-            elif deploy.proxy_type == "llm-d-router" and release:
-                # Delete only the per-target agentgateway data plane we applied via
-                # kubectl (HTTPRoute + Gateway + AgentgatewayParameters). The EPP +
-                # InferencePool + RBAC are owned by the helm release (llm-d-router-gateway
-                # chart) and removed by helm uninstall below. The shared agentgateway
-                # control plane (agentgateway-crds / agentgateway) + GatewayClass + GIE
-                # CRDs are cluster-wide singletons and preserved.
-                pool_namespace = target.llm_namespace or "default"
-                gw_namespace = target.proxy_namespace or "perf-proxies"
-                with kubeconfig_for_cluster(cluster, self.db) as kubeconfig_path:
-                    for resource, ns in (
-                        (f"httproute/{release}", pool_namespace),
-                        (f"gateway/{release}", gw_namespace),
-                        (f"agentgatewayparameters.{AGENTGATEWAY_PARAMS_GROUP}/{release}", gw_namespace),
-                    ):
-                        _kubectl_delete(
-                            kubeconfig_path, resource, ns,
-                            ignore_missing=True, context=context,
-                        )
-                self._uninstall_release(
-                    cluster_id=target.cluster_id,
-                    release_name=release,
-                    namespace=pool_namespace,
-                    wait=True,
-                    timeout="5m",
-                    context=context,
-                )
-
-            self._write(
-                deploy, lock,
-                status=ProxyDeploymentStatus.UNINSTALLED,
-                status_message="Uninstalled successfully",
-                proxy_url=None,
-                external_url=None,
-                routing_info=None,
-                deployed_at=None,
-            )
-            self._emit(on_status, "Uninstall complete")
-            return deploy
-
-        except Exception as exc:
-            self._write(
-                deploy, lock,
-                status=ProxyDeploymentStatus.FAILED,
-                status_message=f"Helm uninstall error: {exc}",
-            )
-            self._emit(on_status, f"Uninstall FAILED: {exc}")
-            raise
-
     def _write(
         self,
         deploy: ProxyDeployment,
@@ -1445,130 +1148,6 @@ class ProxyDeployService:
         if not cluster:
             raise NotFoundError("kubernetes_cluster", cluster_id)
         return cluster
-
-    # ------------------------------------------------------------------
-    # Values generation — one method per proxy type
-    # ------------------------------------------------------------------
-
-    def _build_values(self, deploy: ProxyDeployment, target: BenchmarkTarget) -> dict:
-        """Build Helm values dict for the given proxy type.
-
-        Merges the per-type template with any user-supplied ``helm_values``
-        overrides stored on the ProxyDeployment row.
-        """
-        builder = {
-            "envoy": self._values_envoy,
-            "nginx": self._values_nginx,
-            "haproxy": self._values_haproxy,
-            "envoy-ai-gateway": self._values_envoy_ai_gateway,
-            "llm-d-router": self._values_llm_d_router,
-        }.get(deploy.proxy_type)
-
-        if not builder:
-            raise BadRequestError(f"Unknown proxy type: {deploy.proxy_type}")
-
-        base = builder(deploy, target)
-
-        # Merge user overrides (shallow — user values win)
-        if deploy.helm_values:
-            base = _deep_merge(base, deploy.helm_values)
-
-        return base
-
-    def _values_envoy(self, deploy: ProxyDeployment, target: BenchmarkTarget) -> dict:
-        """Envoy Gateway Helm values.
-
-        The upstream ``envoyproxy/gateway-helm`` chart ONLY deploys the
-        controller — it has no values keys for ``Gateway`` or ``HTTPRoute``
-        resources.  Those are applied separately in ``_post_install_envoy()``
-        as raw Gateway API CRDs after Helm install completes.
-
-        Each release gets its own controller name, so it reconciles only its own
-        GatewayClass and leaves alone the shared ``eg`` controller that
-        envoy-ai-gateway installs (and any other envoy target's).
-        """
-        release = deploy.helm_release or _safe_release_name(deploy.proxy_type, target.name)
-        return {"config": {"envoyGateway": {"gateway": {"controllerName": _envoy_controller_name(release)}}}}
-
-    def _values_nginx(self, deploy: ProxyDeployment, target: BenchmarkTarget) -> dict:
-        """NGINX Ingress Controller Helm values.
-
-        Configures a TCP proxy on ``PROXY_LISTEN_PORT`` forwarding to
-        the target LLM service.
-        """
-        upstream = f"{_route_namespace(target)}/{_backend_svc_name(target)}:{_backend_svc_port(target)}"
-        return {
-            "controller": {
-                "service": {
-                    "type": "NodePort",
-                    "nodePorts": {"tcp": {str(PROXY_LISTEN_PORT): PROXY_NODE_PORTS["nginx"]}},
-                },
-                "config": {
-                    "proxy-connect-timeout": "60",
-                    "proxy-read-timeout": "120",
-                    "proxy-send-timeout": "120",
-                },
-            },
-            "tcp": {
-                str(PROXY_LISTEN_PORT): upstream,
-            },
-        }
-
-    def _values_haproxy(self, deploy: ProxyDeployment, target: BenchmarkTarget) -> dict:
-        """HAProxy Helm values.
-
-        Configures a frontend/backend pair proxying to the LLM service.
-        """
-        backend_server = f"{_backend_svc_name(target)}.{_route_namespace(target)}.svc.cluster.local"
-        backend_port = _backend_svc_port(target)
-        return {
-            "service": {
-                "type": "NodePort",
-                "ports": {
-                    "http": PROXY_LISTEN_PORT,
-                },
-                "nodePorts": {
-                    "http": PROXY_NODE_PORTS["haproxy"],
-                },
-            },
-            "containerPorts": {
-                "http": PROXY_LISTEN_PORT,
-            },
-            "config": (
-                f"frontend llm_proxy\n"
-                f"  bind *:{PROXY_LISTEN_PORT}\n"
-                f"  default_backend llm_backend\n"
-                f"\n"
-                f"backend llm_backend\n"
-                f"  server llm1 {backend_server}:{backend_port} check\n"
-            ),
-        }
-
-    def _values_envoy_ai_gateway(self, deploy: ProxyDeployment, target: BenchmarkTarget) -> dict:
-        """Envoy AI Gateway controller Helm values.
-
-        The ``ai-gateway-helm`` chart deploys the controller; routing to the
-        target's LLM endpoint is expressed through AIServiceBackend/AIGatewayRoute
-        CRs (applied out of band per the inference-pool example), not chart values.
-        The controller chart is installed with defaults here; callers can override
-        anything via the row's ``helm_values``.
-        """
-        return {}
-
-    def _values_llm_d_router(self, deploy: ProxyDeployment, target: BenchmarkTarget) -> dict:
-        """InferencePool chart values for the precise (KV-events) llm-d scheduler.
-
-        This is the SNAPSHOT form used by the generic ``_build_values`` path; the
-        real deploy (``_deploy_llm_d_router``) re-derives the KV-events port and pod
-        selector live from the cluster and applies those instead. Here we use the
-        default port and a best-effort ``{"app": <svc>}`` selector.
-        """
-        return _build_llm_d_router_values(
-            model_name=target.llm_model,
-            target_port=_svc_port(target.llm_base_url),
-            match_labels={"app": _svc_name(target.llm_base_url)},
-            kv_events_port=LLM_D_ROUTER_DEFAULT_KV_EVENTS_PORT,
-        )
 
     # ------------------------------------------------------------------
     # BNK manifest apply/delete — thin wrappers for ProxyMigrationService
@@ -1769,107 +1348,6 @@ def _backend_svc_port(target: "BenchmarkTarget") -> int:  # type: ignore[name-de
     return _svc_port(target.llm_base_url)
 
 
-# ---------------------------------------------------------------------------
-# Envoy Gateway API resource helpers
-# ---------------------------------------------------------------------------
-
-ENVOY_GATEWAY_CLASS_NAME = "eg"
-ENVOY_GATEWAY_CONTROLLER = "gateway.envoyproxy.io/gatewayclass-controller"
-
-
-def _envoy_controller_name(release: str) -> str:
-    """Controller name of an ``envoy`` proxy's own Envoy Gateway install."""
-    return f"gateway.envoyproxy.io/{release}"
-
-# AWS LB Controller annotations that configure an internal NLB for the envoy data-plane Service.
-# Applied to the EnvoyProxy CR (spec.provider.kubernetes.envoyService.annotations) when the
-# target opts in via tags["proxy_expose"] == "internal-nlb".  Subnet auto-discovery works
-# because awsbnkctl Slice-1 tags the data-path subnet with kubernetes.io/role/internal-elb.
-AWS_INTERNAL_NLB_ANNOTATIONS: dict[str, str] = {
-    "service.beta.kubernetes.io/aws-load-balancer-scheme": "internal",
-    "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip",
-    "service.beta.kubernetes.io/aws-load-balancer-type": "external",
-}
-
-
-def _envoy_proxy_doc(
-    release: str, namespace: str, expose_intent: str | None, node_port: int | None = None,
-) -> dict:
-    """EnvoyProxy that controls the data-plane Envoy Service type.
-
-    When ``expose_intent == "internal-nlb"``:
-      - ``envoyService.type`` is set to ``LoadBalancer``
-      - ``envoyService.annotations`` carries the AWS LB Controller annotations that
-        request an internal NLB (``AWS_INTERNAL_NLB_ANNOTATIONS``).  Confirmed
-        propagating in Envoy Gateway v1.7.1 via ``KubernetesServiceSpec.Annotations``
-        + controller ``Service()`` ``maps.Copy`` — no post-apply kubectl patch needed.
-
-    With a ``node_port`` (the default for Forge's benchmark proxies):
-      - ``envoyService.type`` is ``NodePort``, patched to the fixed ``node_port``
-        (``PROXY_NODE_PORTS``) on the listener port, so the external load
-        generator reaches it and the cluster firewall opens just that port.
-        The ClusterIP still exists for in-cluster agents.
-
-    Otherwise, or with ``expose_intent == "clusterip"``:
-      - ``envoyService.type`` is ``ClusterIP`` (in-cluster benchmarking only).
-      - No ``annotations`` key is emitted (avoids surprising empty-dict diffs on redeploy).
-
-    On bare-metal clusters with no LoadBalancer provider, the default LB-type
-    Envoy Service stays <pending> forever, so the Gateway never gets an address
-    (``Programmed=False``, ``AddressNotAssigned``). A ClusterIP service resolves
-    immediately — the Gateway reports its ClusterIP as the address, reachable for
-    in-cluster benchmarking. Mirrors the working ``eg-proxy-config`` EnvoyProxy
-    pattern on the target clusters.
-    """
-    if expose_intent == "internal-nlb":
-        envoy_service: dict = {
-            "type": "LoadBalancer",
-            "annotations": dict(AWS_INTERNAL_NLB_ANNOTATIONS),
-        }
-    elif node_port and expose_intent != "clusterip":
-        # Fixed NodePort on the listener port, so a load generator outside the
-        # cluster (the awsbnkctl jumphost) reaches it through one opened port.
-        # Strategic merge keys Service ports by ``port``. Envoy Gateway defaults the
-        # policy to Local, which drops traffic sent to a node without an Envoy pod.
-        envoy_service = {
-            "type": "NodePort",
-            "externalTrafficPolicy": "Cluster",
-            "patch": {
-                "type": "StrategicMerge",
-                "value": {"spec": {"ports": [{"port": PROXY_LISTEN_PORT, "nodePort": node_port}]}},
-            },
-        }
-    else:
-        envoy_service = {"type": "ClusterIP"}
-
-    return {
-        "apiVersion": "gateway.envoyproxy.io/v1alpha1",
-        "kind": "EnvoyProxy",
-        "metadata": {
-            "name": release,
-            "namespace": namespace,
-            "labels": {"app.kubernetes.io/managed-by": "bnk-forge"},
-        },
-        "spec": {
-            "provider": {
-                "type": "Kubernetes",
-                "kubernetes": {"envoyService": envoy_service},
-            },
-        },
-    }
-
-
-def _gateway_infrastructure_ref(release: str) -> dict:
-    """Gateway.spec.infrastructure that binds the Gateway to its ClusterIP EnvoyProxy."""
-    return {
-        "parametersRef": {
-            "group": "gateway.envoyproxy.io",
-            "kind": "EnvoyProxy",
-            "name": release,
-        },
-    }
-
-
 def _route_namespace(target: BenchmarkTarget) -> str:
     """Resolve the namespace the envoy HTTPRoute (and its backendRef) lives in.
 
@@ -1893,645 +1371,6 @@ def _route_namespace(target: BenchmarkTarget) -> str:
     """
     tags = target.tags if isinstance(target.tags, dict) else {}
     return tags.get("upstream_namespace") or target.llm_namespace or "default"
-
-
-def _build_envoy_dataplane_manifest(
-    release: str, gateway_namespace: str, target: BenchmarkTarget,
-) -> str:
-    """Render GatewayClass + Gateway + HTTPRoute as a single multi-doc YAML.
-
-    GatewayClass is cluster-scoped, named after the release and bound to that
-    release's own controller (see ``_values_envoy``).  Gateway lives in the
-    proxy namespace.  HTTPRoute lives in the route namespace
-    resolved by ``_route_namespace`` — ``tags["upstream_namespace"]`` when
-    provided, else the target's ``llm_namespace`` — so its namespace-LESS
-    backendRef is local and avoids needing a ReferenceGrant.
-    """
-    route_namespace = _route_namespace(target)
-    backend_name = _backend_svc_name(target)
-    backend_port = _backend_svc_port(target)
-
-    tags = target.tags if isinstance(target.tags, dict) else {}
-    expose_intent: str | None = tags.get("proxy_expose")
-
-    docs = [
-        {
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "GatewayClass",
-            "metadata": {"name": release},
-            "spec": {"controllerName": _envoy_controller_name(release)},
-        },
-        _envoy_proxy_doc(release, gateway_namespace, expose_intent, node_port=PROXY_NODE_PORTS["envoy"]),
-        {
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "Gateway",
-            "metadata": {
-                "name": release,
-                "namespace": gateway_namespace,
-                "labels": {"app.kubernetes.io/managed-by": "bnk-forge"},
-            },
-            "spec": {
-                "gatewayClassName": release,
-                "infrastructure": _gateway_infrastructure_ref(release),
-                "listeners": [{
-                    "name": "llm",
-                    "port": PROXY_LISTEN_PORT,
-                    "protocol": "HTTP",
-                    "allowedRoutes": {
-                        "namespaces": {"from": "All"},
-                    },
-                }],
-            },
-        },
-        {
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "HTTPRoute",
-            "metadata": {
-                "name": release,
-                "namespace": route_namespace,
-                "labels": {"app.kubernetes.io/managed-by": "bnk-forge"},
-            },
-            "spec": {
-                "parentRefs": [{
-                    "name": release,
-                    "namespace": gateway_namespace,
-                }],
-                "rules": [{
-                    "matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
-                    "backendRefs": [{
-                        "name": backend_name,
-                        "port": backend_port,
-                    }],
-                }],
-            },
-        },
-    ]
-    return "\n---\n".join(yaml.safe_dump(d, default_flow_style=False) for d in docs)
-
-
-def _envoy_gateway_base_values() -> dict:
-    """Minimal Envoy Gateway values for AI Gateway + InferencePool integration.
-
-    Inlined from ~/go/src/ai-gateway @ v0.6.0:
-      manifests/envoy-gateway-values.yaml (base AI Gateway extension-manager hooks)
-      + examples/inference-pool/envoy-gateway-values-addon.yaml (InferencePool
-        backendResources). We merge both so a single shared ``eg`` release serves
-        the envoy-ai-gateway control plane and its per-target InferencePool data plane.
-
-    The extensionManager service FQDN must match the AI Gateway controller Service
-    in ``envoy-ai-gateway-system``.
-    """
-    return {
-        "config": {
-            "envoyGateway": {
-                "gateway": {
-                    "controllerName": ENVOY_GATEWAY_CONTROLLER,
-                },
-                "logging": {"level": {"default": "info"}},
-                "provider": {"type": "Kubernetes"},
-                "extensionApis": {
-                    "enableEnvoyPatchPolicy": True,
-                    "enableBackend": True,
-                },
-                "extensionManager": {
-                    "hooks": {
-                        "xdsTranslator": {
-                            "translation": {
-                                "listener": {"includeAll": True},
-                                "route": {"includeAll": True},
-                                "cluster": {"includeAll": True},
-                                "secret": {"includeAll": True},
-                            },
-                            "post": ["Translation", "Cluster", "Route"],
-                        },
-                    },
-                    "service": {
-                        "fqdn": {
-                            "hostname": (
-                                f"{AI_GATEWAY_CONTROLLER_DEPLOYMENT}"
-                                f".{AI_GATEWAY_NAMESPACE}.svc.cluster.local"
-                            ),
-                            "port": 1063,
-                        },
-                    },
-                    # InferencePool backend support (inference-pool addon).
-                    "backendResources": [
-                        {
-                            "group": "inference.networking.k8s.io",
-                            "kind": "InferencePool",
-                            "version": "v1",
-                        },
-                    ],
-                },
-            },
-        },
-    }
-
-
-def _build_inference_epp_manifest(
-    release: str, pool_namespace: str, match_labels: dict[str, str], backend_port: int,
-) -> str:
-    """Render the per-target GAIE Endpoint Picker (EPP) data plane as multi-doc YAML.
-
-    Mirrors ~/go/src/ai-gateway/examples/inference-pool/base.yaml, parameterized by
-    the benchmark target. The EndpointPickerConfig keeps all three default scorers,
-    including ``prefix-cache-scorer`` — this is what enables APPROXIMATE prefix-cache
-    aware routing. Every resource is labeled ``app.kubernetes.io/managed-by: bnk-forge``.
-
-    Cluster-scoped resources (ClusterRole/ClusterRoleBinding) are prefixed with the
-    release name so concurrent per-target deploys never collide on a shared name.
-    """
-    managed_by = {"app.kubernetes.io/managed-by": "bnk-forge"}
-    epp_name = f"{release}-epp"
-    config_name = f"{release}-epp-config"
-
-    epp_config = (
-        "apiVersion: inference.networking.x-k8s.io/v1alpha1\n"
-        "kind: EndpointPickerConfig\n"
-        "plugins:\n"
-        "- type: queue-scorer\n"
-        "- type: kv-cache-utilization-scorer\n"
-        "- type: prefix-cache-scorer\n"
-        "schedulingProfiles:\n"
-        "- name: default\n"
-        "  plugins:\n"
-        "  - pluginRef: queue-scorer\n"
-        "  - pluginRef: kv-cache-utilization-scorer\n"
-        "  - pluginRef: prefix-cache-scorer\n"
-    )
-
-    docs = [
-        {
-            "apiVersion": "inference.networking.k8s.io/v1",
-            "kind": "InferencePool",
-            "metadata": {"name": release, "namespace": pool_namespace, "labels": managed_by},
-            "spec": {
-                "targetPorts": [{"number": backend_port}],
-                "selector": {"matchLabels": dict(match_labels)},
-                "endpointPickerRef": {"name": epp_name, "port": {"number": EPP_GRPC_PORT}},
-            },
-        },
-        {
-            "apiVersion": "inference.networking.x-k8s.io/v1alpha2",
-            "kind": "InferenceObjective",
-            "metadata": {"name": release, "namespace": pool_namespace, "labels": managed_by},
-            "spec": {"priority": 10, "poolRef": {"name": release}},
-        },
-        {
-            "apiVersion": "v1",
-            "kind": "ServiceAccount",
-            "metadata": {"name": epp_name, "namespace": pool_namespace, "labels": managed_by},
-        },
-        {
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {"name": config_name, "namespace": pool_namespace, "labels": managed_by},
-            "data": {"default-plugins.yaml": epp_config},
-        },
-        {
-            "apiVersion": "apps/v1",
-            "kind": "Deployment",
-            "metadata": {
-                "name": epp_name,
-                "namespace": pool_namespace,
-                "labels": {**managed_by, "app": epp_name},
-            },
-            "spec": {
-                "replicas": 1,
-                "selector": {"matchLabels": {"app": epp_name}},
-                "template": {
-                    "metadata": {"labels": {**managed_by, "app": epp_name}},
-                    "spec": {
-                        "serviceAccountName": epp_name,
-                        "terminationGracePeriodSeconds": 130,
-                        "containers": [{
-                            "name": "epp",
-                            "image": GIE_EPP_IMAGE,
-                            "imagePullPolicy": "IfNotPresent",
-                            "args": [
-                                "--pool-name", release,
-                                "--pool-namespace", pool_namespace,
-                                "--v", "4",
-                                "--zap-encoder", "json",
-                                "--grpc-port", str(EPP_GRPC_PORT),
-                                "--grpc-health-port", str(EPP_HEALTH_PORT),
-                                "--config-file", "/config/default-plugins.yaml",
-                            ],
-                            "ports": [
-                                {"containerPort": EPP_GRPC_PORT, "name": "grpc"},
-                                {"containerPort": EPP_HEALTH_PORT, "name": "grpc-health"},
-                                {"containerPort": 9090, "name": "metrics"},
-                            ],
-                            "livenessProbe": {
-                                "grpc": {"port": EPP_HEALTH_PORT, "service": "inference-extension"},
-                                "initialDelaySeconds": 5,
-                                "periodSeconds": 10,
-                            },
-                            "readinessProbe": {
-                                "grpc": {"port": EPP_HEALTH_PORT, "service": "inference-extension"},
-                                "initialDelaySeconds": 5,
-                                "periodSeconds": 10,
-                            },
-                            "volumeMounts": [
-                                {"name": "plugins-config-volume", "mountPath": "/config"},
-                            ],
-                        }],
-                        "volumes": [{
-                            "name": "plugins-config-volume",
-                            "configMap": {"name": config_name},
-                        }],
-                    },
-                },
-            },
-        },
-        {
-            "apiVersion": "v1",
-            "kind": "Service",
-            "metadata": {"name": epp_name, "namespace": pool_namespace, "labels": managed_by},
-            "spec": {
-                "selector": {"app": epp_name},
-                "type": "ClusterIP",
-                "ports": [{
-                    "name": "grpc",
-                    "protocol": "TCP",
-                    "port": EPP_GRPC_PORT,
-                    "targetPort": EPP_GRPC_PORT,
-                    "appProtocol": "http2",
-                }],
-            },
-        },
-        {
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "Role",
-            "metadata": {
-                "name": f"{release}-epp-pod-read",
-                "namespace": pool_namespace,
-                "labels": managed_by,
-            },
-            "rules": [
-                {
-                    "apiGroups": ["inference.networking.x-k8s.io"],
-                    "resources": ["inferenceobjectives", "inferencepools"],
-                    "verbs": ["get", "watch", "list"],
-                },
-                {
-                    "apiGroups": ["inference.networking.k8s.io"],
-                    "resources": ["inferencepools"],
-                    "verbs": ["get", "watch", "list"],
-                },
-                {
-                    "apiGroups": [""],
-                    "resources": ["pods"],
-                    "verbs": ["get", "watch", "list"],
-                },
-            ],
-        },
-        {
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "RoleBinding",
-            "metadata": {
-                "name": f"{release}-epp-pod-read",
-                "namespace": pool_namespace,
-                "labels": managed_by,
-            },
-            "roleRef": {
-                "apiGroup": "rbac.authorization.k8s.io",
-                "kind": "Role",
-                "name": f"{release}-epp-pod-read",
-            },
-            "subjects": [{
-                "kind": "ServiceAccount",
-                "name": epp_name,
-                "namespace": pool_namespace,
-            }],
-        },
-        {
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "ClusterRole",
-            "metadata": {"name": f"{release}-epp-auth", "labels": managed_by},
-            "rules": [
-                {
-                    "apiGroups": ["authentication.k8s.io"],
-                    "resources": ["tokenreviews"],
-                    "verbs": ["create"],
-                },
-                {
-                    "apiGroups": ["authorization.k8s.io"],
-                    "resources": ["subjectaccessreviews"],
-                    "verbs": ["create"],
-                },
-            ],
-        },
-        {
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "ClusterRoleBinding",
-            "metadata": {"name": f"{release}-epp-auth", "labels": managed_by},
-            "roleRef": {
-                "apiGroup": "rbac.authorization.k8s.io",
-                "kind": "ClusterRole",
-                "name": f"{release}-epp-auth",
-            },
-            "subjects": [{
-                "kind": "ServiceAccount",
-                "name": epp_name,
-                "namespace": pool_namespace,
-            }],
-        },
-    ]
-    return "\n---\n".join(yaml.safe_dump(d, default_flow_style=False) for d in docs)
-
-
-def _build_agentgateway_manifest(
-    release: str, gateway_namespace: str, pool_namespace: str,
-) -> str:
-    """Render the agentgateway Gateway + HTTPRoute fronting a GAIE InferencePool.
-
-    Three docs (no GatewayClass — the agentgateway chart owns the ``agentgateway``
-    class; no EnvoyProxy / traffic policies — those are Envoy-specific):
-
-      * ``AgentgatewayParameters`` forcing a ClusterIP data-plane Service. agentgateway
-        defaults the Gateway Service to LoadBalancer, which stays pending (no address)
-        on LB-less clusters; ClusterIP makes the controller report the ClusterIP as the
-        Gateway address immediately. Referenced via the Gateway's parametersRef.
-      * ``Gateway`` on GatewayClass ``agentgateway`` listening on PROXY_LISTEN_PORT.
-      * ``HTTPRoute`` whose backendRef is the InferencePool (named after the release),
-        with the request timeout disabled (``0s``) so long LLM generations aren't cut.
-    """
-    managed_by = {"app.kubernetes.io/managed-by": "bnk-forge"}
-    docs = [
-        {
-            "apiVersion": AGENTGATEWAY_PARAMS_API_VERSION,
-            "kind": AGENTGATEWAY_PARAMS_KIND,
-            "metadata": {"name": release, "namespace": gateway_namespace, "labels": managed_by},
-            # KubernetesResourceOverlay: strategic-merge ServiceSpec patch (ports keyed
-            # by ``port``). NodePort with a fixed port so the awsbnkctl jumphost can
-            # reach it through one opened port on any node; the ClusterIP is still the address.
-            "spec": {"service": {"spec": {
-                "type": "NodePort",
-                "externalTrafficPolicy": "Cluster",
-                "ports": [{"port": PROXY_LISTEN_PORT, "nodePort": PROXY_NODE_PORTS["llm-d-router"]}],
-            }}},
-        },
-        {
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "Gateway",
-            "metadata": {"name": release, "namespace": gateway_namespace, "labels": managed_by},
-            "spec": {
-                "gatewayClassName": AGENTGATEWAY_CLASS_NAME,
-                "infrastructure": {
-                    "parametersRef": {
-                        "group": AGENTGATEWAY_PARAMS_GROUP,
-                        "kind": AGENTGATEWAY_PARAMS_KIND,
-                        "name": release,
-                    },
-                },
-                "listeners": [{
-                    "name": "llm",
-                    "port": PROXY_LISTEN_PORT,
-                    "protocol": "HTTP",
-                    "allowedRoutes": {"namespaces": {"from": "All"}},
-                }],
-            },
-        },
-        {
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "HTTPRoute",
-            "metadata": {"name": release, "namespace": pool_namespace, "labels": managed_by},
-            "spec": {
-                "parentRefs": [{"name": release, "namespace": gateway_namespace}],
-                "rules": [{
-                    "matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
-                    "backendRefs": [{
-                        "group": "inference.networking.k8s.io",
-                        "kind": "InferencePool",
-                        "name": release,
-                    }],
-                    # 0s disables the timeout — long generations must not be cut off.
-                    "timeouts": {"request": "0s"},
-                }],
-            },
-        },
-    ]
-    return "\n---\n".join(yaml.safe_dump(d, default_flow_style=False) for d in docs)
-
-
-def _build_gaie_gateway_manifest(
-    release: str, gateway_namespace: str, pool_namespace: str,
-) -> str:
-    """Render Gateway + HTTPRoute fronting a GAIE InferencePool as multi-doc YAML.
-
-    The HTTPRoute's backendRef targets the InferencePool (group
-    ``inference.networking.k8s.io``, kind ``InferencePool``) created by the
-    inferencepool chart — the EPP picks the endpoint per request. The InferencePool
-    is named after the Helm release (the chart names the pool after the release).
-    GatewayClass ``eg`` is shared with the plain-envoy flow.
-    """
-    docs = [
-        {
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "GatewayClass",
-            "metadata": {"name": ENVOY_GATEWAY_CLASS_NAME},
-            "spec": {"controllerName": ENVOY_GATEWAY_CONTROLLER},
-        },
-        _envoy_proxy_doc(release, gateway_namespace, None, node_port=PROXY_NODE_PORTS["envoy-ai-gateway"]),
-        {
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "Gateway",
-            "metadata": {
-                "name": release,
-                "namespace": gateway_namespace,
-                "labels": {"app.kubernetes.io/managed-by": "bnk-forge"},
-            },
-            "spec": {
-                "gatewayClassName": ENVOY_GATEWAY_CLASS_NAME,
-                "infrastructure": _gateway_infrastructure_ref(release),
-                "listeners": [{
-                    "name": "llm",
-                    "port": PROXY_LISTEN_PORT,
-                    "protocol": "HTTP",
-                    "allowedRoutes": {"namespaces": {"from": "All"}},
-                }],
-            },
-        },
-        {
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "HTTPRoute",
-            "metadata": {
-                "name": release,
-                "namespace": pool_namespace,
-                "labels": {"app.kubernetes.io/managed-by": "bnk-forge"},
-            },
-            "spec": {
-                "parentRefs": [{
-                    "name": release,
-                    "namespace": gateway_namespace,
-                }],
-                "rules": [{
-                    "matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
-                    "backendRefs": [{
-                        # No port: an InferencePool backendRef routes via the
-                        # pool's own targetPorts + EPP, not a Service port. Matches
-                        # the upstream inference-pool HTTPRoute example.
-                        "group": "inference.networking.k8s.io",
-                        "kind": "InferencePool",
-                        "name": release,
-                    }],
-                }],
-            },
-        },
-        # ClientTrafficPolicy — lift Envoy's default 5-min stream_idle_timeout that
-        # otherwise kills long LLM streams under load with
-        # "TransferEncodingError: Not enough data to satisfy transfer length header",
-        # masking real results. Targets the Gateway (client side).
-        {
-            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
-            "kind": "ClientTrafficPolicy",
-            "metadata": {
-                "name": f"{release}-long-streams",
-                "namespace": gateway_namespace,
-                "labels": {"app.kubernetes.io/managed-by": "bnk-forge"},
-            },
-            "spec": {
-                "targetRefs": [{
-                    "group": "gateway.networking.k8s.io",
-                    "kind": "Gateway",
-                    "name": release,
-                }],
-                "timeout": {"http": {"streamIdleTimeout": "30m", "idleTimeout": "1h"}},
-            },
-        },
-        # BackendTrafficPolicy — remove Envoy's per-route request/stream-duration
-        # ceilings on the upstream side so they stop capping long generations; the
-        # only cap is aiperf's own --request-timeout-seconds. Targets the HTTPRoute.
-        {
-            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
-            "kind": "BackendTrafficPolicy",
-            "metadata": {
-                "name": f"{release}-long-streams-backend",
-                "namespace": pool_namespace,
-                "labels": {"app.kubernetes.io/managed-by": "bnk-forge"},
-            },
-            "spec": {
-                "targetRefs": [{
-                    "group": "gateway.networking.k8s.io",
-                    "kind": "HTTPRoute",
-                    "name": release,
-                }],
-                "timeout": {"http": {"requestTimeout": "0s", "maxStreamDuration": "0s", "connectionIdleTimeout": "1h"}},
-            },
-        },
-    ]
-    return "\n---\n".join(yaml.safe_dump(d, default_flow_style=False) for d in docs)
-
-
-# ---------------------------------------------------------------------------
-# llm-d-router (precise prefix-cache) values + KV-events port discovery
-# ---------------------------------------------------------------------------
-
-def _precise_prefix_cache_config(
-    model_name: str, render_url: str | None, kv_events_port: int,
-) -> str:
-    """Render the llm-d EndpointPickerConfig for precise prefix-cache routing.
-
-    Mirrors llm-d-router v0.11.0 deploy/config/epp-precise-prefix-cache-config.yaml:
-    token-producer -> precise-prefix-cache-producer -> prefix-cache-scorer.
-
-    * ``render_url``: the model server's base URL; tokens come from its vLLM render
-      endpoint. None = llm-d's estimate tokenizer (no model-server dependency).
-    * ``kv_events_port``: the EPP connects to each discovered pod on it (vLLM
-      ``--kv-events-config``).
-    """
-    token_producer: dict = {"type": "token-producer"}
-    if render_url:
-        token_producer["parameters"] = {"modelName": model_name, "vllm": {"url": render_url}}
-    kv_events = {
-        "topicFilter": "kv@",
-        "concurrency": 4,
-        "discoverPods": True,
-        "podDiscoveryConfig": {"socketPort": kv_events_port},
-    }
-    sources = [{"pluginRef": "metrics-data-source", "extractors": [{"pluginRef": "core-metrics-extractor"}]}]
-    # Per-pod subscriptions are driven by endpoint notifications.
-    plugins = [token_producer, {"type": "endpoint-notification-source"}]
-    sources.append({
-        "pluginRef": "endpoint-notification-source",
-        "extractors": [{"pluginRef": "precise-prefix-cache-producer"}],
-    })
-    plugins += [
-        {"type": "metrics-data-source"},
-        {"type": "core-metrics-extractor"},
-        {"type": "single-profile-handler"},
-        {"type": "decode-filter"},
-        {
-            "type": "precise-prefix-cache-producer",
-            "parameters": {
-                "tokenProcessorConfig": {"blockSizeTokens": LLM_D_ROUTER_KV_BLOCK_SIZE},
-                "speculativeIndexing": True,
-                "kvEventsConfig": kv_events,
-            },
-        },
-        {"type": "prefix-cache-scorer", "parameters": {"prefixMatchInfoProducerName": "precise-prefix-cache-producer"}},
-        {"type": "kv-cache-utilization-scorer"},
-        {"type": "queue-scorer"},
-        {"type": "max-score-picker"},
-    ]
-    cfg = {
-        "apiVersion": "llm-d.ai/v1alpha1",
-        "kind": "EndpointPickerConfig",
-        "plugins": plugins,
-        "dataLayer": {"sources": sources},
-        "schedulingProfiles": [
-            {
-                "name": "default",
-                "plugins": [
-                    {"pluginRef": "decode-filter"},
-                    {"pluginRef": "prefix-cache-scorer", "weight": 2.0},
-                    {"pluginRef": "kv-cache-utilization-scorer", "weight": 1.0},
-                    {"pluginRef": "queue-scorer", "weight": 1.0},
-                    {"pluginRef": "max-score-picker"},
-                ],
-            },
-        ],
-    }
-    return yaml.safe_dump(cfg, default_flow_style=False, sort_keys=False)
-
-
-def _build_llm_d_router_values(
-    *,
-    model_name: str,
-    target_port: int,
-    match_labels: dict[str, str],
-    kv_events_port: int,
-    render_url: str | None = None,
-) -> dict:
-    """Build the llm-d-router-gateway chart values for precise prefix-cache routing.
-
-    The InferencePool selects the target's model-server pods (``match_labels``,
-    ``target_port``); the EPP runs the chart's llm-d-router image with the config
-    from ``_precise_prefix_cache_config``. No gateway provider: Forge applies its own
-    agentgateway Gateway + HTTPRoute.
-    """
-    epp: dict = {
-        "pluginsConfigFile": "precise-prefix-cache-config.yaml",
-        "pluginsCustomConfig": {
-            "precise-prefix-cache-config.yaml": _precise_prefix_cache_config(
-                model_name, render_url, kv_events_port,
-            ),
-        },
-        "resources": LLM_D_ROUTER_EPP_RESOURCES,
-    }
-    return {
-        "provider": {"name": "none"},
-        "router": {
-            "epp": epp,
-            "modelServers": {
-                "matchLabels": match_labels,
-                "type": "vllm",
-                "protocol": "http",
-                "targetPorts": [{"number": target_port}],
-            },
-        },
-    }
 
 
 def _kubectl_get_json(
@@ -2832,18 +1671,44 @@ def _f5_epp_kv_events(kv_port: int | None) -> str:
 
 
 def _build_f5_epp_manifest(
-    release: str, namespace: str, match_labels: dict[str, str], target_port: int, block_size: int,
-    tokenizer: str | None, model: str, rewrite: str | None, gw_name: str, gw_namespace: str, hostname: str,
-    pool_api_version: str = "inference.networking.k8s.io/v1", gw_section_name: str | None = None,
+    release: str,
+    namespace: str,
+    match_labels: dict[str, str],
+    target_port: int,
+    block_size: int,
+    tokenizer: str | None,
+    model: str,
+    rewrite: str | None,
+    gw_name: str,
+    gw_namespace: str,
+    hostname: str,
+    pool_api_version: str = "inference.networking.k8s.io/v1",
+    gw_section_name: str | None = None,
+    engine: str = "vllm",
+    nats_url: str | None = None,
+    picker_type: str | None = None,
+    picker_weights: dict[str, float] | None = None,
+    epp_api_version: str = "inference.k8s.f5.com/v1alpha1",
 ) -> str:
-    """F5EPP + InferencePool (+ InferenceModelRewrite) + HTTPRoute on a BNK Gateway (BNK 2.4 how-to)."""
+    """F5EPP + InferencePool (+ InferenceModelRewrite) + HTTPRoute on a BNK Gateway."""
     managed_by = {"app.kubernetes.io/managed-by": "bnk-forge"}
     pool_group = pool_api_version.split("/", 1)[0]
-    epp_spec: dict = {"poolRef": {"name": release}, "engine": "vllm", "blockSize": block_size}
+    epp_spec: dict[str, Any] = {"poolRef": {"name": release}, "engine": engine, "blockSize": block_size}
+    if engine == "dynamo" and nats_url:
+        epp_spec["natsURL"] = nats_url
     if tokenizer:
         epp_spec["tokenizer"] = {"name": tokenizer}
+    if picker_type == "linear-weighted-picker":
+        plugin_entry: dict[str, Any] = {"name": "picker", "type": "linear-weighted-picker"}
+        if picker_weights:
+            plugin_entry["parameters"] = {
+                k: float(picker_weights[k])
+                for k in ("prefix_weight", "queue_weight", "kv_weight")
+                if k in picker_weights and picker_weights[k] is not None
+            }
+        epp_spec["eppConfig"] = {"config": {"plugins": [plugin_entry]}}
     if pool_group == "inference.networking.x-k8s.io":
-        pool_spec: dict = {
+        pool_spec: dict[str, Any] = {
             "selector": dict(match_labels),
             "targetPortNumber": target_port,
             "extensionRef": {"name": f"{release}-epp", "failureMode": "FailClose"},
@@ -2855,14 +1720,13 @@ def _build_f5_epp_manifest(
             "endpointPickerRef": {"name": f"{release}-epp", "port": {"number": EPP_GRPC_PORT}, "failureMode": "FailClose"},
         }
     docs = [
-        {"apiVersion": "inference.k8s.f5.com/v1alpha1", "kind": "F5EPP",
+        {"apiVersion": epp_api_version, "kind": "F5EPP",
          "metadata": {"name": f"{release}-epp", "namespace": namespace, "labels": managed_by}, "spec": epp_spec},
         {"apiVersion": pool_api_version, "kind": "InferencePool",
          "metadata": {"name": release, "namespace": namespace, "labels": managed_by},
          "spec": pool_spec},
     ]
     if rewrite:
-        # The F5 EPP looks the tokenizer up by the request's model: map the alias to the HF repo.
         docs.append({
             "apiVersion": "inference.networking.x-k8s.io/v1alpha2", "kind": "InferenceModelRewrite",
             "metadata": {"name": release, "namespace": namespace, "labels": managed_by},
@@ -2927,24 +1791,6 @@ def _is_llm_d_simulator(pods_json: dict | None) -> bool:
     return _simulator_engine_from_pods(pods_json) is not None
 
 
-def _render_endpoint_available(
-    kubeconfig_path: str, namespace: str, service: str, port: int, model: str,
-    context: str | None = None,
-) -> bool:
-    """True if the target Service answers vLLM's ``/v1/chat/completions/render``.
-
-    Probed through the API server's Service proxy, so it works from outside the cluster.
-    """
-    body = json.dumps({"model": model, "messages": [{"role": "user", "content": "hi"}]})
-    proc = subprocess.run(
-        ["kubectl", "--kubeconfig", kubeconfig_path, *_context_args(context), "create", "--raw",
-         f"/api/v1/namespaces/{namespace}/services/http:{service}:{port}/proxy/v1/chat/completions/render",
-         "-f", "-"],
-        input=body, capture_output=True, text=True, timeout=30,
-    )
-    return proc.returncode == 0 and "token_ids" in proc.stdout
-
-
 def _context_args(context: str | None) -> list[str]:
     """Return ``["--context", <ctx>]`` when a context is set, else ``[]``.
 
@@ -2973,30 +1819,6 @@ def _kubectl_apply(kubeconfig_path: str, manifest: str, context: str | None = No
     logger.info("kubectl apply succeeded:\n%s", proc.stdout.strip())
 
 
-def _kubectl_apply_url(
-    kubeconfig_path: str, url: str, context: str | None = None, force_conflicts: bool = True,
-) -> None:
-    """Apply a manifest from a remote URL (used for the pinned GIE CRD release).
-
-    ``force_conflicts`` defaults True (server-side apply takes ownership of fields).
-    Pass False for cluster-scoped, cross-tenant resources like the shared GIE CRD so
-    we never overwrite a version another consumer (f5-epp) installed.
-    """
-    force = ["--force-conflicts"] if force_conflicts else []
-    proc = subprocess.run(
-        ["kubectl", "--kubeconfig", kubeconfig_path, *_context_args(context), "apply",
-         "--server-side", *force, "-f", url],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"kubectl apply -f {url} failed (rc={proc.returncode}): {proc.stderr.strip()}"
-        )
-    logger.info("kubectl apply -f %s succeeded:\n%s", url, proc.stdout.strip())
-
-
 def _kubectl_delete(
     kubeconfig_path: str,
     resource: str,
@@ -3018,28 +1840,6 @@ def _kubectl_delete(
             f"kubectl delete {resource} failed: {proc.stderr.strip()}"
         )
     logger.info("kubectl delete %s -n %s: %s", resource, namespace, proc.stdout.strip())
-
-
-def _kubectl_delete_cluster_scoped(
-    kubeconfig_path: str,
-    resource: str,
-    ignore_missing: bool = False,
-    context: str | None = None,
-) -> None:
-    """Delete a cluster-scoped resource by `kind/name` (no namespace)."""
-    proc = subprocess.run(
-        ["kubectl", "--kubeconfig", kubeconfig_path, *_context_args(context),
-         "delete", resource,
-         "--ignore-not-found" if ignore_missing else "--wait=true"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if proc.returncode != 0 and not ignore_missing:
-        raise RuntimeError(
-            f"kubectl delete {resource} failed: {proc.stderr.strip()}"
-        )
-    logger.info("kubectl delete %s: %s", resource, proc.stdout.strip())
 
 
 def _wait_for_gateway_address(
@@ -3073,17 +1873,6 @@ def _wait_for_gateway_address(
                 pass
         time.sleep(poll_interval)
     return None
-
-
-def _deep_merge(base: dict, overrides: dict) -> dict:
-    """Recursively merge *overrides* into *base*, returning a new dict."""
-    result = base.copy()
-    for key, val in overrides.items():
-        if key in result and isinstance(result[key], dict) and isinstance(val, dict):
-            result[key] = _deep_merge(result[key], val)
-        else:
-            result[key] = val
-    return result
 
 
 def proxy_request_settings(deploy: ProxyDeployment | None) -> dict:
@@ -3129,12 +1918,83 @@ def merge_proxy_request_settings(
     return merged
 
 
+def resolve_proxy_auth_headers(
+    db: Any,
+    target: BenchmarkTarget | None,
+    deploy: ProxyDeployment | None = None,
+    *,
+    explicit_virtual_key: str | None = None,
+) -> dict[str, str]:
+    """Resolve runtime Host & Authorization headers in-memory (decrypting stored auth or K8s Secret)."""
+    import base64
+
+    from core.encryption import decrypt_value_or_none
+
+    headers: dict[str, str] = {}
+    rinfo = (deploy.routing_info if (deploy and isinstance(deploy.routing_info, dict)) else {}) or {}
+    ttags = (target.tags if (target and isinstance(target.tags, dict)) else {}) or {}
+
+    host = rinfo.get("host_header") or ttags.get("host_header")
+    if host:
+        headers["Host"] = str(host)
+
+    if explicit_virtual_key and str(explicit_virtual_key).strip():
+        vk = str(explicit_virtual_key).strip()
+        headers["Authorization"] = vk if vk.lower().startswith("bearer ") else f"Bearer {vk}"
+        return headers
+
+    enc = rinfo.get("auth_header_encrypted") or ttags.get("auth_header_encrypted")
+    if isinstance(enc, str) and enc:
+        dec = decrypt_value_or_none(enc)
+        if dec:
+            headers["Authorization"] = dec
+            return headers
+
+    sec_ref = rinfo.get("virtual_key_secret") or ttags.get("virtual_key_secret")
+    if isinstance(sec_ref, dict) and sec_ref.get("name") and target and getattr(target, "cluster_id", None) and db is not None:
+        try:
+            from models import KubernetesCluster
+
+            cluster = db.get(KubernetesCluster, target.cluster_id)
+            if cluster is not None:
+                api_client = KubernetesService(db).load_kubeconfig(cluster)
+                core = k8s_client.CoreV1Api(api_client)
+                sec_ns = str(sec_ref.get("namespace") or target.llm_namespace or "default")
+                sec_obj = core.read_namespaced_secret(str(sec_ref["name"]), sec_ns, _request_timeout=6)
+                data_map = sec_obj.data or {}
+                key_name = str(sec_ref.get("key") or "api-key")
+                b64_val = data_map.get(key_name) or (next(iter(data_map.values()), None) if data_map else None)
+                if b64_val:
+                    raw_val = base64.b64decode(b64_val).decode("utf-8").strip()
+                    if raw_val:
+                        headers["Authorization"] = raw_val if raw_val.lower().startswith("bearer ") else f"Bearer {raw_val}"
+        except Exception as exc:
+            logger.debug("Could not read virtual_key_secret for target %s: %s", getattr(target, "id", None), exc)
+    return headers
+
+
 def router_tags(deploy: ProxyDeployment | None) -> dict:
-    """How the proxy picks a pod, recorded on each run: its endpoint picker and KV-event feed."""
+    """How the proxy picks a pod, recorded on each run: its endpoint picker, engine, and weights."""
     info = (deploy.routing_info or {}) if deploy else {}
     out = {k: info[src] for k, src in (("router", "epp"), ("router_kv_events", "kv_events")) if info.get(src)}
+    if info.get("engine"):
+        out["epp_engine"] = info["engine"]
+    if info.get("picker_type"):
+        out["epp_picker"] = info["picker_type"]
+    if info.get("picker_weights") is not None:
+        out["epp_picker_weights"] = info["picker_weights"]
+    if info.get("config_source"):
+        out["epp_config_source"] = info["config_source"]
+    if info.get("pool_selector_role"):
+        out["pool_selector_role"] = info["pool_selector_role"]
+    if info.get("is_external"):
+        out["is_external"] = True
+        if info.get("custom_label"):
+            out["custom_label"] = info["custom_label"]
     if info.get("simulator_engine"):
         out["simulator_engine"] = info["simulator_engine"]
+        if info["simulator_engine"] == "nvidia-dynamo-mocker":
+            out["simulator_mode"] = info.get("simulator_mode", "zmq")
     if info.get("tls"):
         out["tls"] = True
     return out
@@ -3176,6 +2036,8 @@ def model_server_tags(db: Any, target: BenchmarkTarget) -> dict:
     elif DYNAMO_MOCKER_IMAGE_NAME in joined_img or pod_labels.get("forge.f5.com/simulator-engine") == "nvidia-dynamo-mocker":
         ms_name = "nvidia-dynamo-mocker"
         base_tags.setdefault("simulator_engine", "nvidia-dynamo-mocker")
+        base_tags.setdefault("simulator_mode", "zmq")
+        base_tags.setdefault("model_server_label", "dynamo-mocker (ZMQ mode)")
         base_tags.setdefault("is_simulated_gpu", True)
     else:
         ms_name = (images[0] if images else "").rsplit("/", 1)[-1].split(":")[0]
@@ -3259,24 +2121,311 @@ def reset_model_server_prefix_cache(db: Session, target: BenchmarkTarget) -> dic
     return {"reset": False, "method": "unsupported", "pods": []}
 
 
+DEFAULT_SIMULATOR_PRESET = "large"
+DEFAULT_SIMULATOR_MODEL = "Qwen/Qwen2.5-72B-Instruct"
+
+SIMULATOR_MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "nano": {
+        "key": "nano",
+        "label": "Nano Smoke-Test (0.6B)",
+        "params_label": "0.6B",
+        "model": "Qwen/Qwen3-0.6B",
+        "alternate_models": [],
+        "gated": False,
+        "prefill_overhead_ms": 10,
+        "prefill_per_token_ms": 1.0,
+        "inter_token_latency_ms": 5,
+        "time_to_first_token_ms": 20,
+        "kv_cache_size": 16384,
+        "block_size": 64,
+        "default_hardware_profile": "H100_TP1P_TP1D",
+        "description": "Fast smoke-test profile; minimal prefill cost (understates KV-cache routing impact).",
+        "is_default": False,
+    },
+    "small": {
+        "key": "small",
+        "label": "Small (7B–8B)",
+        "params_label": "7B",
+        "model": "Qwen/Qwen2.5-7B-Instruct",
+        "alternate_models": ["NousResearch/Meta-Llama-3.1-8B-Instruct"],
+        "gated": False,
+        "prefill_overhead_ms": 18,
+        "prefill_per_token_ms": 0.6,
+        "inter_token_latency_ms": 8,
+        "time_to_first_token_ms": 36,
+        "kv_cache_size": 16384,
+        "block_size": 64,
+        "default_hardware_profile": "H100_TP1P_TP1D",
+        "description": "Single-GPU 7B–8B interactive chat/agent profile with high KV block capacity.",
+        "is_default": False,
+    },
+    "medium": {
+        "key": "medium",
+        "label": "Medium (32B)",
+        "params_label": "32B",
+        "model": "Qwen/Qwen2.5-32B-Instruct",
+        "alternate_models": ["Qwen/Qwen3-32B"],
+        "gated": False,
+        "prefill_overhead_ms": 35,
+        "prefill_per_token_ms": 2.0,
+        "inter_token_latency_ms": 14,
+        "time_to_first_token_ms": 70,
+        "kv_cache_size": 8192,
+        "block_size": 64,
+        "default_hardware_profile": "H100_TP2P_TP2D",
+        "description": "Mid-size 32B reasoning/coding tier with moderate prefill cost and KV pressure.",
+        "is_default": False,
+    },
+    "large": {
+        "key": "large",
+        "label": "Large (70B–72B) — Default",
+        "params_label": "72B",
+        "model": DEFAULT_SIMULATOR_MODEL,
+        "alternate_models": ["NousResearch/Hermes-3-Llama-3.1-70B"],
+        "gated": False,
+        "prefill_overhead_ms": 65,
+        "prefill_per_token_ms": 4.0,
+        "inter_token_latency_ms": 22,
+        "time_to_first_token_ms": 130,
+        "kv_cache_size": 4096,
+        "block_size": 64,
+        "default_hardware_profile": "H200_TP4P_TP4D",
+        "description": "Production 70B–72B enterprise baseline: realistic prefill compute & KV-cache eviction pressure.",
+        "is_default": True,
+    },
+    "frontier": {
+        "key": "frontier",
+        "label": "Frontier MoE (235B+)",
+        "params_label": "235B MoE",
+        "model": "Qwen/Qwen3-235B-A22B",
+        "alternate_models": ["deepseek-ai/DeepSeek-V3"],
+        "gated": False,
+        "prefill_overhead_ms": 95,
+        "prefill_per_token_ms": 6.0,
+        "inter_token_latency_ms": 28,
+        "time_to_first_token_ms": 190,
+        "kv_cache_size": 2048,
+        "block_size": 64,
+        "default_hardware_profile": "B200_TP8P_TP8D",
+        "description": "Frontier MoE scale with steep prefill cost and tight per-replica KV block capacity.",
+        "is_default": False,
+    },
+    "custom": {
+        "key": "custom",
+        "label": "Custom HuggingFace Model ID",
+        "params_label": "Custom",
+        "model": DEFAULT_SIMULATOR_MODEL,
+        "alternate_models": [],
+        "gated": False,
+        "prefill_overhead_ms": 65,
+        "prefill_per_token_ms": 4.0,
+        "inter_token_latency_ms": 22,
+        "time_to_first_token_ms": 130,
+        "kv_cache_size": 4096,
+        "block_size": 64,
+        "default_hardware_profile": "H200_TP4P_TP4D",
+        "description": "Supply any HuggingFace repo ID (and optional hf_token_secret_id for gated tokenizers).",
+        "is_default": False,
+    },
+}
+
+DYNAMO_HARDWARE_PROFILES: list[dict[str, Any]] = [
+    {
+        "key": "A100",
+        "gpu_family": "A100",
+        "profile_id": "A100_TP1P_TP1D",
+        "label": "NVIDIA A100 SXM 80GB",
+        "is_default": False,
+    },
+    {
+        "key": "H100",
+        "gpu_family": "H100",
+        "profile_id": "H100_TP1P_TP1D",
+        "label": "NVIDIA H100 SXM 80GB",
+        "is_default": False,
+    },
+    {
+        "key": "H200",
+        "gpu_family": "H200",
+        "profile_id": "H200_TP1P_TP1D",
+        "label": "NVIDIA H200 SXM 141GB (Default)",
+        "is_default": True,
+    },
+    {
+        "key": "B200",
+        "gpu_family": "B200",
+        "profile_id": "B200_TP1P_TP1D",
+        "label": "NVIDIA Blackwell B200 192GB",
+        "is_default": False,
+    },
+]
+
+_HARDWARE_SHORT_ALIASES: dict[str, str] = {
+    item["key"].lower(): item["profile_id"] for item in DYNAMO_HARDWARE_PROFILES
+}
+
+
+def get_simulator_presets_catalog() -> dict[str, Any]:
+    """Return selectable Simulator Engines, Small-to-Frontier Model Presets, and GPU Hardware Profiles."""
+    return {
+        "default_engine": "llm-d-sim",
+        "default_preset": DEFAULT_SIMULATOR_PRESET,
+        "default_model": DEFAULT_SIMULATOR_MODEL,
+        "engines": [
+            {
+                "key": "llm-d-sim",
+                "name": "llm-d Inference Simulator",
+                "default_image": DEFAULT_LLM_D_SIM_IMAGE,
+                "mode": "zmq",
+                "description": "Lightweight Go KV-cache-aware simulator publishing native ZMQ KV events (:20080 / replay :20081).",
+                "supports_hardware_profile": False,
+                "is_default": True,
+            },
+            {
+                "key": "nvidia-dynamo-mocker",
+                "name": "NVIDIA Dynamo Mocker (ZMQ mode)",
+                "default_image": DEFAULT_NVIDIA_DYNAMO_MOCKER_IMAGE,
+                "mode": "zmq",
+                "description": "NVIDIA Dynamo frontend + mocker engine simulating GPU hardware prefill/decode profiles with ZMQ KV events.",
+                "supports_hardware_profile": True,
+                "is_default": False,
+            },
+        ],
+        "model_presets": [SIMULATOR_MODEL_PRESETS[k] for k in ("small", "medium", "large", "frontier", "nano", "custom")],
+        "hardware_profiles": DYNAMO_HARDWARE_PROFILES,
+    }
+
+
+def _infer_preset_for_model(model: str | None) -> str | None:
+    if not model:
+        return None
+    for k, preset in SIMULATOR_MODEL_PRESETS.items():
+        if k == "custom":
+            continue
+        if model == preset["model"] or model in preset["alternate_models"]:
+            return k
+    return "custom"
+
+
+def _format_go_duration_ms(ms_val: float | int) -> str:
+    """Format millisecond float/int as an integer-unit Go time.ParseDuration string ('65ms', '600us')."""
+    fval = float(ms_val)
+    if abs(fval - round(fval)) < 1e-6:
+        return f"{int(round(fval))}ms"
+    return f"{max(1, int(round(fval * 1000)))}us"
+
+
+def resolve_simulator_preset_config(req_data: dict[str, Any]) -> dict[str, Any]:
+    """Resolve model_preset + explicit overrides into concrete simulator model, KV capacity, and timing."""
+    raw_preset = req_data.get("model_preset")
+    raw_model = str(req_data.get("model") or "").strip() or None
+
+    if raw_preset:
+        preset_key = str(raw_preset).strip().lower()
+        if preset_key not in SIMULATOR_MODEL_PRESETS:
+            raise BadRequestError(
+                f"Unknown simulator model_preset {raw_preset!r}; choose from {sorted(SIMULATOR_MODEL_PRESETS)}"
+            )
+    elif raw_model:
+        preset_key = _infer_preset_for_model(raw_model) or "custom"
+    else:
+        preset_key = DEFAULT_SIMULATOR_PRESET
+
+    preset = SIMULATOR_MODEL_PRESETS[preset_key]
+    if preset_key == "custom" and not raw_model:
+        raise BadRequestError("model is required when model_preset='custom'")
+
+    model = raw_model or str(preset["model"])
+    kv_cache_size = int(req_data["kv_cache_size"]) if req_data.get("kv_cache_size") is not None else int(preset["kv_cache_size"])
+    block_size = int(req_data["block_size"]) if req_data.get("block_size") is not None else int(preset["block_size"])
+
+    if req_data.get("prefill_overhead_ms") is not None:
+        prefill_overhead_ms = int(req_data["prefill_overhead_ms"])
+    elif req_data.get("time_to_first_token_ms") is not None:
+        prefill_overhead_ms = max(5, int(req_data["time_to_first_token_ms"]) // 2)
+    else:
+        prefill_overhead_ms = int(preset["prefill_overhead_ms"])
+
+    prefill_per_token_ms = (
+        float(req_data["prefill_per_token_ms"])
+        if req_data.get("prefill_per_token_ms") is not None
+        else float(preset["prefill_per_token_ms"])
+    )
+    inter_token_latency_ms = (
+        int(req_data["inter_token_latency_ms"])
+        if req_data.get("inter_token_latency_ms") is not None
+        else int(preset["inter_token_latency_ms"])
+    )
+    time_to_first_token_ms = (
+        int(req_data["time_to_first_token_ms"])
+        if req_data.get("time_to_first_token_ms") is not None
+        else int(preset["time_to_first_token_ms"])
+    )
+
+    raw_hw = str(req_data.get("hardware_profile") or "").strip() or None
+    if raw_hw and raw_hw.lower() in _HARDWARE_SHORT_ALIASES:
+        hardware_profile: str | None = _HARDWARE_SHORT_ALIASES[raw_hw.lower()]
+    else:
+        hardware_profile = raw_hw
+
+    return {
+        "model_preset": preset_key,
+        "model": model,
+        "kv_cache_size": kv_cache_size,
+        "block_size": block_size,
+        "prefill_overhead_ms": prefill_overhead_ms,
+        "prefill_per_token_ms": prefill_per_token_ms,
+        "inter_token_latency_ms": inter_token_latency_ms,
+        "time_to_first_token_ms": time_to_first_token_ms,
+        "hardware_profile": hardware_profile,
+        "hf_token_secret_id": req_data.get("hf_token_secret_id"),
+    }
+
+
 def build_simulator_manifests(
     *,
     simulator_engine: str = "llm-d-sim",
+    model_preset: str | None = None,
     replicas: int = 3,
-    model: str = "Qwen/Qwen3-0.6B",
+    model: str | None = None,
     image: str | None = None,
     image_pull_secrets: list[str] | None = None,
-    kv_cache_size: int = 8192,
-    block_size: int = 64,
-    time_to_first_token_ms: int = 40,
-    inter_token_latency_ms: int = 8,
+    hf_token_secret_name: str | None = None,
+    kv_cache_size: int | None = None,
+    block_size: int | None = None,
+    prefill_overhead_ms: int | None = None,
+    prefill_per_token_ms: float | None = None,
+    time_to_first_token_ms: int | None = None,
+    inter_token_latency_ms: int | None = None,
     speedup_ratio: float = 1.0,
     hardware_profile: str | None = None,
     render_url: str | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Build OpenShift restricted-v2 compliant K8s manifests for llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1."""
+    """Build OpenShift restricted-v2 compliant K8s manifests for llm-d-sim or nvidia-dynamo-mocker."""
     if simulator_engine not in ("llm-d-sim", "nvidia-dynamo-mocker"):
         raise BadRequestError(f"Unsupported simulator_engine: {simulator_engine!r}")
+
+    resolved = resolve_simulator_preset_config(
+        {
+            "model_preset": model_preset,
+            "model": model,
+            "kv_cache_size": kv_cache_size,
+            "block_size": block_size,
+            "prefill_overhead_ms": prefill_overhead_ms,
+            "prefill_per_token_ms": prefill_per_token_ms,
+            "time_to_first_token_ms": time_to_first_token_ms,
+            "inter_token_latency_ms": inter_token_latency_ms,
+            "hardware_profile": hardware_profile,
+        }
+    )
+    eff_model = resolved["model"]
+    eff_preset = resolved["model_preset"]
+    eff_kv = resolved["kv_cache_size"]
+    eff_block = resolved["block_size"]
+    eff_prefill_overhead = resolved["prefill_overhead_ms"]
+    eff_prefill_per_tok = resolved["prefill_per_token_ms"]
+    eff_itl = resolved["inter_token_latency_ms"]
+    eff_hw = resolved["hardware_profile"]
 
     effective_image = (
         image
@@ -3288,14 +2437,23 @@ def build_simulator_manifests(
         "app.kubernetes.io/name": SIMULATOR_SERVICE,
         "app.kubernetes.io/managed-by": "bnk-forge",
         "forge.f5.com/simulator-engine": simulator_engine,
+        "forge.f5.com/simulator-preset": eff_preset,
     }
-    downward_env = [
+    downward_env: list[dict[str, Any]] = [
         {"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
         {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
         {"name": "POD_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
         {"name": "HOME", "value": "/tmp"},
         {"name": "HF_HOME", "value": "/tmp/.cache"},
     ]
+    if hf_token_secret_name and re.match(r"^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$", hf_token_secret_name):
+        for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+            downward_env.append(
+                {
+                    "name": env_key,
+                    "valueFrom": {"secretKeyRef": {"name": hf_token_secret_name, "key": "HF_TOKEN", "optional": True}},
+                }
+            )
     container_sec_ctx = {
         "allowPrivilegeEscalation": False,
         "capabilities": {"drop": ["ALL"]},
@@ -3306,19 +2464,19 @@ def build_simulator_manifests(
         dyn_env = [*downward_env, {"name": "DYN_FILE_KV", "value": "/tmp/dynamo-kv"}]
         mocker_cmd = [
             "python3", "-m", "dynamo.mocker",
-            "--model-path", model,
+            "--model-path", eff_model,
             "--discovery-backend", "file",
-            "--block-size", str(block_size),
-            "--num-gpu-blocks-override", str(kv_cache_size),
+            "--block-size", str(eff_block),
+            "--num-gpu-blocks-override", str(eff_kv),
             "--speedup-ratio", str(speedup_ratio),
             "--event-plane", "zmq",
             "--zmq-kv-events-ports", str(F5_EPP_KV_EVENTS_PORT),
         ]
-        if hardware_profile:
+        if eff_hw:
             prof_path = (
-                hardware_profile
-                if "/" in hardware_profile
-                else f"/workspace/components/src/dynamo/planner/tests/data/profiling_results/{hardware_profile}"
+                eff_hw
+                if "/" in eff_hw
+                else f"/workspace/components/src/dynamo/planner/tests/data/profiling_results/{eff_hw}"
             )
             mocker_cmd.extend(["--planner-profile-data", prof_path])
 
@@ -3354,22 +2512,21 @@ def build_simulator_manifests(
         ]
         volumes = [{"name": "dynamo-kv", "emptyDir": {}}, {"name": "tmp", "emptyDir": {}}]
     else:
-        prefill_overhead_ms = max(5, time_to_first_token_ms // 2)
         sim_args = [
-            f"--model={model}",
+            f"--model={eff_model}",
             "--port=8000",
             "--enable-kvcache=true",
-            f"--kv-cache-size={kv_cache_size}",
-            f"--block-size={block_size}",
+            f"--kv-cache-size={eff_kv}",
+            f"--block-size={eff_block}",
             "--hash-seed=forge-kv-seed",
             "--max-model-len=16384",
             "--max-num-seqs=64",
             "--kv-event-flush-interval=50ms",
             f"--zmq-endpoint=tcp://*:{F5_EPP_KV_EVENTS_PORT}",
             f"--kv-events-replay-endpoint=tcp://*:{F5_EPP_KV_EVENTS_PORT + 1}",
-            f"--prefill-overhead={prefill_overhead_ms}ms",
-            "--prefill-time-per-token=2ms",
-            f"--inter-token-latency={inter_token_latency_ms}ms",
+            f"--prefill-overhead={_format_go_duration_ms(eff_prefill_overhead)}",
+            f"--prefill-time-per-token={_format_go_duration_ms(eff_prefill_per_tok)}",
+            f"--inter-token-latency={_format_go_duration_ms(eff_itl)}",
         ]
         if render_url:
             sim_args.append(f"--render-url={render_url}")
@@ -3493,21 +2650,32 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
     cluster = KubernetesService(db).get_cluster(cluster_id)
     sim_engine = req_data.get("simulator_engine") or "llm-d-sim"
     replicas = int(req_data.get("replicas") or 3)
-    model = str(req_data.get("model") or "Qwen/Qwen3-0.6B")
-    block_size = int(req_data.get("block_size") or 16)
+    resolved_sim = resolve_simulator_preset_config(req_data)
+    model_preset = resolved_sim["model_preset"]
+    model = resolved_sim["model"]
+    kv_cache_size = resolved_sim["kv_cache_size"]
+    block_size = resolved_sim["block_size"]
+    prefill_overhead_ms = resolved_sim["prefill_overhead_ms"]
+    prefill_per_token_ms = resolved_sim["prefill_per_token_ms"]
+    inter_token_latency_ms = resolved_sim["inter_token_latency_ms"]
     speedup_ratio = float(req_data.get("speedup_ratio") or 1.0)
-    hardware_profile = req_data.get("hardware_profile")
+    hardware_profile = resolved_sim["hardware_profile"]
+    hf_secret_raw = req_data.get("hf_token_secret_id")
+    hf_secret_name = str(hf_secret_raw).strip() if isinstance(hf_secret_raw, str) and hf_secret_raw.strip() else None
 
     manifests, effective_image = build_simulator_manifests(
         simulator_engine=sim_engine,
+        model_preset=model_preset,
         replicas=replicas,
         model=model,
         image=req_data.get("image"),
         image_pull_secrets=req_data.get("image_pull_secrets"),
-        kv_cache_size=int(req_data.get("kv_cache_size") or 8192),
+        hf_token_secret_name=hf_secret_name,
+        kv_cache_size=kv_cache_size,
         block_size=block_size,
-        time_to_first_token_ms=int(req_data.get("time_to_first_token_ms") or 40),
-        inter_token_latency_ms=int(req_data.get("inter_token_latency_ms") or 8),
+        prefill_overhead_ms=prefill_overhead_ms,
+        prefill_per_token_ms=prefill_per_token_ms,
+        inter_token_latency_ms=inter_token_latency_ms,
         speedup_ratio=speedup_ratio,
         hardware_profile=hardware_profile,
         render_url=req_data.get("render_url"),
@@ -3654,10 +2822,19 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
         .filter(BenchmarkTarget.cluster_id == cluster.id, BenchmarkTarget.llm_namespace == SIMULATOR_NAMESPACE)
         .first()
     )
-    target_tags = {
+    sim_label = "dynamo-mocker (ZMQ mode)" if sim_engine == "nvidia-dynamo-mocker" else sim_engine
+    target_tags: dict[str, Any] = {
         "is_simulated_gpu": True,
         "simulator_engine": sim_engine,
+        "simulator_mode": "zmq",
+        "simulator_model_preset": model_preset,
+        "simulator_image": effective_image,
+        "model_server_label": sim_label,
         "replicas": replicas,
+        "kv_cache_size": kv_cache_size,
+        "prefill_overhead_ms": prefill_overhead_ms,
+        "prefill_per_token_ms": prefill_per_token_ms,
+        "inter_token_latency_ms": inter_token_latency_ms,
         "speedup_ratio": speedup_ratio,
         "hardware_profile": hardware_profile,
         "upstream_service": SIMULATOR_SERVICE,
@@ -3666,7 +2843,7 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
     if not target:
         target = BenchmarkTarget(
             name=target_name,
-            description=f"Simulated GPU pool ({sim_engine}, {replicas} replicas) on {cluster.name}",
+            description=f"Simulated GPU pool ({sim_label}, {replicas} replicas) on {cluster.name}",
             cluster_id=cluster.id,
             llm_base_url=svc_url,
             llm_model=model,
@@ -3721,14 +2898,35 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
             "epp": "none (baseline round-robin Service)",
             "host_header": baseline_host,
             "simulator_engine": sim_engine,
+            "simulator_mode": "zmq",
+            "model_server": sim_label,
             **({"tls": True} if gw_info["scheme"] == "https" else {}),
         }
         base_proxy = _upsert_proxy("f5-bnk", gw_url, base_rinfo, rel=f"sim-baseline-c{cluster.id}")
     else:
+        # Remove any historical mislabeled f5-bnk row that pointed directly at ClusterIP
+        stale_fake_bnk = (
+            db.query(ProxyDeployment)
+            .filter(
+                ProxyDeployment.target_id == target.id,
+                ProxyDeployment.proxy_type == "f5-bnk",
+                ProxyDeployment.proxy_url == svc_url,
+            )
+            .first()
+        )
+        if stale_fake_bnk is not None:
+            db.delete(stale_fake_bnk)
+            db.flush()
         base_proxy = _upsert_proxy(
-            "f5-bnk",
+            "direct",
             svc_url,
-            {"epp": "none (direct ClusterIP baseline)", "simulator_engine": sim_engine},
+            {
+                "epp": "none (direct ClusterIP baseline)",
+                "direct": True,
+                "simulator_engine": sim_engine,
+                "simulator_mode": "zmq",
+                "model_server": sim_label,
+            },
         )
 
     epp_proxy = None
@@ -3736,9 +2934,17 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
         gw_url = f"{gw_info['scheme']}://{gw_info['vip']}:{gw_info['port']}"
         epp_rinfo: dict[str, Any] = {
             "epp": f"F5 Endpoint Picker (F5EPP {epp_release}-epp, InferencePool {epp_release})",
+            "epp_name": f"{epp_release}-epp",
+            "epp_namespace": SIMULATOR_NAMESPACE,
+            "pool_name": epp_release,
+            "engine": "vllm",
+            "config_source": "Generated",
+            "picker_type": "hcl-picker",
             "host_header": epp_host,
             "kv_events": f"ZMQ :{F5_EPP_KV_EVENTS_PORT}",
             "simulator_engine": sim_engine,
+            "simulator_mode": "zmq",
+            "model_server": sim_label,
             **({"tls": True} if gw_info["scheme"] == "https" else {}),
         }
         epp_proxy = _upsert_proxy("f5-bnk-epp", gw_url, epp_rinfo, rel=epp_release)
@@ -3751,9 +2957,14 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
         "deployment_name": SIMULATOR_DEPLOYMENT,
         "service_name": SIMULATOR_SERVICE,
         "simulator_engine": sim_engine,
+        "model_preset": model_preset,
         "replicas": replicas,
         "model": model,
         "image": effective_image,
+        "kv_cache_size": kv_cache_size,
+        "prefill_overhead_ms": prefill_overhead_ms,
+        "prefill_per_token_ms": prefill_per_token_ms,
+        "inter_token_latency_ms": inter_token_latency_ms,
         "speedup_ratio": speedup_ratio if sim_engine == "nvidia-dynamo-mocker" else None,
         "hardware_profile": hardware_profile,
         "target_id": target.id,
@@ -3761,7 +2972,7 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
         "epp_proxy_id": epp_proxy.id if epp_proxy else None,
         "is_simulated_gpu": True,
         "status": "deployed",
-        "message": f"Deployed {sim_engine} ({replicas} replicas) in {SIMULATOR_NAMESPACE} on {cluster.name}",
+        "message": f"Deployed {sim_label} ({model_preset}: {model}, {replicas} replicas) in {SIMULATOR_NAMESPACE} on {cluster.name}",
     }
 
 
@@ -3815,8 +3026,285 @@ def undeploy_gpu_simulator(db: Session, cluster_id: int) -> dict[str, Any]:
     }
 
 
+_BNK_SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+|x))?")
+
+
+def _normalize_bnk_semver(raw: object) -> str | None:
+    """Extract normalized BNK version string (e.g. 'BNK 2.4.3 GA' or '2.4.3-1234.5' -> '2.4.3')."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    m = _BNK_SEMVER_RE.search(raw.strip())
+    if not m:
+        return None
+    major, minor, patch_part = m.group(1), m.group(2), m.group(3)
+    if patch_part is None or patch_part == "x":
+        return f"{major}.{minor}.0" if patch_part is None else f"{major}.{minor}.x"
+    return f"{major}.{minor}.{patch_part}"
+
+
+def _parse_bnk_version_tuple(ver: str | None) -> tuple[int, int, int] | None:
+    if not ver:
+        return None
+    if ver == "2.4+":
+        return (2, 4, 3)
+    m = _BNK_SEMVER_RE.search(ver)
+    if not m:
+        return None
+    p = m.group(3)
+    patch_num = 0 if (p is None or p == "x") else int(p)
+    return (int(m.group(1)), int(m.group(2)), patch_num)
+
+
+def resolve_cluster_bnk_version(
+    db: Session,
+    cluster: Any | None,
+    *,
+    crd_names: set[str] | None = None,
+    cne_items: list[dict[str, Any]] | None = None,
+) -> tuple[str | None, str | None, list[str]]:
+    """Resolve (bnk_version, bnk_version_source, available_bnk_versions) matching /bnk."""
+    available: list[str] = []
+    seen_avail: set[str] = set()
+
+    def _add_avail(v: str | None) -> None:
+        if v and v not in seen_avail:
+            seen_avail.add(v)
+            available.append(v)
+
+    try:
+        from models.bnk_deployable_release import BnkDeployableRelease
+        from models.bnk_release import BnkRelease
+
+        for drel in db.query(BnkDeployableRelease).filter(BnkDeployableRelease.is_active.is_(True)).all():
+            _add_avail(_normalize_bnk_semver(getattr(drel, "bnk_manifest_version", None)))
+        for grel in db.query(BnkRelease).filter(BnkRelease.is_active.is_(True)).all():
+            _add_avail(_normalize_bnk_semver(getattr(grel, "manifest_version", None)) or _normalize_bnk_semver(getattr(grel, "ga_label", None)))
+    except Exception:
+        pass
+    for fallback_ver in ("2.4.3", "2.4.1", "2.3.0"):
+        _add_avail(fallback_ver)
+    available.sort(key=lambda s: _parse_bnk_version_tuple(s) or (0, 0, 0), reverse=True)
+
+    if cluster is None:
+        return None, None, available
+
+    # (a) Cached cluster scan (`last_scan_json` or `meta_data["last_scan"]` / `meta_data["bnk_info"]`) + live CNEInstance
+    bnk_info: dict[str, Any] | None = None
+    raw_scan_json = getattr(cluster, "last_scan_json", None)
+    if isinstance(raw_scan_json, str) and raw_scan_json.strip():
+        try:
+            parsed_scan = json.loads(raw_scan_json)
+            if isinstance(parsed_scan, dict):
+                bnk_info = parsed_scan.get("bnk_install") if isinstance(parsed_scan.get("bnk_install"), dict) else parsed_scan
+        except Exception:
+            pass
+    elif isinstance(raw_scan_json, dict):
+        bnk_info = raw_scan_json.get("bnk_install") if isinstance(raw_scan_json.get("bnk_install"), dict) else raw_scan_json
+
+    raw_meta = getattr(cluster, "meta_data", None)
+    if bnk_info is None and isinstance(raw_meta, dict):
+        if isinstance(raw_meta.get("bnk_info"), dict):
+            bnk_info = raw_meta["bnk_info"]
+        elif isinstance(raw_meta.get("last_scan"), dict) and isinstance(raw_meta["last_scan"].get("bnk_install"), dict):
+            bnk_info = raw_meta["last_scan"]["bnk_install"]
+
+    if isinstance(bnk_info, dict):
+        cne_inst = bnk_info.get("cne_instance")
+        if isinstance(cne_inst, dict):
+            mv = _normalize_bnk_semver(cne_inst.get("manifest_version"))
+            if mv:
+                _add_avail(mv)
+                return mv, "cluster_scan", available
+        try:
+            from services.bnk_upgrade_service import detect_current_bnk_version, get_known_version_info
+
+            flo_ver = detect_current_bnk_version(bnk_info)
+            if flo_ver:
+                known = get_known_version_info(flo_ver, db=db)
+                if known and known.get("label"):
+                    ga_norm = _normalize_bnk_semver(known["label"])
+                    if ga_norm:
+                        _add_avail(ga_norm)
+                        return ga_norm, "cluster_scan", available
+        except Exception:
+            pass
+
+    if cne_items:
+        for cne in cne_items:
+            mv = _normalize_bnk_semver(((cne.get("spec") or {}).get("manifestVersion")) if isinstance(cne, dict) else None)
+            if mv:
+                _add_avail(mv)
+                return mv, "live_cne_instance", available
+
+    # (b) BnkDeployableRelease (`deployable_release_id`) / BnkRelease (`running_release_id`)
+    try:
+        from models.bnk_deployable_release import BnkDeployableRelease
+        from models.bnk_release import BnkRelease
+
+        dep_id = getattr(cluster, "deployable_release_id", None)
+        if isinstance(dep_id, int):
+            drel = db.get(BnkDeployableRelease, dep_id)
+            if drel is not None:
+                mv = _normalize_bnk_semver(drel.bnk_manifest_version)
+                if mv:
+                    _add_avail(mv)
+                    return mv, "deployable_release", available
+
+        run_rel_id = getattr(cluster, "running_release_id", None)
+        if isinstance(run_rel_id, int):
+            grel = db.get(BnkRelease, run_rel_id)
+            if grel is not None:
+                mv = _normalize_bnk_semver(grel.manifest_version) or _normalize_bnk_semver(grel.ga_label)
+                if mv:
+                    _add_avail(mv)
+                    return mv, "running_release", available
+    except Exception:
+        pass
+
+    # Explicit string attribute fallback (e.g. test fixtures setting cluster.bnk_version = "2.4.3")
+    explicit_attr = getattr(cluster, "bnk_version", None)
+    if isinstance(explicit_attr, str) and explicit_attr.strip():
+        mv = _normalize_bnk_semver(explicit_attr) or explicit_attr.strip()
+        _add_avail(mv)
+        return mv, "cluster_attr", available
+
+    # (c) Live CRD fallback (`f5-epps` or `aigateways` -> `2.4+`)
+    if crd_names and ("f5-epps.inference.k8s.f5.com" in crd_names or "aigateways.k8s.f5.com" in crd_names):
+        return "2.4+", "crd_fallback", available
+
+    return None, None, available
+
+
+def resolve_bnk_version_capabilities(
+    db: Session,
+    cluster: Any | None,
+    bnk_version_target: str = "auto",
+    *,
+    crd_names: set[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve target BNK version ('auto' or explicit) into capability gates."""
+    detected_ver, detected_src, available = resolve_cluster_bnk_version(db, cluster, crd_names=crd_names)
+    req = (bnk_version_target or "auto").strip()
+    if not req or req.lower() == "auto":
+        resolved = detected_ver
+        source = f"auto_{detected_src}" if detected_src else "auto_default"
+    else:
+        # Allow BnkDeployableRelease.name lookup (e.g. 'bnk-2.4.3') or semver ('2.4.3', '2.3.x', '2.5.x')
+        resolved = _normalize_bnk_semver(req)
+        if not resolved:
+            try:
+                from models.bnk_deployable_release import BnkDeployableRelease
+
+                row = db.query(BnkDeployableRelease).filter(BnkDeployableRelease.name == req).first()
+                if row is not None:
+                    resolved = _normalize_bnk_semver(row.bnk_manifest_version)
+            except Exception:
+                pass
+        if not resolved:
+            raise AppError(
+                code="INVALID_BNK_VERSION_TARGET",
+                message=f"Unrecognized bnk_version_target '{bnk_version_target}'; expected 'auto' or a BNK version like '2.4.3', '2.4.1', '2.3.x', '2.5.x'.",
+                status_code=422,
+            )
+        source = "explicit"
+
+    ver_tuple = _parse_bnk_version_tuple(resolved)
+    if ver_tuple is None:
+        # Unscanned cluster on "auto": default permissive 2.4.3+ capability surface unless CRDs/explicit <2.4 say otherwise
+        return {
+            "resolved_version": None,
+            "version_source": source,
+            "available_versions": available,
+            "tmm_baseline_only": False,
+            "supports_f5_epp": True,
+            "supports_aigateway": True,
+            "supports_dynamo_nats": True,
+            "supports_linear_picker": True,
+            "preferred_pool_api": "inference.networking.k8s.io/v1",
+            "negotiate_crd_preferred_version": False,
+        }
+
+    major, minor, patch = ver_tuple
+    if (major, minor) < (2, 4):
+        return {
+            "resolved_version": resolved,
+            "version_source": source,
+            "available_versions": available,
+            "tmm_baseline_only": True,
+            "supports_f5_epp": False,
+            "supports_aigateway": False,
+            "supports_dynamo_nats": False,
+            "supports_linear_picker": False,
+            "preferred_pool_api": None,
+            "negotiate_crd_preferred_version": False,
+        }
+    if (major, minor) == (2, 4) and patch <= 1:
+        return {
+            "resolved_version": resolved,
+            "version_source": source,
+            "available_versions": available,
+            "tmm_baseline_only": False,
+            "supports_f5_epp": True,
+            "supports_aigateway": True,
+            "supports_dynamo_nats": False,
+            "supports_linear_picker": False,
+            "preferred_pool_api": "inference.networking.x-k8s.io/v1alpha2",
+            "negotiate_crd_preferred_version": False,
+        }
+    return {
+        "resolved_version": resolved,
+        "version_source": source,
+        "available_versions": available,
+        "tmm_baseline_only": False,
+        "supports_f5_epp": True,
+        "supports_aigateway": True,
+        "supports_dynamo_nats": True,
+        "supports_linear_picker": True,
+        "preferred_pool_api": "inference.networking.k8s.io/v1",
+        "negotiate_crd_preferred_version": (major, minor) >= (2, 5),
+    }
+
+
+def enforce_bnk_capability(
+    caps: dict[str, Any],
+    *,
+    requires_epp: bool = False,
+    requires_aigateway: bool = False,
+    requires_picker_ab: bool = False,
+) -> None:
+    """Raise HTTP 422 AppError when requested blueprint/feature exceeds target BNK capabilities."""
+    ver_label = caps.get("resolved_version") or "unknown"
+    if requires_epp and not caps.get("supports_f5_epp", True):
+        raise AppError(
+            code="BNK_VERSION_UNSUPPORTED",
+            message=(
+                f"F5EPP requires F5 BNK 2.4+ (target version resolved to BNK {ver_label}). "
+                "Select a TMM Baseline blueprint or upgrade/target BNK 2.4+."
+            ),
+            status_code=422,
+        )
+    if requires_aigateway and not caps.get("supports_aigateway", True):
+        raise AppError(
+            code="BNK_VERSION_UNSUPPORTED",
+            message=(
+                f"F5 AI Gateway requires F5 BNK 2.4+ (target version resolved to BNK {ver_label}). "
+                "Select a TMM Baseline blueprint or upgrade/target BNK 2.4+."
+            ),
+            status_code=422,
+        )
+    if requires_picker_ab and not caps.get("supports_linear_picker", True):
+        raise AppError(
+            code="BNK_VERSION_UNSUPPORTED",
+            message=(
+                f"F5EPP linear-weighted-picker A/B requires F5 BNK 2.4.3+ (target version resolved to BNK {ver_label}; "
+                "BNK 2.4.0–2.4.1 supports hcl-picker only)."
+            ),
+            status_code=422,
+        )
+
+
 def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, Any]:
-    """Inspect a cluster's BNK 2.4.3 F5EPP + AI Inference CRDs, GPU capacity, simulator, and in-cluster agent."""
+    """Inspect a cluster's F5 BNK F5EPP + AI Inference CRDs, BNK version, GPU capacity, simulator, and load agent."""
     from models.benchmark import BenchmarkAgent
     from models.enums import BenchmarkAgentStatus
     from services.benchmark_agent_provision_service import INCLUSTER_AGENT_DEPLOYMENT, INCLUSTER_AGENT_NAMESPACE
@@ -3834,17 +3322,24 @@ def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, A
     f5_epps: list[dict] = []
     pools: list[dict] = []
     aigws: list[dict] = []
+    cne_items: list[dict] = []
+    crd_names: set[str] = set()
     gpu_cap = 0
     sim_deployed = False
     sim_engine: str | None = None
+    sim_model: str | None = None
+    sim_preset: str | None = None
 
     sim_target = (
         db.query(BenchmarkTarget)
         .filter(BenchmarkTarget.cluster_id == cluster.id, BenchmarkTarget.llm_namespace == SIMULATOR_NAMESPACE)
         .first()
     )
-    if sim_target and isinstance(sim_target.tags, dict):
-        sim_engine = sim_target.tags.get("simulator_engine")
+    if sim_target:
+        sim_model = sim_target.llm_model
+        if isinstance(sim_target.tags, dict):
+            sim_engine = sim_target.tags.get("simulator_engine")
+            sim_preset = sim_target.tags.get("simulator_model_preset") or _infer_preset_for_model(sim_model)
 
     try:
         api_client = KubernetesService(db).load_kubeconfig(cluster)
@@ -3857,9 +3352,10 @@ def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, A
         if "inferencepools.inference.networking.k8s.io" in crd_names:
             pool_groups.append("inference.networking.k8s.io/v1")
         if "inferencepools.inference.networking.x-k8s.io" in crd_names:
-            pool_groups.append("inference.networking.x-k8s.io/v1alpha1")
+            pool_groups.append("inference.networking.x-k8s.io/v1alpha2")
         has_f5_epp_crd = "f5-epps.inference.k8s.f5.com" in crd_names
         has_aigw_crd = "aigateways.k8s.f5.com" in crd_names
+        cne_items = _safe_list_all_custom(custom, group="k8s.f5.com", version="v1", plural="cneinstances")
 
         if has_f5_epp_crd:
             for item in _safe_list_all_custom(custom, group="inference.k8s.f5.com", version="v1alpha1", plural="f5-epps"):
@@ -3870,7 +3366,10 @@ def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, A
 
         for grp_ver in pool_groups:
             grp, ver = grp_ver.split("/", 1)
-            for item in _safe_list_all_custom(custom, group=grp, version=ver, plural="inferencepools"):
+            items = _safe_list_all_custom(custom, group=grp, version=ver, plural="inferencepools")
+            if not items and grp == "inference.networking.x-k8s.io":
+                items = _safe_list_all_custom(custom, group=grp, version="v1alpha1", plural="inferencepools")
+            for item in items:
                 meta = item.get("metadata") or {}
                 pools.append({"name": meta.get("name"), "namespace": meta.get("namespace"), "api_version": grp_ver})
 
@@ -3895,21 +3394,27 @@ def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, A
     except Exception as exc:
         logger.debug("Cluster benchmark readiness live scan skipped/partial for cluster %s: %s", cluster.id, exc)
 
+    bnk_ver, bnk_src, avail_vers = resolve_cluster_bnk_version(
+        db, cluster, crd_names=crd_names, cne_items=cne_items
+    )
+
     epp_ready = bool(has_f5_epp_crd and pool_groups and (gpu_cap > 0 or sim_deployed))
     if not agent_deployed and not agent_connected:
         rec = "Deploy In-Cluster Benchmark Agent (zero SSH required)"
     elif gpu_cap == 0 and not sim_deployed:
-        rec = "Deploy 1-Click CPU-Only GPU Simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1)"
+        rec = "Deploy 1-Click CPU-Only GPU Simulator (llm-d-sim or nvidia-dynamo-mocker)"
     elif has_f5_epp_crd and not f5_epps:
-        rec = "Deploy F5EPP + InferencePool route or run BNK 2.4.3 F5EPP Prefix-Cache A/B blueprint"
+        rec = "Wire F5EPP + InferencePool route or run F5 BNK EPP Prefix-Cache A/B blueprint"
     else:
-        rec = "Ready to run BNK 2.4.3 F5EPP A/B benchmark blueprint"
+        rec = "Ready to run F5 BNK EPP A/B benchmark blueprint"
 
     return {
         "cluster_id": cluster.id,
         "cluster_name": cluster.name,
         "project_id": cluster.project_id,
-        "bnk_version": getattr(cluster, "bnk_version", None),
+        "bnk_version": bnk_ver,
+        "bnk_version_source": bnk_src,
+        "available_bnk_versions": avail_vers,
         "has_gateway_api": has_gw,
         "has_inference_pool_crd": bool(pool_groups),
         "inference_pool_api_groups": pool_groups,
@@ -3921,9 +3426,578 @@ def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, A
         "gpu_capacity": gpu_cap,
         "simulator_deployed": sim_deployed,
         "simulator_engine": sim_engine,
+        "simulator_model": sim_model,
+        "simulator_model_preset": sim_preset,
+        "default_simulator_preset": DEFAULT_SIMULATOR_PRESET,
+        "default_simulator_model": DEFAULT_SIMULATOR_MODEL,
         "supported_simulator_engines": ["llm-d-sim", "nvidia-dynamo-mocker"],
         "incluster_agent_deployed": agent_deployed,
         "incluster_agent_connected": agent_connected,
         "epp_ready": epp_ready,
         "recommended_action": rec,
     }
+
+
+# ---------------------------------------------------------------------------
+# Track 4: F5EPP Dynamo Mode, Picker Switching, 4-Gate Rollout & :9090/metrics
+# ---------------------------------------------------------------------------
+
+
+def parse_epp_pool_yaml_picker(pool_yaml: str | None) -> tuple[str, dict[str, float] | None]:
+    """Parse ConfigMap `<epp>-config` `data['pool.yaml']` for active picker & weights."""
+    if not pool_yaml or not isinstance(pool_yaml, str):
+        return "hcl-picker", None
+    try:
+        parsed = yaml.safe_load(pool_yaml)
+        plugins = ((parsed.get("plugins") if isinstance(parsed, dict) else None) or [])
+        for pl in plugins:
+            if not isinstance(pl, dict):
+                continue
+            ptype = str(pl.get("type") or "")
+            if ptype in ("linear-weighted-picker", "hcl-picker") or pl.get("name") == "picker":
+                eff_type = ptype or "hcl-picker"
+                if eff_type == "linear-weighted-picker":
+                    params = pl.get("parameters") if isinstance(pl.get("parameters"), dict) else {}
+                    weights = {
+                        "prefix_weight": float(params.get("prefix_weight", 4.0)),
+                        "queue_weight": float(params.get("queue_weight", 2.0)),
+                        "kv_weight": float(params.get("kv_weight", 2.0)),
+                    }
+                    return "linear-weighted-picker", weights
+                return eff_type, None
+    except Exception:
+        pass
+    if "linear-weighted-picker" in pool_yaml:
+        return "linear-weighted-picker", {"prefix_weight": 4.0, "queue_weight": 2.0, "kv_weight": 2.0}
+    return "hcl-picker", None
+
+
+def inspect_f5_epp_state(
+    api_client: Any,
+    namespace: str,
+    epp_name: str,
+) -> dict[str, Any] | None:
+    """Read live F5EPP CR + `<epp>-config` ConfigMap (`pool.yaml`) to extract engine, NATS, picker, and conditions."""
+    try:
+        custom = k8s_client.CustomObjectsApi(api_client)
+        core = k8s_client.CoreV1Api(api_client)
+        epp_obj = custom.get_namespaced_custom_object(
+            group="inference.k8s.f5.com",
+            version="v1alpha1",
+            namespace=namespace,
+            plural="f5-epps",
+            name=epp_name,
+            _request_timeout=8,
+        )
+    except Exception:
+        return None
+    if not isinstance(epp_obj, dict):
+        return None
+
+    spec = epp_obj.get("spec") if isinstance(epp_obj.get("spec"), dict) else {}
+    status = epp_obj.get("status") if isinstance(epp_obj.get("status"), dict) else {}
+    resolved = status.get("resolved") if isinstance(status.get("resolved"), dict) else {}
+    conds_list = status.get("conditions") if isinstance(status.get("conditions"), list) else []
+    conditions = {
+        str(c.get("type")): str(c.get("status"))
+        for c in conds_list
+        if isinstance(c, dict) and c.get("type")
+    }
+    config_source = str(resolved.get("configSource") or ("Merged" if spec.get("eppConfig") else "Generated"))
+    engine = str(spec.get("engine") or "vllm")
+    nats_url = str(spec.get("natsURL") or "").strip() or None
+    pool_name = str(((spec.get("poolRef") or {}).get("name")) or "") or None
+
+    pool_yaml: str | None = None
+    try:
+        cm = core.read_namespaced_config_map(f"{epp_name}-config", namespace, _request_timeout=6)
+        pool_yaml = (cm.data or {}).get("pool.yaml") if cm else None
+    except Exception:
+        pool_yaml = None
+
+    picker_type, picker_weights = parse_epp_pool_yaml_picker(pool_yaml)
+    if pool_yaml is None and isinstance(spec.get("eppConfig"), dict):
+        plugins = (((spec["eppConfig"].get("config") or {}).get("plugins")) or [])
+        for pl in plugins:
+            if isinstance(pl, dict) and pl.get("name") == "picker":
+                picker_type = str(pl.get("type") or "hcl-picker")
+                if picker_type == "linear-weighted-picker":
+                    p = pl.get("parameters") if isinstance(pl.get("parameters"), dict) else {}
+                    picker_weights = {
+                        "prefix_weight": float(p.get("prefix_weight", 4.0)),
+                        "queue_weight": float(p.get("queue_weight", 2.0)),
+                        "kv_weight": float(p.get("kv_weight", 2.0)),
+                    }
+    return {
+        "epp_name": epp_name,
+        "namespace": namespace,
+        "engine": engine,
+        "nats_url": nats_url,
+        "pool_name": pool_name,
+        "config_source": config_source,
+        "picker_type": picker_type,
+        "picker_weights": picker_weights,
+        "conditions": conditions,
+        "epp_config": spec.get("eppConfig"),
+        "pool_yaml": pool_yaml,
+    }
+
+
+def _verify_nats_url_reachable_in_cluster(core: Any, default_ns: str, nats_url: str | None) -> None:
+    """Validate that a Dynamo NATS URL is non-empty and its in-cluster Service resolves."""
+    if not nats_url or not str(nats_url).strip():
+        raise AppError(
+            code="DYNAMO_NATS_REQUIRED",
+            message="F5EPP engine='dynamo' requires a non-empty spec.natsURL (e.g. 'nats://nats.ns.svc:4222').",
+            status_code=422,
+        )
+    parsed = urlparse(nats_url if "://" in nats_url else f"nats://{nats_url}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise AppError(
+            code="DYNAMO_NATS_INVALID",
+            message=f"Invalid spec.natsURL {nats_url!r}: missing hostname.",
+            status_code=422,
+        )
+    parts = host.split(".")
+    if len(parts) == 1 or host.endswith(".svc") or host.endswith(".svc.cluster.local") or len(parts) == 2:
+        svc_name = parts[0]
+        svc_ns = parts[1] if len(parts) >= 2 and parts[1] != "svc" else default_ns
+        try:
+            svc = core.read_namespaced_service(svc_name, svc_ns, _request_timeout=6)
+            if svc is None:
+                raise RuntimeError("Service not found")
+        except ApiException as exc:
+            if exc.status == 404:
+                raise AppError(
+                    code="DYNAMO_NATS_UNREACHABLE",
+                    message=f"Dynamo NATS Service '{svc_ns}/{svc_name}' referenced by spec.natsURL ({nats_url}) was not found.",
+                    status_code=422,
+                ) from exc
+        except AppError:
+            raise
+        except Exception:
+            pass
+
+
+def _resolve_epp_identity(target: BenchmarkTarget, deploy: ProxyDeployment) -> tuple[str, str]:
+    rinfo = deploy.routing_info if isinstance(deploy.routing_info, dict) else {}
+    ns = str(rinfo.get("epp_namespace") or target.llm_namespace or "default")
+    epp_name = str(rinfo.get("epp_name") or (f"{deploy.helm_release}-epp" if deploy.helm_release else ""))
+    if not epp_name:
+        raise BadRequestError(
+            f"Proxy deployment {deploy.id} has no F5EPP name recorded in routing_info or helm_release",
+            code="MISSING_EPP_NAME",
+        )
+    return ns, epp_name
+
+
+def _watch_epp_rollout_and_conditions(
+    api_client: Any,
+    namespace: str,
+    epp_name: str,
+    *,
+    timeout_sec: float = 180.0,
+    poll_interval: float = 1.0,
+) -> tuple[bool, str | None, dict[str, Any]]:
+    """4-Gate Rollout Watch: Deployment rollout (0 CrashLoopBackOff), F5EPP 4 conditions, ConfigMap & new pod log."""
+    apps = k8s_client.AppsV1Api(api_client)
+    core = k8s_client.CoreV1Api(api_client)
+    deadline = time.monotonic() + timeout_sec
+    last_state: dict[str, Any] = {}
+
+    while time.monotonic() < deadline:
+        # Check pods belonging to EPP deployment for CrashLoopBackOff / parser failures
+        try:
+            pods_resp = core.list_namespaced_pod(namespace, _request_timeout=8)
+            epp_pods = [
+                p
+                for p in (pods_resp.items or [])
+                if p.metadata and p.metadata.name and p.metadata.name.startswith(f"{epp_name}-")
+                and not getattr(p.metadata, "deletion_timestamp", None)
+            ]
+            for pod in epp_pods:
+                c_statuses = (pod.status.container_statuses or []) if pod.status else []
+                for cs in c_statuses:
+                    waiting_reason = getattr(getattr(cs.state, "waiting", None), "reason", None) if cs.state else None
+                    restart_cnt = int(getattr(cs, "restart_count", 0) or 0)
+                    if waiting_reason in ("CrashLoopBackOff", "Error", "CreateContainerConfigError") or restart_cnt > 0:
+                        log_err = ""
+                        for prev in (True, False):
+                            try:
+                                raw_log = core.read_namespaced_pod_log(
+                                    pod.metadata.name,
+                                    namespace,
+                                    previous=prev,
+                                    tail_lines=80,
+                                    _request_timeout=6,
+                                )
+                                if raw_log and ("Failed to parse" in raw_log or "unknown field" in raw_log or "error" in raw_log.lower()):
+                                    for line in raw_log.splitlines():
+                                        if "Failed to parse" in line or "unknown field" in line:
+                                            log_err = line.strip()
+                                            break
+                                    log_err = log_err or raw_log.strip().splitlines()[-1]
+                                    break
+                            except Exception:
+                                continue
+                        return (
+                            False,
+                            log_err or f"Pod {pod.metadata.name} entered {waiting_reason or 'crash-loop'}",
+                            last_state,
+                        )
+        except Exception:
+            pass
+
+        dep_ready = False
+        try:
+            dep = apps.read_namespaced_deployment(epp_name, namespace, _request_timeout=8)
+            desired = int((dep.spec.replicas if dep and dep.spec else None) or 1)
+            st = dep.status
+            if (
+                st
+                and (st.observed_generation or 0) >= (dep.metadata.generation or 0)
+                and (st.updated_replicas or 0) == desired
+                and (st.available_replicas or 0) == desired
+                and (st.replicas or 0) == desired
+            ):
+                dep_ready = True
+        except ApiException as exc:
+            if exc.status == 404:
+                dep_ready = True
+        except Exception:
+            pass
+
+        state = inspect_f5_epp_state(api_client, namespace, epp_name)
+        if state:
+            last_state = state
+            conds = state.get("conditions") or {}
+            required_conds = ("Accepted", "ResolvedRefs", "Programmed", "Available")
+            conds_ok = all(conds.get(k) == "True" for k in required_conds if k in conds) and conds.get("Available") == "True"
+            if dep_ready and conds_ok:
+                # Gate 4: read newest Running pod log line for extra verification
+                try:
+                    pods_resp = core.list_namespaced_pod(namespace, _request_timeout=6)
+                    running_pods = sorted(
+                        [
+                            p
+                            for p in (pods_resp.items or [])
+                            if p.metadata
+                            and p.metadata.name
+                            and p.metadata.name.startswith(f"{epp_name}-")
+                            and not getattr(p.metadata, "deletion_timestamp", None)
+                            and p.status
+                            and p.status.phase == "Running"
+                        ],
+                        key=lambda p: getattr(p.metadata, "creation_timestamp", None) or "",
+                        reverse=True,
+                    )
+                    if running_pods:
+                        pod_log = core.read_namespaced_pod_log(
+                            running_pods[0].metadata.name, namespace, tail_lines=100, _request_timeout=6
+                        )
+                        if pod_log:
+                            last_state["startup_log_verified"] = (
+                                state["picker_type"] in pod_log
+                            )
+                except Exception:
+                    pass
+                return True, None, last_state
+
+        if timeout_sec <= 0:
+            break
+        time.sleep(poll_interval)
+
+    return False, f"Timed out waiting for F5EPP {namespace}/{epp_name} rollout and conditions", last_state
+
+
+def patch_f5_epp_picker(
+    db: Session,
+    target: BenchmarkTarget,
+    deploy: ProxyDeployment,
+    *,
+    picker_type: str,
+    weights: dict[str, float] | None = None,
+    preserve_plugins: bool = True,
+    rollout_timeout_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Safely switch F5EPP picker (`hcl-picker` vs `linear-weighted-picker`) with 4-gate rollout & auto-rollback."""
+    if deploy.proxy_type != "f5-bnk-epp":
+        raise BadRequestError(
+            f"Picker configuration is only supported on 'f5-bnk-epp' routes (got {deploy.proxy_type!r})",
+            code="INVALID_PROXY_TYPE",
+        )
+    if weights and "prefill_weight" in weights:
+        raise AppError(
+            code="UNSUPPORTED_EPP_WEIGHT",
+            message="prefill_weight is not supported by F5 EPP v0.12.x linear-weighted-picker; use prefix_weight, queue_weight, and kv_weight",
+            status_code=422,
+        )
+
+    from models import KubernetesCluster
+
+    cluster = db.get(KubernetesCluster, target.cluster_id)
+    if not cluster:
+        raise NotFoundError("kubernetes_cluster", target.cluster_id)
+    namespace, epp_name = _resolve_epp_identity(target, deploy)
+
+    api_client = KubernetesService(db).load_kubeconfig(cluster)
+    custom = k8s_client.CustomObjectsApi(api_client)
+    core = k8s_client.CoreV1Api(api_client)
+
+    current = inspect_f5_epp_state(api_client, namespace, epp_name)
+    if not current:
+        raise NotFoundError("f5epp", f"{namespace}/{epp_name}")
+
+    engine = current["engine"]
+    nats_url = current["nats_url"]
+    existing_epp_cfg = current.get("epp_config")
+
+    # Save backup snapshot in routing_info before mutating
+    rinfo = dict(deploy.routing_info) if isinstance(deploy.routing_info, dict) else {}
+    if "epp_config_backup" not in rinfo:
+        rinfo["epp_config_backup"] = existing_epp_cfg
+
+    existing_plugins: list[dict[str, Any]] = []
+    if preserve_plugins and isinstance(existing_epp_cfg, dict):
+        raw_plugins = ((existing_epp_cfg.get("config") or {}).get("plugins")) or []
+        existing_plugins = [
+            dict(p)
+            for p in raw_plugins
+            if isinstance(p, dict) and p.get("name") != "picker" and p.get("type") not in ("hcl-picker", "linear-weighted-picker")
+        ]
+
+    if engine == "dynamo":
+        _verify_nats_url_reachable_in_cluster(core, namespace, nats_url)
+        if any(p.get("type") == "zmq-wire" for p in existing_plugins):
+            raise AppError(
+                code="DYNAMO_ZMQ_WIRE_FORBIDDEN",
+                message="zmq-wire plugin cannot be used when F5EPP spec.engine == 'dynamo' (Dynamo uses dynamo-wire over NATS).",
+                status_code=422,
+            )
+
+    if picker_type == "hcl-picker":
+        if existing_plugins:
+            patch_body: dict[str, Any] = {"spec": {"eppConfig": {"config": {"plugins": existing_plugins}}}}
+        else:
+            patch_body = {"spec": {"eppConfig": None}}
+    else:
+        picker_plugin: dict[str, Any] = {"name": "picker", "type": "linear-weighted-picker"}
+        if weights:
+            picker_plugin["parameters"] = {
+                "prefix_weight": float(weights.get("prefix_weight", 4.0)),
+                "queue_weight": float(weights.get("queue_weight", 2.0)),
+                "kv_weight": float(weights.get("kv_weight", 2.0)),
+            }
+        patch_body = {"spec": {"eppConfig": {"config": {"plugins": [*existing_plugins, picker_plugin]}}}}
+
+    # Gate 1: Server dry-run, then apply merge patch
+    custom.patch_namespaced_custom_object(
+        group="inference.k8s.f5.com",
+        version="v1alpha1",
+        namespace=namespace,
+        plural="f5-epps",
+        name=epp_name,
+        body=patch_body,
+        dry_run="All",
+        _content_type="application/merge-patch+json",
+        _request_timeout=15,
+    )
+    custom.patch_namespaced_custom_object(
+        group="inference.k8s.f5.com",
+        version="v1alpha1",
+        namespace=namespace,
+        plural="f5-epps",
+        name=epp_name,
+        body=patch_body,
+        _content_type="application/merge-patch+json",
+        _request_timeout=15,
+    )
+
+    # Gates 2-4: Rollout watch + CrashLoop parser check + F5EPP 4 conditions + ConfigMap/pod log
+    ok, err_detail, final_state = _watch_epp_rollout_and_conditions(
+        api_client, namespace, epp_name, timeout_sec=rollout_timeout_sec
+    )
+    if not ok:
+        # Automatic rollback to backup / null!
+        rollback_cfg = rinfo.get("epp_config_backup")
+        try:
+            custom.patch_namespaced_custom_object(
+                group="inference.k8s.f5.com",
+                version="v1alpha1",
+                namespace=namespace,
+                plural="f5-epps",
+                name=epp_name,
+                body={"spec": {"eppConfig": rollback_cfg}},
+                _content_type="application/merge-patch+json",
+                _request_timeout=15,
+            )
+        except Exception as rb_exc:
+            logger.warning("Auto-rollback of F5EPP %s/%s failed: %s", namespace, epp_name, rb_exc)
+        raise AppError(
+            code="EPP_ROLLOUT_FAILED_ROLLED_BACK",
+            message=f"F5EPP rollout failed and was automatically rolled back: {err_detail}",
+            status_code=422,
+            details={"rolled_back": True, "epp_name": epp_name, "parser_error": err_detail},
+        )
+
+    eff_picker = str(final_state.get("picker_type") or picker_type)
+    eff_weights = final_state.get("picker_weights")
+    eff_source = str(final_state.get("config_source") or ("Generated" if patch_body["spec"]["eppConfig"] is None else "Merged"))
+
+    rinfo.update(
+        {
+            "epp_name": epp_name,
+            "epp_namespace": namespace,
+            "engine": engine,
+            "nats_url": nats_url,
+            "pool_name": final_state.get("pool_name") or rinfo.get("pool_name"),
+            "config_source": eff_source,
+            "picker_type": eff_picker,
+            "picker_weights": eff_weights,
+        }
+    )
+    deploy.routing_info = rinfo
+    deploy.updated_at = datetime.now(UTC)
+    db.flush()
+
+    return {
+        "proxy_id": deploy.id,
+        "target_id": target.id,
+        "epp_name": epp_name,
+        "namespace": namespace,
+        "engine": engine,
+        "nats_url": nats_url,
+        "config_source": eff_source,
+        "picker_type": eff_picker,
+        "picker_weights": eff_weights,
+        "conditions": final_state.get("conditions") or {},
+        "pool_name": final_state.get("pool_name") or rinfo.get("pool_name"),
+        "pool_selector_role": rinfo.get("pool_selector_role"),
+        "rolled_back": False,
+        "message": f"F5EPP {epp_name} active picker verified as {eff_picker} (configSource={eff_source})",
+    }
+
+
+def reset_f5_epp_picker(
+    db: Session,
+    target: BenchmarkTarget,
+    deploy: ProxyDeployment,
+    *,
+    rollout_timeout_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Reset F5EPP picker override back to Generated (`hcl-picker`) with 4-gate rollout verification."""
+    res = patch_f5_epp_picker(
+        db,
+        target,
+        deploy,
+        picker_type="hcl-picker",
+        weights=None,
+        preserve_plugins=True,
+        rollout_timeout_sec=rollout_timeout_sec,
+    )
+    rinfo = dict(deploy.routing_info) if isinstance(deploy.routing_info, dict) else {}
+    rinfo.pop("epp_config_backup", None)
+    deploy.routing_info = rinfo
+    db.flush()
+    return res
+
+
+def parse_epp_prometheus_metrics(metrics_text: str) -> dict[str, Any]:
+    """Extract linear-weighted-picker vs hcl-picker counters from F5EPP :9090/metrics exposition."""
+    linear_picks = 0.0
+    hcl_picks = 0.0
+    hcl_paths: dict[str, float] = {}
+
+    for raw_line in (metrics_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("inference_extension_plugin_duration_seconds_count") and "linear-weighted-picker" in line:
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    linear_picks += float(parts[-1])
+                except ValueError:
+                    pass
+        elif line.startswith("epp_hcl_pick_path_total"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    val = float(parts[-1])
+                    hcl_picks += val
+                    m_path = re.search(r'path="([^"]+)"', line)
+                    key = m_path.group(1) if m_path else "total"
+                    hcl_paths[key] = hcl_paths.get(key, 0.0) + val
+                except ValueError:
+                    pass
+
+    verified: str | None = None
+    if linear_picks > 0 and hcl_picks == 0:
+        verified = "linear-weighted-picker"
+    elif hcl_picks > 0 and linear_picks == 0:
+        verified = "hcl-picker"
+    elif linear_picks > 0 and hcl_picks > 0:
+        verified = "linear-weighted-picker" if linear_picks >= hcl_picks else "hcl-picker"
+    return {
+        "linear_weighted_picks": linear_picks,
+        "hcl_picks": hcl_picks,
+        "hcl_pick_paths": hcl_paths,
+        "verified_active_picker": verified,
+    }
+
+
+def scrape_f5_epp_metrics(
+    db: Session,
+    target: BenchmarkTarget,
+    deploy: ProxyDeployment,
+) -> dict[str, Any]:
+    """Query `http://<epp-svc>:9090/metrics` via K8s API Service proxy and parse picker counters."""
+    if deploy.proxy_type != "f5-bnk-epp":
+        raise BadRequestError(
+            f"EPP :9090/metrics is only available for 'f5-bnk-epp' proxies (got {deploy.proxy_type!r})",
+            code="INVALID_PROXY_TYPE",
+        )
+    from models import KubernetesCluster
+
+    cluster = db.get(KubernetesCluster, target.cluster_id)
+    if not cluster:
+        raise NotFoundError("kubernetes_cluster", target.cluster_id)
+    namespace, epp_name = _resolve_epp_identity(target, deploy)
+
+    try:
+        api_client = KubernetesService(db).load_kubeconfig(cluster)
+        raw = api_client.call_api(
+            f"/api/v1/namespaces/{namespace}/services/http:{epp_name}:{EPP_METRICS_PORT}/proxy/metrics",
+            "GET",
+            auth_settings=["BearerToken"],
+            response_type="str",
+            _return_http_data_only=True,
+            _request_timeout=8,
+        )
+        parsed = parse_epp_prometheus_metrics(str(raw or ""))
+        return {
+            "proxy_id": deploy.id,
+            "target_id": target.id,
+            "epp_name": epp_name,
+            "namespace": namespace,
+            "reachable": True,
+            **parsed,
+            "detail": (
+                f"Scraped {namespace}/{epp_name}:{EPP_METRICS_PORT}/metrics — "
+                f"linear_weighted_picks={parsed['linear_weighted_picks']:.0f}, hcl_picks={parsed['hcl_picks']:.0f}"
+            ),
+        }
+    except Exception as exc:
+        return {
+            "proxy_id": deploy.id,
+            "target_id": target.id,
+            "epp_name": epp_name,
+            "namespace": namespace,
+            "reachable": False,
+            "linear_weighted_picks": 0.0,
+            "hcl_picks": 0.0,
+            "hcl_pick_paths": {},
+            "verified_active_picker": None,
+            "detail": f"Could not scrape {namespace}/{epp_name}:{EPP_METRICS_PORT}/metrics: {exc}",
+        }

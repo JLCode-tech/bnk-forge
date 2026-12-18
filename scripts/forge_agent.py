@@ -387,44 +387,47 @@ class ForgeAgent:
                 log.warning("Unknown command: %s", msg_type)
 
     async def _handle_check_target(self, ws, msg: dict):
-        """Probe target reachability from the agent's network plane."""
+        """Probe target `/v1/models` reachability (requiring HTTP 200; no <500 or raw TCP false positives)."""
         request_id = msg.get("request_id")
         raw_url = str(msg.get("url") or "").rstrip("/")
         req_headers = msg.get("headers") if isinstance(msg.get("headers"), dict) else {}
         ok = False
+        status_code: int | None = None
+        models: list[str] = []
         detail = "No target URL supplied"
         if raw_url:
             parsed = urllib.parse.urlparse(raw_url)
             if parsed.scheme not in TRACE_ALLOWED_SCHEMES or not parsed.hostname:
                 detail = f"Invalid target URL: {raw_url!r}"
             else:
-                for probe_path in ("/v1/models", "/health", "/healthz", "/"):
-                    try:
-                        resp = await asyncio.to_thread(
-                            requests.get,
-                            f"{raw_url}{probe_path}",
-                            headers=req_headers,
-                            timeout=6,
-                            verify=not self.insecure,
-                        )
-                        if resp.status_code < 500:
-                            ok = True
-                            detail = f"Agent HTTP {resp.status_code} on {probe_path}"
-                            break
-                        detail = f"Agent HTTP {resp.status_code} on {probe_path}"
-                    except Exception as exc:
-                        detail = f"Agent HTTP probe failed on {probe_path}: {type(exc).__name__}"
-                if not ok:
-                    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                    try:
-                        def _tcp_probe():
-                            with socket.create_connection((parsed.hostname, port), timeout=4):
-                                return True
-                        await asyncio.to_thread(_tcp_probe)
+                probe_target = raw_url if raw_url.endswith("/v1/models") else f"{raw_url}/v1/models"
+                try:
+                    resp = await asyncio.to_thread(
+                        requests.get,
+                        probe_target,
+                        headers=req_headers,
+                        timeout=6,
+                        verify=not self.insecure,
+                    )
+                    status_code = int(resp.status_code)
+                    if status_code == 200:
                         ok = True
-                        detail = f"Agent TCP connect OK to {parsed.hostname}:{port}"
-                    except Exception as exc:
-                        detail = f"Agent unreachable ({parsed.hostname}:{port}): {exc}"
+                        try:
+                            payload = resp.json()
+                            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                                models = [
+                                    str(item["id"])
+                                    for item in payload["data"]
+                                    if isinstance(item, dict) and item.get("id")
+                                ]
+                        except Exception:
+                            models = []
+                        model_note = f" (models: {', '.join(models)})" if models else ""
+                        detail = f"Agent HTTP 200 on /v1/models{model_note}"
+                    else:
+                        detail = f"Agent HTTP {status_code} on /v1/models (expected HTTP 200)"
+                except Exception as exc:
+                    detail = f"Agent GET /v1/models failed ({parsed.hostname}): {type(exc).__name__}: {exc}"
         try:
             await ws.send(
                 json.dumps(
@@ -432,6 +435,8 @@ class ForgeAgent:
                         "type": "check_target_result",
                         "request_id": request_id,
                         "ok": ok,
+                        "status_code": status_code,
+                        "models": models,
                         "message": detail,
                     }
                 )
@@ -577,17 +582,63 @@ class ForgeAgent:
                 start_new_session=True,
             )
 
-            # Read output line by line (non-blocking)
+            # Wall-clock + idle watchdog so hung aiperf (e.g. RequiredServiceReaped) never wedges the agent
+            wall_timeout_s = float(
+                os.environ.get("FORGE_AGENT_RUN_TIMEOUT_SECONDS")
+                or max(
+                    180,
+                    int(config.get("request_timeout_seconds") or 600)
+                    + int(config.get("benchmark_duration") or 300)
+                    + 180,
+                )
+            )
+            idle_timeout_s = float(os.environ.get("FORGE_AGENT_IDLE_TIMEOUT_SECONDS") or 300)
+            deadline = time.monotonic() + wall_timeout_s
+            fatal_reaped_deadline: float | None = None
+
             output_lines = []
             line_count = 0
             while True:
-                line_bytes = await self.current_process.stdout.readline()
+                remaining = deadline - time.monotonic()
+                if fatal_reaped_deadline is not None:
+                    remaining = min(remaining, fatal_reaped_deadline - time.monotonic())
+                if remaining <= 0:
+                    await self._handle_cancel({"run_id": run_id})
+                    reason = (
+                        "aiperf internal service died (RequiredServiceReaped) and hung; process group reaped by watchdog"
+                        if fatal_reaped_deadline is not None
+                        else f"aiperf exceeded wall-clock watchdog ({wall_timeout_s:.0f}s); process group terminated"
+                    )
+                    raise RuntimeError(reason)
+
+                try:
+                    line_bytes = await asyncio.wait_for(
+                        self.current_process.stdout.readline(),
+                        timeout=min(idle_timeout_s, remaining),
+                    )
+                except TimeoutError as exc:
+                    await self._handle_cancel({"run_id": run_id})
+                    if fatal_reaped_deadline is not None:
+                        raise RuntimeError(
+                            "aiperf internal service died (RequiredServiceReaped) and hung; process group reaped by watchdog"
+                        ) from exc
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"aiperf exceeded wall-clock watchdog ({wall_timeout_s:.0f}s); process group terminated"
+                        ) from exc
+                    raise RuntimeError(
+                        f"aiperf produced no output for {idle_timeout_s:.0f}s (hung subprocess); process group terminated"
+                    ) from exc
+
                 if not line_bytes:
                     break
                 line = line_bytes.decode("utf-8", errors="replace").rstrip()
                 output_lines.append(line)
                 line_count += 1
                 log.info("  [aiperf] %s", line)
+
+                if "RequiredServiceReaped" in line and fatal_reaped_deadline is None:
+                    fatal_reaped_deadline = time.monotonic() + 10.0
 
                 # Send progress every 10 lines
                 if line_count % 10 == 0:
@@ -606,7 +657,7 @@ class ForgeAgent:
                     except Exception:
                         pass
 
-            exit_code = await self.current_process.wait()
+            exit_code = await asyncio.wait_for(self.current_process.wait(), timeout=15.0)
             self.current_process = None
 
             if exit_code != 0:
@@ -653,6 +704,12 @@ class ForgeAgent:
             except Exception as send_err:
                 log.error("Failed to send run_failed: %s", send_err)
         finally:
+            if self.current_process is not None:
+                try:
+                    os.killpg(self.current_process.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+                self.current_process = None
             shutil.rmtree(work_dir, ignore_errors=True)
 
     # Scalar flags: config key (underscores) → aiperf CLI flag (dashes).

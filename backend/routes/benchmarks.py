@@ -26,7 +26,7 @@ from starlette.concurrency import run_in_threadpool
 
 from core.auth_context import effective_role
 from core.config import settings
-from core.errors import BadRequestError, ConflictError, ForbiddenError, NotFoundError, handle_route_errors
+from core.errors import AppError, BadRequestError, ConflictError, ForbiddenError, NotFoundError, handle_route_errors
 from database import get_db
 from models.benchmark import BenchmarkAgent
 from models.enums import BenchmarkAgentStatus, BenchmarkRunStatus, ProxyDeploymentStatus
@@ -69,6 +69,9 @@ from schemas.benchmarks import (
     ClusterBenchmarkReadinessResponse,
     DiscoverTargetsRequest,
     DiscoverTargetsResponse,
+    F5EppConfigResponse,
+    F5EppConfigUpdateRequest,
+    F5EppMetricsResponse,
     ImportAwsJumphostRequest,
     InClusterAgentDeployRequest,
     InClusterAgentResponse,
@@ -77,6 +80,7 @@ from schemas.benchmarks import (
     ProxyDeployRequest,
     ProxyDiscoveryResponse,
     ProxyTaskStatusResponse,
+    ProxyValidateResponse,
     RunBlueprintRequest,
     RunBlueprintResponse,
     RunGroupCurvesRequest,
@@ -88,16 +92,24 @@ from schemas.benchmarks import (
     ScenarioRunResponse,
     SimulatorDeployRequest,
     SimulatorDeployResponse,
+    SimulatorPresetsResponse,
+    TargetModelsResponse,
     TriggerRunRequest,
     TriggerRunResponse,
 )
 from services.benchmark_service import BenchmarkService, validate_ab_proxy_pair
-from services.benchmark_target_service import BenchmarkTargetService
+from services.benchmark_target_service import BenchmarkTargetService, is_cluster_private_or_internal_url
 from services.proxy_deploy_service import (
+    enforce_bnk_capability,
     merge_proxy_request_settings,
     model_server_tags,
+    patch_f5_epp_picker,
+    reset_f5_epp_picker,
     reset_model_server_prefix_cache,
+    resolve_bnk_version_capabilities,
+    resolve_proxy_auth_headers,
     router_tags,
+    scrape_f5_epp_metrics,
 )
 
 logger = logging.getLogger(__name__)
@@ -512,7 +524,25 @@ def get_benchmark_run(run_id: int, db: Session = Depends(get_db)):
 def create_benchmark_run(data: BenchmarkRunCreate, db: Session = Depends(get_db)):
     """Create a new benchmark run (typically triggered from UI to send to an agent)."""
     svc = BenchmarkService(db)
-    result = svc.create_run(data.model_dump())
+    payload = data.model_dump()
+    if payload.get("agent_id"):
+        agent = svc.get_agent(payload["agent_id"])
+        cluster_id = None
+        if payload.get("target_id"):
+            tgt = BenchmarkTargetService(db).get_target(payload["target_id"])
+            cluster_id = tgt.cluster_id
+        _guard_non_cluster_agent_for_url(agent, payload["base_url"], cluster_id)
+    elif is_cluster_private_or_internal_url(payload.get("base_url"), None):
+        # Block implicit fallback to forge-local on .svc.cluster.local URLs
+        raise AppError(
+            code="FORGE_LOCAL_CLUSTER_URL_UNREACHABLE",
+            message=(
+                f"Cannot dispatch cluster-internal endpoint '{payload['base_url']}' without an In-Cluster Load Agent; "
+                "deploy or select the cluster's In-Cluster Load Agent."
+            ),
+            status_code=422,
+        )
+    result = svc.create_run(payload)
     db.commit()
     return result
 
@@ -819,7 +849,7 @@ def check_benchmark_agent_connection(
     if can_mutate:
         if ws_connected and agent.status == BenchmarkAgentStatus.DISCONNECTED:
             agent = svc.update_agent_status(agent.id, BenchmarkAgentStatus.CONNECTED)
-        elif not ws_connected and agent.status == BenchmarkAgentStatus.CONNECTED:
+        elif not ws_connected and agent.status in (BenchmarkAgentStatus.CONNECTED, BenchmarkAgentStatus.RUNNING):
             agent = svc.update_agent_status(agent.id, BenchmarkAgentStatus.DISCONNECTED)
 
     tags = agent.tags if isinstance(agent.tags, dict) else {}
@@ -1636,18 +1666,124 @@ def delete_benchmark_target(
 
 _target_check_waiters: dict[str, tuple[threading.Event, dict]] = {}
 _target_check_lock = threading.Lock()
+_ACTIVE_AGENT_STATUSES: tuple[str, ...] = (BenchmarkAgentStatus.CONNECTED, BenchmarkAgentStatus.RUNNING)
 
 
-def _probe_target_via_connected_agent(db: Session, target, probe_url: str) -> dict | None:
-    """Ask a connected benchmark agent (preferring in-cluster on target's cluster) to probe probe_url."""
+def _agent_cluster_id(agent: BenchmarkAgent | None) -> int | None:
+    if not agent:
+        return None
+    cid = getattr(agent, "cluster_id", None)
+    if isinstance(cid, int):
+        return cid
+    tags = agent.tags if isinstance(agent.tags, dict) else {}
+    raw = tags.get("cluster_id")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _is_forge_local_agent(agent: BenchmarkAgent | None) -> bool:
+    if not agent:
+        return False
+    if _is_builtin_agent(agent):
+        return True
+    tags = agent.tags if isinstance(agent.tags, dict) else {}
+    return bool(not agent.managed and (agent.name == "forge-local" or tags.get("builtin") is True))
+
+
+def _guard_non_cluster_agent_for_url(agent: BenchmarkAgent, url: str, cluster_id: int | None) -> None:
+    """Reject routing cluster-internal DNS (.svc.cluster.local) or private cluster VIPs to forge-local."""
+    if _is_forge_local_agent(agent) and _agent_cluster_id(agent) is None and is_cluster_private_or_internal_url(url, cluster_id):
+        raise AppError(
+            code="FORGE_LOCAL_CLUSTER_URL_UNREACHABLE",
+            message=(
+                f"Cannot dispatch cluster-internal endpoint '{url}' to built-in '{agent.name}' agent; "
+                "deploy or select the cluster's In-Cluster Load Agent."
+            ),
+            status_code=422,
+        )
+
+
+def _select_online_agent_for_target(
+    bench_svc: BenchmarkService,
+    target,
+    url: str,
+    requested_agent_id: int | None,
+) -> BenchmarkAgent:
+    """Select an active agent (CONNECTED or RUNNING), blocking forge-local fallback on cluster-internal URLs."""
+    cluster_id = getattr(target, "cluster_id", None)
+    project_id = getattr(target, "project_id", None)
+    if requested_agent_id:
+        agent = bench_svc.get_agent(requested_agent_id)
+        if agent.status not in _ACTIVE_AGENT_STATUSES:
+            raise BadRequestError(
+                f"Agent '{agent.name}' is not connected (status={agent.status})",
+                code="AGENT_NOT_CONNECTED",
+            )
+        _guard_non_cluster_agent_for_url(agent, url, cluster_id)
+        return agent
+
+    agents = bench_svc.list_agents()
+    online = [a for a in agents if a.status in _ACTIVE_AGENT_STATUSES]
+    if not online:
+        raise BadRequestError(
+            "No connected benchmark agents. Deploy the In-Cluster Agent or connect an agent first.",
+            code="NO_AGENT",
+        )
+
+    cluster_internal = is_cluster_private_or_internal_url(url, cluster_id)
+    eligible = (
+        [a for a in online if not (_is_forge_local_agent(a) and _agent_cluster_id(a) is None)]
+        if cluster_internal
+        else online
+    )
+    if not eligible:
+        raise AppError(
+            code="FORGE_LOCAL_CLUSTER_URL_UNREACHABLE",
+            message=(
+                f"Endpoint '{url}' is cluster-internal and cannot be reached from built-in 'forge-local'; "
+                "deploy or connect an In-Cluster Load Agent on this cluster."
+            ),
+            status_code=422,
+        )
+
+    preferred = (
+        next((a for a in eligible if cluster_id is not None and _agent_cluster_id(a) == cluster_id), None)
+        or next((a for a in eligible if project_id is not None and a.project_id == project_id), None)
+        or eligible[0]
+    )
+    return preferred
+
+
+def _probe_target_via_connected_agent(
+    db: Session,
+    target,
+    probe_url: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> dict | None:
+    """Probe /v1/models via a cluster-matched connected BenchmarkAgent (never forge-local on cluster URLs)."""
     bench_svc = BenchmarkService(db)
     agents = [a for a in bench_svc.list_agents() if _is_agent_ws_connected(a.id)]
     if not agents:
-        return None
-    preferred = next((a for a in agents if a.cluster_id == target.cluster_id), None)
-    if not preferred and target.project_id:
-        preferred = next((a for a in agents if a.project_id == target.project_id), None)
-    agent = preferred or agents[0]
+        return {"skipped": True}
+
+    cluster_id = getattr(target, "cluster_id", None)
+    project_id = getattr(target, "project_id", None)
+    cluster_internal = is_cluster_private_or_internal_url(probe_url, cluster_id)
+
+    preferred = next((a for a in agents if cluster_id is not None and _agent_cluster_id(a) == cluster_id), None)
+    if not preferred and project_id is not None:
+        preferred = next(
+            (a for a in agents if a.project_id == project_id and not _is_forge_local_agent(a)),
+            None,
+        )
+    if not preferred:
+        if cluster_internal:
+            return {"skipped": True}
+        preferred = next((a for a in agents if not _is_forge_local_agent(a)), None) or agents[0]
 
     req_id = uuid.uuid4().hex
     evt = threading.Event()
@@ -1655,12 +1791,20 @@ def _probe_target_via_connected_agent(db: Session, target, probe_url: str) -> di
     with _target_check_lock:
         _target_check_waiters[req_id] = (evt, holder)
     try:
-        sent = dispatch_to_agent(agent.id, {"type": "check_target", "request_id": req_id, "url": probe_url})
+        sent = dispatch_to_agent(
+            preferred.id,
+            {
+                "type": "check_target",
+                "request_id": req_id,
+                "url": probe_url,
+                "headers": headers or {},
+            },
+        )
         if not sent:
-            return None
+            return {"skipped": True}
         if evt.wait(timeout=5.0):
             return holder
-        return None
+        return {"skipped": True}
     finally:
         with _target_check_lock:
             _target_check_waiters.pop(req_id, None)
@@ -1673,11 +1817,29 @@ def _probe_target_via_connected_agent(db: Session, target, probe_url: str) -> di
 )
 @handle_route_errors("validate benchmark target")
 def validate_benchmark_target(target_id: int, db: Session = Depends(get_db)):
-    """Test connectivity to the target's LLM endpoint (from connected agent first, then Forge/K8s)."""
+    """Run structured 3-step validation preflight on a target (K8s Service, Gateway/EPP, Load Agent /v1/models)."""
     svc = BenchmarkTargetService(db)
-    result = svc.validate_target(target_id, agent_probe_fn=lambda t, u: _probe_target_via_connected_agent(db, t, u))
+    result = svc.validate_target(
+        target_id,
+        agent_probe_fn=lambda t, u, headers=None: _probe_target_via_connected_agent(db, t, u, headers=headers),
+    )
     db.commit()
     return result
+
+
+@router.get(
+    "/api/benchmarks/targets/{target_id}/models",
+    response_model=TargetModelsResponse,
+    dependencies=[Depends(require_viewer)],
+)
+@handle_route_errors("discover benchmark target models")
+def discover_benchmark_target_models(target_id: int, db: Session = Depends(get_db)):
+    """Discover model identifiers served by a target (pod args + cluster-matched /v1/models)."""
+    svc = BenchmarkTargetService(db)
+    return svc.discover_target_models(
+        target_id,
+        agent_probe_fn=lambda t, u, headers=None: _probe_target_via_connected_agent(db, t, u, headers=headers),
+    )
 
 
 # ============================================================================
@@ -1798,19 +1960,40 @@ def deploy_proxy(
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
-    """Deploy a proxy to a target cluster."""
+    """Wire a Native F5 route (`f5-bnk`, `f5-bnk-epp`, `f5-aigateway`), `direct` baseline, or `external` proxy."""
     svc = BenchmarkTargetService(db)
     target = svc.get_target(target_id)
     _check_benchmark_cluster_mutable(target.cluster_id, user, db)
+
+    # Pre-flight BNK capability check when bnk_version_target is specified
+    caps = resolve_bnk_version_capabilities(db, target.cluster, data.bnk_version_target)
+    enforce_bnk_capability(
+        caps,
+        requires_epp=(data.proxy_type == "f5-bnk-epp"),
+        requires_aigateway=(data.proxy_type == "f5-aigateway"),
+        requires_picker_ab=(data.picker_type == "linear-weighted-picker"),
+    )
+    if data.proxy_type == "f5-bnk-epp" and data.engine == "dynamo" and not caps.get("supports_dynamo_nats", True):
+        raise AppError(
+            code="BNK_VERSION_UNSUPPORTED",
+            message=f"F5EPP engine='dynamo' requires F5 BNK 2.4.3+ (resolved BNK {caps.get('resolved_version')}).",
+            status_code=422,
+        )
+
     result = svc.deploy_proxy(target_id, data.model_dump())
     db.commit()
 
-    # Dispatch async Helm install via Celery
+    # Zero-Helm comparator arms (`direct` and `external`) activate immediately without Celery round-trip
+    if data.proxy_type in ("direct", "external"):
+        from services.proxy_deploy_service import ProxyDeployService
+
+        result = ProxyDeployService(db).deploy(result.id)
+        db.commit()
+        return result
+
     from tasks.proxy_deploy_tasks import deploy_proxy_task
 
     task = deploy_proxy_task.delay(result.id)
-
-    # Store task ID so the frontend can poll Celery status
     result.celery_task_id = task.id
     db.commit()
 
@@ -1840,7 +2023,6 @@ def update_proxy_deployment(
 
 @router.delete(
     "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}",
-    status_code=202,
 )
 @handle_route_errors("undeploy proxy")
 def delete_proxy_deployment(
@@ -1849,24 +2031,116 @@ def delete_proxy_deployment(
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
-    """Undeploy (Helm uninstall) a proxy, then delete the record."""
+    """Single-click proxy delete: immediate DB delete for virtual/discovered/failed-unwired rows; async K8s cleanup + delete for managed routes."""
+    from fastapi.responses import JSONResponse
+
     svc = BenchmarkTargetService(db)
     target = svc.get_target(target_id)
     _check_benchmark_cluster_mutable(target.cluster_id, user, db)
     deploy = svc.get_proxy_deployment(target_id, proxy_id)
 
-    # If the proxy was never actually deployed, just delete the record
-    if deploy.status in (ProxyDeploymentStatus.PENDING, ProxyDeploymentStatus.UNINSTALLED):
+    rinfo = deploy.routing_info if isinstance(deploy.routing_info, dict) else {}
+    immediate_delete = (
+        deploy.status in (ProxyDeploymentStatus.DISCOVERED, ProxyDeploymentStatus.PENDING, ProxyDeploymentStatus.UNINSTALLED)
+        or bool(rinfo.get("is_external"))
+        or deploy.proxy_type in ("direct", "external", "nodeport", "f5-aigateway")
+        or (deploy.status == ProxyDeploymentStatus.FAILED and not deploy.helm_release)
+    )
+    if immediate_delete:
         svc.delete_proxy_deployment(target_id, proxy_id)
         db.commit()
-        return
+        return Response(status_code=204)
 
-    # Dispatch async Helm uninstall
     from tasks.proxy_deploy_tasks import undeploy_proxy_task
 
     task = undeploy_proxy_task.delay(proxy_id)
     deploy.celery_task_id = task.id
     db.commit()
+    return JSONResponse(
+        status_code=202,
+        content={"proxy_id": proxy_id, "celery_task_id": task.id, "status": "uninstalling"},
+    )
+
+
+@router.post(
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/validate",
+    response_model=ProxyValidateResponse,
+    dependencies=[Depends(require_operator)],
+)
+@handle_route_errors("validate proxy route")
+def validate_proxy_deployment_route(target_id: int, proxy_id: int, db: Session = Depends(get_db)):
+    """Run structured 3-step validation preflight on a specific proxy route."""
+    svc = BenchmarkTargetService(db)
+    return svc.validate_proxy(
+        target_id,
+        proxy_id,
+        agent_probe_fn=lambda t, u, headers=None: _probe_target_via_connected_agent(db, t, u, headers=headers),
+    )
+
+
+@router.patch(
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-config",
+    response_model=F5EppConfigResponse,
+)
+@handle_route_errors("update F5EPP picker config")
+def update_f5_epp_picker_config(
+    target_id: int,
+    proxy_id: int,
+    data: F5EppConfigUpdateRequest,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
+    """Safely switch F5EPP picker (`hcl-picker` vs `linear-weighted-picker`) with 4-gate rollout & auto-rollback."""
+    svc = BenchmarkTargetService(db)
+    target = svc.get_target(target_id)
+    _check_benchmark_cluster_mutable(target.cluster_id, user, db)
+    deploy = svc.get_proxy_deployment(target_id, proxy_id)
+    weights_dict = data.weights.model_dump() if data.weights is not None else None
+    res = patch_f5_epp_picker(
+        db,
+        target,
+        deploy,
+        picker_type=data.picker_type or "linear-weighted-picker",
+        weights=weights_dict,
+        preserve_plugins=True if data.preserve_plugins is None else bool(data.preserve_plugins),
+    )
+    db.commit()
+    return res
+
+
+@router.post(
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-config/reset",
+    response_model=F5EppConfigResponse,
+)
+@handle_route_errors("reset F5EPP picker config")
+def reset_f5_epp_picker_config(
+    target_id: int,
+    proxy_id: int,
+    user: User = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
+    """Reset F5EPP picker override back to Generated (`hcl-picker`) with 4-gate rollout verification."""
+    svc = BenchmarkTargetService(db)
+    target = svc.get_target(target_id)
+    _check_benchmark_cluster_mutable(target.cluster_id, user, db)
+    deploy = svc.get_proxy_deployment(target_id, proxy_id)
+    res = reset_f5_epp_picker(db, target, deploy)
+    db.commit()
+    return res
+
+
+@router.get(
+    "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/epp-metrics",
+    response_model=F5EppMetricsResponse,
+    dependencies=[Depends(require_viewer)],
+)
+@handle_route_errors("get F5EPP picker metrics")
+def get_f5_epp_picker_metrics(target_id: int, proxy_id: int, db: Session = Depends(get_db)):
+    """Scrape F5EPP `:9090/metrics` via K8s Service proxy and return active picker counters."""
+    svc = BenchmarkTargetService(db)
+    target = svc.get_target(target_id)
+    deploy = svc.get_proxy_deployment(target_id, proxy_id)
+    return scrape_f5_epp_metrics(db, target, deploy)
 
 
 @router.post(
@@ -1937,6 +2211,74 @@ def get_proxy_task_status(target_id: int, proxy_id: int, db: Session = Depends(g
 # ============================================================================
 
 
+def _capture_epp_metrics_pre(db: Session, target, deploy) -> dict | None:
+    """Best-effort pre-run :9090/metrics snapshot on f5-bnk-epp routes."""
+    if not deploy or getattr(deploy, "proxy_type", None) != "f5-bnk-epp":
+        return None
+    try:
+        m = scrape_f5_epp_metrics(db, target, deploy)
+        if m.get("reachable"):
+            return {
+                "linear_weighted_picks": float(m.get("linear_weighted_picks", 0.0)),
+                "hcl_picks": float(m.get("hcl_picks", 0.0)),
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _build_runtime_run_config(db: Session, run) -> dict:
+    """Inject decrypted Authorization header into in-flight agent run config without persisting plaintext."""
+    from models.benchmark import BenchmarkTarget, ProxyDeployment
+
+    cfg = dict(run.config_snapshot or {})
+    tgt = db.get(BenchmarkTarget, run.target_id) if run.target_id else None
+    dep = db.get(ProxyDeployment, run.proxy_deployment_id) if run.proxy_deployment_id else None
+    auth_map = resolve_proxy_auth_headers(db, tgt, dep)
+    if auth_map.get("Authorization"):
+        cfg = merge_proxy_request_settings(cfg, dep, extra_headers=[f"Authorization:{auth_map['Authorization']}"])
+    return cfg
+
+
+def _stamp_post_run_epp_metrics(db: Session, run) -> None:
+    """Compute pre/post :9090/metrics picker delta and stamp onto BenchmarkRun.metrics (`result_json`)."""
+    from models.benchmark import BenchmarkTarget, ProxyDeployment
+
+    if not run or run.proxy != "f5-bnk-epp" or not run.target_id or not run.proxy_deployment_id:
+        return
+    tgt = db.get(BenchmarkTarget, run.target_id)
+    dep = db.get(ProxyDeployment, run.proxy_deployment_id)
+    if not tgt or not dep or dep.proxy_type != "f5-bnk-epp":
+        return
+    post = scrape_f5_epp_metrics(db, tgt, dep)
+    rtags = run.tags if isinstance(run.tags, dict) else {}
+    pre = rtags.get("_epp_metrics_pre") if isinstance(rtags.get("_epp_metrics_pre"), dict) else {}
+    rj = dict(run.result_json) if isinstance(run.result_json, dict) else {}
+    if post.get("reachable"):
+        lin_delta = max(0.0, float(post.get("linear_weighted_picks", 0.0)) - float(pre.get("linear_weighted_picks", 0.0)))
+        hcl_delta = max(0.0, float(post.get("hcl_picks", 0.0)) - float(pre.get("hcl_picks", 0.0)))
+        active_verified = (
+            "linear-weighted-picker"
+            if lin_delta > 0 and hcl_delta == 0
+            else ("hcl-picker" if hcl_delta > 0 and lin_delta == 0 else post.get("verified_active_picker"))
+        )
+        rj["epp_picker_verification"] = {
+            "reachable": True,
+            "active_picker_verified": active_verified,
+            "linear_picks_delta": lin_delta,
+            "hcl_picks_delta": hcl_delta,
+        }
+    else:
+        rj["epp_picker_verification"] = {
+            "reachable": False,
+            "active_picker_verified": None,
+            "linear_picks_delta": 0.0,
+            "hcl_picks_delta": 0.0,
+            "detail": post.get("detail"),
+        }
+    run.result_json = rj  # type: ignore[assignment]
+
+
 @router.post(
     "/api/benchmarks/targets/{target_id}/proxies/{proxy_id}/run",
     response_model=TriggerRunResponse,
@@ -1950,18 +2292,10 @@ def trigger_benchmark_run(
     data: TriggerRunRequest,
     db: Session = Depends(get_db),
 ):
-    """Trigger a benchmark run against a deployed proxy.
-
-    Builds a RunConfig from the proxy's target info + config preset,
-    creates a BenchmarkRun row, and sends the run command to a
-    connected agent via WebSocket.
-
-    Phase 4d: Full run orchestration flow.
-    """
+    """Trigger a benchmark run against a deployed proxy."""
     target_svc = BenchmarkTargetService(db)
     bench_svc = BenchmarkService(db)
 
-    # 1. Validate proxy is ready (or discovered — already on cluster)
     deploy = target_svc.get_proxy_deployment(target_id, proxy_id)
     if deploy.status not in (ProxyDeploymentStatus.READY, ProxyDeploymentStatus.DISCOVERED):
         raise BadRequestError(
@@ -1970,36 +2304,18 @@ def trigger_benchmark_run(
         )
 
     target = target_svc.get_target(target_id)
-
-    # 2. Resolve agent
-    agent_id = data.agent_id
-    if not agent_id:
-        # Pick the first connected agent
-        agents = bench_svc.list_agents()
-        connected = [a for a in agents if a.status == BenchmarkAgentStatus.CONNECTED]
-        if not connected:
-            raise BadRequestError(
-                "No connected agents. Register one via POST /api/benchmarks/agents first.",
-                code="NO_AGENT",
-            )
-        agent_id = connected[0].id
-
-    agent = bench_svc.get_agent(agent_id)
-    if agent.status != BenchmarkAgentStatus.CONNECTED:
-        raise BadRequestError(
-            f"Agent '{agent.name}' is not connected (status={agent.status})",
-            code="AGENT_NOT_CONNECTED",
-        )
-
-    # 3. Build RunConfig — keys map directly to aiperf CLI flags
-    #    See: https://github.com/ai-dynamo/aiperf/blob/main/docs/cli-options.md
     base_url = deploy.external_url or deploy.proxy_url or target.llm_base_url
 
-    # Load-shape defaults. Sane values so a quick "Run Test" is a meaningful
-    # benchmark, not aiperf's bare defaults (concurrency 1, ~10 requests,
-    # UNBOUNDED output) which yield ~20s/req throughput that reads as a
-    # catastrophic proxy regression. Mirrors the `baseline` scenario's single
-    # operating point.
+    caps = resolve_bnk_version_capabilities(db, target.cluster, data.bnk_version_target)
+    enforce_bnk_capability(
+        caps,
+        requires_epp=(deploy.proxy_type == "f5-bnk-epp"),
+        requires_aigateway=(deploy.proxy_type == "f5-aigateway"),
+    )
+
+    agent = _select_online_agent_for_target(bench_svc, target, base_url, data.agent_id)
+    agent_id = agent.id
+
     defaults: dict = {
         "endpoint_type": "chat",
         "streaming": True,
@@ -2011,8 +2327,6 @@ def trigger_benchmark_run(
         "extra_inputs": ["ignore_eos:true"],
         "ui": "none",
     }
-    # Explicit request fields (settings edited at launch) override a saved config;
-    # an override of null drops the saved value so the default applies again.
     overrides = data.overrides or {}
     cleared = {k for k, v in overrides.items() if v is None}
     explicit: dict = {k: v for k, v in overrides.items() if v is not None}
@@ -2022,12 +2336,10 @@ def trigger_benchmark_run(
         explicit["request_count"] = data.total_requests
     if data.max_tokens:
         explicit["output_tokens_mean"] = data.max_tokens
-    # What is being tested comes from the target/proxy, never from a saved config.
     identity: dict = {
         "url": base_url,
         "model": target.llm_model,
         "endpoint": target.llm_endpoint or "/v1/chat/completions",
-        # Forge metadata (not aiperf flags)
         "_proxy_type": deploy.proxy_type,
         "_target_name": target.name,
     }
@@ -2036,15 +2348,23 @@ def trigger_benchmark_run(
         saved = bench_svc.get_config(data.config_id).config_json or {}
     saved = {k: v for k, v in saved.items() if k not in cleared}
     config_json = merge_proxy_request_settings({**defaults, **saved, **explicit, **identity}, deploy)
-    # Open loop (a request rate or a fixed duration): the closed-loop defaults
-    # would cap in-flight requests at 50 and end a timed run at 250 requests.
     chosen = {**saved, **explicit}
     if chosen.get("request_rate") or chosen.get("benchmark_duration"):
         for key in ("concurrency", "request_count"):
             if key not in chosen:
                 config_json.pop(key, None)
 
-    # 4. Create BenchmarkRun
+    pre_epp = _capture_epp_metrics_pre(db, target, deploy)
+    run_tags: dict = {
+        **model_server_tags(db, target),
+        **router_tags(deploy),
+        "bnk_version": caps.get("resolved_version"),
+        "bnk_version_source": caps.get("version_source"),
+        **(data.tags or {}),
+    }
+    if pre_epp is not None:
+        run_tags["_epp_metrics_pre"] = pre_epp
+
     run = bench_svc.create_run(
         {
             "config_id": data.config_id,
@@ -2056,18 +2376,18 @@ def trigger_benchmark_run(
             "model": target.llm_model,
             "base_url": base_url,
             "run_label": data.run_label or f"{deploy.proxy_type}-{target.name}",
-            "tags": {**model_server_tags(db, target), **router_tags(deploy), **(data.tags or {})},
+            "tags": run_tags,
             "config_snapshot": config_json,
             "status": BenchmarkRunStatus.PENDING,
         }
     )
     db.commit()
 
-    # 5. Send command to agent via WebSocket (scheduled on the WS-owning loop)
+    runtime_cfg = _build_runtime_run_config(db, run)
     command = {
         "type": "run",
         "run_id": run.id,
-        "config": config_json,
+        "config": runtime_cfg,
     }
 
     # Claim (PENDING→RUNNING) and persist BEFORE the blocking dispatch, as
@@ -2192,27 +2512,28 @@ def run_benchmark_scenario(
         )
 
     target = target_svc.get_target(target_id)
-
-    # 2. Resolve agent
-    agent_id = data.agent_id
-    if not agent_id:
-        agents = bench_svc.list_agents()
-        connected = [a for a in agents if a.status == BenchmarkAgentStatus.CONNECTED]
-        if not connected:
-            raise BadRequestError(
-                "No connected agents. Register one via POST /api/benchmarks/agents first.",
-                code="NO_AGENT",
-            )
-        agent_id = connected[0].id
-
-    agent = bench_svc.get_agent(agent_id)
-    if agent.status != BenchmarkAgentStatus.CONNECTED:
-        raise BadRequestError(
-            f"Agent '{agent.name}' is not connected (status={agent.status})",
-            code="AGENT_NOT_CONNECTED",
-        )
-
     base_url = deploy.external_url or deploy.proxy_url or target.llm_base_url
+
+    caps = resolve_bnk_version_capabilities(db, target.cluster, data.bnk_version_target)
+    enforce_bnk_capability(
+        caps,
+        requires_epp=(deploy.proxy_type == "f5-bnk-epp"),
+        requires_aigateway=(deploy.proxy_type == "f5-aigateway"),
+    )
+
+    agent = _select_online_agent_for_target(bench_svc, target, base_url, data.agent_id)
+    agent_id = agent.id
+
+    pre_epp = _capture_epp_metrics_pre(db, target, deploy)
+    grp_tags: dict = {
+        **model_server_tags(db, target),
+        **router_tags(deploy),
+        "bnk_version": caps.get("resolved_version"),
+        "bnk_version_source": caps.get("version_source"),
+        **(data.tags or {}),
+    }
+    if pre_epp is not None:
+        grp_tags["_epp_metrics_pre"] = pre_epp
 
     # 3. Expand scenario into a run-group + child runs
     group, runs = bench_svc.create_run_group_from_scenario(
@@ -2225,22 +2546,17 @@ def run_benchmark_scenario(
         proxy_type=deploy.proxy_type,
         agent_id=agent_id,
         run_label=data.run_label,
-        tags={**model_server_tags(db, target), **router_tags(deploy), **(data.tags or {})},
+        tags=grp_tags,
         overrides=data.overrides,
         steps=data.steps,
     )
     db.commit()
 
-    # 4. GATED dispatch: send ONLY the first child now. The remaining children stay
-    #    PENDING and are dispatched one at a time as each completes (see the
-    #    run_completed/run_failed WS handlers). This guarantees runs execute strictly
-    #    sequentially — never concurrently — at the dispatch layer, independent of the
-    #    agent's own serialization, and keeps the group status truthful.
     dispatched = 0
     if runs:
         first = runs[0]
         first_id = first.id
-        first_config = first.config_snapshot
+        first_config = _build_runtime_run_config(db, first)
         # Claim the first child ATOMICALLY (PENDING→RUNNING) and PERSIST the claim
         # BEFORE the blocking dispatch_to_agent round-trip (MAJOR-1). The group +
         # children were already committed PENDING above, so a WS (re)connect firing
@@ -2393,10 +2709,23 @@ def undeploy_incluster_benchmark_agent(
 )
 @handle_route_errors("get cluster benchmark readiness")
 def get_cluster_benchmark_readiness_route(cluster_id: int, db: Session = Depends(get_db)):
-    """Inspect BNK 2.4.3 F5EPP + InferencePool + AIGateway CRDs, GPU capacity, simulator, and in-cluster agent."""
+    """Inspect F5 BNK F5EPP + InferencePool + AIGateway CRDs, BNK version, GPU capacity, simulator, and load agent."""
     from services.proxy_deploy_service import get_cluster_benchmark_readiness
 
     return get_cluster_benchmark_readiness(db, cluster_id)
+
+
+@router.get(
+    "/api/benchmarks/simulator-presets",
+    response_model=SimulatorPresetsResponse,
+    dependencies=[Depends(require_viewer)],
+)
+@handle_route_errors("get simulator presets catalog")
+def get_simulator_presets_route():
+    """Return selectable CPU Simulator Engines, Small-to-Frontier Model Presets (Large 72B default), and GPU Hardware Profiles."""
+    from services.proxy_deploy_service import get_simulator_presets_catalog
+
+    return get_simulator_presets_catalog()
 
 
 @router.post(
@@ -2411,7 +2740,7 @@ def deploy_cluster_gpu_simulator(
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
-    """Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim v1.1.0 or nvidia-dynamo-mocker 1.7.1)."""
+    """Deploy 1-click CPU-only KV-cache-aware GPU simulator (llm-d-sim or nvidia-dynamo-mocker, Large 72B default)."""
     _check_benchmark_cluster_mutable(cluster_id, user, db)
     from services.proxy_deploy_service import deploy_gpu_simulator
 
@@ -2447,7 +2776,7 @@ def list_benchmark_blueprints(
     cluster_id: str | None = Query(None, description="Cluster ID or 'all'"),
     db: Session = Depends(get_db),
 ):
-    """List curated cluster-agnostic BNK 2.4.3 / F5EPP blueprints plus user-saved profiles."""
+    """List curated version-aware F5 BNK / F5EPP / AI Gateway blueprints plus user-saved profiles."""
     from services.benchmark_scenarios import list_blueprints
 
     saved = BenchmarkService(db).list_configs(
@@ -2469,10 +2798,10 @@ def run_benchmark_blueprint(
     user: User = Depends(require_operator),
     db: Session = Depends(get_db),
 ):
-    """Run a curated or saved blueprint (single-arm or paired Baseline vs F5EPP A/B)."""
+    """Run a curated or saved blueprint (single-arm, paired Baseline vs F5EPP A/B, or HCL vs Linear-Weighted Picker A/B)."""
     from models.benchmark import ProxyDeployment
     from services.benchmark_agent_provision_service import BenchmarkAgentProvisionService
-    from services.benchmark_scenarios import get_blueprint
+    from services.benchmark_scenarios import LEGACY_SCENARIO_ALIASES, get_blueprint
     from services.proxy_deploy_service import deploy_gpu_simulator
 
     target_svc = BenchmarkTargetService(db)
@@ -2487,6 +2816,13 @@ def run_benchmark_blueprint(
             data.cluster_id,
             {
                 "simulator_engine": data.simulator_engine or "llm-d-sim",
+                "model_preset": data.simulator_model_preset,
+                "model": data.simulator_model,
+                "hf_token_secret_id": data.hf_token_secret_id,
+                "kv_cache_size": data.kv_cache_size,
+                "prefill_overhead_ms": data.prefill_overhead_ms,
+                "prefill_per_token_ms": data.prefill_per_token_ms,
+                "inter_token_latency_ms": data.inter_token_latency_ms,
                 "speedup_ratio": data.speedup_ratio or 1.0,
                 "hardware_profile": data.hardware_profile,
             },
@@ -2506,45 +2842,68 @@ def run_benchmark_blueprint(
     bp = get_blueprint(data.blueprint_key, saved_configs)
     if not bp:
         raise NotFoundError("benchmark_blueprint", data.blueprint_key)
+    canonical_bp_key = LEGACY_SCENARIO_ALIASES.get(data.blueprint_key, data.blueprint_key)
+
+    # Resolve BNK target version ("auto" or explicit) & enforce blueprint capability gates
+    eff_bnk_target = data.bnk_version_target
+    if (not eff_bnk_target or eff_bnk_target == "auto") and bp.get("source") == "saved_config" and bp.get("min_bnk_version"):
+        eff_bnk_target = str(bp["min_bnk_version"])
+    caps = resolve_bnk_version_capabilities(db, target.cluster, eff_bnk_target)
+    enforce_bnk_capability(
+        caps,
+        requires_epp=bool(bp.get("requires_epp")),
+        requires_aigateway=bool(bp.get("requires_virtual_key")),
+        requires_picker_ab=bool(bp.get("picker_ab")),
+    )
+
+    ready_proxies = [
+        p for p in (target.proxy_deployments or [])
+        if p.status in (ProxyDeploymentStatus.READY, ProxyDeploymentStatus.DISCOVERED)
+    ]
 
     if bp.get("requires_virtual_key") and not data.virtual_key:
         t_tags = target.tags if isinstance(target.tags, dict) else {}
-        if t_tags.get("virtual_key_required", True):
+        has_stored_auth = bool(
+            t_tags.get("has_auth_header")
+            or t_tags.get("virtual_key_secret")
+            or any(
+                isinstance(p.routing_info, dict)
+                and (p.routing_info.get("has_auth_header") or p.routing_info.get("virtual_key_secret"))
+                for p in ready_proxies
+            )
+        )
+        if t_tags.get("virtual_key_required", True) and not has_stored_auth:
             raise BadRequestError(
-                f"Blueprint '{data.blueprint_key}' requires a virtual_key (AITenant Bearer key)",
+                f"Blueprint '{canonical_bp_key}' requires a virtual_key (AITenant Bearer key)",
                 code="VIRTUAL_KEY_REQUIRED",
             )
 
     if data.auto_deploy_incluster_agent and not data.agent_id:
         BenchmarkAgentProvisionService(db).deploy_incluster_agent(target.cluster_id)
 
-    agent_id = data.agent_id
-    if not agent_id:
-        agents = bench_svc.list_agents()
-        connected = [a for a in agents if a.status == BenchmarkAgentStatus.CONNECTED]
-        preferred = next((a for a in connected if a.cluster_id == target.cluster_id), None) or (
-            connected[0] if connected else None
-        )
-        if not preferred:
-            raise BadRequestError(
-                "No connected benchmark agents. Deploy the In-Cluster Agent or connect an agent first.",
-                code="NO_AGENT",
-            )
-        agent_id = preferred.id
+    probe_dispatch_url = (
+        (ready_proxies[0].external_url or ready_proxies[0].proxy_url) if ready_proxies else None
+    ) or target.llm_base_url
+    agent = _select_online_agent_for_target(bench_svc, target, probe_dispatch_url, data.agent_id)
+    agent_id = agent.id
 
-    agent = bench_svc.get_agent(agent_id)
-    if agent.status != BenchmarkAgentStatus.CONNECTED:
-        raise BadRequestError(f"Agent '{agent.name}' is not connected (status={agent.status})", code="AGENT_NOT_CONNECTED")
-
-    ready_proxies = [
-        p for p in (target.proxy_deployments or [])
-        if p.status in (ProxyDeploymentStatus.READY, ProxyDeploymentStatus.DISCOVERED)
-    ]
-    extra_headers = [f"Authorization: Bearer {data.virtual_key.strip()}"] if data.virtual_key else None
-    merged_overrides = {**(bp.get("default_overrides") or {}), **(data.overrides or {})}
+    # Redact Authorization header in persisted config_snapshot; inject real key in _build_runtime_run_config
+    explicit_vk = data.virtual_key.strip() if data.virtual_key else None
+    redacted_extra = ["Authorization: Bearer [REDACTED]"] if explicit_vk else None
+    bp_defaults = dict(bp.get("default_overrides") or {})
+    if (
+        "tokenizer" in bp_defaults
+        and "/" in (target.llm_model or "")
+        and not target.llm_model.startswith("auto-discovered/")
+        and not target.llm_model.lower().startswith("meta-llama/")
+    ):
+        bp_defaults["tokenizer"] = target.llm_model
+    merged_overrides = {**bp_defaults, **(data.overrides or {})}
     scenario_key = bp.get("scenario_key") or "baseline"
     base_tags: dict = {
-        "blueprint_key": data.blueprint_key,
+        "blueprint_key": canonical_bp_key,
+        "bnk_version": caps.get("resolved_version"),
+        "bnk_version_source": caps.get("version_source"),
         **model_server_tags(db, target),
         **({"simulator_engine": sim_engine_used} if sim_engine_used else {}),
     }
@@ -2553,11 +2912,141 @@ def run_benchmark_blueprint(
     if data.reset_prefix_cache:
         cache_reset_info = reset_model_server_prefix_cache(db, target)
 
+    # ------------------------------------------------------------------
+    # Sequential Picker A/B Mode: `f5-bnk-epp-picker-ab` (HCL vs Linear-Weighted)
+    # ------------------------------------------------------------------
+    if bp.get("picker_ab"):
+        epp_deploy = (
+            target_svc.get_proxy_deployment(target.id, data.epp_proxy_id or data.proxy_id)
+            if (data.epp_proxy_id or data.proxy_id)
+            else next((p for p in ready_proxies if p.proxy_type == "f5-bnk-epp"), None)
+        )
+        if not epp_deploy or epp_deploy.proxy_type != "f5-bnk-epp":
+            raise BadRequestError(
+                "Blueprint 'f5-bnk-epp-picker-ab' requires a ready 'f5-bnk-epp' route on the target",
+                code="MISSING_EPP_PROXY",
+            )
+        base_url_epp = epp_deploy.external_url or epp_deploy.proxy_url or target.llm_base_url
+        _guard_non_cluster_agent_for_url(agent, base_url_epp, target.cluster_id)
+
+        # Ensure Arm A starts cleanly on hcl-picker (Generated) when live cluster is reachable
+        try:
+            reset_f5_epp_picker(db, target, epp_deploy)
+        except AppError:
+            raise
+        except Exception as exc:
+            logger.debug("Pre-arm HCL picker reset skipped/offline for proxy %d: %s", epp_deploy.id, exc)
+
+        if data.reset_prefix_cache:
+            cache_reset_info = reset_model_server_prefix_cache(db, target)
+
+        weights_dict = (
+            data.picker_weights.model_dump()
+            if data.picker_weights is not None
+            else {"prefix_weight": 4.0, "queue_weight": 2.0, "kv_weight": 2.0}
+        )
+        label_prefix = data.run_label or canonical_bp_key
+        pre_epp_a = _capture_epp_metrics_pre(db, target, epp_deploy)
+        arm_a_tags = {
+            **base_tags,
+            **router_tags(epp_deploy),
+            "epp_picker": "hcl-picker",
+            "epp_config_source": "Generated",
+            "ab_arm": "hcl-picker",
+            **({"_epp_metrics_pre": pre_epp_a} if pre_epp_a else {}),
+        }
+        arm_b_tags = {
+            **base_tags,
+            **router_tags(epp_deploy),
+            "epp_picker": "linear-weighted-picker",
+            "epp_picker_weights": weights_dict,
+            "epp_config_source": "Merged",
+            "ab_arm": "linear-weighted-picker",
+            "_reset_prefix_cache": bool(data.reset_prefix_cache),
+            "_switch_epp_picker": {"picker_type": "linear-weighted-picker", "weights": weights_dict},
+            "_restore_hcl_after": True if data.restore_hcl_after is None else bool(data.restore_hcl_after),
+        }
+
+        group_a, runs_a = bench_svc.create_run_group_from_scenario(
+            scenario_key=scenario_key,
+            base_url=base_url_epp,
+            endpoint=target.llm_endpoint or "/v1/chat/completions",
+            model=target.llm_model,
+            target_id=target.id,
+            proxy_id=epp_deploy.id,
+            proxy_type=epp_deploy.proxy_type,
+            agent_id=agent_id,
+            run_label=f"{label_prefix} [Arm A: HCL Picker (Generated)]",
+            tags=arm_a_tags,
+            overrides=merged_overrides,
+            extra_headers=redacted_extra,
+        )
+        arm_b_tags["ab_baseline_group_id"] = group_a.id
+        group_b, runs_b = bench_svc.create_run_group_from_scenario(
+            scenario_key=scenario_key,
+            base_url=base_url_epp,
+            endpoint=target.llm_endpoint or "/v1/chat/completions",
+            model=target.llm_model,
+            target_id=target.id,
+            proxy_id=epp_deploy.id,
+            proxy_type=epp_deploy.proxy_type,
+            agent_id=agent_id,
+            run_label=f"{label_prefix} [Arm B: Linear-Weighted Picker]",
+            tags=arm_b_tags,
+            overrides=merged_overrides,
+            extra_headers=redacted_extra,
+        )
+        group_a.tags = {**(group_a.tags or {}), "_next_ab_group_id": group_b.id}
+        db.commit()
+
+        if runs_a:
+            first_a = runs_a[0]
+            _run_owner[first_a.id] = _DISPATCHING
+            try:
+                if bench_svc.claim_pending_run(first_a.id, group_id=group_a.id):
+                    db.commit()
+                    rt_cfg_a = _build_runtime_run_config(db, first_a)
+                    if explicit_vk:
+                        rt_cfg_a = merge_proxy_request_settings(rt_cfg_a, epp_deploy, extra_headers=[f"Authorization: Bearer {explicit_vk}"])
+                    if dispatch_to_agent(agent_id, {"type": "run", "run_id": first_a.id, "config": rt_cfg_a}):
+                        group_a.status = BenchmarkRunStatus.RUNNING
+                        group_a.started_at = datetime.now(UTC)
+                        db.commit()
+                    else:
+                        bench_svc.release_claimed_run(first_a.id)
+                        db.commit()
+            finally:
+                if _run_owner.get(first_a.id) is _DISPATCHING:
+                    _run_owner.pop(first_a.id, None)
+
+        return RunBlueprintResponse(
+            blueprint_key=canonical_bp_key,
+            ab_compare=True,
+            target_id=target.id,
+            agent_id=agent_id,
+            resolved_bnk_version=caps.get("resolved_version"),
+            bnk_version_source=caps.get("version_source"),
+            simulator_engine=sim_engine_used,
+            run_group_ids=[group_a.id, group_b.id],
+            run_ids=[*(r.id for r in runs_a), *(r.id for r in runs_b)],
+            baseline_proxy_id=epp_deploy.id,
+            candidate_proxy_id=epp_deploy.id,
+            prefix_cache_reset=cache_reset_info,
+            status=group_a.status,
+            message=(
+                f"Sequential Picker A/B '{canonical_bp_key}' queued on {epp_deploy.proxy_type}: "
+                f"Arm A (hcl-picker, group #{group_a.id}) -> rollout linear-weighted-picker + KV reset -> Arm B (group #{group_b.id})."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Paired Baseline vs EPP A/B Mode
+    # ------------------------------------------------------------------
     if data.ab_compare:
         baseline_deploy = (
             target_svc.get_proxy_deployment(target.id, data.baseline_proxy_id)
             if data.baseline_proxy_id
-            else next((p for p in ready_proxies if p.proxy_type in ("f5-bnk", "nodeport")), None)
+            else next((p for p in ready_proxies if p.proxy_type in ("f5-bnk", "direct", "nodeport")), None)
         )
         epp_deploy = (
             target_svc.get_proxy_deployment(target.id, data.epp_proxy_id)
@@ -2566,14 +3055,18 @@ def run_benchmark_blueprint(
         )
         if not baseline_deploy or not epp_deploy:
             raise BadRequestError(
-                "A/B comparison requires both a non-EPP baseline proxy (f5-bnk or nodeport) and an EPP proxy (f5-bnk-epp) on the target",
+                "A/B comparison requires both a non-EPP baseline proxy (f5-bnk, direct, or nodeport) and an EPP proxy (f5-bnk-epp) on the target",
                 code="MISSING_AB_PROXIES",
             )
         validate_ab_proxy_pair(baseline_deploy, epp_deploy)
 
-        label_prefix = data.run_label or data.blueprint_key
+        label_prefix = data.run_label or canonical_bp_key
         base_url_a = baseline_deploy.external_url or baseline_deploy.proxy_url or target.llm_base_url
         base_url_b = epp_deploy.external_url or epp_deploy.proxy_url or target.llm_base_url
+        _guard_non_cluster_agent_for_url(agent, base_url_a, target.cluster_id)
+        _guard_non_cluster_agent_for_url(agent, base_url_b, target.cluster_id)
+
+        pre_epp_b = _capture_epp_metrics_pre(db, target, epp_deploy)
 
         group_a, runs_a = bench_svc.create_run_group_from_scenario(
             scenario_key=scenario_key,
@@ -2587,7 +3080,7 @@ def run_benchmark_blueprint(
             run_label=f"{label_prefix} [Arm A: Baseline {baseline_deploy.proxy_type}]",
             tags={**base_tags, **router_tags(baseline_deploy), "ab_arm": "baseline"},
             overrides=merged_overrides,
-            extra_headers=extra_headers,
+            extra_headers=redacted_extra,
         )
         group_b, runs_b = bench_svc.create_run_group_from_scenario(
             scenario_key=scenario_key,
@@ -2605,21 +3098,24 @@ def run_benchmark_blueprint(
                 "ab_arm": "candidate",
                 "ab_baseline_group_id": group_a.id,
                 "_reset_prefix_cache": bool(data.reset_prefix_cache),
+                **({"_epp_metrics_pre": pre_epp_b} if pre_epp_b else {}),
             },
             overrides=merged_overrides,
-            extra_headers=extra_headers,
+            extra_headers=redacted_extra,
         )
         group_a.tags = {**(group_a.tags or {}), "_next_ab_group_id": group_b.id}
         db.commit()
 
-        # Dispatch ONLY Arm A's first child now; Arm B starts automatically after Arm A finishes + cache resets!
         if runs_a:
             first_a = runs_a[0]
             _run_owner[first_a.id] = _DISPATCHING
             try:
                 if bench_svc.claim_pending_run(first_a.id, group_id=group_a.id):
                     db.commit()
-                    if dispatch_to_agent(agent_id, {"type": "run", "run_id": first_a.id, "config": first_a.config_snapshot}):
+                    rt_cfg_a = _build_runtime_run_config(db, first_a)
+                    if explicit_vk:
+                        rt_cfg_a = merge_proxy_request_settings(rt_cfg_a, baseline_deploy, extra_headers=[f"Authorization: Bearer {explicit_vk}"])
+                    if dispatch_to_agent(agent_id, {"type": "run", "run_id": first_a.id, "config": rt_cfg_a}):
                         group_a.status = BenchmarkRunStatus.RUNNING
                         group_a.started_at = datetime.now(UTC)
                         db.commit()
@@ -2631,10 +3127,12 @@ def run_benchmark_blueprint(
                     _run_owner.pop(first_a.id, None)
 
         return RunBlueprintResponse(
-            blueprint_key=data.blueprint_key,
+            blueprint_key=canonical_bp_key,
             ab_compare=True,
             target_id=target.id,
             agent_id=agent_id,
+            resolved_bnk_version=caps.get("resolved_version"),
+            bnk_version_source=caps.get("version_source"),
             simulator_engine=sim_engine_used,
             run_group_ids=[group_a.id, group_b.id],
             run_ids=[*(r.id for r in runs_a), *(r.id for r in runs_b)],
@@ -2643,7 +3141,7 @@ def run_benchmark_blueprint(
             prefix_cache_reset=cache_reset_info,
             status=group_a.status,
             message=(
-                f"Paired A/B blueprint '{data.blueprint_key}' queued: Arm A ({baseline_deploy.proxy_type}, group #{group_a.id}) "
+                f"Paired A/B blueprint '{canonical_bp_key}' queued: Arm A ({baseline_deploy.proxy_type}, group #{group_a.id}) "
                 f"followed by KV-cache reset and Arm B ({epp_deploy.proxy_type}, group #{group_b.id})."
             ),
         )
@@ -2654,13 +3152,17 @@ def run_benchmark_blueprint(
         chosen_proxy = target_svc.get_proxy_deployment(target.id, data.proxy_id)
     elif bp.get("requires_epp"):
         chosen_proxy = next((p for p in ready_proxies if p.proxy_type == "f5-bnk-epp"), None) or (ready_proxies[0] if ready_proxies else None)
+    elif bp.get("requires_virtual_key"):
+        chosen_proxy = next((p for p in ready_proxies if p.proxy_type == "f5-aigateway"), None) or (ready_proxies[0] if ready_proxies else None)
     elif ready_proxies:
         chosen_proxy = ready_proxies[0]
 
     base_url = (
         (chosen_proxy.external_url or chosen_proxy.proxy_url) if chosen_proxy else None
     ) or target.llm_base_url
-    proxy_type = chosen_proxy.proxy_type if chosen_proxy else "nodeport"
+    _guard_non_cluster_agent_for_url(agent, base_url, target.cluster_id)
+    proxy_type = chosen_proxy.proxy_type if chosen_proxy else "direct"
+    pre_epp_single = _capture_epp_metrics_pre(db, target, chosen_proxy)
 
     group, runs = bench_svc.create_run_group_from_scenario(
         scenario_key=scenario_key,
@@ -2671,10 +3173,14 @@ def run_benchmark_blueprint(
         proxy_id=chosen_proxy.id if chosen_proxy else None,
         proxy_type=proxy_type,
         agent_id=agent_id,
-        run_label=data.run_label or data.blueprint_key,
-        tags={**base_tags, **router_tags(chosen_proxy)},
+        run_label=data.run_label or canonical_bp_key,
+        tags={
+            **base_tags,
+            **router_tags(chosen_proxy),
+            **({"_epp_metrics_pre": pre_epp_single} if pre_epp_single else {}),
+        },
         overrides=merged_overrides,
-        extra_headers=extra_headers,
+        extra_headers=redacted_extra,
     )
     db.commit()
 
@@ -2684,7 +3190,10 @@ def run_benchmark_blueprint(
         try:
             if bench_svc.claim_pending_run(first.id, group_id=group.id):
                 db.commit()
-                if dispatch_to_agent(agent_id, {"type": "run", "run_id": first.id, "config": first.config_snapshot}):
+                rt_cfg = _build_runtime_run_config(db, first)
+                if explicit_vk:
+                    rt_cfg = merge_proxy_request_settings(rt_cfg, chosen_proxy, extra_headers=[f"Authorization: Bearer {explicit_vk}"])
+                if dispatch_to_agent(agent_id, {"type": "run", "run_id": first.id, "config": rt_cfg}):
                     group.status = BenchmarkRunStatus.RUNNING
                     group.started_at = datetime.now(UTC)
                     db.commit()
@@ -2696,17 +3205,19 @@ def run_benchmark_blueprint(
                 _run_owner.pop(first.id, None)
 
     return RunBlueprintResponse(
-        blueprint_key=data.blueprint_key,
+        blueprint_key=canonical_bp_key,
         ab_compare=False,
         target_id=target.id,
         agent_id=agent_id,
+        resolved_bnk_version=caps.get("resolved_version"),
+        bnk_version_source=caps.get("version_source"),
         simulator_engine=sim_engine_used,
         run_group_ids=[group.id],
         run_ids=[r.id for r in runs],
         candidate_proxy_id=chosen_proxy.id if chosen_proxy else None,
         prefix_cache_reset=cache_reset_info,
         status=group.status,
-        message=f"Blueprint '{data.blueprint_key}' dispatched as run-group #{group.id} ({len(runs)} runs).",
+        message=f"Blueprint '{canonical_bp_key}' dispatched as run-group #{group.id} ({len(runs)} runs).",
     )
 
 
@@ -3187,9 +3698,14 @@ async def agent_websocket(websocket: WebSocket, agent_id: int):
                             _run_owner.pop(int(run_id), None)
                         if owned and result_data and svc.get_run(int(run_id)).status == BenchmarkRunStatus.RUNNING:
                             svc.complete_run_with_aiperf_result(int(run_id), result_data)
+                            done = svc.get_run(int(run_id))
+                            if done:
+                                try:
+                                    _stamp_post_run_epp_metrics(db, done)
+                                except Exception as m_exc:
+                                    logger.debug("Post-run EPP metrics stamp skipped for run #%d: %s", int(run_id), m_exc)
                             logger.info("Run #%d completed by agent %d — result ingested", int(run_id), agent_id)
                             db.commit()
-                            done = svc.get_run(int(run_id))
                             return done.run_group_id if done else None
                         db.commit()
                         return -1
@@ -3319,8 +3835,9 @@ async def _drain_next_pending_run(svc: "BenchmarkService", agent_id: int) -> Non
     elif svc.claim_pending_run(pending_run.id):
         # Standalone (group-less) run: no siblings, single-row atomic claim.
         svc.db.commit()
+        rt_cfg = _build_runtime_run_config(svc.db, pending_run)
         sent = await send_command_to_agent(
-            agent_id, {"type": "run", "run_id": pending_run.id, "config": pending_run.config_snapshot}
+            agent_id, {"type": "run", "run_id": pending_run.id, "config": rt_cfg}
         )
         if sent:
             logger.info("Agent %d: dispatched pending run #%d", agent_id, pending_run.id)
@@ -3342,18 +3859,66 @@ async def _dispatch_next_group_child(svc: "BenchmarkService", agent_id: int, gro
     """
     nxt = svc.get_next_pending_group_run(group_id)
     if not nxt:
-        # Group finished! If this was Arm A of a paired A/B blueprint, reset KV cache and start Arm B!
-        from models.benchmark import BenchmarkRunGroup, BenchmarkTarget
+        # Group finished! Handle sequential Picker A/B restore or Arm A -> Arm B transition.
+        from models.benchmark import BenchmarkRunGroup, BenchmarkTarget, ProxyDeployment
 
         done_group = svc.db.get(BenchmarkRunGroup, group_id)
-        next_ab_id = ((done_group.tags or {}) if done_group else {}).get("_next_ab_group_id")
+        done_tags = (done_group.tags or {}) if done_group else {}
+        if done_tags.get("_restore_hcl_after") and done_group and done_group.target_id and done_group.proxy_id:
+            tgt_restore = svc.db.get(BenchmarkTarget, done_group.target_id)
+            dep_restore = svc.db.get(ProxyDeployment, done_group.proxy_id)
+            if tgt_restore and dep_restore and dep_restore.proxy_type == "f5-bnk-epp":
+                try:
+                    await run_in_threadpool(reset_f5_epp_picker, svc.db, tgt_restore, dep_restore)
+                    svc.db.commit()
+                except Exception as exc:
+                    logger.warning("Post-benchmark HCL picker restore skipped for group %d: %s", group_id, exc)
+
+        next_ab_id = done_tags.get("_next_ab_group_id")
         if next_ab_id:
             next_group = svc.db.get(BenchmarkRunGroup, int(next_ab_id))
             if next_group and next_group.status == BenchmarkRunStatus.PENDING:
-                if (next_group.tags or {}).get("_reset_prefix_cache") and next_group.target_id:
-                    tgt = svc.db.get(BenchmarkTarget, next_group.target_id)
-                    if tgt:
-                        await run_in_threadpool(reset_model_server_prefix_cache, svc.db, tgt)
+                ng_tags = dict(next_group.tags or {})
+                tgt = svc.db.get(BenchmarkTarget, next_group.target_id) if next_group.target_id else None
+                dep = svc.db.get(ProxyDeployment, next_group.proxy_id) if next_group.proxy_id else None
+                switch_spec = ng_tags.get("_switch_epp_picker")
+                if isinstance(switch_spec, dict) and tgt and dep and dep.proxy_type == "f5-bnk-epp":
+                    try:
+                        await run_in_threadpool(
+                            lambda: patch_f5_epp_picker(
+                                svc.db,
+                                tgt,
+                                dep,
+                                picker_type=str(switch_spec.get("picker_type") or "linear-weighted-picker"),
+                                weights=switch_spec.get("weights"),
+                            )
+                        )
+                        svc.db.commit()
+                    except Exception as sw_exc:
+                        logger.error("Failed to switch F5EPP picker before Arm B group %d: %s", next_group.id, sw_exc)
+                        next_group.status = BenchmarkRunStatus.FAILED
+                        next_group.error_message = f"Failed to switch F5EPP picker before Arm B: {sw_exc}"
+                        next_group.completed_at = datetime.now(UTC)
+                        for child in next_group.runs:
+                            child.status = BenchmarkRunStatus.FAILED
+                            child.error_message = next_group.error_message
+                            child.completed_at = datetime.now(UTC)
+                        svc.db.commit()
+                        await _drain_next_pending_run(svc, agent_id)
+                        return
+
+                if ng_tags.get("_reset_prefix_cache") and tgt:
+                    await run_in_threadpool(reset_model_server_prefix_cache, svc.db, tgt)
+
+                if tgt and dep and dep.proxy_type == "f5-bnk-epp":
+                    fresh_pre = await run_in_threadpool(_capture_epp_metrics_pre, svc.db, tgt, dep)
+                    if fresh_pre:
+                        for child in next_group.runs:
+                            ctags = dict(child.tags or {})
+                            ctags["_epp_metrics_pre"] = fresh_pre
+                            child.tags = ctags
+                        svc.db.commit()
+
                 await _dispatch_next_group_child(svc, agent_id, next_group.id)
                 if svc.mark_run_group_running_if_pending(next_group.id):
                     svc.db.commit()
@@ -3361,7 +3926,20 @@ async def _dispatch_next_group_child(svc: "BenchmarkService", agent_id: int, gro
         await _drain_next_pending_run(svc, agent_id)
         return
     nxt_id = nxt.id
-    nxt_config = nxt.config_snapshot
+    nxt_config = _build_runtime_run_config(svc.db, nxt)
+    # Capture fresh :9090/metrics baseline right before each child run on f5-bnk-epp
+    if nxt.proxy == "f5-bnk-epp" and nxt.target_id and nxt.proxy_deployment_id:
+        from models.benchmark import BenchmarkTarget, ProxyDeployment
+
+        tgt_c = svc.db.get(BenchmarkTarget, nxt.target_id)
+        dep_c = svc.db.get(ProxyDeployment, nxt.proxy_deployment_id)
+        if tgt_c and dep_c:
+            fresh_child_pre = await run_in_threadpool(_capture_epp_metrics_pre, svc.db, tgt_c, dep_c)
+            if fresh_child_pre:
+                ctags = dict(nxt.tags or {})
+                ctags["_epp_metrics_pre"] = fresh_child_pre
+                nxt.tags = ctags
+                svc.db.commit()
     # Group-guarded atomic claim (MAJOR-2 / MAJOR-A): only claim if NO sibling of this group
     # is already RUNNING. This is the single serialization point shared with the
     # connect-drain (which routes through here for grouped runs), so two children
