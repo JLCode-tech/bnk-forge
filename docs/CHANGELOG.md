@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.11.1 (2026-12-18) — patch bump
+
+- Merge pull request #75 from JLCode-tech/staging
+- fix(benchmarks): bundle forge_agent.py in backend image and harden simulator CRD discovery (#74)
+
 ## v4.11.0 (2026-12-18) — minor bump
 
 - chore(release): promote staging to main for v4.11.0 (#73)
