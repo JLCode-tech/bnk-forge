@@ -1025,8 +1025,10 @@ def recalculate_deployment_orders(db: Session):
         for module_id in remaining:
             order_map[module_id] = 999
 
-    # Update database
+    # Update database (skip content-hashed D-033 rows whose structural columns are immutable)
     for module in modules:
+        if getattr(module, "content_sha256", None) is not None:
+            continue
         new_order = order_map.get(module.id, 999)
         if module.deployment_order != new_order:
             logger.debug(f"Updating {module.name}: deployment_order {module.deployment_order} -> {new_order}")

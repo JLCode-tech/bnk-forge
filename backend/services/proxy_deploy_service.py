@@ -2834,7 +2834,7 @@ def _f5_epp_kv_events(kv_port: int | None) -> str:
 def _build_f5_epp_manifest(
     release: str, namespace: str, match_labels: dict[str, str], target_port: int, block_size: int,
     tokenizer: str | None, model: str, rewrite: str | None, gw_name: str, gw_namespace: str, hostname: str,
-    pool_api_version: str = "inference.networking.k8s.io/v1",
+    pool_api_version: str = "inference.networking.k8s.io/v1", gw_section_name: str | None = None,
 ) -> str:
     """F5EPP + InferencePool (+ InferenceModelRewrite) + HTTPRoute on a BNK Gateway (BNK 2.4 how-to)."""
     managed_by = {"app.kubernetes.io/managed-by": "bnk-forge"}
@@ -2869,10 +2869,13 @@ def _build_f5_epp_manifest(
             "spec": {"poolRef": {"group": pool_group, "kind": "InferencePool", "name": release},
                      "rules": [{"matches": [{"model": {"type": "Exact", "value": model}}], "targets": [{"modelRewrite": rewrite}]}]},
         })
+    parent_ref: dict[str, Any] = {"name": gw_name, "namespace": gw_namespace}
+    if gw_section_name:
+        parent_ref["sectionName"] = gw_section_name
     docs.append({
         "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
         "metadata": {"name": release, "namespace": namespace, "labels": managed_by},
-        "spec": {"parentRefs": [{"name": gw_name, "namespace": gw_namespace}], "hostnames": [hostname],
+        "spec": {"parentRefs": [parent_ref], "hostnames": [hostname],
                  "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
                             "backendRefs": [{"group": pool_group, "kind": "InferencePool",
                                              "name": release, "port": target_port}]}]},
@@ -3228,12 +3231,27 @@ def reset_model_server_prefix_cache(db: Session, target: BenchmarkTarget) -> dic
         # Simulator fallback: patch Forge-managed simulator deployment annotation if in forge-benchmarks
         if namespace == SIMULATOR_NAMESPACE and svc_name == SIMULATOR_SERVICE:
             apps = k8s_client.AppsV1Api(api_client)
-            apps.patch_namespaced_deployment(
+            dep = apps.patch_namespaced_deployment(
                 SIMULATOR_DEPLOYMENT,
                 SIMULATOR_NAMESPACE,
                 {"spec": {"template": {"metadata": {"annotations": {"forge.f5.com/cache-reset-at": datetime.now(UTC).isoformat()}}}}},
                 _request_timeout=10,
             )
+            desired = int((dep.spec.replicas if dep and dep.spec else None) or len(pods) or 1)
+            deadline = time.monotonic() + 45.0
+            while time.monotonic() < deadline:
+                time.sleep(2.0)
+                cur = apps.read_namespaced_deployment(SIMULATOR_DEPLOYMENT, SIMULATOR_NAMESPACE, _request_timeout=10)
+                st = cur.status
+                if (
+                    st
+                    and (st.observed_generation or 0) >= (cur.metadata.generation or 0)
+                    and (st.updated_replicas or 0) == desired
+                    and (st.ready_replicas or 0) == desired
+                    and (st.replicas or 0) == desired
+                ):
+                    time.sleep(2.0)
+                    break
             return {"reset": True, "method": "pod_roll", "pods": [p.metadata.name for p in pods]}
     except Exception as exc:
         logger.debug("Prefix cache reset skipped for target %s: %s", target.id, exc)
@@ -3410,6 +3428,57 @@ def build_simulator_manifests(
     return manifests, effective_image
 
 
+def _discover_benchmark_crd_names(api_client: Any) -> set[str]:
+    """Check benchmark-relevant CRDs via tiny /apis/<group>/<version> discovery (<4 KB vs ~50 MB CRD schemas)."""
+    probes = (
+        ("gateway.networking.k8s.io", "v1", "gateways", "gateways.gateway.networking.k8s.io"),
+        ("inference.networking.k8s.io", "v1", "inferencepools", "inferencepools.inference.networking.k8s.io"),
+        ("inference.networking.x-k8s.io", "v1alpha1", "inferencepools", "inferencepools.inference.networking.x-k8s.io"),
+        ("inference.k8s.f5.com", "v1alpha1", "f5-epps", "f5-epps.inference.k8s.f5.com"),
+        ("k8s.f5.com", "v1", "aigateways", "aigateways.k8s.f5.com"),
+    )
+    found: set[str] = set()
+    for group, ver, plural, crd_name in probes:
+        try:
+            raw = api_client.call_api(
+                f"/apis/{group}/{ver}",
+                "GET",
+                response_type="object",
+                _return_http_data_only=True,
+                _request_timeout=8,
+            )
+            resources = (raw.get("resources") or []) if isinstance(raw, dict) else []
+            if any(isinstance(r, dict) and r.get("name") == plural for r in resources):
+                found.add(crd_name)
+        except Exception:
+            continue
+    return found
+
+
+def _select_gateway_listener_for_namespace(
+    listeners: list[Any], *, gw_namespace: str, route_namespace: str
+) -> tuple[dict[str, Any] | None, bool]:
+    """Choose the best Gateway listener for route_namespace, returning (listener, allows_namespace)."""
+    valid = [item for item in (listeners or []) if isinstance(item, dict)]
+    if not valid:
+        return None, False
+
+    def _allows_ns(listener: dict[str, Any]) -> bool:
+        if gw_namespace == route_namespace:
+            return True
+        from_mode = (((listener.get("allowedRoutes") or {}).get("namespaces") or {}).get("from")) or "Same"
+        return str(from_mode) == "All"
+
+    def _rank(listener: dict[str, Any]) -> tuple[int, int]:
+        proto = str(listener.get("protocol") or "HTTP").upper()
+        allows = 0 if _allows_ns(listener) else 1
+        is_https = 1 if proto in ("HTTPS", "TLS") else 0
+        return (allows, is_https)
+
+    chosen = min(valid, key=_rank)
+    return chosen, _allows_ns(chosen)
+
+
 def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any]) -> dict[str, Any]:
     """Deploy CPU-only KV-cache-aware GPU simulator + Target + Baseline & F5EPP ProxyDeployments."""
     from services.benchmark_agent_provision_service import apply_cluster_manifests
@@ -3441,9 +3510,11 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
     gw_info: dict[str, Any] | None = None
     has_f5_epp_crd = False
     pool_api_version = "inference.networking.k8s.io/v1"
+    copied_pull_secrets: list[dict[str, Any]] = []
     try:
         api_client = KubernetesService(db).load_kubeconfig(cluster)
         custom = k8s_client.CustomObjectsApi(api_client)
+        core = k8s_client.CoreV1Api(api_client)
         from services.proxy_discovery_service import _safe_list_all_custom, _safe_list_cluster_custom
 
         gcs = _safe_list_cluster_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="gatewayclasses")
@@ -3453,6 +3524,7 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
             if any(m in ((gc.get("spec") or {}).get("controllerName") or "").lower() for m in ("f5", "bigip", "bnk", "cne"))
         }
         gws = _safe_list_all_custom(custom, group="gateway.networking.k8s.io", version="v1", plural="gateways")
+        candidates: list[tuple[int, dict[str, Any]]] = []
         for gw in gws:
             meta = gw.get("metadata") or {}
             spec = gw.get("spec") or {}
@@ -3464,36 +3536,84 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
                 continue
             addrs = ((gw.get("status") or {}).get("addresses") or []) or (spec.get("addresses") or [])
             vip = addrs[0].get("value") if addrs and isinstance(addrs[0], dict) else None
-            listeners = spec.get("listeners") or []
-            if vip and listeners:
-                l0 = listeners[0] if isinstance(listeners[0], dict) else {}
-                proto = str(l0.get("protocol") or "HTTP").upper()
-                gw_info = {
-                    "name": meta.get("name"),
-                    "namespace": meta.get("namespace", "default"),
-                    "vip": vip,
-                    "port": int(l0.get("port") or 80),
-                    "scheme": "https" if proto in ("HTTPS", "TLS") else "http",
-                }
-                break
-        crds = _safe_list_cluster_custom(custom, group="apiextensions.k8s.io", version="v1", plural="customresourcedefinitions")
-        crd_names = {(c.get("metadata") or {}).get("name") for c in crds}
+            gw_ns = str(meta.get("namespace") or "default")
+            chosen_listener, allows_ns = _select_gateway_listener_for_namespace(
+                spec.get("listeners") or [], gw_namespace=gw_ns, route_namespace=SIMULATOR_NAMESPACE
+            )
+            if vip and chosen_listener:
+                proto = str(chosen_listener.get("protocol") or "HTTP").upper()
+                candidates.append(
+                    (
+                        0 if allows_ns else 1,
+                        {
+                            "name": meta.get("name"),
+                            "namespace": gw_ns,
+                            "vip": vip,
+                            "port": int(chosen_listener.get("port") or 80),
+                            "scheme": "https" if proto in ("HTTPS", "TLS") else "http",
+                            "section_name": chosen_listener.get("name"),
+                        },
+                    )
+                )
+        if candidates:
+            candidates.sort(key=lambda item: item[0])
+            gw_info = candidates[0][1]
+
+        crd_names = _discover_benchmark_crd_names(api_client)
         has_f5_epp_crd = "f5-epps.inference.k8s.f5.com" in crd_names
         if "inferencepools.inference.networking.k8s.io" not in crd_names and "inferencepools.inference.networking.x-k8s.io" in crd_names:
             pool_api_version = "inference.networking.x-k8s.io/v1alpha1"
+
+        if has_f5_epp_crd and req_data.get("deploy_f5_epp", True):
+            cnes = _safe_list_all_custom(custom, group="k8s.f5.com", version="v1", plural="cneinstances")
+            seen_secrets: set[str] = set()
+            for cne in cnes:
+                cne_ns = str(((cne.get("metadata") or {}).get("namespace")) or "f5-cne-system")
+                pull_refs = (((cne.get("spec") or {}).get("registry") or {}).get("imagePullSecrets")) or []
+                for ref in pull_refs:
+                    sec_name = str((ref.get("name") if isinstance(ref, dict) else "") or "").strip()
+                    if not sec_name or sec_name in seen_secrets:
+                        continue
+                    try:
+                        src_sec = core.read_namespaced_secret(sec_name, cne_ns, _request_timeout=8)
+                        copied_pull_secrets.append(
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Secret",
+                                "metadata": {
+                                    "name": sec_name,
+                                    "namespace": SIMULATOR_NAMESPACE,
+                                    "labels": {
+                                        "app.kubernetes.io/managed-by": "bnk-forge",
+                                        "forge.f5.com/copied-pull-secret": "true",
+                                    },
+                                },
+                                "type": src_sec.type,
+                                "data": dict(src_sec.data or {}),
+                            }
+                        )
+                        seen_secrets.add(sec_name)
+                    except Exception:
+                        continue
     except Exception as exc:
         logger.debug("Gateway/CRD inspection during simulator deploy on cluster %s: %s", cluster.id, exc)
+
+    if copied_pull_secrets:
+        manifests = [manifests[0], *copied_pull_secrets, *manifests[1:]]
 
     baseline_host = f"sim-baseline-c{cluster.id}.forge.local"
     epp_release = f"sim-epp-c{cluster.id}"
     epp_host = f"{epp_release}.forge.local"
     if gw_info:
+        base_parent_ref: dict[str, Any] = {"name": gw_info["name"], "namespace": gw_info["namespace"]}
+        if gw_info.get("section_name"):
+            base_parent_ref["sectionName"] = gw_info["section_name"]
         manifests.append({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "HTTPRoute",
             "metadata": {"name": f"sim-baseline-c{cluster.id}", "namespace": SIMULATOR_NAMESPACE, "labels": {"app.kubernetes.io/managed-by": "bnk-forge"}},
             "spec": {
-                "parentRefs": [{"name": gw_info["name"], "namespace": gw_info["namespace"]}],
+                "parentRefs": [base_parent_ref],
                 "hostnames": [baseline_host],
                 "rules": [{
                     "matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
@@ -3505,7 +3625,8 @@ def deploy_gpu_simulator(db: Session, cluster_id: int, req_data: dict[str, Any])
             epp_docs = list(yaml.safe_load_all(_build_f5_epp_manifest(
                 epp_release, SIMULATOR_NAMESPACE, {"app": SIMULATOR_SERVICE}, 8000,
                 block_size, model if "/" in model else None, model, None,
-                gw_info["name"], gw_info["namespace"], epp_host, pool_api_version=pool_api_version,
+                gw_info["name"], gw_info["namespace"], epp_host,
+                pool_api_version=pool_api_version, gw_section_name=gw_info.get("section_name"),
             )))
             manifests.extend(d for d in epp_docs if isinstance(d, dict))
 
@@ -3644,6 +3765,16 @@ def undeploy_gpu_simulator(db: Session, cluster_id: int) -> dict[str, Any]:
         {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": SIMULATOR_DEPLOYMENT, "namespace": SIMULATOR_NAMESPACE}},
     ]
     delete_cluster_manifests(db, cluster, manifests, namespace=SIMULATOR_NAMESPACE)
+    try:
+        api_client = KubernetesService(db).load_kubeconfig(cluster)
+        core = k8s_client.CoreV1Api(api_client)
+        copied = core.list_namespaced_secret(
+            SIMULATOR_NAMESPACE, label_selector="forge.f5.com/copied-pull-secret=true", _request_timeout=8
+        )
+        for sec in copied.items or []:
+            core.delete_namespaced_secret(sec.metadata.name, SIMULATOR_NAMESPACE, _request_timeout=8)
+    except Exception:
+        pass
 
     targets = (
         db.query(BenchmarkTarget)
@@ -3674,7 +3805,7 @@ def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, A
     from models.benchmark import BenchmarkAgent
     from models.enums import BenchmarkAgentStatus
     from services.benchmark_agent_provision_service import INCLUSTER_AGENT_DEPLOYMENT, INCLUSTER_AGENT_NAMESPACE
-    from services.proxy_discovery_service import _safe_list_all_custom, _safe_list_cluster_custom
+    from services.proxy_discovery_service import _safe_list_all_custom
 
     cluster = KubernetesService(db).get_cluster(cluster_id)
     agent_row = db.query(BenchmarkAgent).filter(BenchmarkAgent.name == f"incluster-cluster-{cluster.id}").first()
@@ -3706,10 +3837,7 @@ def get_cluster_benchmark_readiness(db: Session, cluster_id: int) -> dict[str, A
         core = k8s_client.CoreV1Api(api_client)
         apps = k8s_client.AppsV1Api(api_client)
 
-        crds = _safe_list_cluster_custom(
-            custom, group="apiextensions.k8s.io", version="v1", plural="customresourcedefinitions"
-        )
-        crd_names = {(c.get("metadata") or {}).get("name") for c in crds}
+        crd_names = _discover_benchmark_crd_names(api_client)
         has_gw = "gateways.gateway.networking.k8s.io" in crd_names
         if "inferencepools.inference.networking.k8s.io" in crd_names:
             pool_groups.append("inference.networking.k8s.io/v1")

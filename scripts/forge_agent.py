@@ -560,6 +560,8 @@ class ForgeAgent:
             env.setdefault("AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT", "1800")
             # Default session affinity routing header for subagent tree consistency
             env.setdefault("AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID", "1")
+            if self.insecure:
+                env.setdefault("AIPERF_HTTP_SSL_VERIFY", "0")
 
             # Use asyncio subprocess so we don't block the event loop.
             # start_new_session puts aiperf in its own session/process group, so a
