@@ -42,6 +42,8 @@ x-local-backend-env: &local-backend-env
   JWT_SECRET_KEY:
   ENCRYPTION_KEY:
   ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
+  FORGE_EXTERNAL_URL: ${FORGE_EXTERNAL_URL:-}
+  BENCHMARK_AGENT_IMAGE: ${BENCHMARK_AGENT_IMAGE:-}
 
 networks:
   bnk-forge-socket-proxy: !reset null
@@ -82,6 +84,7 @@ services:
       - module_catalog:/tmp/bnk-forge-modules
       - bnk-forge-data:/app/projects
       - bnk-forge-keys:/app/keys
+      - bnk-forge-agent-token:/app/agent-token
       - state_data:/app/state
       - helm_cache:/home/bnkforge/.cache/helm
       - helm_config:/home/bnkforge/.config/helm
@@ -166,3 +169,13 @@ services:
       - bnk-local
     environment:
       PGHOST: postgres
+
+  forge-agent:
+    network_mode: !reset null
+    networks:
+      - bnk-local
+    environment:
+      FORGE_URL: http://backend:8000
+      AGENT_NAME: ${FORGE_AGENT_NAME:-forge-local}
+      AGENT_TOKEN: ${FORGE_AGENT_TOKEN:-}
+      AGENT_ADVERTISE_IP: ${FORGE_AGENT_ADVERTISE_IP:-}

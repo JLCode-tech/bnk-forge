@@ -1531,6 +1531,7 @@ class InClusterAgentDeployRequest(BaseModel):
     """Deploy a zero-SSH in-cluster benchmark agent Deployment into forge-benchmarks."""
 
     image: str | None = Field(default=None, description="Override benchmark agent container image")
+    image_pull_secret: str | None = Field(default=None, description="Optional single imagePullSecret name")
     image_pull_secrets: list[str] | None = Field(default=None, description="Optional imagePullSecret names")
     multus_network: str | None = Field(
         default=None,
@@ -1574,6 +1575,7 @@ class ClusterBenchmarkReadinessResponse(BaseModel):
     ai_gateways: list[dict] = Field(default_factory=list)
     gpu_capacity: int = 0
     simulator_deployed: bool = False
+    simulator_orphaned: bool = False
     simulator_engine: str | None = None
     simulator_model: str | None = None
     simulator_model_preset: str | None = None
@@ -1584,6 +1586,7 @@ class ClusterBenchmarkReadinessResponse(BaseModel):
     )
     incluster_agent_deployed: bool = False
     incluster_agent_connected: bool = False
+    external_agents_connected: int = 0
     epp_ready: bool = False
     recommended_action: str
 
@@ -1668,13 +1671,14 @@ class SimulatorDeployRequest(BaseModel):
         description="Optional K8s Secret name (key HF_TOKEN) in cluster/namespace for gated custom HuggingFace models",
     )
     image: str | None = Field(default=None, description="Override simulator image (air-gapped registries)")
+    image_pull_secret: str | None = Field(default=None, description="Optional single imagePullSecret name")
     image_pull_secrets: list[str] | None = Field(default=None, description="Optional imagePullSecret names")
     gateway_name: str | None = Field(default=None, description="Existing Gateway name to attach HTTPRoutes to")
     gateway_namespace: str | None = Field(default=None, description="Existing Gateway namespace")
     deploy_f5_epp: bool = Field(default=True, description="Also deploy F5EPP + InferencePool + EPP HTTPRoute")
     auto_patch_epp_namespaces: bool = Field(
-        default=False,
-        description="Explicitly opt in to patching BNK CNEInstance eppNamespaces when forge-benchmarks is missing",
+        default=True,
+        description="Automatically add forge-benchmarks to BNK CNEInstance.spec.eppNamespaces when missing",
     )
     kv_cache_size: int | None = Field(default=None, ge=64, le=1048576, description="Override KV-cache block capacity")
     block_size: int = Field(default=64, ge=8, le=256)
@@ -1773,6 +1777,7 @@ class RunBlueprintRequest(BaseModel):
     virtual_key: str | None = Field(default=None, description="Optional AIGateway virtual key (Bearer token)")
     agent_id: int | None = None
     auto_deploy_incluster_agent: bool = False
+    forge_url: str | None = Field(default=None, description="Optional control-plane URL override when auto-deploying agent")
     auto_deploy_simulator: bool = False
     simulator_engine: SimulatorEngineType | None = Field(
         default=None,

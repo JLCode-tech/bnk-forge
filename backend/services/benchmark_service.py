@@ -90,7 +90,12 @@ class BenchmarkService(BaseService):
         # Resolve optional linkage FKs defensively — only set if the row exists,
         # so a stale id from the CLI never breaks ingestion (mirrors agent lookup).
         target_id = result_data.get("target_id")
-        if target_id is not None and not self.db.query(BenchmarkTarget).filter(BenchmarkTarget.id == target_id).first():
+        target_obj = (
+            self.db.query(BenchmarkTarget).filter(BenchmarkTarget.id == target_id).first()
+            if target_id is not None
+            else None
+        )
+        if target_obj is None:
             target_id = None
         config_id = result_data.get("config_id")
         if config_id is not None and not self.db.query(BenchmarkConfig).filter(BenchmarkConfig.id == config_id).first():
@@ -102,6 +107,14 @@ class BenchmarkService(BaseService):
         ):
             proxy_deployment_id = None
 
+        cluster_id, project_id = self._resolve_run_scope(
+            target=target_obj,
+            agent_id=agent_id,
+            explicit_cluster_id=result_data.get("cluster_id"),
+            explicit_project_id=result_data.get("project_id"),
+            tags=result_data.get("tags"),
+        )
+
         total_requests = result_data.get("total_requests")
         run = BenchmarkRun(
             tool=tool,
@@ -112,6 +125,8 @@ class BenchmarkService(BaseService):
             tags=result_data.get("tags"),
             agent_id=agent_id,
             target_id=target_id,
+            cluster_id=cluster_id,
+            project_id=project_id,
             config_id=config_id,
             proxy_deployment_id=proxy_deployment_id,
             # A result with no requests measured nothing: keep it, but as failed.
@@ -619,6 +634,8 @@ class BenchmarkService(BaseService):
         """List benchmark runs with optional filters, search and sort (nulls last)."""
         query = self.db.query(BenchmarkRun).options(
             joinedload(BenchmarkRun.target).joinedload(BenchmarkTarget.cluster),
+            joinedload(BenchmarkRun.cluster),
+            joinedload(BenchmarkRun.project),
             joinedload(BenchmarkRun.agent),
         )
         if proxy:
@@ -636,10 +653,16 @@ class BenchmarkService(BaseService):
                 KubernetesCluster, BenchmarkTarget.cluster_id == KubernetesCluster.id
             )
             if cluster_id:
-                query = query.filter(BenchmarkTarget.cluster_id == cluster_id)
+                query = query.filter(
+                    or_(
+                        BenchmarkRun.cluster_id == cluster_id,
+                        BenchmarkTarget.cluster_id == cluster_id,
+                    )
+                )
             if project_id is not None:
                 query = query.outerjoin(BenchmarkAgent, BenchmarkRun.agent_id == BenchmarkAgent.id).filter(
                     or_(
+                        BenchmarkRun.project_id == project_id,
                         KubernetesCluster.project_id == project_id,
                         BenchmarkAgent.project_id == project_id,
                     )
@@ -665,6 +688,8 @@ class BenchmarkService(BaseService):
         """Get a benchmark run by ID."""
         query = self.db.query(BenchmarkRun).options(
             joinedload(BenchmarkRun.target).joinedload(BenchmarkTarget.cluster),
+            joinedload(BenchmarkRun.cluster),
+            joinedload(BenchmarkRun.project),
         )
         if with_details:
             query = query.options(
@@ -819,6 +844,60 @@ class BenchmarkService(BaseService):
             "baseline_run_id": baseline_run.id if baseline_run else None,
         }
 
+    def _resolve_run_scope(
+        self,
+        *,
+        target: BenchmarkTarget | None = None,
+        target_id: int | None = None,
+        agent_id: int | None = None,
+        explicit_cluster_id: int | None = None,
+        explicit_project_id: int | None = None,
+        tags: dict | None = None,
+    ) -> tuple[int | None, int | None]:
+        """Resolve validated (cluster_id, project_id) to persist on BenchmarkRun."""
+        from models.kubernetes import KubernetesCluster
+        from models.project import Project
+
+        target_obj = target
+        if target_obj is None and target_id is not None:
+            target_obj = self.db.query(BenchmarkTarget).filter(BenchmarkTarget.id == target_id).first()
+
+        cid: int | None = None
+        if isinstance(explicit_cluster_id, int):
+            cid = explicit_cluster_id
+        elif target_obj is not None and target_obj.cluster_id is not None:
+            cid = int(target_obj.cluster_id)
+        elif isinstance(tags, dict) and str(tags.get("cluster_id", "")).isdigit():
+            cid = int(tags["cluster_id"])
+
+        agent_obj = (
+            self.db.query(BenchmarkAgent).filter(BenchmarkAgent.id == agent_id).first()
+            if agent_id is not None
+            else None
+        )
+        if cid is None and agent_obj is not None and agent_obj.cluster_id is not None:
+            cid = agent_obj.cluster_id
+
+        cluster_obj = (
+            self.db.query(KubernetesCluster).filter(KubernetesCluster.id == cid).first()
+            if cid is not None
+            else None
+        )
+        if cluster_obj is None:
+            cid = None
+
+        pid: int | None = None
+        if isinstance(explicit_project_id, int):
+            pid = explicit_project_id
+        elif cluster_obj is not None and cluster_obj.project_id is not None:
+            pid = int(cluster_obj.project_id)
+        elif agent_obj is not None and agent_obj.project_id is not None:
+            pid = int(agent_obj.project_id)
+
+        if pid is not None and not self.db.query(Project.id).filter(Project.id == pid).first():
+            pid = None
+        return cid, pid
+
     def create_run(self, data: dict) -> BenchmarkRun:
         """Create a new benchmark run (triggered from UI)."""
         payload = dict(data)
@@ -831,6 +910,16 @@ class BenchmarkService(BaseService):
             tags = dict(payload.get("tags") or {})
             tags.setdefault("bnk_version_target", bnk_target)
             payload["tags"] = tags
+
+        cid, pid = self._resolve_run_scope(
+            target_id=payload.get("target_id"),
+            agent_id=payload.get("agent_id"),
+            explicit_cluster_id=payload.get("cluster_id"),
+            explicit_project_id=payload.get("project_id"),
+            tags=payload.get("tags") if isinstance(payload.get("tags"), dict) else None,
+        )
+        payload["cluster_id"] = cid
+        payload["project_id"] = pid
 
         run = BenchmarkRun(**payload)
         self.db.add(run)
@@ -1007,6 +1096,11 @@ class BenchmarkService(BaseService):
         self.db.add(group)
         self.db.flush()
 
+        scope_cid, scope_pid = self._resolve_run_scope(
+            target_id=target_id,
+            agent_id=agent_id,
+            tags=tags if isinstance(tags, dict) else None,
+        )
         runs: list[BenchmarkRun] = []
         for config in child_configs:
             variant_label = config.get("_variant_label")
@@ -1019,6 +1113,8 @@ class BenchmarkService(BaseService):
                 tags=tags,
                 agent_id=agent_id,
                 target_id=target_id,
+                cluster_id=scope_cid,
+                project_id=scope_pid,
                 proxy_deployment_id=proxy_id,
                 run_group_id=group.id,
                 scenario_key=scenario_key,
@@ -1070,9 +1166,19 @@ class BenchmarkService(BaseService):
                 KubernetesCluster, BenchmarkTarget.cluster_id == KubernetesCluster.id
             )
             if cluster_id:
-                query = query.filter(BenchmarkTarget.cluster_id == cluster_id)
+                query = query.filter(
+                    or_(
+                        BenchmarkTarget.cluster_id == cluster_id,
+                        BenchmarkRunGroup.runs.any(BenchmarkRun.cluster_id == cluster_id),
+                    )
+                )
             if project_id is not None:
-                query = query.filter(KubernetesCluster.project_id == project_id)
+                query = query.filter(
+                    or_(
+                        KubernetesCluster.project_id == project_id,
+                        BenchmarkRunGroup.runs.any(BenchmarkRun.project_id == project_id),
+                    )
+                )
         total = query.count()
         return query.order_by(desc(BenchmarkRunGroup.created_at)).limit(limit).all(), total
 
@@ -1784,12 +1890,20 @@ class BenchmarkService(BaseService):
 
         def _apply_scope(q):
             if cluster_id or project_id is not None:
-                q = q.join(BenchmarkTarget, BenchmarkRun.target_id == BenchmarkTarget.id)
+                q = q.outerjoin(BenchmarkTarget, BenchmarkRun.target_id == BenchmarkTarget.id)
                 if cluster_id:
-                    q = q.filter(BenchmarkTarget.cluster_id == cluster_id)
+                    q = q.filter(
+                        or_(
+                            BenchmarkRun.cluster_id == cluster_id,
+                            BenchmarkTarget.cluster_id == cluster_id,
+                        )
+                    )
                 if project_id is not None:
-                    q = q.join(KubernetesCluster, BenchmarkTarget.cluster_id == KubernetesCluster.id).filter(
-                        KubernetesCluster.project_id == project_id
+                    q = q.outerjoin(KubernetesCluster, BenchmarkTarget.cluster_id == KubernetesCluster.id).filter(
+                        or_(
+                            BenchmarkRun.project_id == project_id,
+                            KubernetesCluster.project_id == project_id,
+                        )
                     )
             return q
 

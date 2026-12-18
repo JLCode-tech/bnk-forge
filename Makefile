@@ -269,8 +269,8 @@ status:
 	@$(COMPOSE) ps 2>/dev/null || echo "Docker Compose not running"
 	@echo ""
 	@echo "Health check:"
-	@curl -sf http://localhost:8000/api/system/health 2>/dev/null | python3 -m json.tool 2>/dev/null \
-		|| curl -sf https://localhost:8443/api/system/health -k 2>/dev/null | python3 -m json.tool 2>/dev/null \
+	@curl -sf http://localhost:8000/api/health 2>/dev/null | python3 -m json.tool 2>/dev/null \
+		|| curl -sf https://localhost:8443/api/health -k 2>/dev/null | python3 -m json.tool 2>/dev/null \
 		|| echo "  Backend not reachable (containers may not be running)"
 
 # ─── Docker Build (OPT-001: cached builds) ──────────────────────────────────
@@ -394,14 +394,14 @@ build-clean:
 #   Linux  → host networking (docker compose)
 #   macOS  → bridge networking (docker compose -f ... -f docker-compose.local.yml)
 
-# Reusable health-check: polls backend /api/system/health.
+# Reusable health-check: polls backend /api/health (public unauthenticated endpoint).
 # Usage: $(call wait-healthy,ATTEMPTS,SLEEP_SECONDS)
 #   e.g. $(call wait-healthy,12,5)  → 12 attempts, 5s apart (60s max)
 define wait-healthy
 	@echo "=== Waiting for health checks... ==="
 	@sleep $(2)
 	@for i in $$(seq 1 $(1)); do \
-	  if curl -sf http://localhost:8000/api/system/health > /dev/null 2>&1; then \
+	  if curl -sf http://localhost:8000/api/health > /dev/null 2>&1; then \
 	    echo "  ✓ Backend healthy"; \
 	    break; \
 	  fi; \

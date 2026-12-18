@@ -170,6 +170,21 @@ else
   echo "  Networking: host (Linux server)"
 fi
 
+# Resolve host access URL early so FORGE_EXTERNAL_URL can be populated before backend boot
+HTTPS_PORT="${HTTPS_PORT:-8443}"
+if [ "$MODE" = "local" ]; then
+  URL="https://localhost"
+else
+  HOST_IP=$(ip route get 1 2>/dev/null | awk '{print $7; exit}' \
+    || hostname -I 2>/dev/null | awk '{print $1}' \
+    || echo "localhost")
+  if [ -z "$HOST_IP" ] || [ "$HOST_IP" = "127.0.0.1" ]; then HOST_IP="localhost"; fi
+  URL="https://$HOST_IP:$HTTPS_PORT"
+  if [ -z "$(_env_get FORGE_EXTERNAL_URL)" ] && [ "$HOST_IP" != "localhost" ]; then
+    _env_set FORGE_EXTERNAL_URL "$URL"
+  fi
+fi
+
 # ── Pull images ──────────────────────────────────────────────────────────────
 echo ""
 echo "=== Pulling images from registry ==="
@@ -189,15 +204,16 @@ fi
 docker run --rm \
   -v "${PROJECT}_bnk-forge-data:/app/projects" \
   -v "${PROJECT}_bnk-forge-keys:/app/keys" \
+  -v "${PROJECT}_bnk-forge-agent-token:/app/agent-token" \
   -v "${PROJECT}_state_data:/app/state" \
   -v "${PROJECT}_helm_cache:/home/bnkforge/.cache/helm" \
   -v "${PROJECT}_helm_config:/home/bnkforge/.config/helm" \
   -v "${PROJECT}_helm_charts:/app/helm_charts" \
   -v "${PROJECT}_workspace_data:/app/workspaces" \
   alpine:3.21 sh -c " \
-    mkdir -p /app/projects /app/keys /app/state /app/helm_charts /app/workspaces \
+    mkdir -p /app/projects /app/keys /app/agent-token /app/state /app/helm_charts /app/workspaces \
       /home/bnkforge/.cache/helm /home/bnkforge/.config/helm && \
-    chown -R 1000:1000 /app/projects /app/keys /app/state /app/helm_charts \
+    chown -R 1000:1000 /app/projects /app/keys /app/agent-token /app/state /app/helm_charts \
       /app/workspaces /home/bnkforge" \
   2>/dev/null && echo "  ✓ Volume permissions configured" \
   || echo "  ⚠  Could not pre-configure permissions (may work anyway)"
@@ -389,7 +405,7 @@ done
 echo ""
 echo "=== Waiting for backend health ==="
 for i in $(seq 1 12); do
-  if curl -sf http://localhost:8000/api/system/health > /dev/null 2>&1; then
+  if curl -sf http://localhost:8000/api/health > /dev/null 2>&1; then
     echo "  ✓ Backend healthy"
     break
   fi
@@ -427,17 +443,6 @@ fi
 echo ""
 $COMPOSE_CMD ps
 echo ""
-
-# Determine access URL
-if [ "$MODE" = "local" ]; then
-  URL="https://localhost"
-else
-  HOST_IP=$(ip route get 1 2>/dev/null | awk '{print $7; exit}' \
-    || hostname -I 2>/dev/null | awk '{print $1}' \
-    || echo "localhost")
-  if [ -z "$HOST_IP" ] || [ "$HOST_IP" = "127.0.0.1" ]; then HOST_IP="localhost"; fi
-  URL="https://$HOST_IP"
-fi
 
 # bonnyr-f5 #193 M3: the shipped .env leaves MCP_SERVICE_PASSWORD empty, so a default
 # install brings the mcp service up but its auth probe can never pass (the backend

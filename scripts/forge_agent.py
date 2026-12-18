@@ -186,14 +186,26 @@ class ForgeAgent:
         """Register (or upsert) the agent with Forge. Returns agent_id."""
         hostname = socket.gethostname()
 
-        # Prefer explicit AGENT_ADVERTISE_IP over socket resolution
+        # Prefer explicit AGENT_ADVERTISE_IP, then outbound UDP route IP (avoids /etc/hosts 127.0.1.1)
         if self.advertise_ip:
             ip = self.advertise_ip
         else:
+            ip = "unknown"
             try:
-                ip = socket.gethostbyname(hostname)
-            except socket.gaierror:
-                ip = "unknown"
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
+                    udp_sock.connect(("10.255.255.255", 1))
+                    cand = udp_sock.getsockname()[0]
+                    if cand and not cand.startswith("127."):
+                        ip = cand
+            except OSError:
+                pass
+            if ip == "unknown":
+                try:
+                    cand = socket.gethostbyname(hostname)
+                    if cand:
+                        ip = cand
+                except socket.gaierror:
+                    ip = "unknown"
 
         aiperf_version = "unknown"
         try:

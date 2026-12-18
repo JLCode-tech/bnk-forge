@@ -434,17 +434,65 @@ class TargetDiscoveryService:
             return None
         for pod in (pods.items or []):
             containers = (pod.spec.containers if pod.spec else None) or []
-            # Prefer a vLLM-looking container, then scan the rest.
+            # Prefer an inference container (vLLM, NIM, SGLang, TGI), then scan the rest.
             ordered = sorted(
                 containers,
-                key=lambda c: 0 if "vllm" in ((c.name or "") + (c.image or "")).lower() else 1,
+                key=lambda c: 0
+                if any(k in ((c.name or "") + (c.image or "")).lower() for k in ("vllm", "nim", "sglang", "tgi"))
+                else 1,
             )
             for c in ordered:
                 spec = {"command": c.command or [], "args": c.args or []}
-                # served-model-name wins (what requests use); else --model / positional.
                 model = _served_model_from_container(spec) or _model_from_container(spec)
                 if model:
                     return model
+                # Check --model-path (SGLang) and standard inference env vars (NIM, TGI, vLLM)
+                raw_tokens = [*(c.command or []), *(c.args or [])]
+                for idx, tok in enumerate(raw_tokens):
+                    if tok.startswith("--model-path="):
+                        val = tok.split("=", 1)[1].strip()
+                        if val:
+                            return val
+                    if tok == "--model-path" and idx + 1 < len(raw_tokens):
+                        val = str(raw_tokens[idx + 1]).strip()
+                        if val and not val.startswith("-"):
+                            return val
+                env_map = {
+                    str(e.name): str(e.value).strip()
+                    for e in (c.env or [])
+                    if getattr(e, "name", None) and getattr(e, "value", None)
+                }
+                for env_key in ("SERVED_MODEL_NAME", "NIM_MODEL_NAME", "MODEL_ID", "VLLM_MODEL", "MODEL_NAME"):
+                    if env_map.get(env_key):
+                        return env_map[env_key]
+        return None
+
+    def _probe_service_models_via_apiserver(
+        self,
+        api_client: k8s_client.ApiClient,
+        namespace: str,
+        service_name: str,
+        port: int,
+        scheme: str = "http",
+    ) -> str | None:
+        """Probe OpenAI /v1/models through the K8s API service proxy for exact served model ID."""
+        svc_qual = f"https:{service_name}:{port}" if scheme == "https" else f"{service_name}:{port}"
+        path = f"/api/v1/namespaces/{namespace}/services/{svc_qual}/proxy/v1/models"
+        try:
+            raw = api_client.call_api(
+                path,
+                "GET",
+                auth_settings=["BearerToken"],
+                response_type="object",
+                _return_http_data_only=True,
+                _request_timeout=4,
+            )
+            items = (raw.get("data") if isinstance(raw, dict) else None) or []
+            for entry in items:
+                if isinstance(entry, dict) and entry.get("id"):
+                    return str(entry["id"]).strip()
+        except Exception:
+            return None
         return None
 
     def _scan_namespace(
@@ -519,6 +567,7 @@ class TargetDiscoveryService:
             # short aliases the model server won't accept, so they're only a fallback.
             model_hint = (
                 self._model_from_service_pods(core, namespace, svc.spec.selector)
+                or self._probe_service_models_via_apiserver(api_client, namespace, name, port, scheme)
                 or labels.get("model")
                 or labels.get("llm-model")
                 or (svc.metadata.annotations or {}).get("model")

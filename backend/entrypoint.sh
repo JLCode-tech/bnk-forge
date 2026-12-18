@@ -80,11 +80,11 @@ cd /app
 # Uses DATABASE_URL env var which is always available (not POSTGRES_HOST/USER/etc.)
 if ! python -c "
 from sqlalchemy import create_engine, text
-import os
+import os, sys
 engine = create_engine(os.environ['DATABASE_URL'])
 with engine.connect() as conn:
-    result = conn.execute(text('SELECT 1 FROM alembic_version LIMIT 1'))
-    result.fetchone()
+    count = conn.execute(text('SELECT COUNT(*) FROM alembic_version')).scalar() or 0
+    sys.exit(0 if count > 0 else 1)
 " 2>/dev/null; then
     echo "Fresh database detected - initializing schema..."
     python init_db.py
