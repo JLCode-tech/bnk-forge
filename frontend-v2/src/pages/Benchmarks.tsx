@@ -13,6 +13,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
@@ -169,9 +170,7 @@ interface BenchmarkScopeContextValue {
   projectId: number | null;
   selectedClusterId: number | undefined;
   bnkVersionTarget: string;
-  setBnkVersionTarget: (ver: string) => void;
   detectedBnkVersion: string | null;
-  releaseVersions: string[];
   onSelectCluster: (clusterId: number | null | undefined) => void;
   onGoToSetup: (section: SetupSection) => void;
   onGoToRun: (runId: number) => void;
@@ -198,80 +197,44 @@ function useBenchmarkScope(): BenchmarkScopeContextValue {
  * Index redirector at `/benchmarks`: preserves legacy `?tab=...&section=...&run=...`
  * deep links and otherwise redirects cleanly to `/benchmarks/overview`.
  */
+export function BenchmarkLegacyRedirect() {
+  const { search } = useLocation();
+  return <Navigate to={`/benchmarks/overview${search}`} replace />;
+}
+
 export function BenchmarkIndexRedirect() {
   const [searchParams] = useSearchParams();
   const projectId = parseProjectParam(searchParams.get("project"));
   const clusterId = parseClusterParam(searchParams.get("cluster"));
-
   const runParam = searchParams.get("run");
   const groupParam = searchParams.get("group");
   const compareParam = searchParams.get("compare");
   const viewParam = searchParams.get("view");
-  const groupsParam = searchParams.get("groups");
 
+  let to = `/benchmarks/overview${buildScopeQuery(projectId, clusterId)}`;
   if (runParam) {
-    return (
-      <Navigate
-        to={`/benchmarks/runs/${encodeURIComponent(runParam)}${buildScopeQuery(projectId, clusterId)}`}
-        replace
-      />
-    );
+    to = `/benchmarks/runs/${encodeURIComponent(runParam)}${buildScopeQuery(projectId, clusterId)}`;
+  } else if (groupParam) {
+    to = `/benchmarks/groups/${encodeURIComponent(groupParam)}${buildScopeQuery(projectId, clusterId)}`;
+  } else if (compareParam) {
+    to = `/benchmarks/compare${buildScopeQuery(projectId, clusterId, { compare: compareParam })}`;
+  } else if (viewParam === "trends" || viewParam === "curves") {
+    to = `/benchmarks/runs${buildScopeQuery(projectId, clusterId, { view: viewParam, groups: searchParams.get("groups") ?? undefined })}`;
+  } else {
+    const { primaryTab, setupSection } = derivePrimaryTabState(searchParams);
+    if (primaryTab === "runs") {
+      to = `/benchmarks/runs${buildScopeQuery(projectId, clusterId)}`;
+    } else if (primaryTab === "setup") {
+      const dest =
+        setupSection === "agents"
+          ? "/benchmarks/agents"
+          : setupSection === "configs"
+            ? "/benchmarks/blueprints"
+            : "/benchmarks/targets";
+      to = `${dest}${buildScopeQuery(projectId, clusterId)}`;
+    }
   }
-  if (groupParam) {
-    return (
-      <Navigate
-        to={`/benchmarks/groups/${encodeURIComponent(groupParam)}${buildScopeQuery(projectId, clusterId)}`}
-        replace
-      />
-    );
-  }
-  if (compareParam) {
-    return (
-      <Navigate
-        to={`/benchmarks/compare${buildScopeQuery(projectId, clusterId, { compare: compareParam })}`}
-        replace
-      />
-    );
-  }
-  if (viewParam === "trends" || viewParam === "curves") {
-    return (
-      <Navigate
-        to={`/benchmarks/runs${buildScopeQuery(projectId, clusterId, {
-          view: viewParam,
-          groups: groupsParam ?? undefined,
-        })}`}
-        replace
-      />
-    );
-  }
-
-  const { primaryTab, setupSection } = derivePrimaryTabState(searchParams);
-  if (primaryTab === "runs") {
-    return (
-      <Navigate
-        to={`/benchmarks/runs${buildScopeQuery(projectId, clusterId)}`}
-        replace
-      />
-    );
-  }
-  if (primaryTab === "setup") {
-    const dest =
-      setupSection === "agents"
-        ? "/benchmarks/agents"
-        : setupSection === "configs"
-          ? "/benchmarks/blueprints"
-          : "/benchmarks/targets";
-    return (
-      <Navigate to={`${dest}${buildScopeQuery(projectId, clusterId)}`} replace />
-    );
-  }
-
-  return (
-    <Navigate
-      to={`/benchmarks/overview${buildScopeQuery(projectId, clusterId)}`}
-      replace
-    />
-  );
+  return <Navigate to={to} replace />;
 }
 
 export function BenchmarkOverviewRoute() {
@@ -321,9 +284,7 @@ export function BenchmarkBlueprintsRoute() {
     projectId,
     selectedClusterId,
     bnkVersionTarget,
-    setBnkVersionTarget,
     detectedBnkVersion,
-    releaseVersions,
     onOpenWizard,
   } = useBenchmarkScope();
   return (
@@ -332,9 +293,7 @@ export function BenchmarkBlueprintsRoute() {
         selectedClusterId={selectedClusterId}
         projectId={projectId}
         bnkVersionTarget={bnkVersionTarget}
-        onBnkVersionTargetChange={setBnkVersionTarget}
         detectedBnkVersion={detectedBnkVersion}
-        releaseVersions={releaseVersions}
         onRunBlueprint={(bpKey) => onOpenWizard({ blueprintKey: bpKey })}
       />
     </Suspense>
@@ -602,64 +561,110 @@ export default function Benchmarks() {
     number | undefined
   >(() => parseClusterParam(clusterParam));
 
-  // Sync URL ?project= and ?cluster= changes bidirectionally with state & localStorage
+  const prevParamsRef = useRef({ projectParam, clusterParam });
+
+  // Sync URL ?project=&cluster= bidirectionally with scope state & localStorage,
+  // preserving active scope across sidebar sub-route clicks (/benchmarks/*).
   useEffect(() => {
-    if (projectParam !== null) {
-      const nextProj = parseProjectParam(projectParam);
+    const prev = prevParamsRef.current;
+    prevParamsRef.current = { projectParam, clusterParam };
+
+    let nextProj = projectId;
+    let nextCluster = selectedClusterId;
+
+    if (projectParam !== prev.projectParam && projectParam !== null) {
+      nextProj = parseProjectParam(projectParam);
       setProjectId(nextProj);
       writeProjectScopeToStorage(nextProj);
     }
-    if (clusterParam !== null) {
-      const nextCluster = parseClusterParam(clusterParam);
+    if (clusterParam !== prev.clusterParam && clusterParam !== null) {
+      nextCluster = parseClusterParam(clusterParam);
       setSelectedClusterId(nextCluster);
       writeClusterScope(nextCluster ?? null);
     }
-  }, [projectParam, clusterParam]);
 
-  // Clear mismatched selectedClusterId if it belongs to a different project
-  useEffect(() => {
-    if (projectId == null || selectedClusterId == null) return;
-    const allClusters = clustersData?.clusters ?? [];
-    if (allClusters.length === 0) return;
-    const found = allClusters.find((c) => c.id === selectedClusterId);
-    if (found && found.project_id !== projectId) {
-      setSelectedClusterId(undefined);
-      writeClusterScope(null);
-      const next = new URLSearchParams(searchParams);
-      next.set("cluster", "all");
+    if (nextProj != null && nextCluster != null) {
+      const found = (clustersData?.clusters ?? []).find(
+        (c) => c.id === nextCluster,
+      );
+      if (found && found.project_id !== nextProj) {
+        nextCluster = undefined;
+        setSelectedClusterId(undefined);
+        writeClusterScope(null);
+      }
+    }
+
+    if (location.pathname === "/benchmarks") return;
+
+    const next = new URLSearchParams(searchParams);
+    let changed = false;
+
+    if (projectParam === "all" || (projectParam !== null && nextProj == null)) {
+      next.delete("project");
+      changed = true;
+    } else if (projectParam === null && nextProj != null) {
+      next.set("project", String(nextProj));
+      changed = true;
+    }
+
+    if (
+      clusterParam === "all" ||
+      (clusterParam !== null && nextCluster == null)
+    ) {
+      next.delete("cluster");
+      changed = true;
+    } else if (clusterParam === null && nextCluster != null) {
+      next.set("cluster", String(nextCluster));
+      changed = true;
+    }
+
+    if (changed) {
       setSearchParams(next, { replace: true });
     }
-  }, [projectId, selectedClusterId, clustersData?.clusters, searchParams, setSearchParams]);
+  }, [
+    location.pathname,
+    projectParam,
+    clusterParam,
+    projectId,
+    selectedClusterId,
+    clustersData?.clusters,
+    searchParams,
+    setSearchParams,
+  ]);
 
   const handleProjectChange = useCallback(
     (nextProjectId: number | null) => {
       setProjectId(nextProjectId);
       writeProjectScopeToStorage(nextProjectId);
 
-      const allClusters = clustersData?.clusters ?? [];
       const currentCluster =
         selectedClusterId != null
-          ? allClusters.find((c) => c.id === selectedClusterId)
+          ? (clustersData?.clusters ?? []).find(
+              (c) => c.id === selectedClusterId,
+            )
           : undefined;
       const mismatch =
         nextProjectId != null &&
         currentCluster != null &&
         currentCluster.project_id !== nextProjectId;
 
-      const next = new URLSearchParams(searchParams);
-      if (nextProjectId != null) {
-        next.set("project", String(nextProjectId));
-      } else {
-        next.delete("project");
-      }
       if (mismatch) {
         setSelectedClusterId(undefined);
         writeClusterScope(null);
-        next.set("cluster", "all");
       }
-      setSearchParams(next);
+
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (nextProjectId != null) next.set("project", String(nextProjectId));
+          else next.delete("project");
+          if (mismatch) next.delete("cluster");
+          return next;
+        },
+        { replace: true },
+      );
     },
-    [clustersData?.clusters, selectedClusterId, searchParams, setSearchParams],
+    [clustersData?.clusters, selectedClusterId, setSearchParams],
   );
 
   const handleClusterChange = useCallback(
@@ -667,15 +672,17 @@ export default function Benchmarks() {
       const cleanId = id ?? undefined;
       setSelectedClusterId(cleanId);
       writeClusterScope(cleanId ?? null);
-      const next = new URLSearchParams(searchParams);
-      if (cleanId != null) {
-        next.set("cluster", String(cleanId));
-      } else {
-        next.set("cluster", "all");
-      }
-      setSearchParams(next);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (cleanId != null) next.set("cluster", String(cleanId));
+          else next.delete("cluster");
+          return next;
+        },
+        { replace: true },
+      );
     },
-    [searchParams, setSearchParams],
+    [setSearchParams],
   );
 
   const selectedClusterUnreachable =
@@ -710,43 +717,27 @@ export default function Benchmarks() {
     },
     [navigate, projectId, selectedClusterId],
   );
-
-  const goToRunsList = useCallback(() => {
-    navigate(`/benchmarks/runs${buildScopeQuery(projectId, selectedClusterId)}`);
-  }, [navigate, projectId, selectedClusterId]);
-
+  const goToRunsList = useCallback(
+    () => navigate(`/benchmarks/runs${buildScopeQuery(projectId, selectedClusterId)}`),
+    [navigate, projectId, selectedClusterId],
+  );
   const goToRunDetail = useCallback(
-    (runId: number) => {
-      navigate(
-        `/benchmarks/runs/${runId}${buildScopeQuery(projectId, selectedClusterId)}`,
-      );
-    },
+    (runId: number) => navigate(`/benchmarks/runs/${runId}${buildScopeQuery(projectId, selectedClusterId)}`),
     [navigate, projectId, selectedClusterId],
   );
-
   const goToRunGroup = useCallback(
-    (groupId: number) => {
-      navigate(
-        `/benchmarks/groups/${groupId}${buildScopeQuery(projectId, selectedClusterId)}`,
-      );
-    },
+    (groupId: number) => navigate(`/benchmarks/groups/${groupId}${buildScopeQuery(projectId, selectedClusterId)}`),
     [navigate, projectId, selectedClusterId],
   );
-
-  const goToTrends = useCallback(() => {
-    navigate(
-      `/benchmarks/runs${buildScopeQuery(projectId, selectedClusterId, { view: "trends" })}`,
-    );
-  }, [navigate, projectId, selectedClusterId]);
-
+  const goToTrends = useCallback(
+    () => navigate(`/benchmarks/runs${buildScopeQuery(projectId, selectedClusterId, { view: "trends" })}`),
+    [navigate, projectId, selectedClusterId],
+  );
   const goToCompare = useCallback(
     (ids: number[]) => {
-      if (ids.length < 2) return;
-      navigate(
-        `/benchmarks/compare${buildScopeQuery(projectId, selectedClusterId, {
-          compare: ids.join(","),
-        })}`,
-      );
+      if (ids.length >= 2) {
+        navigate(`/benchmarks/compare${buildScopeQuery(projectId, selectedClusterId, { compare: ids.join(",") })}`);
+      }
     },
     [navigate, projectId, selectedClusterId],
   );
@@ -808,9 +799,7 @@ export default function Benchmarks() {
       projectId,
       selectedClusterId,
       bnkVersionTarget,
-      setBnkVersionTarget,
       detectedBnkVersion,
-      releaseVersions,
       onSelectCluster: handleClusterChange,
       onGoToSetup: goToSetupSection,
       onGoToRun: goToRunDetail,
@@ -820,21 +809,7 @@ export default function Benchmarks() {
       onGoToCompare: goToCompare,
       onOpenWizard: openWizard,
     }),
-    [
-      projectId,
-      selectedClusterId,
-      bnkVersionTarget,
-      detectedBnkVersion,
-      releaseVersions,
-      handleClusterChange,
-      goToSetupSection,
-      goToRunDetail,
-      goToRunGroup,
-      goToRunsList,
-      goToTrends,
-      goToCompare,
-      openWizard,
-    ],
+    [projectId, selectedClusterId, bnkVersionTarget, detectedBnkVersion, handleClusterChange, goToSetupSection, goToRunDetail, goToRunGroup, goToRunsList, goToTrends, goToCompare, openWizard],
   );
 
   return (

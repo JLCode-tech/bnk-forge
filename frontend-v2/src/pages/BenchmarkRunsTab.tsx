@@ -171,7 +171,10 @@ export function BenchmarkRunsTab({
           : ArrowUp;
     return (
       <TableHead
-        className={align === "right" ? "text-right" : undefined}
+        className={cn(
+          "whitespace-nowrap",
+          align === "right" && "text-right",
+        )}
         aria-sort={
           sort.key === key
             ? sort.order === "desc"
@@ -281,11 +284,11 @@ export function BenchmarkRunsTab({
         </SectionCard>
       ) : (
         <SectionCard title={`${total} ${total === 1 ? "run" : "runs"}`} compact>
-          <div className="w-full">
-            <Table>
+          <div className="w-full overflow-x-auto">
+            <Table className="text-xs [&_th]:px-1.5 [&_th]:h-8 [&_td]:px-1.5 [&_td]:py-1.5">
               <TableHeader>
                 <TableRow>
-                  <TableHead className="w-8"></TableHead>
+                  <TableHead className="w-7"></TableHead>
                   <TableHead className="whitespace-nowrap">
                     Proxy / Architecture
                   </TableHead>
@@ -298,7 +301,7 @@ export function BenchmarkRunsTab({
                   {sortHead("success_rate_pct", "Success")}
                   {sortHead("failed_requests", "Errors")}
                   {sortHead("created_at", "Created", "left")}
-                  <TableHead className="text-right pr-4">Actions</TableHead>
+                  <TableHead className="text-right pr-2">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -314,12 +317,15 @@ export function BenchmarkRunsTab({
                         onCheckedChange={() => onToggleCompare(run.id)}
                       />
                     </TableCell>
-                    <TableCell className="whitespace-nowrap">
-                      <div className="flex items-center gap-1.5">
+                    <TableCell className="max-w-[230px]">
+                      <div className="flex flex-wrap items-center gap-1">
                         <span className="font-mono text-xs text-muted-foreground">
                           #{run.id}
                         </span>
-                        <ProxyBadge proxy={run.proxy} />
+                        <ProxyBadge
+                          proxy={run.proxy}
+                          className="text-2xs px-1.5 py-0"
+                        />
                         <RoutingEngineBadge proxy={run.proxy} />
                         <SimulatedGpuBadge
                           tags={run.tags as Record<string, unknown> | null}
@@ -361,7 +367,7 @@ export function BenchmarkRunsTab({
                       </div>
                     </TableCell>
                     <TableCell>
-                      <div className="max-w-[150px]">
+                      <div className="max-w-[115px]">
                         <span
                           className="text-xs font-mono text-foreground/80 truncate block"
                           title={run.cluster_name ?? "—"}
@@ -375,25 +381,25 @@ export function BenchmarkRunsTab({
                         )}
                       </div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="whitespace-nowrap">
                       <BenchmarkMethodologyBadge
                         scenarioKey={run.scenario_key}
                         tags={run.tags}
                       />
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="whitespace-nowrap">
                       <StatusBadge status={run.status} />
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-xs tabular-nums whitespace-nowrap">
                       {fmtLatencyMs(run.latency_p50)}
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums font-semibold text-foreground">
+                    <TableCell className="text-right text-xs tabular-nums font-semibold text-foreground whitespace-nowrap">
                       {fmtNum(run.overall_rps)}
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums text-success font-semibold">
+                    <TableCell className="text-right text-xs tabular-nums text-success font-semibold whitespace-nowrap">
                       {run.tokens_per_sec ? fmtNum(run.tokens_per_sec, 1) : "—"}
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-xs tabular-nums whitespace-nowrap">
                       <span
                         className={cn(
                           run.success_rate_pct != null &&
@@ -405,7 +411,7 @@ export function BenchmarkRunsTab({
                         {fmtPct(run.success_rate_pct)}
                       </span>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
+                    <TableCell className="text-right text-xs tabular-nums whitespace-nowrap">
                       <span
                         className={cn(
                           (run.failed_requests ?? 0) > 0
@@ -420,15 +426,15 @@ export function BenchmarkRunsTab({
                       <TimeAgo dateStr={run.created_at} />
                     </TableCell>
                     <TableCell
-                      className="text-right pr-4"
+                      className="text-right pr-2 whitespace-nowrap"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="flex items-center justify-end gap-1">
+                      <div className="flex items-center justify-end gap-0.5">
                         {canWrite && run.status === "running" && (
                           <Button
                             size="icon"
                             variant="ghost"
-                            className="h-7 w-7 text-warning"
+                            className="h-6 w-6 text-warning"
                             onClick={() => cancelRun.mutate(run.id)}
                             title="Cancel"
                           >
@@ -439,7 +445,7 @@ export function BenchmarkRunsTab({
                           <Button
                             size="icon"
                             variant="ghost"
-                            className="h-7 w-7 text-destructive hover:bg-destructive/10"
+                            className="h-6 w-6 text-destructive hover:bg-destructive/10"
                             onClick={() => deleteRun.mutate(run.id)}
                             title="Delete"
                           >
@@ -449,7 +455,7 @@ export function BenchmarkRunsTab({
                         <Button
                           size="icon"
                           variant="ghost"
-                          className="h-7 w-7"
+                          className="h-6 w-6"
                           onClick={() => onSelectRun(run.id)}
                           title="View details"
                         >

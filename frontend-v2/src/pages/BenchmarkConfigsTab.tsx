@@ -53,10 +53,7 @@ import {
   downloadJson,
   checkBnkVersionSupport,
 } from "./benchmark-constants";
-import {
-  ProxyBadge,
-  BnkVersionTargetSelect,
-} from "./benchmark-utils";
+import { ProxyBadge } from "./benchmark-utils";
 import {
   AiperfSettingsEditor,
   type AiperfSettings,
@@ -220,9 +217,7 @@ export interface BenchmarkConfigsTabProps {
   projectId?: number | null;
   selectedClusterId?: number;
   bnkVersionTarget?: string;
-  onBnkVersionTargetChange?: (ver: string) => void;
   detectedBnkVersion?: string | null;
-  releaseVersions?: string[];
   onRunBlueprint?: (blueprintKey: string) => void;
 }
 
@@ -230,9 +225,7 @@ export function BenchmarkConfigsTab({
   projectId,
   selectedClusterId,
   bnkVersionTarget = "auto",
-  onBnkVersionTargetChange,
   detectedBnkVersion,
-  releaseVersions = [],
   onRunBlueprint,
 }: BenchmarkConfigsTabProps = {}) {
   const { isOperator: canWrite } = useRole();
@@ -282,26 +275,16 @@ export function BenchmarkConfigsTab({
             F5EPP / AI Gateway target, or CPU-only GPU simulator at launch.
           </p>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          {onBnkVersionTargetChange && (
-            <BnkVersionTargetSelect
-              value={bnkVersionTarget}
-              onChange={onBnkVersionTargetChange}
-              detectedVersion={detectedBnkVersion}
-              releaseVersions={releaseVersions}
-            />
-          )}
-          {canWrite && (
-            <Button
-              size="sm"
-              onClick={() => setCreateOpen(true)}
-              className="gap-1.5"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Config
-            </Button>
-          )}
-        </div>
+        {canWrite && (
+          <Button
+            size="sm"
+            onClick={() => setCreateOpen(true)}
+            className="gap-1.5"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            New Config
+          </Button>
+        )}
       </div>
 
       {/* Curated Seeded Blueprints Catalog */}
