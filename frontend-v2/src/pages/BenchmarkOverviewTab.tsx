@@ -265,10 +265,13 @@ export function BenchmarkOverviewTab({
 
   const targets = targetsData?.targets ?? [];
   const primaryTarget = targets[0] ?? null;
-  const connectedAgents = (agents ?? []).filter(
+  const activeAgents = (agents ?? []).filter(
+    (a) => a.provision_status !== "undeployed",
+  );
+  const connectedAgents = activeAgents.filter(
     (a) => a.status === "connected" || a.status === "running",
   ).length;
-  const totalAgents = (agents ?? []).length;
+  const totalAgents = activeAgents.length;
   const configCount = (configs ?? []).length;
 
   const isLoading =
@@ -277,7 +280,7 @@ export function BenchmarkOverviewTab({
     !isLoading &&
     !hasTelemetryError &&
     targets.length === 0 &&
-    (agents ?? []).length === 0 &&
+    activeAgents.length === 0 &&
     allRuns.length === 0;
 
   if (isLoading) {
@@ -540,6 +543,7 @@ export function BenchmarkOverviewTab({
                     .slice(0, 2);
                   const extAgentsConnected = (agents ?? []).filter(
                     (a) =>
+                      a.provision_status !== "undeployed" &&
                       (a.status === "connected" || a.status === "running") &&
                       (a.cluster_id == null || a.cluster_id === c.id),
                   ).length;
