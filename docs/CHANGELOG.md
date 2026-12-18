@@ -4,6 +4,12 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.11.0 (2026-12-18) — minor bump
+
+- chore(release): promote staging to main for v4.11.0 (#73)
+- feat(benchmarks): redesign frontend UX, fleet readiness, and wizard (#72)
+- feat(benchmarks): add F5EPP parity, cluster agent, and GPU sims (#71)
+
 ## v4.10.1 (2026-12-17) — patch bump
 
 - Merge pull request #70 from JLCode-tech/staging
