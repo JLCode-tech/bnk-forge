@@ -101,6 +101,7 @@ COPY --from=dependencies /install /usr/local
 # rather than ./backend: VERSION lives above backend/ and cannot be reached from
 # a context rooted inside it. The frontend image already builds this way.
 COPY VERSION ./VERSION
+COPY scripts/forge_agent.py ./scripts/forge_agent.py
 COPY backend/alembic.ini ./
 COPY backend/alembic/ ./alembic/
 COPY backend/data/ ./data/

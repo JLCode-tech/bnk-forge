@@ -3760,3 +3760,16 @@ class TestV4110BenchmarksParity:
             )
             assert good_ab.status_code == 201
             assert len(good_ab.json()["run_group_ids"]) == 2
+
+    def test_cross_namespace_gateway_listener_selection(self):
+        from services.proxy_deploy_service import _select_gateway_listener_for_namespace
+
+        listeners = [
+            {"name": "http", "port": 80, "protocol": "HTTP", "allowedRoutes": {"namespaces": {"from": "Same"}}},
+            {"name": "https", "port": 443, "protocol": "HTTPS", "allowedRoutes": {"namespaces": {"from": "All"}}},
+        ]
+        chosen, allows = _select_gateway_listener_for_namespace(
+            listeners, gw_namespace="default", route_namespace="forge-benchmarks"
+        )
+        assert allows is True
+        assert chosen is not None and chosen["name"] == "https" and chosen["port"] == 443
