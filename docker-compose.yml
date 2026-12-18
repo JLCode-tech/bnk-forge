@@ -66,6 +66,24 @@ x-backend-env: &backend-env
   ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
   FORGE_EXTERNAL_URL: ${FORGE_EXTERNAL_URL:-}
   BENCHMARK_AGENT_IMAGE: ${BENCHMARK_AGENT_IMAGE:-}
+  CAPABILITY_CORE_FLEET: ${CAPABILITY_CORE_FLEET:-true}
+  CAPABILITY_BUILD_IAC: ${CAPABILITY_BUILD_IAC:-true}
+  CAPABILITY_SECURITY: ${CAPABILITY_SECURITY:-true}
+  CAPABILITY_AI_GATEWAY: ${CAPABILITY_AI_GATEWAY:-true}
+  CAPABILITY_BENCHMARKS: ${CAPABILITY_BENCHMARKS:-true}
+  CAPABILITY_EOB: ${CAPABILITY_EOB:-false}
+  CAPABILITY_AGENT_FORGE: ${CAPABILITY_AGENT_FORGE:-false}
+
+# Compose profile groups:
+#   - Default (`docker compose up -d` with no --profile): starts all 12 services (100% backwards-compatible).
+#   - `--profile core` (or `COMPOSE_PROFILES=core`): starts core fleet/API/UI only, profiling off
+#     `celery-worker`, `celery-worker-2`, `celery-beat`, `docker-socket-proxy`, and `forge-agent`.
+#   - `--profile build-iac`: starts core + Celery/socket-proxy build stack (without `forge-agent`).
+#   - `--profile benchmarks`: starts core + `forge-agent` (without Celery/socket-proxy build stack).
+#   - `--profile full`: starts all 12 services explicitly.
+x-core-profiles: &core-profiles ["", "core", "core_fleet", "build-iac", "build_iac", "benchmarks", "full", "docker-infra"]
+x-build-iac-profiles: &build-iac-profiles ["${FORGE_BUILD_IAC_PROFILE:-}", "build-iac", "build_iac", "full", "docker-infra"]
+x-benchmarks-profiles: &benchmarks-profiles ["${FORGE_BENCHMARKS_PROFILE:-}", "benchmarks", "full", "docker-infra"]
 
 x-worker-volumes: &worker-volumes
   # Module catalog persisted in Docker volume
@@ -108,6 +126,7 @@ services:
   postgres:
     image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: bnk-forge-postgres
+    profiles: *core-profiles
     network_mode: host
     logging: *default-logging
     command: postgres -c listen_addresses=127.0.0.1
@@ -136,6 +155,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: bnk-forge-redis
+    profiles: *core-profiles
     network_mode: host
     logging: *default-logging
     environment:
@@ -165,6 +185,7 @@ services:
       target: api
     image: bnk-forge-api:latest
     container_name: bnk-forge-backend
+    profiles: *core-profiles
     network_mode: host
     logging: *default-logging
     command: ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=127.0.0.1"]
@@ -231,6 +252,7 @@ services:
       target: worker
     image: bnk-forge-worker:latest
     container_name: bnk-forge-celery-worker
+    profiles: *build-iac-profiles
     network_mode: host
     logging: *default-logging
     # S15-025: Worker-1 handles orchestrator queue (lightweight dispatch+wait tasks)
@@ -319,6 +341,7 @@ services:
   docker-socket-proxy:
     image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     container_name: bnk-forge-docker-socket-proxy
+    profiles: *build-iac-profiles
     networks:
       - bnk-forge-socket-proxy
     # NOT network_mode: host — under host networking the proxy would bind
@@ -370,6 +393,7 @@ services:
   celery-worker-2:
     image: bnk-forge-worker:latest  # Reuses worker image built by celery-worker service
     container_name: bnk-forge-celery-worker-2
+    profiles: *build-iac-profiles
     network_mode: host
     logging: *default-logging
     command: celery -A celery_app worker -n worker2@%h --loglevel=info --concurrency=4 --queues=default,opentofu,cli
@@ -410,6 +434,7 @@ services:
       target: beat
     image: bnk-forge-beat:latest
     container_name: bnk-forge-celery-beat
+    profiles: *build-iac-profiles
     network_mode: host
     logging: *default-logging
     environment:
@@ -450,6 +475,7 @@ services:
       context: .
       dockerfile: frontend-v2/Dockerfile
     container_name: bnk-forge-frontend
+    profiles: *core-profiles
     network_mode: host
     logging: *default-logging
     environment:
@@ -478,6 +504,7 @@ services:
   proxy:
     build: ./proxy
     container_name: bnk-forge-proxy
+    profiles: *core-profiles
     network_mode: host
     logging: *default-logging
     depends_on:
@@ -512,6 +539,7 @@ services:
       context: ./mcp-server
     image: bnk-forge-mcp:latest
     container_name: bnk-forge-mcp
+    profiles: *core-profiles
     network_mode: host
     logging: *default-logging
     environment:
@@ -560,6 +588,7 @@ services:
       dockerfile: proxy/Dockerfile.agent
     image: bnk-forge-agent:latest
     container_name: bnk-forge-agent
+    profiles: *benchmarks-profiles
     network_mode: host
     # aiperf is a multiprocess load generator: it spawns workers that pass data
     # via shared memory + a ZMQ bus. The 64M default /dev/shm + a tight memory
@@ -609,6 +638,7 @@ services:
   postgres-backup:
     image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: bnk-forge-postgres-backup
+    profiles: *core-profiles
     network_mode: host
     logging: *default-logging
     environment:

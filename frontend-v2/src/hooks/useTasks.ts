@@ -4,18 +4,22 @@ import { notify } from '@/lib/notify';
 import { POLL_INTERVALS } from '@/lib/constants';
 import { useAppMutation } from '@/hooks/lib/useAppMutation';
 
-export function useTasks(params?: {
-  project_id?: number;
-  module_id?: number;
-  status?: string;
-  task_type?: string;
-  archived?: boolean;
-  limit?: number;
-  offset?: number;
-}) {
+export function useTasks(
+  params?: {
+    project_id?: number;
+    module_id?: number;
+    status?: string;
+    task_type?: string;
+    archived?: boolean;
+    limit?: number;
+    offset?: number;
+  },
+  options?: { enabled?: boolean },
+) {
   return useQuery({
     queryKey: ['tasks', params],
     queryFn: () => api.getTasks(params),
+    enabled: options?.enabled,
     // Reduced polling - WebSocket provides real-time updates
     // Polling only as fallback in case WebSocket fails
     refetchInterval: POLL_INTERVALS.VERY_SLOW, // WebSocket provides real-time, polling as fallback
@@ -81,10 +85,14 @@ export function useCancelTask() {
   });
 }
 
-export function useTaskStats(params?: { project_id?: number; days?: number }) {
+export function useTaskStats(
+  params?: { project_id?: number; days?: number },
+  options?: { enabled?: boolean },
+) {
   return useQuery({
     queryKey: ['task-stats', params],
     queryFn: () => api.getTaskStats(params),
+    enabled: options?.enabled,
     staleTime: 30000, // 30 seconds - stats don't need instant refresh
   });
 }

@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import { navigationSections, type NavItem } from "./nav-sections";
 import { useProjects } from "@/hooks/useProjects";
+import { useCapabilities } from "@/hooks/useCapabilities";
 import { useTaskStats, useTasks } from "@/hooks/useTasks";
 import { useAllClusters } from "@/hooks/useK8s";
 import { useSystemHealth } from "@/hooks/useSystem";
@@ -93,13 +94,25 @@ export function Sidebar() {
   };
 
   const user = useAuthStore((s) => s.user);
-  const { data: projects } = useProjects();
-  const { data: taskStats } = useTaskStats({ days: 1 });
-  const { data: latestTaskData } = useTasks({ limit: 1 });
-  const { data: clustersData } = useAllClusters();
+  const { capabilities, isReady: capsReady } = useCapabilities();
+  const buildIacQueryEnabled = capsReady && capabilities.build_iac;
+  const coreFleetQueryEnabled = capsReady && capabilities.core_fleet;
+
+  const { data: projects } = useProjects({ enabled: buildIacQueryEnabled });
+  const { data: taskStats } = useTaskStats(
+    { days: 1 },
+    { enabled: buildIacQueryEnabled },
+  );
+  const { data: latestTaskData } = useTasks(
+    { limit: 1 },
+    { enabled: buildIacQueryEnabled },
+  );
+  const { data: clustersData } = useAllClusters({
+    enabled: coreFleetQueryEnabled,
+  });
   const { data: systemHealth, isError: isSystemHealthError } =
     useSystemHealth();
-  const driftCount = useGlobalDriftCount();
+  const driftCount = useGlobalDriftCount({ enabled: buildIacQueryEnabled });
 
   const projectCount = projects?.length ?? 0;
   const inProgressTasks =
@@ -151,11 +164,13 @@ export function Sidebar() {
 
   const visibleSections = navigationSections
     .filter((section) => {
+      if (section.capability && !capabilities[section.capability]) return false;
       if (!section.minRole) return true;
       return userLevel >= ROLE_LEVEL[section.minRole];
     })
     .map((section) => {
       const visibleItems = section.items.filter((item) => {
+        if (item.capability && !capabilities[item.capability]) return false;
         if (!item.minRole) return true;
         return userLevel >= ROLE_LEVEL[item.minRole];
       });

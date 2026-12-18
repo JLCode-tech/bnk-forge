@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 # Paths that bypass maintenance mode
 ALLOWED_PATHS = [
+    "/api/capabilities",
     "/api/system/health",
     "/api/system/maintenance",
     "/api/system/restore",

@@ -42,12 +42,10 @@ _BNK_POD_DISCOVERY_CACHE_TTL = 60
 # Overall budget for one fetch burst (queue time on the shared pool included).
 _BNK_FETCH_DEADLINE_SECONDS = 12
 
-# Shared executor for BNK CRD/pod fetches. A per-request executor with
-# max_workers=20 explodes the process thread count when multiple BNK pages
-# are open (100+ threads observed on a laptop). Because this pool is shared
-# across all requests, it can hold more workers without that thread explosion;
-# the limit is network/batch parallelism to the K8s API.
-_BNK_FETCH_WORKERS = 64
+# Shared executor for BNK CRD/pod fetches. Bounded to 16 workers (below
+# _BoundedApiClient's 24-connection urllib3 pool maxsize) to avoid idle thread
+# bloat while preserving full K8s API batch parallelism.
+_BNK_FETCH_WORKERS = 16
 _bnk_fetch_executor: ThreadPoolExecutor | None = None
 
 

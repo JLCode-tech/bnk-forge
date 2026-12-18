@@ -323,6 +323,36 @@ class Settings(BaseSettings):
     # Back-compat / kill-switch. When set, overrides both of the above.
     DISCOVERY_MAX_PARALLEL: int | None = None
 
+    # Platform module capability flags (exposed via GET /api/capabilities).
+    # Existing production modules default ON; EOB and Agent Forge default OFF.
+    CAPABILITY_CORE_FLEET: bool = True
+    CAPABILITY_BUILD_IAC: bool = True
+    CAPABILITY_SECURITY: bool = True
+    CAPABILITY_AI_GATEWAY: bool = True
+    CAPABILITY_BENCHMARKS: bool = True
+    CAPABILITY_EOB: bool = False
+    CAPABILITY_AGENT_FORGE: bool = False
+
+    def get_capabilities(self) -> dict[str, bool]:
+        """Resolve effective platform capability flags (honoring runtime env or attribute overrides)."""
+        mapping = (
+            ("core_fleet", "CAPABILITY_CORE_FLEET"),
+            ("build_iac", "CAPABILITY_BUILD_IAC"),
+            ("security", "CAPABILITY_SECURITY"),
+            ("ai_gateway", "CAPABILITY_AI_GATEWAY"),
+            ("benchmarks", "CAPABILITY_BENCHMARKS"),
+            ("eob", "CAPABILITY_EOB"),
+            ("agent_forge", "CAPABILITY_AGENT_FORGE"),
+        )
+        out: dict[str, bool] = {}
+        for key, attr in mapping:
+            raw_env = os.environ.get(attr)
+            if raw_env is not None and raw_env.strip() != "":
+                out[key] = raw_env.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                out[key] = bool(getattr(self, attr))
+        return out
+
     # SEC-006/BE-007: Track whether keys were explicitly provided vs auto-generated
     _jwt_key_auto_generated: bool = False
     _encryption_key_auto_generated: bool = False

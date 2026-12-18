@@ -16,7 +16,8 @@ import { PageHeader } from "@/components/layout/PageHeader";
 import { PageShell } from "@/components/layout/PageShell";
 import { RoleGuard } from "@/components/layout/RoleGuard";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
-import { useRecentDeployments } from "@/hooks/useDeployments";
+import { useCapabilities } from "@/hooks/useCapabilities";
+import { useDeployments } from "@/hooks/useDeployments";
 import { useProjects } from "@/hooks/useProjects";
 import {
   useRecentDrifted,
@@ -88,40 +89,67 @@ export default function Dashboard() {
   const [showAddCluster, setShowAddCluster] = useState(false);
 
   const { refresh, isRefreshing } = usePageRefresh();
+  const { capabilities, isReady: capsReady } = useCapabilities();
+  const buildIacEnabled = capsReady && capabilities.build_iac;
+  const coreFleetEnabled = capsReady && capabilities.core_fleet;
 
   // --- Data fetching ---
-  const { data: recentDeployments, isError: deploymentsError } =
-    useRecentDeployments(10);
+  const { data: allModules, isError: deploymentsError } = useDeployments({
+    enabled: buildIacEnabled,
+  });
+  const recentDeployments = useMemo(
+    () =>
+      (allModules ?? [])
+        .filter((m) => m.last_deployed_at)
+        .sort(
+          (a, b) =>
+            new Date(b.last_deployed_at!).getTime() -
+            new Date(a.last_deployed_at!).getTime(),
+        )
+        .slice(0, 10),
+    [allModules],
+  );
   const {
     data: projects,
-    isLoading: projectsLoading,
+    isLoading: projectsQueryLoading,
     isError: projectsError,
     error: projectsErrorData,
     refetch: refetchProjects,
-  } = useProjects();
-  const { data: recentDrifted, isError: driftedError } = useRecentDrifted(6);
-  const driftCount = useGlobalDriftCount();
-  const projectDriftCounts = useProjectDriftCounts(20);
-  const { data: tasksData, isError: tasksError } = useTasks({ limit: 10 });
+  } = useProjects({ enabled: buildIacEnabled });
+  const projectsLoading =
+    (!capsReady && capabilities.build_iac) || projectsQueryLoading;
+  const { data: recentDrifted, isError: driftedError } = useRecentDrifted(6, {
+    enabled: buildIacEnabled,
+  });
+  const driftCount = useGlobalDriftCount({ enabled: buildIacEnabled });
+  const projectDriftCounts = useProjectDriftCounts(20, {
+    enabled: buildIacEnabled,
+  });
+  const { data: tasksData, isError: tasksError } = useTasks(
+    { limit: 10 },
+    { enabled: buildIacEnabled },
+  );
   const {
     data: clustersData,
-    isLoading: clustersLoading,
+    isLoading: clustersQueryLoading,
     isError: clustersError,
-  } = useAllClusters();
+  } = useAllClusters({ enabled: coreFleetEnabled });
+  const clustersLoading =
+    (!capsReady && capabilities.core_fleet) || clustersQueryLoading;
   const { states: connectivityStates } = useConnectivity();
   const { data: fleetHealth, isError: fleetHealthError } = useFleetHealth();
   const {
     data: fleetTargets,
-    isLoading: fleetsLoading,
+    isLoading: fleetsQueryLoading,
     isError: fleetTargetsError,
   } = useFleetTargets();
+  const fleetsLoading =
+    (!capsReady && capabilities.core_fleet) || fleetsQueryLoading;
   const hasTelemetryError =
-    deploymentsError ||
-    driftedError ||
-    tasksError ||
-    clustersError ||
-    fleetHealthError ||
-    fleetTargetsError;
+    (capabilities.build_iac &&
+      (deploymentsError || driftedError || tasksError)) ||
+    (capabilities.core_fleet &&
+      (clustersError || fleetHealthError || fleetTargetsError));
   const fleetTargetIds = useMemo(
     () => fleetTargets?.map((t) => t.id) ?? [],
     [fleetTargets],
@@ -215,13 +243,17 @@ export default function Dashboard() {
   }, [recentDeployments, projects]);
 
   const totalAttentionCount =
-    attentionItems.length +
-    (recentDrifted?.length || 0) +
-    unhealthyClusters.length +
-    offlineOperators.length;
+    (capabilities.build_iac
+      ? attentionItems.length + (recentDrifted?.length || 0)
+      : 0) +
+    (capabilities.core_fleet
+      ? unhealthyClusters.length + offlineOperators.length
+      : 0);
 
   const hasCockpitLeft =
-    fleetsLoading || (fleetTargets?.length ?? 0) > 0 || activeOps.length > 0;
+    (capabilities.core_fleet &&
+      (fleetsLoading || (fleetTargets?.length ?? 0) > 0)) ||
+    (capabilities.build_iac && activeOps.length > 0);
 
   const fleetSubtitleText = useMemo(() => {
     if (!fleetTargets || fleetTargets.length === 0) return null;
@@ -271,7 +303,7 @@ export default function Dashboard() {
     clusterCount,
   ]);
 
-  if (projectsError) {
+  if (capabilities.build_iac && projectsError) {
     return <ErrorState error={projectsErrorData} onRetry={refetchProjects} />;
   }
 
@@ -285,35 +317,43 @@ export default function Dashboard() {
         isRefreshing={isRefreshing}
         actions={
           <RoleGuard require="operator">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setShowAddCluster(true)}
-              className="gap-1.5"
-            >
-              <Server className="h-3.5 w-3.5" />
-              Add Cluster
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => navigate("/projects?action=create")}
-              className="gap-1.5"
-            >
-              <Rocket className="h-3.5 w-3.5" />
-              New Project
-            </Button>
+            {capabilities.core_fleet && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setShowAddCluster(true)}
+                className="gap-1.5"
+              >
+                <Server className="h-3.5 w-3.5" />
+                Add Cluster
+              </Button>
+            )}
+            {capabilities.build_iac && (
+              <Button
+                size="sm"
+                onClick={() => navigate("/projects?action=create")}
+                className="gap-1.5"
+              >
+                <Rocket className="h-3.5 w-3.5" />
+                New Project
+              </Button>
+            )}
           </RoleGuard>
         }
       />
 
       {/* 1b. SA/SE GUIDED WALKTHROUGH (toggleable / dismissible) */}
-      <GuidedWalkthroughCard />
+      {capabilities.core_fleet && capabilities.build_iac && (
+        <GuidedWalkthroughCard />
+      )}
 
       {/* 2. HERO OMNISEARCH — Instant FQDN, Ingress, VIP, Cluster, and Project jumping */}
-      <HeroOmniSearch
-        projects={projects || []}
-        clusters={clustersData?.clusters || []}
-      />
+      {capabilities.core_fleet && (
+        <HeroOmniSearch
+          projects={capabilities.build_iac ? projects || [] : []}
+          clusters={clustersData?.clusters || []}
+        />
+      )}
 
       {/* 3. OPERATIONAL COCKPIT (Fleets, Operations & Attention) — first, so
           what needs action is above the fold */}
@@ -327,7 +367,8 @@ export default function Dashboard() {
         {hasCockpitLeft && (
           <div className="space-y-6">
             {/* Fleets Overview — Fleet entity model conformance */}
-            {(fleetsLoading || (fleetTargets && fleetTargets.length > 0)) && (
+            {capabilities.core_fleet &&
+              (fleetsLoading || (fleetTargets && fleetTargets.length > 0)) && (
               <SectionCard>
                 <div className="flex items-center justify-between mb-4">
                   <div className="flex items-center gap-2">
@@ -475,7 +516,7 @@ export default function Dashboard() {
             )}
 
             {/* 4. ACTIVE OPERATIONS */}
-            {activeOps.length > 0 && (
+            {capabilities.build_iac && activeOps.length > 0 && (
               <SectionCard>
                 <SectionHeader
                   icon={Zap}
@@ -592,7 +633,8 @@ export default function Dashboard() {
                 ))}
 
                 {/* Per-module drift items */}
-                {recentDrifted &&
+                {capabilities.build_iac &&
+                  recentDrifted &&
                   recentDrifted.length > 0 &&
                   recentDrifted.map((driftItem) => {
                     const totalChanges = driftItem.resource_changes
@@ -653,9 +695,10 @@ export default function Dashboard() {
                     );
                   })}
 
-                {attentionItems.map((item) => (
-                  <AttentionCard key={item.id} item={item} />
-                ))}
+                {capabilities.build_iac &&
+                  attentionItems.map((item) => (
+                    <AttentionCard key={item.id} item={item} />
+                  ))}
               </div>
             </SectionCard>
           )}
@@ -704,19 +747,23 @@ export default function Dashboard() {
       </div>
 
       {/* 5. AI GATEWAY PULSE */}
-      <AIGatewayPulseBanner />
+      {(capabilities.ai_gateway || capabilities.benchmarks) && (
+        <AIGatewayPulseBanner />
+      )}
 
       {/* 6. MULTI-CLOUD ESTATE (Full Width) */}
-      <MultiCloudEstate
-        projects={projects || []}
-        clusters={clustersData?.clusters || []}
-        projectsLoading={projectsLoading}
-        clustersLoading={clustersLoading}
-        fleetByCluster={fleetByCluster}
-        connectivityStates={connectivityStates}
-        projectDriftCounts={projectDriftCounts}
-        onAddCluster={() => setShowAddCluster(true)}
-      />
+      {(capabilities.core_fleet || capabilities.build_iac) && (
+        <MultiCloudEstate
+          projects={capabilities.build_iac ? projects || [] : []}
+          clusters={capabilities.core_fleet ? clustersData?.clusters || [] : []}
+          projectsLoading={capabilities.build_iac ? projectsLoading : false}
+          clustersLoading={capabilities.core_fleet ? clustersLoading : false}
+          fleetByCluster={fleetByCluster}
+          connectivityStates={connectivityStates}
+          projectDriftCounts={capabilities.build_iac ? projectDriftCounts : {}}
+          onAddCluster={() => setShowAddCluster(true)}
+        />
+      )}
 
       {/* Add Cluster Dialog */}
       <AddClusterFlowDialog

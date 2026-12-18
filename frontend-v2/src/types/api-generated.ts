@@ -24,6 +24,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Capabilities
+         * @description Return enabled platform module capabilities for SPA bootstrap.
+         */
+        get: operations["get_capabilities_api_capabilities_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -18004,6 +18024,47 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * CapabilitiesResponse
+         * @description Response for GET /api/capabilities — module feature-flag gates for SPA bootstrap.
+         */
+        CapabilitiesResponse: {
+            /**
+             * Core Fleet
+             * @default true
+             */
+            core_fleet: boolean;
+            /**
+             * Build Iac
+             * @default true
+             */
+            build_iac: boolean;
+            /**
+             * Security
+             * @default true
+             */
+            security: boolean;
+            /**
+             * Ai Gateway
+             * @default true
+             */
+            ai_gateway: boolean;
+            /**
+             * Benchmarks
+             * @default true
+             */
+            benchmarks: boolean;
+            /**
+             * Eob
+             * @default false
+             */
+            eob: boolean;
+            /**
+             * Agent Forge
+             * @default false
+             */
+            agent_forge: boolean;
+        };
         /** CatalogCurationResponse */
         CatalogCurationResponse: {
             /** Curated Mode */
@@ -30771,6 +30832,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_capabilities_api_capabilities_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapabilitiesResponse"];
                 };
             };
         };

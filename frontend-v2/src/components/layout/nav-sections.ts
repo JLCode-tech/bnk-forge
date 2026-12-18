@@ -24,6 +24,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { UserRole } from "@/types";
+import type { CapabilityKey } from "@/hooks/useCapabilities";
 
 // Navigation item type
 export interface NavItem {
@@ -34,6 +35,7 @@ export interface NavItem {
   icon: React.ElementType;
   showCount?: string;
   minRole?: UserRole;
+  capability?: CapabilityKey;
   showDriftBadge?: boolean;
 }
 
@@ -41,6 +43,7 @@ export interface NavSection {
   label: string;
   icon?: React.ElementType;
   minRole?: UserRole;
+  capability?: CapabilityKey;
   items: NavItem[];
 }
 
@@ -64,6 +67,7 @@ export const navigationSections: NavSection[] = [
   {
     label: "Build",
     icon: FolderGit2,
+    capability: "build_iac",
     items: [
       {
         name: "Workspaces",
@@ -91,6 +95,7 @@ export const navigationSections: NavSection[] = [
   {
     label: "Clusters",
     icon: Globe,
+    capability: "core_fleet",
     items: [
       {
         name: "Cluster Fleet",
@@ -138,6 +143,7 @@ export const navigationSections: NavSection[] = [
     label: "Security",
     icon: ShieldCheck,
     minRole: "viewer",
+    capability: "security",
     items: [
       {
         name: "AI Agent Security",
@@ -177,6 +183,7 @@ export const navigationSections: NavSection[] = [
   {
     label: "AI Service Plane",
     icon: Bot,
+    capability: "ai_gateway",
     items: [
       {
         name: "Token Governance and Intelligence",
@@ -219,6 +226,7 @@ export const navigationSections: NavSection[] = [
     label: "Benchmarks",
     icon: BarChart3,
     minRole: "viewer",
+    capability: "benchmarks",
     items: [
       {
         name: "Overview & Fleet",

@@ -17,6 +17,7 @@ from database import get_db
 from routes.auth import get_current_user, require_admin, require_viewer
 from schemas.system import (
     AWSAuthMethodRequest,
+    CapabilitiesResponse,
     SettingsBatchUpdate,
     SettingsResponse,
     VersionResponse,
@@ -39,6 +40,12 @@ os.makedirs(LOGS_DIR, exist_ok=True)
 def root():
     """Root endpoint"""
     return {"message": "BNK-Forge API", "version": settings.VERSION, "docs": "/docs"}
+
+
+@router.get("/api/capabilities", response_model=CapabilitiesResponse)
+def get_capabilities() -> CapabilitiesResponse:
+    """Return enabled platform module capabilities for SPA bootstrap."""
+    return CapabilitiesResponse(**settings.get_capabilities())
 
 
 @router.get("/health", dependencies=[Depends(require_viewer)])

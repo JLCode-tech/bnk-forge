@@ -37,10 +37,11 @@ export function useK8sResourceTypes() {
 }
 
 // Clusters
-export function useAllClusters() {
+export function useAllClusters(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: queryKeys.k8s.clusters.all,
     queryFn: api.getAllClusters,
+    enabled: options?.enabled,
     staleTime: QUERY_STALE_TIME.DEFAULT, // Cache for 30 seconds
   });
 }

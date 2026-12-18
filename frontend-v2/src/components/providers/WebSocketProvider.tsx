@@ -1,4 +1,5 @@
 import { useTaskWebSocket } from "@/hooks/useTaskWebSocket";
+import { useCapabilities } from "@/hooks/useCapabilities";
 import { useAuthStore } from "@/stores/authStore";
 import { Badge } from "@/components/ui/badge";
 
@@ -10,9 +11,11 @@ import { Badge } from "@/components/ui/badge";
  */
 export function WebSocketProvider({ children }: { children: React.ReactNode }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const { capabilities, isReady } = useCapabilities();
   const isLoginRoute =
     typeof window !== "undefined" && window.location.pathname === "/login";
-  const enabled = isAuthenticated && !isLoginRoute;
+  const enabled =
+    isAuthenticated && !isLoginRoute && isReady && capabilities.build_iac;
   const { isConnected, gaveUp } = useTaskWebSocket(enabled);
 
   return (
