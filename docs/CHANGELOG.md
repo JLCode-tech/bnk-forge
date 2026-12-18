@@ -4,6 +4,12 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.12.0 (2026-12-18) — minor bump
+
+- Merge pull request #80 from JLCode-tech/staging
+- feat(benchmarks-ui): top-level Benchmarks nav, Native F5 wiring, 3-step Validate, F5EPP picker & simulator presets (#79)
+- feat(benchmarks): consolidate native F5 wiring, 3-step validate, BNK version resolver, F5EPP picker & simulator presets (#78)
+
 ## v4.11.2 (2026-12-18) — patch bump
 
 - Merge pull request #77 from JLCode-tech/staging
