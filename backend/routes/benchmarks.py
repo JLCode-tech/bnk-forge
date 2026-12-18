@@ -1666,6 +1666,7 @@ def delete_benchmark_target(
 
 _target_check_waiters: dict[str, tuple[threading.Event, dict]] = {}
 _target_check_lock = threading.Lock()
+_TARGET_CHECK_RELAY_PREFIX = "bnk-forge:ws-relay:target-check:"
 _ACTIVE_AGENT_STATUSES: tuple[str, ...] = (BenchmarkAgentStatus.CONNECTED, BenchmarkAgentStatus.RUNNING)
 
 
@@ -1785,9 +1786,13 @@ def _probe_target_via_connected_agent(
             return {"skipped": True}
         preferred = next((a for a in agents if not _is_forge_local_agent(a)), None) or agents[0]
 
+    from services.ws_worker_relay import _sync_redis
+
     req_id = uuid.uuid4().hex
     evt = threading.Event()
     holder: dict = {}
+    sync_r = _sync_redis()
+    relay_key = f"{_TARGET_CHECK_RELAY_PREFIX}{req_id}"
     with _target_check_lock:
         _target_check_waiters[req_id] = (evt, holder)
     try:
@@ -1802,12 +1807,26 @@ def _probe_target_via_connected_agent(
         )
         if not sent:
             return {"skipped": True}
-        if evt.wait(timeout=5.0):
+        if sync_r is not None:
+            try:
+                popped = sync_r.blpop(relay_key, timeout=5)
+                if popped and len(popped) == 2:
+                    parsed = json.loads(popped[1])
+                    if isinstance(parsed, dict):
+                        return parsed
+            except Exception:
+                pass
+        if evt.wait(timeout=5.0 if sync_r is None else 0.1):
             return holder
         return {"skipped": True}
     finally:
         with _target_check_lock:
             _target_check_waiters.pop(req_id, None)
+        if sync_r is not None:
+            try:
+                sync_r.delete(relay_key)
+            except Exception:
+                pass
 
 
 @router.post(
@@ -3642,12 +3661,23 @@ async def agent_websocket(websocket: WebSocket, agent_id: int):
 
             if msg_type == "check_target_result":
                 req_id = str(msg.get("request_id") or "")
-                with _target_check_lock:
-                    waiter = _target_check_waiters.get(req_id)
-                    if waiter:
-                        evt, holder = waiter
-                        holder.update(msg)
-                        evt.set()
+                if req_id:
+                    with _target_check_lock:
+                        waiter = _target_check_waiters.get(req_id)
+                        if waiter:
+                            evt, holder = waiter
+                            holder.update(msg)
+                            evt.set()
+                    from services.ws_worker_relay import _get_async_redis
+
+                    async_r = _get_async_redis()
+                    if async_r is not None:
+                        relay_key = f"{_TARGET_CHECK_RELAY_PREFIX}{req_id}"
+                        try:
+                            await async_r.rpush(relay_key, json.dumps(msg))
+                            await async_r.expire(relay_key, 15)
+                        except Exception:
+                            pass
                 continue
 
             if msg_type == "heartbeat":
