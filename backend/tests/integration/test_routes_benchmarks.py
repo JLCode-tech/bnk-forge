@@ -3707,6 +3707,7 @@ class TestV4110BenchmarksParity:
         ):
             ag = client.post(f"/api/benchmarks/clusters/{cluster.id}/incluster-agent", json={}, headers=operator_headers)
             assert ag.status_code == 201 and ag.json()["deployment_name"] == "f5-benchmark-agent"
+            assert client.get(f"/api/benchmarks/clusters/{cluster.id}/readiness", headers=viewer_headers).status_code == 200
             assert client.delete(f"/api/benchmarks/clusters/{cluster.id}/incluster-agent", headers=operator_headers).status_code == 200
 
         with (
@@ -3762,7 +3763,11 @@ class TestV4110BenchmarksParity:
             assert len(good_ab.json()["run_group_ids"]) == 2
 
     def test_cross_namespace_gateway_listener_selection(self):
-        from services.proxy_deploy_service import _select_gateway_listener_for_namespace
+        from services.proxy_deploy_service import _select_gateway_listener_for_namespace, build_simulator_manifests
+
+        docs, _ = build_simulator_manifests(simulator_engine="llm-d-sim")
+        args = docs[1]["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert "--prefill-overhead=20ms" in args and "--inter-token-latency=8ms" in args
 
         listeners = [
             {"name": "http", "port": 80, "protocol": "HTTP", "allowedRoutes": {"namespaces": {"from": "Same"}}},
