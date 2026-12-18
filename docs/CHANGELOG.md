@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.11.2 (2026-12-18) — patch bump
+
+- Merge pull request #77 from JLCode-tech/staging
+- fix(benchmarks): pass Go duration units to llm-d-sim v1.1.0 and BearerToken on CRD discovery (#76)
+
 ## v4.11.1 (2026-12-18) — patch bump
 
 - Merge pull request #75 from JLCode-tech/staging
