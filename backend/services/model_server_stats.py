@@ -18,21 +18,27 @@ from kubernetes import client as k8s_client
 
 logger = logging.getLogger(__name__)
 
-# Counter → field name. Each counter may have several series (labels); they are summed.
+# Counter → field name. Supports vLLM v0 (vllm:prefix_cache_*), vLLM v1 / llm-d-sim v1.1+
+# (vllm:gpu_prefix_cache_* and bare gpu_prefix_cache_*), and Dynamo mocker metrics.
 COUNTERS = {
     "vllm:request_success_total": "requests",
     "vllm:prefix_cache_queries_total": "prefix_queries",
     "vllm:prefix_cache_hits_total": "prefix_hits",
+    "vllm:gpu_prefix_cache_queries_total": "gpu_prefix_queries",
+    "vllm:gpu_prefix_cache_hits_total": "gpu_prefix_hits",
+    "gpu_prefix_cache_queries_total": "bare_gpu_prefix_queries",
+    "gpu_prefix_cache_hits_total": "bare_gpu_prefix_hits",
     "vllm:num_preemptions_total": "preemptions",
     "vllm:prompt_tokens_total": "prompt_tokens",
     "vllm:generation_tokens_total": "generation_tokens",
 }
+_CANONICAL_FIELDS = ("requests", "prefix_queries", "prefix_hits", "preemptions", "prompt_tokens", "generation_tokens")
 _TIMEOUT = 5
 
 
 def parse_counters(text: str) -> dict[str, float]:
-    """Sum the COUNTERS series in a Prometheus text exposition."""
-    out: dict[str, float] = {}
+    """Sum the COUNTERS series in a Prometheus text exposition without double-counting v0/v1 aliases."""
+    raw: dict[str, float] = {}
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
@@ -41,9 +47,27 @@ def parse_counters(text: str) -> dict[str, float]:
         if field is None:
             continue
         try:
-            out[field] = out.get(field, 0.0) + float(line.rsplit(" ", 1)[-1])
+            raw[field] = raw.get(field, 0.0) + float(line.rsplit(" ", 1)[-1])
         except ValueError:
             continue
+
+    out: dict[str, float] = {}
+    for key in ("requests", "preemptions", "prompt_tokens", "generation_tokens"):
+        if key in raw:
+            out[key] = raw[key]
+
+    # Prefer vLLM v1 gpu_prefix_cache_* over bare gpu_prefix_cache_* over v0 vllm:prefix_cache_*
+    for q_key, h_key in (
+        ("gpu_prefix_queries", "gpu_prefix_hits"),
+        ("bare_gpu_prefix_queries", "bare_gpu_prefix_hits"),
+        ("prefix_queries", "prefix_hits"),
+    ):
+        if q_key in raw or h_key in raw:
+            if q_key in raw:
+                out["prefix_queries"] = raw[q_key]
+            if h_key in raw:
+                out["prefix_hits"] = raw[h_key]
+            break
     return out
 
 
@@ -73,9 +97,39 @@ def snapshot(db: Any, target: Any) -> dict | None:
         cluster = db.get(KubernetesCluster, target.cluster_id) if target.cluster_id else None
         if cluster is None or not target.llm_base_url:
             return None
-        core = k8s_client.CoreV1Api(KubernetesService(db).load_kubeconfig(cluster))
         namespace = target.llm_namespace or "default"
-        svc = core.read_namespaced_service(_svc_name(target.llm_base_url), namespace, _request_timeout=_TIMEOUT)
+        svc_name = _svc_name(target.llm_base_url)
+        svc_port = _svc_port(target.llm_base_url)
+
+        # Outbound Agent (bnk-operator) path when cluster has no direct kubeconfig
+        has_kubeconfig = bool(getattr(cluster, "kubeconfig_encrypted", None) or getattr(cluster, "kubeconfig_path", None))
+        conn_mode = (getattr(cluster, "connection_mode", None) or "").lower()
+        if conn_mode == "outbound_agent" or not has_kubeconfig:
+            from services.execution.operator_engine import OperatorEngine
+            from services.operator_registry import get_operator_for_cluster
+
+            op = get_operator_for_cluster(db, cluster.id, connected_only=True)
+            if op:
+                engine = OperatorEngine(op.operator_id, connectivity_mode=op.connectivity_mode or "direct_ws")
+                res = engine._send_command(
+                    action="get_resources",
+                    payload={"kind": "pods/metrics", "namespace": namespace, "service_name": svc_name, "port": svc_port},
+                    timeout=15,
+                )
+                op_pods = res.get("pods") if isinstance(res, dict) else None
+                if isinstance(op_pods, dict) and op_pods:
+                    counters = {
+                        pname: {**parse_counters(str(pdata.get("metrics", ""))), "node": pdata.get("node")}
+                        for pname, pdata in op_pods.items()
+                        if isinstance(pdata, dict)
+                    }
+                    if counters:
+                        return {"at": datetime.now(UTC).isoformat(), "pods": counters}
+            if not has_kubeconfig:
+                return None
+
+        core = k8s_client.CoreV1Api(KubernetesService(db).load_kubeconfig(cluster))
+        svc = core.read_namespaced_service(svc_name, namespace, _request_timeout=_TIMEOUT)
         selector = ",".join(f"{k}={v}" for k, v in (svc.spec.selector or {}).items())
         if not selector:
             return None
@@ -84,7 +138,7 @@ def snapshot(db: Any, target: Any) -> dict | None:
             for p in core.list_namespaced_pod(namespace, label_selector=selector, _request_timeout=_TIMEOUT).items
             if p.status and p.status.phase == "Running"
         ]
-        port = _pod_port(svc, _svc_port(target.llm_base_url), pods)
+        port = _pod_port(svc, svc_port, pods)
         if not pods or not port:
             return None
         counters: dict[str, dict] = {}
@@ -124,7 +178,7 @@ def delta(before: dict | None, after: dict | None) -> dict | None:
     after_pods = after.get("pods")
     if not isinstance(after_pods, dict):
         return None
-    if not any(isinstance(p, dict) and any(f in p for f in COUNTERS.values()) for p in after_pods.values()):
+    if not any(isinstance(p, dict) and any(f in p for f in _CANONICAL_FIELDS) for p in after_pods.values()):
         return None  # no vLLM-style counters: not a vLLM / llm-d model server
     start_pods = (before or {}).get("pods")
     start = start_pods if isinstance(start_pods, dict) else {}
@@ -135,10 +189,10 @@ def delta(before: dict | None, after: dict | None) -> dict | None:
         was = start.get(name) if isinstance(start, dict) else None
         if not isinstance(was, dict):
             was = None
-        restarted = bool(was) and any(now.get(k, 0) < was.get(k, 0) for k in COUNTERS.values())
+        restarted = bool(was) and any(now.get(k, 0) < was.get(k, 0) for k in _CANONICAL_FIELDS)
         base = {} if (was is None or restarted) else was
         row = {"pod": name, "node": now.get("node")}
-        for field in COUNTERS.values():
+        for field in _CANONICAL_FIELDS:
             if field in now:
                 row[field] = round(now[field] - base.get(field, 0.0))
         if row.get("prefix_queries"):

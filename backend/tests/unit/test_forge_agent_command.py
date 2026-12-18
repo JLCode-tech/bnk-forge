@@ -330,18 +330,18 @@ def test_handle_cancel_no_running_process_is_noop(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_ws_connect_url_carries_url_encoded_token(monkeypatch):
-    """run_forever must connect to /ws/.../{agent_id}?token=<url-encoded JWT>.
-    Captures the URL websockets.connect is called with and asserts the token
-    round-trips through urllib.parse (handles '+', '/', '=' in JWTs)."""
+def test_ws_connect_passes_authorization_bearer_header(monkeypatch):
+    """run_forever must authenticate via Authorization: Bearer header, never ?token= query."""
     mod = _load_agent_module()
-    raw_token = "abc.def+/=ghi"  # chars that MUST be percent-encoded in a query
+    raw_token = "abc.def+/=ghi"
     ag = mod.ForgeAgent(forge_url="https://forge.local", agent_name="t", token=raw_token)
     ag.agent_id = 7
 
     captured = {}
 
     class FakeWS:
+        close_code = None
+
         async def __aenter__(self):
             return self
 
@@ -350,11 +350,10 @@ def test_ws_connect_url_carries_url_encoded_token(monkeypatch):
 
     def fake_connect(url, **kwargs):
         captured["url"] = url
-        captured["ssl"] = kwargs.get("ssl")
-        ag.running = False  # stop the reconnect loop after the first attempt
+        captured["headers"] = kwargs.get("additional_headers") or kwargs.get("extra_headers")
+        ag.running = False
         return FakeWS()
 
-    # Make the connection body a no-op so run_forever falls through to "ended".
     async def fake_wait(tasks, **kwargs):
         return set(), set()
 
@@ -364,11 +363,9 @@ def test_ws_connect_url_carries_url_encoded_token(monkeypatch):
 
     asyncio.run(ag.run_forever())
 
-    url = captured["url"]
-    assert url.startswith("wss://forge.local/ws/benchmarks/agents/7?")
-    parsed = mod.urllib.parse.urlparse(url)
-    qs = mod.urllib.parse.parse_qs(parsed.query)
-    assert qs["token"] == [raw_token]  # decoded back to the exact JWT
+    assert captured["url"] == "wss://forge.local/ws/benchmarks/agents/7"
+    assert "?" not in captured["url"]
+    assert captured["headers"] == {"Authorization": f"Bearer {raw_token}"}
 
 
 def test_superseded_close_parks_without_reconnecting_or_exiting(monkeypatch):

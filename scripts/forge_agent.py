@@ -25,11 +25,13 @@ The agent:
 import argparse
 import asyncio
 import glob
+import inspect
 import json
 import logging
 import os
 import platform
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -77,7 +79,13 @@ NON_FLAG_KEYS = {
     "trace_url",
     "ui",
     "extra_inputs",
+    "header",
+    "host_header",
 }
+
+# Dangerous aiperf file-path flags that untrusted run configs / overrides must never set.
+UNTRUSTED_FILE_FLAGS = frozenset({"input_file", "artifact_dir", "output_artifact_dir"})
+_SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/~-]+$")
 RECONNECT_DELAY = 5
 MAX_RECONNECT_DELAY = 60
 
@@ -251,62 +259,58 @@ class ForgeAgent:
         while self.running:
             try:
                 self._refresh_token_from_file()
-                # M2: the backend authenticates the agent WS by validating the
-                # same JWT used in the register POST, passed as a ?token= query
-                # param. URL-encode it so '+'/'='/'/' in the token survive.
-                # Token is optional — only appended when set (the open agent
-                # endpoints accept a token-less connection when auth is off).
                 ws_url = f"{self.ws_base}/ws/benchmarks/agents/{self.agent_id}"
-                if self.token:
-                    token_q = urllib.parse.urlencode({"token": self.token})
-                    ws_url = f"{ws_url}?{token_q}"
                 log.info(
                     "Connecting to %s/ws/benchmarks/agents/%s ...",
                     self.ws_base,
                     self.agent_id,
                 )
 
-                # H2: TLS verification for the WS handshake follows the single
-                # insecure flag. Lab default skips verification (self-signed HGX
-                # NodePort cert); --no-insecure uses a verifying default context.
                 ssl_ctx = ssl.create_default_context()
                 if self.insecure:
                     ssl_ctx.check_hostname = False
                     ssl_ctx.verify_mode = ssl.CERT_NONE
 
-                async with websockets.connect(
-                    ws_url,
-                    ssl=ssl_ctx if ws_url.startswith("wss") else None,
-                    ping_interval=20,
-                    ping_timeout=20,
-                    close_timeout=10,
-                    max_size=50 * 1024 * 1024,  # 50MB max message size
-                ) as ws:
+                ws_kwargs: dict = {
+                    "ssl": ssl_ctx if ws_url.startswith("wss") else None,
+                    "ping_interval": 20,
+                    "ping_timeout": 20,
+                    "close_timeout": 10,
+                    "max_size": 50 * 1024 * 1024,  # 50MB max message size
+                }
+                if self.token:
+                    ws_headers = {"Authorization": f"Bearer {self.token}"}
+                    sig_params = inspect.signature(websockets.connect).parameters
+                    if "additional_headers" in sig_params:
+                        ws_kwargs["additional_headers"] = ws_headers
+                    else:
+                        ws_kwargs["extra_headers"] = ws_headers
+
+                async with websockets.connect(ws_url, **ws_kwargs) as ws:
                     log.info("WebSocket connected!")
                     delay = RECONNECT_DELAY
 
-                    # Run the receive loop AND the heartbeat concurrently; reconnect
-                    # as soon as EITHER ends. The old code only awaited the receive
-                    # loop, so a half-open socket (server-side handler gone, no close
-                    # frame delivered) left run_forever blocked forever while the
-                    # backend marked the agent disconnected — and no reconnect fired.
                     recv_task = asyncio.create_task(self._recv_loop(ws))
                     hb_task = asyncio.create_task(self._heartbeat_loop(ws))
-                    done, pending = await asyncio.wait(
-                        {recv_task, hb_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for t in pending:
-                        t.cancel()
-                    for t in (*pending, *done):
-                        try:
-                            await t
-                        except (
-                            asyncio.CancelledError,
-                            websockets.exceptions.ConnectionClosed,
-                        ):
-                            pass
-                        except Exception as e:
-                            log.warning("Connection task ended: %s", e)
+                    try:
+                        done, pending = await asyncio.wait(
+                            {recv_task, hb_task}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for t in pending:
+                            t.cancel()
+                        for t in (*pending, *done):
+                            try:
+                                await t
+                            except (
+                                asyncio.CancelledError,
+                                websockets.exceptions.ConnectionClosed,
+                            ):
+                                pass
+                            except Exception as e:
+                                log.warning("Connection task ended: %s", e)
+                    finally:
+                        if self.current_process is not None:
+                            await self._handle_cancel({"run_id": "ws-disconnect"})
                     if ws.close_code == 4409:
                         # Forge closed us for a newer connection on the same agent
                         # (duplicate process / AGENT_NAME). Park instead of exiting: a
@@ -375,10 +379,65 @@ class ForgeAgent:
                 asyncio.create_task(self._run_serialized(ws, msg))
             elif msg_type == "cancel":
                 await self._handle_cancel(msg)
+            elif msg_type == "check_target":
+                asyncio.create_task(self._handle_check_target(ws, msg))
             elif msg_type == "ping":
                 await ws.send(json.dumps({"type": "pong"}))
             else:
                 log.warning("Unknown command: %s", msg_type)
+
+    async def _handle_check_target(self, ws, msg: dict):
+        """Probe target reachability from the agent's network plane."""
+        request_id = msg.get("request_id")
+        raw_url = str(msg.get("url") or "").rstrip("/")
+        req_headers = msg.get("headers") if isinstance(msg.get("headers"), dict) else {}
+        ok = False
+        detail = "No target URL supplied"
+        if raw_url:
+            parsed = urllib.parse.urlparse(raw_url)
+            if parsed.scheme not in TRACE_ALLOWED_SCHEMES or not parsed.hostname:
+                detail = f"Invalid target URL: {raw_url!r}"
+            else:
+                for probe_path in ("/v1/models", "/health", "/healthz", "/"):
+                    try:
+                        resp = await asyncio.to_thread(
+                            requests.get,
+                            f"{raw_url}{probe_path}",
+                            headers=req_headers,
+                            timeout=6,
+                            verify=not self.insecure,
+                        )
+                        if resp.status_code < 500:
+                            ok = True
+                            detail = f"Agent HTTP {resp.status_code} on {probe_path}"
+                            break
+                        detail = f"Agent HTTP {resp.status_code} on {probe_path}"
+                    except Exception as exc:
+                        detail = f"Agent HTTP probe failed on {probe_path}: {type(exc).__name__}"
+                if not ok:
+                    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                    try:
+                        def _tcp_probe():
+                            with socket.create_connection((parsed.hostname, port), timeout=4):
+                                return True
+                        await asyncio.to_thread(_tcp_probe)
+                        ok = True
+                        detail = f"Agent TCP connect OK to {parsed.hostname}:{port}"
+                    except Exception as exc:
+                        detail = f"Agent unreachable ({parsed.hostname}:{port}): {exc}"
+        try:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "check_target_result",
+                        "request_id": request_id,
+                        "ok": ok,
+                        "message": detail,
+                    }
+                )
+            )
+        except Exception as exc:
+            log.warning("Failed to send check_target_result: %s", exc)
 
     async def _heartbeat_loop(self, ws):
         """Send periodic heartbeats. Returns (ending the connection → reconnect) on
@@ -438,9 +497,12 @@ class ForgeAgent:
         except Exception:
             pass
 
+        work_dir = Path(f"/tmp/forge-runs/run-{run_id}")
         try:
-            work_dir = Path(f"/tmp/forge-runs/run-{run_id}")
             work_dir.mkdir(parents=True, exist_ok=True)
+            # Strip dangerous file-path flags from untrusted incoming config BEFORE
+            # internal _prepare_trace_input populates trusted paths inside work_dir.
+            config = {k: v for k, v in config.items() if k not in UNTRUSTED_FILE_FLAGS}
 
             # Trace-driven (open-loop) scenarios: download + time-scale the trace,
             # then point aiperf at the local scaled file via --input-file.
@@ -469,6 +531,18 @@ class ForgeAgent:
                     pass
 
             env = os.environ.copy()
+            env.setdefault("HOME", "/tmp")
+            env.setdefault("HF_HOME", "/tmp/.cache")
+            safe_env = config.get("_env")
+            if isinstance(safe_env, dict):
+                hf_home = safe_env.get("HF_HOME")
+                if (
+                    isinstance(hf_home, str)
+                    and hf_home
+                    and ".." not in hf_home
+                    and _SAFE_PATH_RE.match(hf_home)
+                ):
+                    env["HF_HOME"] = hf_home
             env["AIPERF_OUTPUT_DIR"] = str(work_dir)
             # High-fan-out runs (e.g. mooncake: --workers-max 200) spawn many aiperf
             # worker processes that each open sockets to register. The default 1024
@@ -562,7 +636,8 @@ class ForgeAgent:
 
         except Exception as e:
             log.error("=== Run #%d FAILED: %s ===", run_id, e)
-            self.current_process = None
+            if self.current_process is not None:
+                await self._handle_cancel({"run_id": run_id})
             try:
                 await ws.send(
                     json.dumps(
@@ -575,6 +650,8 @@ class ForgeAgent:
                 )
             except Exception as send_err:
                 log.error("Failed to send run_failed: %s", send_err)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     # Scalar flags: config key (underscores) → aiperf CLI flag (dashes).
     SCALAR_FLAG_MAP = {
@@ -649,6 +726,14 @@ class ForgeAgent:
                 extra_inputs = [extra_inputs]
             for item in extra_inputs:
                 cmd.extend(["--extra-inputs", str(item)])
+
+        # Repeated --header Key:Value (preserves Host + Authorization: Bearer together)
+        headers = config.get("header")
+        if headers:
+            if isinstance(headers, str):
+                headers = [headers]
+            for hdr in headers:
+                cmd.extend(["--header", str(hdr)])
 
         # Any other setting passes through when the installed aiperf has a flag
         # for it (snake_case key → --kebab-case flag), so every aiperf option can
@@ -956,6 +1041,11 @@ def main():
         help="Verify TLS for register POST, WebSocket, and trace download",
     )
     args = parser.parse_args()
+
+    if not _env_bool("FORGE_AGENT_AUTO_REGISTER", default=True):
+        log.info("FORGE_AGENT_AUTO_REGISTER is disabled — parking idle without registering.")
+        while True:
+            time.sleep(3600)
 
     if not args.forge_url:
         log.error("FORGE_URL / --forge-url is required")
