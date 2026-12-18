@@ -48,8 +48,8 @@ RUN apt-get update && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
 
-# Create numeric non-root user and group-root writable /app + /tmp/.helm for OpenShift restricted-v2
-RUN groupadd -f -g 10001 operator && useradd -r -u 10001 -g 10001 -d /tmp -s /sbin/nologin operator
+# Create numeric non-root user in root group (GID 0) for OpenShift restricted-v2 & vanilla K8s
+RUN useradd -r -u 10001 -g 0 -d /tmp -s /sbin/nologin bnkoperator
 
 WORKDIR /app
 
@@ -69,8 +69,8 @@ RUN mkdir -p /tmp/.helm/cache /tmp/.helm/config /tmp/.helm/data \
     && chgrp -R 0 /app /tmp/.helm \
     && chmod -R g=u /app /tmp/.helm
 
-# Switch to numeric non-root UID (required for runAsNonRoot without pinned pod UID on OpenShift)
-USER 10001
+# Switch to numeric non-root UID in root group (required for runAsNonRoot without pinned pod UID on OpenShift)
+USER 10001:0
 
 # Health server port
 EXPOSE 8080

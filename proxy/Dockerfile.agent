@@ -30,11 +30,12 @@ ENV HOME=/tmp \
 WORKDIR /app
 
 COPY scripts/forge_agent.py /app/scripts/forge_agent.py
-RUN ln -sf /app/scripts/forge_agent.py /app/forge_agent.py \
+RUN useradd -r -u 10001 -g 0 -d /tmp -s /sbin/nologin forgeagent \
+    && ln -sf /app/scripts/forge_agent.py /app/forge_agent.py \
     && mkdir -p /tmp/.cache /tmp/forge-runs \
     && chgrp -R 0 /app /tmp/.cache /tmp/forge-runs \
     && chmod -R g=u /app /tmp/.cache /tmp/forge-runs
 
-USER 10001
+USER 10001:0
 
 ENTRYPOINT ["python3", "/app/scripts/forge_agent.py"]
