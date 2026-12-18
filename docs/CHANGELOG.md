@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.12.2 (2026-12-18) — patch bump
+
+- Merge pull request #84 from JLCode-tech/staging
+- fix(benchmarks): polish legacy redirects, agent filtering, scope sync, and runs table width (#83)
+
 ## v4.12.1 (2026-12-18) — patch bump
 
 - Merge pull request #82 from JLCode-tech/staging
