@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.13.1 (2026-12-19) — patch bump
+
+- Merge pull request #90 from JLCode-tech/staging
+- fix(backend): Gunicorn CoW preload (gc.freeze) + breaker-aware UI prewarm (#89)
+
 ## v4.13.0 (2026-12-19) — minor bump
 
 - Merge pull request #88 from JLCode-tech/staging
