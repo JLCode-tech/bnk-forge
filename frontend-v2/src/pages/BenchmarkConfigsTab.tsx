@@ -36,11 +36,13 @@ import {
   Trash2,
   FileJson,
   Loader2,
-  Play,
+  ArrowRight,
+  Copy,
   Sparkles,
   GitCompare,
   KeyRound,
 } from "lucide-react";
+import { cn } from "@/lib/utils";
 import {
   useBenchmarkBlueprints,
   useBenchmarkConfigs,
@@ -82,7 +84,7 @@ function ConfigDialog({
 }: {
   mode: "create" | "edit";
   config?: {
-    id: number;
+    id?: number;
     name: string;
     description: string | null;
     tool: string;
@@ -102,7 +104,7 @@ function ConfigDialog({
     (config?.config_json as AiperfSettings) ?? DEFAULT_RUN_CONFIG,
   );
 
-  const resetKey = config?.id ?? "new";
+  const resetKey = `${mode}:${config?.id ?? config?.name ?? "new"}`;
   const [lastResetKey, setLastResetKey] = useState(resetKey);
   if (resetKey !== lastResetKey) {
     setLastResetKey(resetKey);
@@ -132,7 +134,7 @@ function ConfigDialog({
           },
         },
       );
-    } else if (config) {
+    } else if (config?.id != null) {
       updateConfig.mutate(
         {
           configId: config.id,
@@ -156,8 +158,8 @@ function ConfigDialog({
         <DialogHeader>
           <DialogTitle>
             {mode === "create"
-              ? "Save Cluster-Agnostic Blueprint Profile"
-              : "Edit Saved Profile"}
+              ? "Save Custom Profile"
+              : "Edit Custom Profile"}
           </DialogTitle>
           <DialogDescription>
             Save portable aiperf workload settings that can run against any
@@ -205,7 +207,7 @@ function ConfigDialog({
             {isPending ? (
               <Loader2 className="h-4 w-4 animate-spin mr-1" />
             ) : null}
-            {mode === "create" ? "Save Blueprint" : "Save Changes"}
+            {mode === "create" ? "Save Custom Profile" : "Save Changes"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -243,7 +245,16 @@ export function BenchmarkConfigsTab({
     useBenchmarkConfigs(scopeParams);
   const deleteConfig = useDeleteBenchmarkConfig();
 
+  const [filterTab, setFilterTab] = useState<"all" | "curated" | "custom">(
+    "all",
+  );
   const [createOpen, setCreateOpen] = useState(false);
+  const [cloneDraft, setCloneDraft] = useState<{
+    name: string;
+    description: string | null;
+    tool: string;
+    config_json: Record<string, unknown>;
+  } | null>(null);
   const [editConfig, setEditConfig] = useState<{
     id: number;
     name: string;
@@ -257,6 +268,7 @@ export function BenchmarkConfigsTab({
       (blueprintsResp?.blueprints ?? []).filter((b) => b.source === "builtin"),
     [blueprintsResp?.blueprints],
   );
+  const customCount = configs?.length ?? 0;
 
   if (configsLoading && blueprintsLoading) {
     return <Skeleton className="h-48 w-full" />;
@@ -264,31 +276,48 @@ export function BenchmarkConfigsTab({
 
   return (
     <div className="space-y-6">
-      {/* Header */}
+      {/* Header + /catalog-style Segmented Filter Pills */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div>
-          <h3 className="text-sm font-semibold text-foreground">
-            Cluster-Agnostic Benchmark Blueprints
-          </h3>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            Portable workload blueprints that bind to any cluster, F5 BNK
-            F5EPP / AI Gateway target, or CPU-only GPU simulator at launch.
-          </p>
+        <div className="inline-flex rounded-lg border border-border p-0.5 bg-muted/40">
+          {(
+            [
+              ["all", `All (${curatedBlueprints.length + customCount})`],
+              ["curated", `Curated (${curatedBlueprints.length})`],
+              ["custom", `Custom Profiles (${customCount})`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFilterTab(key)}
+              className={cn(
+                "px-2.5 py-1 text-xs font-medium rounded-md transition-all",
+                filterTab === key
+                  ? "bg-background text-foreground shadow-xs font-semibold"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {label}
+            </button>
+          ))}
         </div>
         {canWrite && (
           <Button
             size="sm"
-            onClick={() => setCreateOpen(true)}
+            onClick={() => {
+              setCloneDraft(null);
+              setCreateOpen(true);
+            }}
             className="gap-1.5"
           >
             <Plus className="h-3.5 w-3.5" />
-            New Config
+            New Custom Profile
           </Button>
         )}
       </div>
 
       {/* Curated Seeded Blueprints Catalog */}
-      {curatedBlueprints.length > 0 && (
+      {filterTab !== "custom" && curatedBlueprints.length > 0 && (
         <SectionCard
           title={`Curated Blueprints (${curatedBlueprints.length})`}
           compact
@@ -375,19 +404,44 @@ export function BenchmarkConfigsTab({
                     )}
                   </div>
 
-                  {canWrite && onRunBlueprint && (
-                    <div className="pt-2 border-t border-border/60 flex justify-end">
+                  {canWrite && (
+                    <div className="pt-2 border-t border-border/60 flex items-center justify-between gap-2">
                       <Button
                         size="sm"
-                        variant="default"
-                        className="h-7 text-xs gap-1.5"
-                        disabled={!capCheck.supported}
-                        title={capCheck.reason}
-                        onClick={() => onRunBlueprint(bp.key)}
+                        variant="ghost"
+                        className="h-7 text-xs gap-1 text-muted-foreground hover:text-foreground px-2"
+                        onClick={() => {
+                          setCloneDraft({
+                            name: `${bp.key}-custom`,
+                            description: bp.description,
+                            tool: "aiperf",
+                            config_json: {
+                              ...DEFAULT_RUN_CONFIG,
+                              ...((bp.default_overrides as Record<
+                                string,
+                                unknown
+                              >) ?? {}),
+                            },
+                          });
+                          setCreateOpen(true);
+                        }}
                       >
-                        <Play className="h-3 w-3" />
-                        Run on Any Cluster
+                        <Copy className="h-3 w-3" />
+                        Clone Settings
                       </Button>
+                      {onRunBlueprint && (
+                        <Button
+                          size="sm"
+                          variant="default"
+                          className="h-7 text-xs gap-1"
+                          disabled={!capCheck.supported}
+                          title={capCheck.reason}
+                          onClick={() => onRunBlueprint(bp.key)}
+                        >
+                          Configure &amp; Launch
+                          <ArrowRight className="h-3 w-3" />
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -397,147 +451,152 @@ export function BenchmarkConfigsTab({
         </SectionCard>
       )}
 
-      {/* User-Saved RunConfig Profiles */}
-      {!configs || configs.length === 0 ? (
-        <SectionCard>
-          <div className="text-center py-8">
-            <FileJson className="h-10 w-10 mx-auto text-muted-foreground mb-2" />
-            <p className="text-sm text-foreground font-medium">
-              No custom saved profiles yet
-            </p>
-            <p className="text-xs text-muted-foreground mt-1">
-              Launch any curated blueprint above directly, or save a custom
-              aiperf profile for reusable runs.
-            </p>
-          </div>
-        </SectionCard>
-      ) : (
-        <SectionCard
-          title={`${configs.length} saved ${configs.length === 1 ? "profile" : "profiles"}`}
-          compact
-        >
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Name</TableHead>
-                  <TableHead>Scope</TableHead>
-                  <TableHead>Tool</TableHead>
-                  <TableHead>Default Proxy</TableHead>
-                  <TableHead>Created</TableHead>
-                  <TableHead className="text-right">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {configs.map((config) => {
-                  const cj = config.config_json as Record<string, unknown>;
-                  const scopeLabel =
-                    config.cluster_name ||
-                    config.project_name ||
-                    "All Clusters";
-                  return (
-                    <TableRow key={config.id}>
-                      <TableCell>
-                        <div>
-                          <span className="font-medium text-foreground">
-                            {config.name}
-                          </span>
-                          {config.description && (
-                            <p className="text-xs text-muted-foreground truncate max-w-[260px]">
-                              {config.description}
-                            </p>
+      {/* User-Saved Custom Profiles */}
+      {filterTab !== "curated" &&
+        (!configs || configs.length === 0 ? (
+          <SectionCard>
+            <div className="text-center py-8">
+              <FileJson className="h-10 w-10 mx-auto text-muted-foreground mb-2" />
+              <p className="text-sm text-foreground font-medium">
+                No Custom Profiles yet
+              </p>
+              <p className="text-xs text-muted-foreground mt-1">
+                Launch any curated blueprint directly, or click Clone Settings /
+                + New Custom Profile to save reusable aiperf overrides.
+              </p>
+            </div>
+          </SectionCard>
+        ) : (
+          <SectionCard
+            title={`Custom Profiles (${configs.length})`}
+            compact
+          >
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Name</TableHead>
+                    <TableHead>Scope</TableHead>
+                    <TableHead>Tool</TableHead>
+                    <TableHead>Default Proxy</TableHead>
+                    <TableHead>Created</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {configs.map((config) => {
+                    const cj = config.config_json as Record<string, unknown>;
+                    const scopeLabel =
+                      config.cluster_name ||
+                      config.project_name ||
+                      "All Clusters";
+                    return (
+                      <TableRow key={config.id}>
+                        <TableCell>
+                          <div>
+                            <span className="font-medium text-foreground">
+                              {config.name}
+                            </span>
+                            {config.description && (
+                              <p className="text-xs text-muted-foreground truncate max-w-[260px]">
+                                {config.description}
+                              </p>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {scopeLabel}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className="text-xs">
+                            {config.tool}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          {(cj?._proxy_type ?? cj?.proxy) ? (
+                            <ProxyBadge
+                              proxy={String(cj._proxy_type ?? cj.proxy)}
+                            />
+                          ) : (
+                            <span className="text-xs text-muted-foreground">
+                              Any
+                            </span>
                           )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {scopeLabel}
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="outline" className="text-xs">
-                          {config.tool}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>
-                        {(cj?._proxy_type ?? cj?.proxy) ? (
-                          <ProxyBadge
-                            proxy={String(cj._proxy_type ?? cj.proxy)}
-                          />
-                        ) : (
-                          <span className="text-xs text-muted-foreground">
-                            Any
-                          </span>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-sm text-muted-foreground">
-                        <TimeAgo dateStr={config.created_at} />
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          {canWrite && onRunBlueprint && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-7 text-xs gap-1 mr-1"
-                              onClick={() =>
-                                onRunBlueprint(`config:${config.id}`)
-                              }
-                            >
-                              <Play className="h-3 w-3" />
-                              Run on Any Cluster
-                            </Button>
-                          )}
-                          {canWrite && (
+                        </TableCell>
+                        <TableCell className="text-sm text-muted-foreground">
+                          <TimeAgo dateStr={config.created_at} />
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex items-center justify-end gap-1">
+                            {canWrite && onRunBlueprint && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 text-xs gap-1 mr-1"
+                                onClick={() =>
+                                  onRunBlueprint(`config:${config.id}`)
+                                }
+                              >
+                                Configure &amp; Launch
+                                <ArrowRight className="h-3 w-3" />
+                              </Button>
+                            )}
+                            {canWrite && (
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                onClick={() => setEditConfig(config)}
+                                title="Edit"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </Button>
+                            )}
                             <Button
                               size="icon"
                               variant="ghost"
                               className="h-7 w-7"
-                              onClick={() => setEditConfig(config)}
-                              title="Edit"
+                              onClick={() =>
+                                downloadJson(
+                                  config.config_json as object,
+                                  `${config.name}.json`,
+                                )
+                              }
+                              title="Download JSON"
                             >
-                              <Pencil className="h-3.5 w-3.5" />
+                              <Download className="h-3.5 w-3.5" />
                             </Button>
-                          )}
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="h-7 w-7"
-                            onClick={() =>
-                              downloadJson(
-                                config.config_json as object,
-                                `${config.name}.json`,
-                              )
-                            }
-                            title="Download JSON"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                          </Button>
-                          {canWrite && (
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="h-7 w-7 text-destructive"
-                              onClick={() => deleteConfig.mutate(config.id)}
-                              title="Delete"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          )}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </div>
-        </SectionCard>
-      )}
+                            {canWrite && (
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-destructive"
+                                onClick={() => deleteConfig.mutate(config.id)}
+                                title="Delete"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            )}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          </SectionCard>
+        ))}
 
       {canWrite && (
         <ConfigDialog
           mode="create"
+          config={cloneDraft ?? undefined}
           open={createOpen}
-          onOpenChange={setCreateOpen}
+          onOpenChange={(open) => {
+            setCreateOpen(open);
+            if (!open) setCloneDraft(null);
+          }}
           projectId={projectId}
           clusterId={selectedClusterId}
         />

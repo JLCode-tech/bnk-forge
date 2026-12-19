@@ -57,6 +57,11 @@ const BenchmarkAgentsRoute = lazy(() =>
     default: m.BenchmarkAgentsRoute,
   })),
 );
+const BenchmarkLaunchRoute = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkLaunchRoute,
+  })),
+);
 const Infrastructure = lazy(() => import("@/pages/Infrastructure"));
 const LlmDashboard = lazy(() => import("@/pages/observability/LlmDashboard"));
 const LlmLogs = lazy(() => import("@/pages/observability/LlmLogs"));
@@ -221,6 +226,10 @@ export const ROUTE_HANDLES: Record<string, RouteHandle> = {
   },
   "/benchmarks/agents": {
     title: "Load Agents",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
+  },
+  "/benchmarks/run": {
+    title: "Launch Benchmark",
     breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
   },
   "/users": {
@@ -475,6 +484,11 @@ export const router = createBrowserRouter(
               path: "agents",
               element: <BenchmarkAgentsRoute />,
               handle: ROUTE_HANDLES["/benchmarks/agents"],
+            },
+            {
+              path: "run",
+              element: <BenchmarkLaunchRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/run"],
             },
             { path: "setup", element: <BenchmarkLegacyRedirect /> },
             { path: "setup/*", element: <BenchmarkLegacyRedirect /> },

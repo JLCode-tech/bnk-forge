@@ -229,6 +229,14 @@ export const navigationSections: NavSection[] = [
         minRole: "viewer",
       },
       {
+        name: "Blueprints",
+        href: "/benchmarks/blueprints",
+        matchPaths: ["/benchmarks/blueprints"],
+        description: "Curated F5 BNK/F5EPP/AIGateway blueprints & custom aiperf profiles",
+        icon: Sparkles,
+        minRole: "viewer",
+      },
+      {
         name: "Runs & Compare",
         href: "/benchmarks/runs",
         matchPaths: ["/benchmarks/runs", "/benchmarks/compare", "/benchmarks/groups"],
@@ -242,14 +250,6 @@ export const navigationSections: NavSection[] = [
         matchPaths: ["/benchmarks/targets"],
         description: "LLM targets, Native F5 BNK/F5EPP/AIGateway routes & 3-step Validate",
         icon: Zap,
-        minRole: "viewer",
-      },
-      {
-        name: "Blueprints",
-        href: "/benchmarks/blueprints",
-        matchPaths: ["/benchmarks/blueprints"],
-        description: "Curated F5 BNK/F5EPP/AIGateway blueprints & saved aiperf profiles",
-        icon: Sparkles,
         minRole: "viewer",
       },
       {
