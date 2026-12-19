@@ -24,8 +24,6 @@ import { cn } from "@/lib/utils";
 import {
   AlertTriangle,
   Zap,
-  Settings2,
-  History,
   GitCompare,
   ChevronRight,
   BrainCircuit,
@@ -33,6 +31,7 @@ import {
   Clock,
   Layers,
   CheckCircle2,
+  CircleDashed,
   Server,
   Play,
   Cpu,
@@ -40,6 +39,7 @@ import {
 import {
   useBenchmarkTargets,
   useBenchmarkAgents,
+  useBenchmarkBlueprints,
   useBenchmarkConfigs,
   useBenchmarkRuns,
   useBenchmarkSummary,
@@ -64,12 +64,21 @@ import {
   SimulatedGpuBadge,
 } from "./benchmark-utils";
 import type { SetupSection } from "./benchmark-runs-view";
-import type { BenchmarkRun } from "@/types";
+import type { BenchmarkAgent, BenchmarkRun } from "@/types";
 
-export interface WizardPresetOptions {
-  reRunLast?: boolean;
+export interface LaunchRunOptions {
   clusterId?: number;
   blueprintKey?: string;
+  targetId?: number;
+}
+
+function isBuiltinControlAgent(agent: BenchmarkAgent): boolean {
+  const tags = agent.tags as Record<string, unknown> | null;
+  return (
+    agent.name === "forge-local" ||
+    tags?._forge_builtin === true ||
+    (!agent.managed && (tags?.builtin === true || tags?.builtin === "true"))
+  );
 }
 
 interface BenchmarkOverviewTabProps {
@@ -78,7 +87,7 @@ interface BenchmarkOverviewTabProps {
   onGoToRunsList: () => void;
   onGoToTrends?: () => void;
   onGoToCompare?: (runIds: number[]) => void;
-  onOpenWizard: (reRunLastOrPreset?: boolean | WizardPresetOptions) => void;
+  onLaunchRun: (opts?: LaunchRunOptions) => void;
   selectedClusterId?: number;
   projectId?: number | null;
   onSelectCluster?: (clusterId: number | null) => void;
@@ -89,7 +98,7 @@ export function BenchmarkOverviewTab({
   onGoToRun,
   onGoToRunsList,
   onGoToCompare,
-  onOpenWizard,
+  onLaunchRun,
   selectedClusterId,
   projectId,
   onSelectCluster,
@@ -121,6 +130,7 @@ export function BenchmarkOverviewTab({
     isLoading: configsLoading,
     isError: configsError,
   } = useBenchmarkConfigs(scopeParams);
+  const { data: blueprintsResp } = useBenchmarkBlueprints(scopeParams);
   const { data: summary, isError: summaryError } = useBenchmarkSummary(
     selectedClusterId,
     projectId ?? undefined,
@@ -171,7 +181,7 @@ export function BenchmarkOverviewTab({
   } = useBenchmarkRuns({
     cluster_id: selectedClusterId,
     project_id: projectId ?? undefined,
-    limit: 20,
+    limit: 100,
     pollingEnabled: true,
   });
 
@@ -265,14 +275,20 @@ export function BenchmarkOverviewTab({
 
   const targets = targetsData?.targets ?? [];
   const primaryTarget = targets[0] ?? null;
-  const activeAgents = (agents ?? []).filter(
-    (a) => a.provision_status !== "undeployed",
+  const clusterScopedAgents = (agents ?? []).filter(
+    (a) => a.provision_status !== "undeployed" && !isBuiltinControlAgent(a),
   );
-  const connectedAgents = activeAgents.filter(
+  const connectedAgents = clusterScopedAgents.filter(
     (a) => a.status === "connected" || a.status === "running",
   ).length;
-  const totalAgents = activeAgents.length;
+  const totalAgents = clusterScopedAgents.length;
   const configCount = (configs ?? []).length;
+  const curatedCount = useMemo(() => {
+    const builtinCount = (blueprintsResp?.blueprints ?? []).filter(
+      (b) => b.source === "builtin",
+    ).length;
+    return builtinCount > 0 ? builtinCount : 6;
+  }, [blueprintsResp?.blueprints]);
 
   const isLoading =
     targetsLoading || agentsLoading || configsLoading || runsLoading;
@@ -280,7 +296,7 @@ export function BenchmarkOverviewTab({
     !isLoading &&
     !hasTelemetryError &&
     targets.length === 0 &&
-    activeAgents.length === 0 &&
+    clusterScopedAgents.length === 0 &&
     allRuns.length === 0;
 
   if (isLoading) {
@@ -301,11 +317,11 @@ export function BenchmarkOverviewTab({
           <EmptyState
             icon={Zap}
             title="Let's get your first benchmark running"
-            description="Add a target and connect a test agent on the Setup tab, or use Quick Setup below to launch on any cluster."
+            description="Launch a paired F5 BNK A/B benchmark directly on any cluster (with zero-GPU CPU simulator support), or register targets first."
             action={{
-              label: "Go to Setup",
+              label: "Configure Targets",
               onClick: () => onGoToSetup("targets"),
-              variant: "default",
+              variant: "outline",
             }}
           />
         </SectionCard>
@@ -374,18 +390,6 @@ export function BenchmarkOverviewTab({
               AIPerf ({workloadCounts.aiperfCount})
             </button>
           </div>
-
-          {canWrite && completedRuns.length > 0 && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => onOpenWizard(true)}
-              className="gap-1.5 h-8 text-xs"
-            >
-              <History className="h-3.5 w-3.5" />
-              Re-run last
-            </Button>
-          )}
         </div>
       </div>
 
@@ -541,12 +545,21 @@ export function BenchmarkOverviewTab({
                       return typeof v === "string" && v ? [v] : [];
                     })
                     .slice(0, 2);
-                  const extAgentsConnected = (agents ?? []).filter(
-                    (a) =>
-                      a.provision_status !== "undeployed" &&
-                      (a.status === "connected" || a.status === "running") &&
-                      (a.cluster_id == null || a.cluster_id === c.id),
-                  ).length;
+                  const extAgentsConnected =
+                    r?.external_agents_connected ??
+                    clusterScopedAgents.filter((a) => {
+                      const tags = a.tags as Record<string, unknown> | null;
+                      const isInCluster =
+                        tags?.mode === "incluster" ||
+                        tags?.agent_mode === "incluster" ||
+                        a.provision_status === "incluster" ||
+                        a.name.startsWith("incluster-cluster-");
+                      return (
+                        !isInCluster &&
+                        (a.status === "connected" || a.status === "running") &&
+                        a.cluster_id === c.id
+                      );
+                    }).length;
                   const runsCount = runCountByCluster.get(c.id) ?? 0;
                   const projName =
                     c.project_id != null
@@ -640,6 +653,11 @@ export function BenchmarkOverviewTab({
                             <Cpu className="h-3 w-3" />
                             Sim ({r.simulator_engine ?? "llm-d-sim"})
                           </Badge>
+                        ) : r?.simulator_orphaned ? (
+                          <Badge variant="warning" className="text-2xs gap-1">
+                            <Cpu className="h-3 w-3" />
+                            Sim pod (unregistered)
+                          </Badge>
                         ) : (
                           <span className="text-muted-foreground">
                             0 GPUs (Sim available)
@@ -666,16 +684,21 @@ export function BenchmarkOverviewTab({
                       </TableCell>
                       {canWrite && (
                         <TableCell className="text-right">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-7 text-xs gap-1"
-                            disabled={isOffline}
-                            onClick={() => onOpenWizard({ clusterId: c.id })}
-                          >
-                            <Play className="h-3 w-3" />
-                            Quick Setup / Run
-                          </Button>
+                          {isOffline ? (
+                            <span className="text-2xs text-muted-foreground">
+                              Unreachable
+                            </span>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 text-xs gap-1"
+                              onClick={() => onLaunchRun({ clusterId: c.id })}
+                            >
+                              <Play className="h-3 w-3" />
+                              Run A/B Benchmark
+                            </Button>
+                          )}
                         </TableCell>
                       )}
                     </TableRow>
@@ -755,15 +778,6 @@ export function BenchmarkOverviewTab({
             <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               Environment Readiness
             </span>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-6 text-2xs px-1.5 text-muted-foreground hover:text-foreground"
-              onClick={() => onGoToSetup("targets")}
-            >
-              <Settings2 className="h-3 w-3 mr-1" />
-              Manage Setup
-            </Button>
           </div>
 
           <div className="space-y-3 pt-1 text-xs">
@@ -772,14 +786,17 @@ export function BenchmarkOverviewTab({
               onClick={() => onGoToSetup("targets")}
             >
               <div className="flex items-center gap-2">
-                <CheckCircle2
-                  className={cn(
-                    "h-4 w-4",
-                    targets.length > 0
-                      ? "text-success"
-                      : "text-muted-foreground",
-                  )}
-                />
+                {targets.length > 0 ? (
+                  <CheckCircle2
+                    className="h-4 w-4 text-success"
+                    data-testid="readiness-targets-ready"
+                  />
+                ) : (
+                  <CircleDashed
+                    className="h-4 w-4 text-muted-foreground"
+                    data-testid="readiness-targets-empty"
+                  />
+                )}
                 <div>
                   <span className="font-medium text-foreground block">
                     LLM Upstream Targets
@@ -787,7 +804,7 @@ export function BenchmarkOverviewTab({
                   <span className="text-2xs text-muted-foreground">
                     {primaryTarget
                       ? `${primaryTarget.name} (${primaryTarget.llm_model || "LLM"})`
-                      : "No targets configured"}
+                      : "No targets registered — CPU simulator available on launch"}
                   </span>
                 </div>
               </div>
@@ -801,27 +818,26 @@ export function BenchmarkOverviewTab({
               onClick={() => onGoToSetup("agents")}
             >
               <div className="flex items-center gap-2">
-                <CheckCircle2
-                  className={cn(
-                    "h-4 w-4",
-                    connectedAgents > 0
-                      ? "text-success"
-                      : "text-muted-foreground",
-                  )}
-                />
+                {connectedAgents > 0 ? (
+                  <CheckCircle2 className="h-4 w-4 text-success" />
+                ) : (
+                  <CircleDashed className="h-4 w-4 text-muted-foreground" />
+                )}
                 <div>
                   <span className="font-medium text-foreground block">
-                    Benchmark Agents
+                    Cluster Load Agents
                   </span>
                   <span className="text-2xs text-muted-foreground">
                     {connectedAgents > 0
-                      ? `${connectedAgents} agent${connectedAgents === 1 ? "" : "s"} connected`
-                      : "No agents connected"}
+                      ? `${connectedAgents} cluster agent${connectedAgents === 1 ? "" : "s"} connected`
+                      : "0 cluster agents — auto-deployed in-cluster on launch"}
                   </span>
                 </div>
               </div>
               <Badge variant="outline" className="font-mono text-2xs">
-                {connectedAgents}/{totalAgents} Online
+                {totalAgents === 0
+                  ? "0/0 Cluster Agents"
+                  : `${connectedAgents}/${totalAgents} Online`}
               </Badge>
             </div>
 
@@ -833,7 +849,7 @@ export function BenchmarkOverviewTab({
                 <CheckCircle2 className="h-4 w-4 text-success" />
                 <div>
                   <span className="font-medium text-foreground block">
-                    Blueprints &amp; Profiles
+                    Blueprints &amp; Custom Profiles
                   </span>
                   <div className="flex items-center gap-1 mt-0.5 flex-wrap">
                     <RoutingEngineBadge proxy="f5-bnk-epp" />
@@ -843,7 +859,8 @@ export function BenchmarkOverviewTab({
                 </div>
               </div>
               <Badge variant="outline" className="font-mono text-2xs">
-                {configCount} Saved
+                {curatedCount} Built-in
+                {configCount > 0 ? ` · ${configCount} Custom` : ""}
               </Badge>
             </div>
           </div>

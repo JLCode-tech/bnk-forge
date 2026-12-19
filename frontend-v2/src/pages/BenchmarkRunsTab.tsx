@@ -40,12 +40,16 @@ import {
   Star,
   LineChart,
   Activity,
+  RotateCcw,
 } from "lucide-react";
 import {
   useBenchmarkRuns,
   useCancelBenchmarkRun,
+  useCreateBenchmarkRun,
   useDeleteBenchmarkRun,
+  useRunScenario,
   useSetBenchmarkRunBaseline,
+  useTriggerRun,
   useUnsetBenchmarkRunBaseline,
 } from "@/hooks/useBenchmarks";
 import { useDebounce } from "@/hooks/useDebounce";
@@ -86,6 +90,7 @@ interface RunsTabProps {
   searchQuery: string;
   onSearchChange: (s: string) => void;
   onSelectRun: (id: number) => void;
+  onSelectGroup?: (groupId: number) => void;
   compareRunIds: number[];
   onToggleCompare: (id: number) => void;
   onCompare: () => void;
@@ -103,6 +108,7 @@ export function BenchmarkRunsTab({
   searchQuery,
   onSearchChange,
   onSelectRun,
+  onSelectGroup,
   compareRunIds,
   onToggleCompare,
   onCompare,
@@ -141,6 +147,11 @@ export function BenchmarkRunsTab({
   const deleteRun = useDeleteBenchmarkRun();
   const setBaseline = useSetBenchmarkRunBaseline();
   const unsetBaseline = useUnsetBenchmarkRunBaseline();
+  const triggerRun = useTriggerRun();
+  const runScenario = useRunScenario();
+  const createRun = useCreateBenchmarkRun();
+  const isRerunning =
+    triggerRun.isPending || runScenario.isPending || createRun.isPending;
 
   const runs = data?.runs ?? [];
   const total = data?.total ?? 0;
@@ -430,6 +441,83 @@ export function BenchmarkRunsTab({
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="flex items-center justify-end gap-0.5">
+                        {canWrite &&
+                          (run.status === "completed" ||
+                            run.status === "failed") && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="h-6 w-6 text-muted-foreground hover:text-primary"
+                              disabled={isRerunning}
+                              title="Re-run"
+                              aria-label="Re-run"
+                              onClick={() => {
+                                if (
+                                  run.target_id &&
+                                  run.proxy_deployment_id &&
+                                  run.scenario_key
+                                ) {
+                                  runScenario.mutate(
+                                    {
+                                      targetId: run.target_id,
+                                      proxyId: run.proxy_deployment_id,
+                                      data: {
+                                        scenario_key: run.scenario_key,
+                                        agent_id: run.agent_id ?? undefined,
+                                        run_label: run.run_label
+                                          ? `${run.run_label}-rerun`
+                                          : undefined,
+                                      },
+                                    },
+                                    {
+                                      onSuccess: (res) =>
+                                        onSelectGroup?.(res.run_group_id),
+                                    },
+                                  );
+                                } else if (
+                                  run.target_id &&
+                                  run.proxy_deployment_id
+                                ) {
+                                  triggerRun.mutate(
+                                    {
+                                      targetId: run.target_id,
+                                      proxyId: run.proxy_deployment_id,
+                                      data: {
+                                        config_id: run.config_id ?? undefined,
+                                        agent_id: run.agent_id ?? undefined,
+                                        run_label: run.run_label
+                                          ? `${run.run_label}-rerun`
+                                          : undefined,
+                                      },
+                                    },
+                                    {
+                                      onSuccess: (res) =>
+                                        onSelectRun(res.run_id),
+                                    },
+                                  );
+                                } else {
+                                  createRun.mutate(
+                                    {
+                                      tool: run.tool,
+                                      proxy: run.proxy,
+                                      model: run.model,
+                                      base_url: run.base_url,
+                                      config_id: run.config_id ?? undefined,
+                                      agent_id: run.agent_id ?? undefined,
+                                      run_label: run.run_label
+                                        ? `${run.run_label}-rerun`
+                                        : undefined,
+                                    },
+                                    {
+                                      onSuccess: (res) => onSelectRun(res.id),
+                                    },
+                                  );
+                                }
+                              }}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
                         {canWrite && run.status === "running" && (
                           <Button
                             size="icon"

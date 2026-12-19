@@ -39,7 +39,7 @@ import { useAllClusters } from "@/hooks/useK8s";
 import { useSystemHealth } from "@/hooks/useSystem";
 import { useGlobalDriftCount } from "@/hooks/useDrift";
 import * as React from "react";
-import { startTransition, useState } from "react";
+import { startTransition, useEffect, useRef, useState } from "react";
 import { useAuthStore } from "@/stores/authStore";
 import type { UserRole } from "@/types";
 import { ChangePasswordDialog } from "@/components/auth/ChangePasswordDialog";
@@ -76,6 +76,8 @@ export function Sidebar() {
   const [sectionCollapsed, setSectionCollapsed] =
     useState<Record<string, boolean>>(loadSectionState);
   const navigate = useNavigate();
+  const location = useLocation();
+  const navRef = useRef<HTMLElement | null>(null);
 
   const toggleSection = (label: string) => {
     setSectionCollapsed((prev) => {
@@ -162,6 +164,31 @@ export function Sidebar() {
       return { ...section, visibleItems };
     })
     .filter((section) => section.visibleItems.length > 0);
+
+  // Auto-expand the active route's section & scroll the active nav item into view on 1440x900
+  useEffect(() => {
+    const activeSection = navigationSections.find((sec) =>
+      sec.label &&
+      sec.items.some(
+        (it) =>
+          location.pathname === it.href ||
+          (it.href !== "/" && location.pathname.startsWith(`${it.href}/`)) ||
+          it.matchPaths?.some(
+            (p) =>
+              location.pathname === p || location.pathname.startsWith(`${p}/`),
+          ),
+      ),
+    );
+    if (activeSection?.label && sectionCollapsed[activeSection.label]) {
+      setSectionCollapsed((prev) => ({ ...prev, [activeSection.label]: false }));
+    }
+    const activeEl = navRef.current?.querySelector<HTMLElement>(
+      '[data-active="true"]',
+    );
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [location.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const UserFooter = () => {
     const { user, logout } = useAuthStore();
@@ -280,6 +307,7 @@ export function Sidebar() {
 
         {/* Navigation */}
         <nav
+          ref={navRef}
           className="flex-1 overflow-y-auto px-3 py-4 space-y-6"
           aria-label="Main navigation"
         >
@@ -493,6 +521,7 @@ const SidebarNavItem = React.forwardRef<HTMLAnchorElement, SidebarNavItemProps>(
         to={item.href}
         end={item.href === "/"}
         className={linkClassName}
+        data-active={isActive ? "true" : undefined}
         ref={ref}
         {...rest}
       >

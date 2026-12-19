@@ -4,7 +4,7 @@
  * status conveyed via Badge variants only (no inline color styles).
  * Action buttons are outline/ghost; primary form-submit stays solid.
  */
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo } from "react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
@@ -14,12 +14,6 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TimeAgo } from "@/components/ui/TimeAgo";
 import { SectionCard } from "@/components/ui/section-card";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import {
   Select,
   SelectContent,
@@ -49,7 +43,7 @@ import {
   Search,
   Loader2,
   Plus,
-  Play,
+  ArrowRight,
   RefreshCw,
   Server,
   Pencil,
@@ -78,10 +72,6 @@ import {
   useDiscoverTargets,
   useDeployGpuSimulator,
   useSimulatorPresets,
-  useTriggerRun,
-  useRunScenario,
-  useScenarios,
-  useBenchmarkAgents,
 } from "@/hooks/useBenchmarks";
 import { useAllClusters } from "@/hooks/useK8sClusters";
 import {
@@ -102,7 +92,6 @@ import {
   ValidationStepsPanel,
   SimulatorConfigFields,
 } from "./benchmark-utils";
-import { BenchmarkRunGroupView } from "./BenchmarkRunGroupView";
 import type {
   BenchmarkTargetDetail,
   ProxyDeployment,
@@ -166,6 +155,7 @@ export interface BenchmarkTargetsTabProps {
   selectedClusterId?: number;
   projectId?: number | null;
   bnkVersionTarget?: string;
+  onLaunchTarget?: (clusterId: number, targetId: number) => void;
 }
 
 function EppMetricsInlineBadge({
@@ -193,6 +183,7 @@ export function BenchmarkTargetsTab({
   selectedClusterId,
   projectId,
   bnkVersionTarget = "auto",
+  onLaunchTarget,
 }: BenchmarkTargetsTabProps = {}) {
   const { isOperator: canWrite } = useRole();
   const { states: connectivityStates } = useConnectivity();
@@ -270,31 +261,6 @@ export function BenchmarkTargetsTab({
   const discoverTargets = useDiscoverTargets();
   const deploySimulator = useDeployGpuSimulator();
   const { data: simPresetsCatalog } = useSimulatorPresets(showSimulatorDialog);
-  const triggerRun = useTriggerRun();
-  const runScenario = useRunScenario();
-
-  // Scenario picker + the run-group launched from this view (parent + N child runs)
-  const { data: scenarioCatalog } = useScenarios();
-  const scenarios = useMemo(
-    () => scenarioCatalog?.scenarios ?? [],
-    [scenarioCatalog?.scenarios],
-  );
-  const defaultScenarioKey = scenarios[0]?.key ?? "inferencex-agentx-mvp";
-  const [selectedScenarioKey, setSelectedScenarioKey] =
-    useState(defaultScenarioKey);
-  const [activeRunGroupId, setActiveRunGroupId] = useState<number | null>(null);
-
-  useEffect(() => {
-    if (!selectedScenarioKey && scenarios.length > 0) {
-      setSelectedScenarioKey(defaultScenarioKey);
-    }
-  }, [scenarios, defaultScenarioKey, selectedScenarioKey]);
-
-  // Check if any agents are connected or actively running
-  const { data: agents } = useBenchmarkAgents();
-  const hasConnectedAgent = (agents ?? []).some(
-    (a) => a.status === "connected" || a.status === "running",
-  );
 
   // K8s discovery hooks for the form
   const { data: clustersData } = useAllClusters();
@@ -328,7 +294,6 @@ export function BenchmarkTargetsTab({
   const [formLlmBaseUrl, setFormLlmBaseUrl] = useState("");
   const [formLlmModel, setFormLlmModel] = useState("");
   const [formLlmNamespace, setFormLlmNamespace] = useState("");
-  const [formProxyNamespace, setFormProxyNamespace] = useState("perf-proxies");
   const [useCustomUrl, setUseCustomUrl] = useState(false);
 
   const formClusterOffline = isClusterOffline(formClusterId);
@@ -371,7 +336,6 @@ export function BenchmarkTargetsTab({
     setFormLlmBaseUrl("");
     setFormLlmModel("");
     setFormLlmNamespace("");
-    setFormProxyNamespace("perf-proxies");
     setUseCustomUrl(false);
   };
 
@@ -420,10 +384,7 @@ export function BenchmarkTargetsTab({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setSelectedTargetId(null);
-                setActiveRunGroupId(null);
-              }}
+              onClick={() => setSelectedTargetId(null)}
             >
               ← Back to targets
             </Button>
@@ -438,6 +399,18 @@ export function BenchmarkTargetsTab({
           </div>
           {canWrite && (
             <div className="flex gap-2 flex-wrap">
+              {onLaunchTarget && (
+                <Button
+                  size="sm"
+                  className="gap-1"
+                  onClick={() =>
+                    onLaunchTarget(targetDetail.cluster_id, targetDetail.id)
+                  }
+                >
+                  Launch with Target
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              )}
               <Button
                 variant="outline"
                 size="sm"
@@ -570,40 +543,6 @@ export function BenchmarkTargetsTab({
             </h4>
             {canWrite && (
               <div className="flex gap-2 items-center flex-wrap">
-                {scenarios.length > 0 && (
-                  <Select
-                    value={selectedScenarioKey}
-                    onValueChange={setSelectedScenarioKey}
-                  >
-                    <SelectTrigger className="h-7 w-auto min-w-[210px] max-w-[320px] text-xs [&>span]:truncate">
-                      <SelectValue placeholder="Select scenario…" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {scenarios.map((s) => (
-                        <SelectItem
-                          key={s.key}
-                          value={s.key}
-                          className="text-xs whitespace-nowrap"
-                        >
-                          <span className="flex items-center gap-2 whitespace-nowrap">
-                            <span>{s.name}</span>
-                            {s.trace_driven && (
-                              <Badge
-                                variant="outline"
-                                className="h-4 px-1 text-2xs border-info text-info shrink-0"
-                              >
-                                trace
-                              </Badge>
-                            )}
-                            <span className="text-muted-foreground shrink-0">
-                              ({s.child_run_count} runs)
-                            </span>
-                          </span>
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
                 <div className="flex gap-1.5 flex-wrap">
                   {!deployedTypes.has("f5-bnk") && (
                     <Button
@@ -732,8 +671,8 @@ export function BenchmarkTargetsTab({
                   </Button>
                 )}
                 <p className="text-xs text-muted-foreground mt-3">
-                  Scans the cluster for F5 BNK + F5EPP, F5 BNK TMM, Envoy AI
-                  Gateway, llm-d Router, Envoy, Nginx, HAProxy, and NodePort.
+                  Scans the cluster for Native F5 BNK routes: F5 BNK + F5EPP, F5
+                  BNK TMM Baseline, F5 AI Gateway, and Direct K8s Service.
                 </p>
               </div>
             </SectionCard>
@@ -860,120 +799,6 @@ export function BenchmarkTargetsTab({
                             Configure Picker
                           </Button>
                         )}
-                        {canRun && (
-                          <TooltipProvider delayDuration={200}>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span tabIndex={0}>
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    className={cn(
-                                      "h-6 px-2 text-xs",
-                                      !hasConnectedAgent && "opacity-50",
-                                    )}
-                                    onClick={() => {
-                                      if (!hasConnectedAgent) return;
-                                      triggerRun.mutate({
-                                        targetId: selectedTargetId,
-                                        proxyId: proxy.id,
-                                        data: {
-                                          run_label: `${proxy.proxy_type}-${targetDetail.name}`,
-                                        },
-                                      });
-                                    }}
-                                    disabled={
-                                      !hasConnectedAgent || triggerRun.isPending
-                                    }
-                                  >
-                                    <Play
-                                      className={cn(
-                                        "h-3 w-3 mr-1",
-                                        triggerRun.isPending && "animate-pulse",
-                                      )}
-                                    />
-                                    Run test
-                                  </Button>
-                                </span>
-                              </TooltipTrigger>
-                              <TooltipContent
-                                side="top"
-                                className="max-w-[250px] text-xs"
-                              >
-                                {hasConnectedAgent
-                                  ? "Trigger a benchmark run via the connected agent"
-                                  : "No connected agent — register one on the Agents tab first"}
-                              </TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
-                        )}
-                        {canRun && (
-                          <TooltipProvider delayDuration={200}>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span tabIndex={0}>
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    className={cn(
-                                      "h-6 px-2 text-xs",
-                                      hasConnectedAgent && selectedScenarioKey
-                                        ? "text-primary hover:text-primary hover:bg-primary/10"
-                                        : "text-muted-foreground opacity-50",
-                                    )}
-                                    onClick={() => {
-                                      if (
-                                        !hasConnectedAgent ||
-                                        !selectedScenarioKey
-                                      )
-                                        return;
-                                      runScenario.mutate(
-                                        {
-                                          targetId: selectedTargetId,
-                                          proxyId: proxy.id,
-                                          data: {
-                                            scenario_key: selectedScenarioKey,
-                                            run_label: `${selectedScenarioKey}-${proxy.proxy_type}-${targetDetail.name}`,
-                                          },
-                                        },
-                                        {
-                                          onSuccess: (res) =>
-                                            setActiveRunGroupId(
-                                              res.run_group_id,
-                                            ),
-                                        },
-                                      );
-                                    }}
-                                    disabled={
-                                      !hasConnectedAgent ||
-                                      !selectedScenarioKey ||
-                                      runScenario.isPending
-                                    }
-                                  >
-                                    <Zap
-                                      className={cn(
-                                        "h-3 w-3 mr-1",
-                                        runScenario.isPending &&
-                                          "animate-pulse",
-                                      )}
-                                    />
-                                    Run Scenario
-                                  </Button>
-                                </span>
-                              </TooltipTrigger>
-                              <TooltipContent
-                                side="top"
-                                className="max-w-[250px] text-xs"
-                              >
-                                {!hasConnectedAgent
-                                  ? "No connected agent — register one on the Agents tab first"
-                                  : !selectedScenarioKey
-                                    ? "Select a scenario above first"
-                                    : "Expand the scenario into a run-group (parent + N child runs)"}
-                              </TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
-                        )}
                         {canRedeploy && (
                           <Button
                             variant="ghost"
@@ -1085,11 +910,6 @@ export function BenchmarkTargetsTab({
             </div>
           )}
         </div>
-
-        {/* Scenario run-group results (parent aggregate + child runs) */}
-        {activeRunGroupId !== null && (
-          <BenchmarkRunGroupView groupId={activeRunGroupId} />
-        )}
 
         {/* Edit Target Dialog */}
         <Dialog open={showEditDialog} onOpenChange={setShowEditDialog}>
@@ -1724,40 +1544,11 @@ export function BenchmarkTargetsTab({
             <h3 className="text-sm font-semibold mb-1 text-foreground">
               No benchmark targets
             </h3>
-            <p className="text-sm text-muted-foreground max-w-md mx-auto mb-4">
-              Scan a cluster to auto-discover LLM services and F5 BNK AI Gateway
-              / F5EPP endpoints, deploy a CPU-only GPU simulator, or add a
-              target manually.
+            <p className="text-sm text-muted-foreground max-w-md mx-auto">
+              Use the toolbar above to deploy a CPU-only GPU simulator, scan a
+              cluster for vLLM / NIM / SGLang / TGI &amp; F5 BNK endpoints, or
+              add a target manually.
             </p>
-            {canWrite && (
-              <div className="flex gap-2 justify-center">
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setScanClusterId(
-                      selectedClusterId && !isClusterOffline(selectedClusterId)
-                        ? String(selectedClusterId)
-                        : "",
-                    );
-                    setShowScanDialog(true);
-                  }}
-                >
-                  <Search className="h-4 w-4 mr-1" />
-                  Scan cluster
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    resetForm();
-                    setShowCreateDialog(true);
-                  }}
-                >
-                  <Plus className="h-4 w-4 mr-1" />
-                  Add manually
-                </Button>
-              </div>
-            )}
           </div>
         </SectionCard>
       ) : (
@@ -1776,7 +1567,7 @@ export function BenchmarkTargetsTab({
                   <TableHead>Proxies</TableHead>
                   <TableHead>Status</TableHead>
                   <TableHead>Created</TableHead>
-                  <TableHead className="w-[50px]"></TableHead>
+                  <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1790,10 +1581,7 @@ export function BenchmarkTargetsTab({
                     <TableRow
                       key={target.id}
                       className="cursor-pointer"
-                      onClick={() => {
-                        setActiveRunGroupId(null);
-                        setSelectedTargetId(target.id);
-                      }}
+                      onClick={() => setSelectedTargetId(target.id)}
                     >
                       <TableCell className="font-medium text-foreground">
                         <div className="flex items-center gap-1.5">
@@ -1848,21 +1636,38 @@ export function BenchmarkTargetsTab({
                       <TableCell className="text-xs text-muted-foreground">
                         <TimeAgo dateStr={target.created_at} />
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="text-right">
                         {canWrite && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-6 w-6 p-0 text-muted-foreground hover:text-destructive"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (confirm(`Delete target "${target.name}"?`)) {
-                                deleteTarget.mutate(target.id);
-                              }
-                            }}
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </Button>
+                          <div className="inline-flex items-center justify-end gap-1">
+                            {onLaunchTarget && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="h-7 text-xs gap-1"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onLaunchTarget(target.cluster_id, target.id);
+                                }}
+                              >
+                                Launch with Target
+                                <ArrowRight className="h-3 w-3" />
+                              </Button>
+                            )}
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-6 w-6 p-0 text-muted-foreground hover:text-destructive"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (confirm(`Delete target "${target.name}"?`)) {
+                                  deleteTarget.mutate(target.id);
+                                }
+                              }}
+                              title="Delete target"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </Button>
+                          </div>
                         )}
                       </TableCell>
                     </TableRow>
@@ -2058,45 +1863,6 @@ export function BenchmarkTargetsTab({
                 onChange={(e) => setFormLlmModel(e.target.value)}
               />
             </div>
-
-            {/* Proxy Namespace dropdown */}
-            <div>
-              <Label>Proxy Namespace</Label>
-              <Select
-                value={formProxyNamespace}
-                onValueChange={setFormProxyNamespace}
-                disabled={!formClusterId}
-              >
-                <SelectTrigger>
-                  <SelectValue
-                    placeholder={
-                      !formClusterId
-                        ? "Select a cluster first"
-                        : "Select namespace for proxies"
-                    }
-                  />
-                </SelectTrigger>
-                <SelectContent>
-                  {namespaces.map((ns) => (
-                    <SelectItem key={ns.name} value={ns.name}>
-                      {ns.name}
-                    </SelectItem>
-                  ))}
-                  {/* Always include perf-proxies as an option even if it doesn't exist yet */}
-                  {!namespaces.some((ns) => ns.name === "perf-proxies") && (
-                    <SelectItem value="perf-proxies">
-                      perf-proxies{" "}
-                      <span className="text-muted-foreground">
-                        (will be created)
-                      </span>
-                    </SelectItem>
-                  )}
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted-foreground mt-1">
-                Where proxy pods will be deployed
-              </p>
-            </div>
           </div>
           <DialogFooter>
             <Button
@@ -2124,7 +1890,7 @@ export function BenchmarkTargetsTab({
                     llm_model: formLlmModel,
                     llm_namespace: formLlmNamespace || "default",
                     llm_endpoint: "/v1/chat/completions",
-                    proxy_namespace: formProxyNamespace,
+                    proxy_namespace: "forge-benchmarks",
                   },
                   {
                     onSuccess: () => {
@@ -2509,7 +2275,14 @@ export function BenchmarkTargetsTab({
                           : undefined,
                     },
                   },
-                  { onSuccess: () => setShowSimulatorDialog(false) },
+                  {
+                    onSuccess: (res) => {
+                      setShowSimulatorDialog(false);
+                      if (res.target_id) {
+                        setSelectedTargetId(res.target_id);
+                      }
+                    },
+                  },
                 );
               }}
             >

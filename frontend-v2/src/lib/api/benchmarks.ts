@@ -157,6 +157,15 @@ export const benchmarksApi = {
       .get<BenchmarkAgent[]>("/api/benchmarks/agents", { params })
       .then((res) => res.data),
 
+  registerAgent: (data: {
+    name: string;
+    project_id?: number;
+    tags?: Record<string, unknown>;
+  }) =>
+    apiClient
+      .post<BenchmarkAgent>("/api/benchmarks/agents", data)
+      .then((res) => res.data),
+
   getAgent: (agentId: number) =>
     apiClient
       .get<BenchmarkAgent>(`/api/benchmarks/agents/${agentId}`)

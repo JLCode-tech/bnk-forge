@@ -41,9 +41,9 @@ import {
 
 import {
   BenchmarkOverviewTab,
-  type WizardPresetOptions,
+  type LaunchRunOptions,
 } from "./BenchmarkOverviewTab";
-import type { RunBenchmarkWizardLaunchResult } from "./RunBenchmarkWizard";
+import type { BenchmarkLaunchResult } from "./BenchmarkLaunchPage";
 import {
   deriveRunsViewState,
   derivePrimaryTabState,
@@ -105,9 +105,9 @@ const BenchmarkCurvesView = lazy(() =>
     default: m.BenchmarkCurvesView,
   })),
 );
-const RunBenchmarkWizard = lazy(() =>
-  import("./RunBenchmarkWizard").then((m) => ({
-    default: m.RunBenchmarkWizard,
+const BenchmarkLaunchPage = lazy(() =>
+  import("./BenchmarkLaunchPage").then((m) => ({
+    default: m.BenchmarkLaunchPage,
   })),
 );
 
@@ -178,7 +178,7 @@ interface BenchmarkScopeContextValue {
   onGoToRunsList: () => void;
   onGoToTrends: () => void;
   onGoToCompare: (runIds: number[]) => void;
-  onOpenWizard: (reRunOrPreset?: boolean | WizardPresetOptions) => void;
+  onLaunchRun: (opts?: LaunchRunOptions) => void;
 }
 
 const BenchmarkScopeContext = createContext<BenchmarkScopeContextValue | null>(
@@ -247,7 +247,7 @@ export function BenchmarkOverviewRoute() {
     onGoToRunsList,
     onGoToTrends,
     onGoToCompare,
-    onOpenWizard,
+    onLaunchRun,
   } = useBenchmarkScope();
 
   return (
@@ -257,7 +257,7 @@ export function BenchmarkOverviewRoute() {
       onGoToRunsList={onGoToRunsList}
       onGoToTrends={onGoToTrends}
       onGoToCompare={onGoToCompare}
-      onOpenWizard={onOpenWizard}
+      onLaunchRun={onLaunchRun}
       selectedClusterId={selectedClusterId}
       projectId={projectId}
       onSelectCluster={onSelectCluster}
@@ -266,7 +266,7 @@ export function BenchmarkOverviewRoute() {
 }
 
 export function BenchmarkTargetsRoute() {
-  const { projectId, selectedClusterId, bnkVersionTarget } =
+  const { projectId, selectedClusterId, bnkVersionTarget, onLaunchRun } =
     useBenchmarkScope();
   return (
     <Suspense fallback={<Skeleton className="h-64 w-full" />}>
@@ -274,6 +274,9 @@ export function BenchmarkTargetsRoute() {
         selectedClusterId={selectedClusterId}
         projectId={projectId}
         bnkVersionTarget={bnkVersionTarget}
+        onLaunchTarget={(clusterId, targetId) =>
+          onLaunchRun({ clusterId, targetId })
+        }
       />
     </Suspense>
   );
@@ -285,7 +288,7 @@ export function BenchmarkBlueprintsRoute() {
     selectedClusterId,
     bnkVersionTarget,
     detectedBnkVersion,
-    onOpenWizard,
+    onLaunchRun,
   } = useBenchmarkScope();
   return (
     <Suspense fallback={<Skeleton className="h-64 w-full" />}>
@@ -294,7 +297,50 @@ export function BenchmarkBlueprintsRoute() {
         projectId={projectId}
         bnkVersionTarget={bnkVersionTarget}
         detectedBnkVersion={detectedBnkVersion}
-        onRunBlueprint={(bpKey) => onOpenWizard({ blueprintKey: bpKey })}
+        onRunBlueprint={(bpKey) => onLaunchRun({ blueprintKey: bpKey })}
+      />
+    </Suspense>
+  );
+}
+
+export function BenchmarkLaunchRoute() {
+  const {
+    projectId,
+    selectedClusterId,
+    bnkVersionTarget,
+    onSelectCluster,
+    onGoToRun,
+    onGoToRunGroup,
+    onGoToCompare,
+  } = useBenchmarkScope();
+  const navigate = useNavigate();
+
+  const handleLaunched = useCallback(
+    (result: BenchmarkLaunchResult) => {
+      if (result.compareRunIds && result.compareRunIds.length >= 2) {
+        onGoToCompare(result.compareRunIds);
+      } else if (result.runId != null) {
+        onGoToRun(result.runId);
+      } else if (result.groupId != null) {
+        onGoToRunGroup(result.groupId);
+      }
+    },
+    [onGoToCompare, onGoToRun, onGoToRunGroup],
+  );
+
+  return (
+    <Suspense fallback={<Skeleton className="h-64 w-full" />}>
+      <BenchmarkLaunchPage
+        projectId={projectId}
+        selectedClusterId={selectedClusterId}
+        initialBnkVersionTarget={bnkVersionTarget}
+        onSelectCluster={onSelectCluster}
+        onLaunched={handleLaunched}
+        onCancel={() =>
+          navigate(
+            `/benchmarks/overview${buildScopeQuery(projectId, selectedClusterId)}`,
+          )
+        }
       />
     </Suspense>
   );
@@ -317,6 +363,7 @@ export function BenchmarkRunsRoute() {
     projectId,
     selectedClusterId,
     onGoToRun,
+    onGoToRunGroup,
     onGoToRunsList,
     onGoToTrends,
     onGoToCompare,
@@ -497,6 +544,7 @@ export function BenchmarkRunsRoute() {
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           onSelectRun={onGoToRun}
+          onSelectGroup={onGoToRunGroup}
           compareRunIds={pendingCompareIds}
           onToggleCompare={toggleCompare}
           onCompare={() => onGoToCompare(pendingCompareIds)}
@@ -536,6 +584,11 @@ const VIEW_HEADERS: Record<string, { title: string; subtitle: string }> = {
     subtitle:
       "Deploy zero-SSH In-Cluster Load Agents or manage external SSH load-generator hosts.",
   },
+  run: {
+    title: "Launch Benchmark",
+    subtitle:
+      "Linear end-to-end launcher: pick a cluster agent, target or CPU-only GPU simulator, and blueprint.",
+  },
 };
 
 export default function Benchmarks() {
@@ -547,8 +600,6 @@ export default function Benchmarks() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [wizardOpen, setWizardOpen] = useState(false);
-  const [wizardPreset, setWizardPreset] = useState<WizardPresetOptions>({});
   const [bnkVersionTarget, setBnkVersionTarget] = useState<string>("auto");
 
   const projectParam = searchParams.get("project");
@@ -742,43 +793,27 @@ export default function Benchmarks() {
     [navigate, projectId, selectedClusterId],
   );
 
-  const openWizard = useCallback(
-    (reRunOrPreset: boolean | WizardPresetOptions = false) => {
+  const launchRun = useCallback(
+    (opts?: LaunchRunOptions) => {
       if (!canWrite) return;
-      if (typeof reRunOrPreset === "boolean") {
-        setWizardPreset({
-          reRunLast: reRunOrPreset,
-          clusterId: selectedClusterId,
-        });
-      } else {
-        setWizardPreset({
-          clusterId: reRunOrPreset.clusterId ?? selectedClusterId,
-          blueprintKey: reRunOrPreset.blueprintKey,
-          reRunLast: reRunOrPreset.reRunLast,
-        });
-      }
-      setWizardOpen(true);
+      const cid = opts?.clusterId ?? selectedClusterId;
+      navigate(
+        `/benchmarks/run${buildScopeQuery(projectId, cid, {
+          blueprint: opts?.blueprintKey,
+          target: opts?.targetId != null ? String(opts.targetId) : undefined,
+        })}`,
+      );
     },
-    [canWrite, selectedClusterId],
-  );
-
-  const handleWizardLaunched = useCallback(
-    (result: RunBenchmarkWizardLaunchResult) => {
-      if (result.compareRunIds && result.compareRunIds.length >= 2) {
-        goToCompare(result.compareRunIds);
-      } else if (result.runId != null) {
-        goToRunDetail(result.runId);
-      } else if (result.groupId != null) {
-        goToRunGroup(result.groupId);
-      }
-    },
-    [goToCompare, goToRunDetail, goToRunGroup],
+    [canWrite, navigate, projectId, selectedClusterId],
   );
 
   const { refresh: handleRefresh, isRefreshing } = usePageRefresh();
 
   const activeSectionKey = useMemo(() => {
     const p = location.pathname;
+    if (p.startsWith("/benchmarks/run") && !p.startsWith("/benchmarks/runs")) {
+      return "run";
+    }
     if (
       p.startsWith("/benchmarks/runs") ||
       p.startsWith("/benchmarks/compare") ||
@@ -807,9 +842,22 @@ export default function Benchmarks() {
       onGoToRunsList: goToRunsList,
       onGoToTrends: goToTrends,
       onGoToCompare: goToCompare,
-      onOpenWizard: openWizard,
+      onLaunchRun: launchRun,
     }),
-    [projectId, selectedClusterId, bnkVersionTarget, detectedBnkVersion, handleClusterChange, goToSetupSection, goToRunDetail, goToRunGroup, goToRunsList, goToTrends, goToCompare, openWizard],
+    [
+      projectId,
+      selectedClusterId,
+      bnkVersionTarget,
+      detectedBnkVersion,
+      handleClusterChange,
+      goToSetupSection,
+      goToRunDetail,
+      goToRunGroup,
+      goToRunsList,
+      goToTrends,
+      goToCompare,
+      launchRun,
+    ],
   );
 
   return (
@@ -847,12 +895,15 @@ export default function Benchmarks() {
               projectId={projectId}
               onProjectChange={handleProjectChange}
             />
-            <BnkVersionTargetSelect
-              value={bnkVersionTarget}
-              onChange={setBnkVersionTarget}
-              detectedVersion={detectedBnkVersion}
-              releaseVersions={releaseVersions}
-            />
+            {(activeSectionKey === "blueprints" ||
+              activeSectionKey === "targets") && (
+              <BnkVersionTargetSelect
+                value={bnkVersionTarget}
+                onChange={setBnkVersionTarget}
+                detectedVersion={detectedBnkVersion}
+                releaseVersions={releaseVersions}
+              />
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -865,16 +916,17 @@ export default function Benchmarks() {
               />
               Refresh
             </Button>
-            {canWrite && (
+            {canWrite && activeSectionKey !== "run" && (
               <Button
                 variant="default"
                 size="sm"
                 className="h-8 gap-1.5 text-xs"
                 disabled={selectedClusterUnreachable}
-                onClick={() => openWizard(false)}
+                onClick={() => launchRun()}
+                data-testid="new-benchmark-run-cta"
               >
                 <Play className="h-3.5 w-3.5" />
-                Run Benchmark
+                New Benchmark Run
               </Button>
             )}
           </div>
@@ -882,22 +934,6 @@ export default function Benchmarks() {
 
         <Outlet />
       </div>
-
-      {canWrite && wizardOpen && (
-        <Suspense fallback={null}>
-          <RunBenchmarkWizard
-            open={wizardOpen}
-            onOpenChange={setWizardOpen}
-            onLaunched={handleWizardLaunched}
-            onGoToSetup={goToSetupSection}
-            initialReRunLast={wizardPreset.reRunLast}
-            initialClusterId={wizardPreset.clusterId}
-            initialBlueprintKey={wizardPreset.blueprintKey}
-            projectId={projectId}
-            initialBnkVersionTarget={bnkVersionTarget}
-          />
-        </Suspense>
-      )}
     </BenchmarkScopeContext.Provider>
   );
 }
