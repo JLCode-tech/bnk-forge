@@ -86,9 +86,9 @@ import {
   useImportAwsJumphost,
   useMintBenchmarkAgentToken,
   useProvisionBenchmarkAgentHost,
+  useRegisterBenchmarkAgent,
   useScanBenchmarkAgentHost,
 } from "@/hooks/useBenchmarks";
-import { useAllClusters } from "@/hooks/useK8sClusters";
 import { useConnectivity } from "@/hooks/useConnectivity";
 import { reachabilityKey } from "@/lib/api/connectivity";
 import { useProjects } from "@/hooks/useProjects";
@@ -396,7 +396,8 @@ function RegisterRemoteHostDialog({
                       <AlertCircle className="h-4 w-4" />
                       <AlertDescription className="text-xs">
                         {isCandidatesForbidden
-                          ? "403 Forbidden: Operator or Admin role is required to list project SSH host candidates."
+                          ? parsedCandErr?.message ||
+                            "403 Forbidden: Select a workspace you own or ask a Platform Admin to list SSH host candidates."
                           : parsedCandErr?.message ||
                             "Failed to load host candidates."}
                       </AlertDescription>
@@ -1006,19 +1007,17 @@ export function BenchmarkAgentsTab({
 
   const { data: agents, isLoading } = useBenchmarkAgents(scopeParams);
   const deleteAgent = useDeleteBenchmarkAgent();
+  const registerSelfAgent = useRegisterBenchmarkAgent();
   const mintToken = useMintBenchmarkAgentToken();
   const deployInCluster = useDeployInClusterAgent();
   const undeployInCluster = useUndeployInClusterAgent();
-  const { data: clustersData } = useAllClusters();
   const { states: connectivityStates } = useConnectivity();
 
   const forgeUrl =
     typeof window !== "undefined" ? window.location.origin : "https://forge";
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [registerOpen, setRegisterOpen] = useState(false);
-  const [deployClusterId, setDeployClusterId] = useState<string>(
-    selectedClusterId != null ? String(selectedClusterId) : "",
-  );
+  const [selfAgentName, setSelfAgentName] = useState("loadgen-01");
   const [multusNet, setMultusNet] = useState("");
   const [showMultusInput, setShowMultusInput] = useState(false);
   const [mintedTokenInfo, setMintedTokenInfo] = useState<{
@@ -1026,13 +1025,6 @@ export function BenchmarkAgentsTab({
     token: string;
     expiresAt: string;
   } | null>(null);
-
-  const clusters = useMemo(() => {
-    const all = clustersData?.clusters ?? [];
-    return projectId != null
-      ? all.filter((c) => c.project_id === projectId)
-      : all;
-  }, [clustersData?.clusters, projectId]);
 
   const activeAgents = useMemo(
     () => (agents ?? []).filter((a) => a.provision_status !== "undeployed"),
@@ -1046,8 +1038,7 @@ export function BenchmarkAgentsTab({
     [activeAgents],
   );
 
-  const targetClusterId =
-    selectedClusterId ?? (deployClusterId ? Number(deployClusterId) : null);
+  const targetClusterId = selectedClusterId ?? null;
   const targetClusterOffline =
     targetClusterId != null &&
     connectivityStates[reachabilityKey("cluster", targetClusterId)]?.state ===
@@ -1069,34 +1060,6 @@ export function BenchmarkAgentsTab({
           </div>
           {canWrite && (
             <div className="flex items-center gap-2 flex-wrap">
-              {selectedClusterId == null && clusters.length > 0 && (
-                <Select
-                  value={deployClusterId}
-                  onValueChange={setDeployClusterId}
-                >
-                  <SelectTrigger className="h-8 w-44 text-xs">
-                    <SelectValue placeholder="Cluster for pod agent…" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {clusters.map((c) => {
-                      const offline =
-                        connectivityStates[reachabilityKey("cluster", c.id)]
-                          ?.state === "unreachable";
-                      return (
-                        <SelectItem
-                          key={c.id}
-                          value={String(c.id)}
-                          disabled={offline}
-                          className="text-xs"
-                        >
-                          {c.name}
-                          {offline ? " (Offline)" : ""}
-                        </SelectItem>
-                      );
-                    })}
-                  </SelectContent>
-                </Select>
-              )}
               {targetClusterId != null && (
                 <Button
                   type="button"
@@ -1130,13 +1093,23 @@ export function BenchmarkAgentsTab({
                   targetClusterOffline ||
                   deployInCluster.isPending
                 }
+                title={
+                  targetClusterId == null
+                    ? "Select a cluster in the top bar first"
+                    : targetClusterOffline
+                      ? "Selected cluster is unreachable"
+                      : undefined
+                }
                 onClick={() => {
                   if (targetClusterId == null) return;
                   deployInCluster.mutate({
                     clusterId: targetClusterId,
-                    data: multusNet.trim()
-                      ? { multus_network: multusNet.trim() }
-                      : undefined,
+                    data: {
+                      forge_url: forgeUrl,
+                      ...(multusNet.trim()
+                        ? { multus_network: multusNet.trim() }
+                        : {}),
+                    },
                   });
                 }}
               >
@@ -1444,26 +1417,63 @@ export function BenchmarkAgentsTab({
               <div className="px-6 pb-5 space-y-3 text-xs text-muted-foreground">
                 <div>
                   <p className="font-medium text-foreground mb-1">
-                    Step 0 — Mint a Scoped Agent Token
+                    Step 0 — Register Self-Managed Agent &amp; Mint Scoped Token
                   </p>
                   <p className="mb-2">
-                    Never use user session tokens on load generators. Click the
-                    key icon on any registered agent row above (or call{" "}
-                    <code className="font-mono text-foreground">
-                      POST /api/benchmarks/agents/&#123;id&#125;/token
-                    </code>
-                    ) to mint a least-privilege{" "}
+                    Never use user session tokens on load generators. Register a
+                    self-managed agent below to mint a least-privilege{" "}
                     <code className="font-mono text-foreground">
                       role=agent
                     </code>{" "}
-                    JWT restricted to agent heartbeats and result ingestion.
+                    JWT restricted to heartbeats and result ingestion.
                   </p>
+                  {canWrite && (
+                    <div className="flex items-center gap-2 flex-wrap pt-1">
+                      <Input
+                        value={selfAgentName}
+                        onChange={(e) => setSelfAgentName(e.target.value)}
+                        placeholder="loadgen-01"
+                        className="h-8 w-52 text-xs font-mono"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8 text-xs gap-1.5"
+                        disabled={
+                          !selfAgentName.trim() ||
+                          registerSelfAgent.isPending ||
+                          mintToken.isPending
+                        }
+                        onClick={async () => {
+                          const created = await registerSelfAgent.mutateAsync({
+                            name: selfAgentName.trim(),
+                            project_id: projectId ?? undefined,
+                            tags: { mode: "self_managed" },
+                          });
+                          const minted = await mintToken.mutateAsync(created.id);
+                          setMintedTokenInfo({
+                            agentName: minted.agent_name,
+                            token: minted.token,
+                            expiresAt: minted.expires_at,
+                          });
+                        }}
+                      >
+                        {registerSelfAgent.isPending || mintToken.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <KeyRound className="h-3.5 w-3.5" />
+                        )}
+                        Register &amp; Mint Token
+                      </Button>
+                    </div>
+                  )}
                 </div>
                 <div>
                   <p className="font-medium text-foreground mb-1">
                     Step 1 — Launch forge_agent with Scoped Token
                   </p>
-                  <CodeBlock>{`python3 -m pip install "aiperf==0.13.0" websockets requests\nFORGE_URL="${forgeUrl}" AGENT_TOKEN="<scoped-agent-token>" AGENT_NAME="loadgen-01" python3 forge_agent.py`}</CodeBlock>
+                  <CodeBlock>{`python3 -m pip install "aiperf==0.13.0" websockets requests\nFORGE_URL="${forgeUrl}" AGENT_TOKEN="${mintedTokenInfo?.token ?? "<scoped-agent-token>"}" AGENT_NAME="${mintedTokenInfo?.agentName ?? (selfAgentName.trim() || "loadgen-01")}" python3 forge_agent.py`}</CodeBlock>
                 </div>
               </div>
             </CollapsibleContent>

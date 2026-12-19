@@ -362,7 +362,7 @@ if [ "$DIFF_BASE_COMMIT" != "unknown" ] && [ "$CURRENT_COMMIT" != "unknown" ] &&
         fi
 
         # Check AI Agent changes
-        if grep -qE "^(forge-agent/|agent/|cmd/|pkg/|go\.mod|proxy/Dockerfile\.agent|Dockerfile\.agent)" <<< "$CHANGED_FILES"; then
+        if grep -qE "^(forge-agent/|agent/|cmd/|pkg/|go\.mod|proxy/Dockerfile\.agent|Dockerfile\.agent|scripts/forge_agent\.py$)" <<< "$CHANGED_FILES"; then
             AGENT_CHANGED=true
         fi
         
@@ -436,9 +436,23 @@ if [ "$AGENT_CHANGED" = true ]; then
     fi
 fi
 
-# Deduplicate and trim
-SERVICES_TO_BUILD=$(echo "$SERVICES_TO_BUILD" | tr ' ' '\n' | sort -u | tr '\n' ' ' | xargs)
-SERVICES_TO_RESTART=$(echo "$SERVICES_TO_RESTART" | tr ' ' '\n' | sort -u | tr '\n' ' ' | xargs)
+# Deduplicate, filter to active compose profile services, and trim
+ACTIVE_COMPOSE_SERVICES=$($COMPOSE config --services 2>/dev/null || true)
+filter_active_services() {
+    local list="$1" out="" svc
+    if [ -z "$ACTIVE_COMPOSE_SERVICES" ]; then
+        echo "$list" | tr ' ' '\n' | sort -u | tr '\n' ' ' | xargs
+        return
+    fi
+    for svc in $(echo "$list" | tr ' ' '\n' | sort -u); do
+        if grep -qx "$svc" <<< "$ACTIVE_COMPOSE_SERVICES"; then
+            out="$out $svc"
+        fi
+    done
+    echo "$out" | xargs
+}
+SERVICES_TO_BUILD=$(filter_active_services "$SERVICES_TO_BUILD")
+SERVICES_TO_RESTART=$(filter_active_services "$SERVICES_TO_RESTART")
 
 if [ "$SKIP_BUILD" = true ]; then
     echo "  ⚠ Skipping image build (--skip-build)"
@@ -538,9 +552,9 @@ sleep 5
 
 # Fix volume permissions (non-fatal — warn but don't abort)
 echo "  Fixing volume permissions..."
-if ! docker exec -u root bnk-forge-backend chown -R bnkforge:bnkforge /app/state /app/keys /app/projects /app/workspaces /app/helm_charts 2>/dev/null; then
+if ! docker exec -u root bnk-forge-backend chown -R bnkforge:bnkforge /app/state /app/keys /app/agent-token /app/projects /app/workspaces /app/helm_charts 2>/dev/null; then
     echo "  WARNING: Could not fix volume permissions. This may cause issues."
-    echo "  You can fix manually: docker exec -u root bnk-forge-backend chown -R bnkforge:bnkforge /app/state /app/keys /app/projects /app/workspaces /app/helm_charts"
+    echo "  You can fix manually: docker exec -u root bnk-forge-backend chown -R bnkforge:bnkforge /app/state /app/keys /app/agent-token /app/projects /app/workspaces /app/helm_charts"
 fi
 
 # ---------------------------------------------------------------------------
@@ -625,7 +639,7 @@ if [ "$HEALTH_OK" = false ]; then
     exit 5
 fi
 
-# Gate 1: critical services must be running and healthy
+# Gate 1: critical services active in the current compose profile must be running and healthy
 echo "  Verifying container health gate..."
 CRITICAL_SERVICES=(
   bnk-forge-backend
@@ -633,10 +647,14 @@ CRITICAL_SERVICES=(
   bnk-forge-proxy
   bnk-forge-postgres
   bnk-forge-redis
-  bnk-forge-celery-worker
-  bnk-forge-celery-worker-2
-  bnk-forge-celery-beat
 )
+for _opt_pair in "celery-worker:bnk-forge-celery-worker" "celery-worker-2:bnk-forge-celery-worker-2" "celery-beat:bnk-forge-celery-beat"; do
+    _svc_key="${_opt_pair%%:*}"
+    _ctr_name="${_opt_pair##*:}"
+    if [ -z "$ACTIVE_COMPOSE_SERVICES" ] || grep -qx "$_svc_key" <<< "$ACTIVE_COMPOSE_SERVICES"; then
+        CRITICAL_SERVICES+=("$_ctr_name")
+    fi
+done
 
 for svc in "${CRITICAL_SERVICES[@]}"; do
     if ! docker inspect "$svc" >/dev/null 2>&1; then

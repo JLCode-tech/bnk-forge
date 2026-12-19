@@ -123,19 +123,40 @@ class ReachabilityRegistry:
         """
         self._db_session_factory = db_session_factory
 
-    async def start(self) -> None:
-        """Spin up one asyncio task per registered probe class + cross-worker Redis pub/sub."""
-        if self._started:
-            return
-        self._started = True
+    async def start_probes(self) -> None:
+        """Start active polling loops for all registered probe classes (leader-only in multi-worker mode)."""
+        started_any = False
         for target_type, probe in self._probes.items():
-            self._scheduler_tasks[target_type] = asyncio.create_task(
-                self._scheduler_loop(probe), name=f"reachability-{target_type}"
+            existing = self._scheduler_tasks.get(target_type)
+            if existing is None or existing.done():
+                self._scheduler_tasks[target_type] = asyncio.create_task(
+                    self._scheduler_loop(probe), name=f"reachability-{target_type}"
+                )
+                started_any = True
+        if started_any:
+            logger.info("Reachability active probes started for: %s", list(self._scheduler_tasks))
+
+    async def stop_probes(self) -> None:
+        """Stop active polling loops while preserving Redis pub/sub listener and cached state."""
+        tasks = list(self._scheduler_tasks.values())
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._scheduler_tasks.clear()
+
+    async def start(self, *, run_probes: bool = True) -> None:
+        """Start cross-worker Redis pub/sub listener and (when run_probes=True) active probe loops."""
+        if self._pubsub_task is None or self._pubsub_task.done():
+            self._pubsub_task = asyncio.create_task(
+                self._events_pubsub_loop(), name="reachability-events-pubsub"
             )
-        self._pubsub_task = asyncio.create_task(
-            self._events_pubsub_loop(), name="reachability-events-pubsub"
-        )
-        logger.info("Reachability scheduler started for: %s", list(self._scheduler_tasks))
+        if run_probes:
+            await self.start_probes()
+        self._started = True
 
     async def stop(self) -> None:
         if self._pubsub_task is not None:
@@ -145,14 +166,7 @@ class ReachabilityRegistry:
             except asyncio.CancelledError:
                 pass
             self._pubsub_task = None
-        for task in self._scheduler_tasks.values():
-            task.cancel()
-        for task in self._scheduler_tasks.values():
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        self._scheduler_tasks.clear()
+        await self.stop_probes()
         self._started = False
 
     # ------------------------------------------------------------------
@@ -417,33 +431,16 @@ class ReachabilityRegistry:
     # ------------------------------------------------------------------
 
     async def _scheduler_loop(self, probe: Probe) -> None:
-        """One task per probe class — polls list_targets() each cycle (leader-elected via Redis across workers)."""
+        """One task per probe class — polls list_targets() each cycle on the elected leader worker."""
         logger.info("Probe scheduler tick start: %s", probe.target_type)
         while True:
             try:
-                should_run = True
-                r = self._get_redis()
-                if r:
-                    try:
-                        ttl = max(5, int(probe.probe_interval_seconds * 0.85))
-                        should_run = bool(
-                            await asyncio.to_thread(
-                                r.set,
-                                f"reachability:leader:{probe.target_type}",
-                                str(os.getpid()),
-                                nx=True,
-                                ex=ttl,
-                            )
-                        )
-                    except Exception:
-                        should_run = True
-                if should_run:
-                    target_ids = self._list_targets_safe(probe)
-                    if target_ids:
-                        await asyncio.gather(
-                            *(self._probe_one(probe, tid) for tid in target_ids),
-                            return_exceptions=True,
-                        )
+                target_ids = self._list_targets_safe(probe)
+                if target_ids:
+                    await asyncio.gather(
+                        *(self._probe_one(probe, tid) for tid in target_ids),
+                        return_exceptions=True,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:

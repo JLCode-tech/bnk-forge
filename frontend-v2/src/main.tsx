@@ -15,6 +15,7 @@ if (isPostRestore) {
 }
 import { queryClient } from "./lib/queryClient";
 import { router } from "./router";
+import { bootstrapCapabilities } from "./hooks/useCapabilities";
 import { NotificationProvider } from "./components/providers/NotificationProvider";
 import { WebSocketProvider } from "./components/providers/WebSocketProvider";
 import { ThemeProvider } from "./context/ThemeContext";
@@ -41,23 +42,27 @@ if (storedTheme === "dark") {
   document.documentElement.classList.remove("dark");
 }
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <ThemeProvider>
-        <NotificationProvider>
-          <WebSocketProvider>
-            <TooltipProvider delayDuration={200}>
-              <RouterProvider
-                router={router}
-                future={{
-                  v7_startTransition: true,
-                }}
-              />
-            </TooltipProvider>
-          </WebSocketProvider>
-        </NotificationProvider>
-      </ThemeProvider>
-    </QueryClientProvider>
-  </React.StrictMode>,
-);
+const root = ReactDOM.createRoot(document.getElementById("root")!);
+
+void bootstrapCapabilities(queryClient).finally(() => {
+  root.render(
+    <React.StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider>
+          <NotificationProvider>
+            <WebSocketProvider>
+              <TooltipProvider delayDuration={200}>
+                <RouterProvider
+                  router={router}
+                  future={{
+                    v7_startTransition: true,
+                  }}
+                />
+              </TooltipProvider>
+            </WebSocketProvider>
+          </NotificationProvider>
+        </ThemeProvider>
+      </QueryClientProvider>
+    </React.StrictMode>,
+  );
+});

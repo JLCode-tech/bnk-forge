@@ -104,7 +104,7 @@ const noopProps = {
   onGoToRun: vi.fn(),
   onGoToRunsList: vi.fn(),
   onGoToTrends: vi.fn(),
-  onOpenWizard: vi.fn(),
+  onLaunchRun: vi.fn(),
 };
 
 describe("BenchmarkOverviewTab", () => {
@@ -119,7 +119,9 @@ describe("BenchmarkOverviewTab", () => {
         screen.getByText("Let's get your first benchmark running"),
       ).toBeInTheDocument(),
     );
-    await userEvent.click(screen.getByRole("button", { name: /go to setup/i }));
+    await userEvent.click(
+      screen.getByRole("button", { name: /configure targets/i }),
+    );
     expect(props.onGoToSetup).toHaveBeenCalledWith("targets");
   });
 
@@ -153,9 +155,7 @@ describe("BenchmarkOverviewTab", () => {
     expect(screen.getByText(/t1/)).toBeInTheDocument();
     expect(screen.getByText(/1\/1 Online/i)).toBeInTheDocument();
 
-    await userEvent.click(
-      screen.getByRole("button", { name: /manage setup/i }),
-    );
+    await userEvent.click(screen.getByText("LLM Upstream Targets"));
     expect(props.onGoToSetup).toHaveBeenCalledWith("targets");
   });
 

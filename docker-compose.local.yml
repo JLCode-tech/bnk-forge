@@ -74,6 +74,8 @@ x-local-backend-env: &local-backend-env
   JWT_SECRET_KEY:
   ENCRYPTION_KEY:
   ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
+  FORGE_EXTERNAL_URL: ${FORGE_EXTERNAL_URL:-}
+  BENCHMARK_AGENT_IMAGE: ${BENCHMARK_AGENT_IMAGE:-}
 
 # Shared bridge network — all services can resolve each other by service name
 networks:
@@ -123,15 +125,12 @@ services:
       - provider_cache:/app/provider-cache
       - ./secrets:/app/secrets:ro
       - ./VERSION:/app/VERSION:ro
-      - ./scripts/bin/awsbnkctl:/usr/local/bin/awsbnkctl:ro
+      - ./scripts/bin:/opt/forge-bin:ro
       - ~/.aws:/home/bnkforge/.aws
       - ./backend/services:/app/services:ro
       - ./backend/routes:/app/routes:ro
       - ./backend/schemas:/app/schemas:ro
       - ./backend/models:/app/models:ro
-      - ../awsbnkctl/.awsbnkctl:/app/.awsbnkctl:ro
-      - ../azrbnkctl/.azrbnkctl:/app/.azrbnkctl:ro
-      - ../gkebnkctl/.gkebnkctl:/app/.gkebnkctl:ro
 
   celery-worker:
     network_mode: !reset null
@@ -224,12 +223,5 @@ services:
       # leave blank to let the agent resolve its hostname via container DNS.
       AGENT_ADVERTISE_IP: ${FORGE_AGENT_ADVERTISE_IP:-}
     volumes:
-      - ./scripts/bin/awsbnkctl:/usr/local/bin/awsbnkctl:ro
-      - ./scripts/bin/azrbnkctl:/usr/local/bin/azrbnkctl:ro
-      - ./scripts/bin/gkebnkctl:/usr/local/bin/gkebnkctl:ro
-      - ~/.aws:/home/forgeagent/.aws
-      - ./scripts/forge_agent_runner.py:/app/forge_agent_runner.py:ro
-      - ./scripts/forge_agent.py:/app/forge_agent.py:ro
-      - ../awsbnkctl/.awsbnkctl:/home/forgeagent/.awsbnkctl:ro
-      - ../azrbnkctl/.azrbnkctl:/home/forgeagent/.azrbnkctl:ro
-      - ../gkebnkctl/.gkebnkctl:/home/forgeagent/.gkebnkctl:ro
+      - bnk-forge-agent-token:/run/forge:ro
+      - ./scripts/forge_agent.py:/app/scripts/forge_agent.py:ro

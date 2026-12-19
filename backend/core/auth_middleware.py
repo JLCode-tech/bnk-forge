@@ -54,6 +54,7 @@ def _verify_api_token(token: str) -> "User":
 # Paths that never require authentication
 PUBLIC_PATHS = {
     "/api/auth/login",
+    "/api/capabilities",
     "/api/health",
     "/api/system/maintenance",
     "/ping",
@@ -117,10 +118,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
 
-        # Skip public paths when no Authorization header is supplied (or on login),
+        # Skip public paths when no Authorization header is supplied (or on login / SPA bootstrap capabilities),
         # while still verifying any explicitly supplied Bearer token so bogus/revoked
         # API tokens are rejected on unguarded routes.
-        if path in PUBLIC_PATHS and (path == "/api/auth/login" or not request.headers.get("Authorization")):
+        if path in PUBLIC_PATHS and (
+            path in ("/api/auth/login", "/api/capabilities") or not request.headers.get("Authorization")
+        ):
             return await call_next(request)
 
         # Skip public prefixes

@@ -358,6 +358,23 @@ export const useConnectBenchmarkAgent = () => {
   });
 };
 
+export const useRegisterBenchmarkAgent = () => {
+  const queryClient = useQueryClient();
+  return useAppMutation({
+    mutationFn: (data: {
+      name: string;
+      project_id?: number;
+      tags?: Record<string, unknown>;
+    }) => api.registerAgent(data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["benchmarks", "agents", "list"],
+      });
+    },
+    onError: (error) => notifyError(error),
+  });
+};
+
 export const useMintBenchmarkAgentToken = () => {
   return useAppMutation({
     mutationFn: (agentId: number) => api.mintAgentToken(agentId),
@@ -532,6 +549,12 @@ export const useBenchmarkCompare = (runIds: number[]) =>
     queryKey: queryKeys.benchmarks.compare(runIds),
     queryFn: () => api.compareRuns({ run_ids: runIds }),
     enabled: runIds.length >= 2,
+    refetchInterval: (query) => {
+      const runs = query.state.data?.runs ?? [];
+      return runs.some((r) => r.status === "pending" || r.status === "running")
+        ? POLL_INTERVALS.FAST
+        : false;
+    },
   });
 
 export const useBenchmarkSummary = (clusterId?: number, projectId?: number) =>

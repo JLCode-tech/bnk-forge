@@ -21,6 +21,8 @@ import os
 import re
 import shlex
 import subprocess
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -28,14 +30,21 @@ import yaml
 from sqlalchemy.orm import Session
 
 from core.config import settings
-from core.errors import BadRequestError, NotFoundError
+from core.errors import AppError, BadRequestError, NotFoundError
 from models.benchmark import BenchmarkAgent
 from models.enums import BenchmarkAgentStatus
 from services.bare_metal.ssh_session import SSHSession
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BENCHMARK_AGENT_IMAGE = "ghcr.io/jlcode-tech/bnk-forge-agent:4.11.0"
+
+def _default_benchmark_agent_image() -> str:
+    registry = (os.environ.get("BNK_FORGE_REGISTRY") or "ghcr.io/f5devcentral").strip().rstrip("/")
+    tag = (getattr(settings, "VERSION", None) or "latest").strip()
+    return f"{registry}/bnk-forge-agent:{tag}"
+
+
+DEFAULT_BENCHMARK_AGENT_IMAGE = _default_benchmark_agent_image()
 INCLUSTER_AGENT_NAMESPACE = "forge-benchmarks"
 INCLUSTER_AGENT_DEPLOYMENT = "f5-benchmark-agent"
 INCLUSTER_AGENT_SECRET = "f5-benchmark-agent-secret"
@@ -220,17 +229,19 @@ def _write_env_and_service(
     has_sudo: bool,
     token: str,
     has_systemctl: bool,
+    *,
+    forge_url: str | None = None,
 ) -> None:
     """Write EnvironmentFile + systemd unit and start the agent."""
     sudo = "sudo " if has_sudo else ""
 
-    forge_url = settings.FORGE_EXTERNAL_URL.rstrip("/")
+    resolved_forge_url = (forge_url or settings.FORGE_EXTERNAL_URL or "").strip().rstrip("/")
     advertise_ip = agent.host_ip or ""
 
     _step(agent, db, "Writing /etc/forge/agent.env…")
 
     env_content = (
-        f"FORGE_URL={_sanitize_env_value(forge_url)}\n"
+        f"FORGE_URL={_sanitize_env_value(resolved_forge_url)}\n"
         f"AGENT_NAME={_sanitize_env_value(agent.name)}\n"
         f"AGENT_TOKEN={_sanitize_env_value(token)}\n"
         f"AGENT_ADVERTISE_IP={_sanitize_env_value(advertise_ip)}\n"
@@ -311,7 +322,7 @@ class BenchmarkAgentProvisionService:
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def provision(self, host_id: int) -> dict:
+    def provision(self, host_id: int, *, forge_url: str | None = None) -> dict:
         """Run all provision steps and persist status to the BenchmarkAgent row.
 
         Returns a dict with {"host_id": ..., "status": "provisioned"|"failed"}.
@@ -341,7 +352,10 @@ class BenchmarkAgentProvisionService:
                 code="AGENT_NOT_SSH_MANAGED",
             )
 
-        if not settings.FORGE_EXTERNAL_URL:
+        effective_forge_url = (
+            forge_url or settings.FORGE_EXTERNAL_URL or str(tags.get("_derived_forge_url") or "")
+        ).strip().rstrip("/")
+        if not effective_forge_url:
             raise BadRequestError(
                 "Set FORGE_EXTERNAL_URL (the address remote agents reach Forge at) before provisioning.",
                 code="FORGE_EXTERNAL_URL_UNSET",
@@ -376,7 +390,7 @@ class BenchmarkAgentProvisionService:
             _upload_agent_script(ssh, agent, self.db, has_sudo)
 
             token = _mint_agent_token(agent)
-            _write_env_and_service(ssh, agent, self.db, has_sudo, token, has_systemctl)
+            _write_env_and_service(ssh, agent, self.db, has_sudo, token, has_systemctl, forge_url=effective_forge_url)
 
             agent.provision_status = "provisioned"
             agent.provision_message = "Provisioned — agent is starting. It will connect via WebSocket shortly."
@@ -426,12 +440,16 @@ class BenchmarkAgentProvisionService:
 
         if multus_network and not _SAFE_MULTUS_RE.match(multus_network):
             raise BadRequestError(f"Invalid multus_network attachment name: {multus_network!r}")
-        for sec_name in image_pull_secrets or []:
-            if not _SAFE_SECRET_NAME_RE.match(sec_name):
-                raise BadRequestError(f"Invalid imagePullSecret name: {sec_name!r}")
+        merged_pull_secrets: list[str] = []
+        for raw_sec in image_pull_secrets or []:
+            sec_name = str(raw_sec or "").strip()
+            if sec_name and sec_name not in merged_pull_secrets:
+                if not _SAFE_SECRET_NAME_RE.match(sec_name):
+                    raise BadRequestError(f"Invalid imagePullSecret name: {sec_name!r}")
+                merged_pull_secrets.append(sec_name)
 
         effective_image = (
-            image or os.environ.get("BENCHMARK_AGENT_IMAGE") or DEFAULT_BENCHMARK_AGENT_IMAGE
+            image or os.environ.get("BENCHMARK_AGENT_IMAGE") or _default_benchmark_agent_image()
         ).strip()
         agent_name = f"incluster-cluster-{cluster.id}"
 
@@ -475,7 +493,7 @@ class BenchmarkAgentProvisionService:
             script_content=script_content,
             image=effective_image,
             openshift=openshift,
-            image_pull_secrets=image_pull_secrets,
+            image_pull_secrets=merged_pull_secrets or None,
             multus_network=multus_network,
         )
         apply_cluster_manifests(self.db, cluster, manifests, namespace=INCLUSTER_AGENT_NAMESPACE)
@@ -547,6 +565,83 @@ class BenchmarkAgentProvisionService:
             "multus_network": None,
             "message": f"Removed {INCLUSTER_AGENT_DEPLOYMENT} from {cluster.name}/{INCLUSTER_AGENT_NAMESPACE}",
         }
+
+    def wait_for_incluster_agent_ready(
+        self,
+        cluster_id: int,
+        *,
+        timeout_sec: float = 45.0,
+        poll_interval: float = 1.0,
+        is_ws_connected: Callable[[int], bool] | None = None,
+    ) -> BenchmarkAgent:
+        """Poll up to timeout_sec for incluster-cluster-{id} to connect, failing fast on K8s pod pull/crash errors."""
+        from services.kubernetes_service import KubernetesService
+
+        cluster = KubernetesService(self.db).get_cluster(cluster_id)
+        agent_name = f"incluster-cluster-{cluster.id}"
+        fatal_reasons = {
+            "ImagePullBackOff",
+            "ErrImagePull",
+            "CrashLoopBackOff",
+            "CreateContainerConfigError",
+            "InvalidImageName",
+        }
+        core_api = None
+        try:
+            from kubernetes import client as k8s_client
+
+            core_api = k8s_client.CoreV1Api(KubernetesService(self.db).load_kubeconfig(cluster))
+        except Exception:
+            core_api = None
+
+        deadline = time.monotonic() + max(timeout_sec, 0.1)
+        while True:
+            self.db.expire_all()
+            agent = self.db.query(BenchmarkAgent).filter(BenchmarkAgent.name == agent_name).first()
+            if agent is not None:
+                ws_ok = bool(is_ws_connected and is_ws_connected(agent.id))
+                if agent.status in (BenchmarkAgentStatus.CONNECTED, BenchmarkAgentStatus.RUNNING) or ws_ok:
+                    if agent.status == BenchmarkAgentStatus.DISCONNECTED and ws_ok:
+                        agent.status = BenchmarkAgentStatus.CONNECTED
+                        self.db.commit()
+                    return agent
+
+            if core_api is not None:
+                try:
+                    pods = core_api.list_namespaced_pod(
+                        INCLUSTER_AGENT_NAMESPACE,
+                        label_selector=f"app.kubernetes.io/name={INCLUSTER_AGENT_DEPLOYMENT}",
+                        _request_timeout=6,
+                    ).items or []
+                    for pod in pods:
+                        for cstat in (getattr(pod.status, "container_statuses", None) or []):
+                            waiting = getattr(getattr(cstat, "state", None), "waiting", None)
+                            reason = str(getattr(waiting, "reason", "") or "")
+                            if reason in fatal_reasons:
+                                detail = str(getattr(waiting, "message", "") or "").strip()[:240]
+                                raise AppError(
+                                    code="INCLUSTER_AGENT_POD_ERROR",
+                                    status_code=502,
+                                    message=(
+                                        f"In-cluster agent pod '{pod.metadata.name}' failed to start ({reason})"
+                                        + (f": {detail}" if detail else "")
+                                    ),
+                                )
+                except AppError:
+                    raise
+                except Exception:
+                    pass
+
+            if time.monotonic() >= deadline:
+                raise AppError(
+                    code="INCLUSTER_AGENT_TIMEOUT",
+                    status_code=504,
+                    message=(
+                        f"In-cluster agent '{agent_name}' did not connect within {int(timeout_sec)}s; "
+                        "verify cluster pods can reach FORGE_EXTERNAL_URL and pull the agent image."
+                    ),
+                )
+            time.sleep(poll_interval)
 
 
 def is_openshift_cluster(db: Session, cluster: Any) -> bool:
@@ -632,7 +727,7 @@ def build_incluster_agent_manifests(
         "volumes": [
             {"name": "agent-script", "configMap": {"name": INCLUSTER_AGENT_CONFIGMAP, "defaultMode": 0o555}},
             {"name": "tmp", "emptyDir": {}},
-            {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "256Mi"}},
+            {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "1Gi"}},
         ],
     }
     if image_pull_secrets:
@@ -719,7 +814,8 @@ def apply_cluster_manifests(
         cmd.extend(["apply", "-f", "-"])
         proc = subprocess.run(cmd, input=combined_yaml, text=True, capture_output=True, timeout=timeout)
         if proc.returncode != 0:
-            raise RuntimeError(f"kubectl apply failed: {(proc.stderr or proc.stdout).strip()[:400]}")
+            raw_err = (proc.stderr or proc.stdout).replace(kubeconfig_path, "<kubeconfig>").strip()[:400]
+            raise RuntimeError(f"kubectl apply failed: {raw_err}")
 
 
 def delete_cluster_manifests(

@@ -34,12 +34,13 @@ import {
 } from "lucide-react";
 import { navigationSections, type NavItem } from "./nav-sections";
 import { useProjects } from "@/hooks/useProjects";
+import { useCapabilities } from "@/hooks/useCapabilities";
 import { useTaskStats, useTasks } from "@/hooks/useTasks";
 import { useAllClusters } from "@/hooks/useK8s";
 import { useSystemHealth } from "@/hooks/useSystem";
 import { useGlobalDriftCount } from "@/hooks/useDrift";
 import * as React from "react";
-import { startTransition, useState } from "react";
+import { startTransition, useEffect, useRef, useState } from "react";
 import { useAuthStore } from "@/stores/authStore";
 import type { UserRole } from "@/types";
 import { ChangePasswordDialog } from "@/components/auth/ChangePasswordDialog";
@@ -76,6 +77,8 @@ export function Sidebar() {
   const [sectionCollapsed, setSectionCollapsed] =
     useState<Record<string, boolean>>(loadSectionState);
   const navigate = useNavigate();
+  const location = useLocation();
+  const navRef = useRef<HTMLElement | null>(null);
 
   const toggleSection = (label: string) => {
     setSectionCollapsed((prev) => {
@@ -93,13 +96,25 @@ export function Sidebar() {
   };
 
   const user = useAuthStore((s) => s.user);
-  const { data: projects } = useProjects();
-  const { data: taskStats } = useTaskStats({ days: 1 });
-  const { data: latestTaskData } = useTasks({ limit: 1 });
-  const { data: clustersData } = useAllClusters();
+  const { capabilities, isReady: capsReady } = useCapabilities();
+  const buildIacQueryEnabled = capsReady && capabilities.build_iac;
+  const coreFleetQueryEnabled = capsReady && capabilities.core_fleet;
+
+  const { data: projects } = useProjects({ enabled: buildIacQueryEnabled });
+  const { data: taskStats } = useTaskStats(
+    { days: 1 },
+    { enabled: buildIacQueryEnabled },
+  );
+  const { data: latestTaskData } = useTasks(
+    { limit: 1 },
+    { enabled: buildIacQueryEnabled },
+  );
+  const { data: clustersData } = useAllClusters({
+    enabled: coreFleetQueryEnabled,
+  });
   const { data: systemHealth, isError: isSystemHealthError } =
     useSystemHealth();
-  const driftCount = useGlobalDriftCount();
+  const driftCount = useGlobalDriftCount({ enabled: buildIacQueryEnabled });
 
   const projectCount = projects?.length ?? 0;
   const inProgressTasks =
@@ -151,17 +166,44 @@ export function Sidebar() {
 
   const visibleSections = navigationSections
     .filter((section) => {
+      if (section.capability && !capabilities[section.capability]) return false;
       if (!section.minRole) return true;
       return userLevel >= ROLE_LEVEL[section.minRole];
     })
     .map((section) => {
       const visibleItems = section.items.filter((item) => {
+        if (item.capability && !capabilities[item.capability]) return false;
         if (!item.minRole) return true;
         return userLevel >= ROLE_LEVEL[item.minRole];
       });
       return { ...section, visibleItems };
     })
     .filter((section) => section.visibleItems.length > 0);
+
+  // Auto-expand the active route's section & scroll the active nav item into view on 1440x900
+  useEffect(() => {
+    const activeSection = navigationSections.find((sec) =>
+      sec.label &&
+      sec.items.some(
+        (it) =>
+          location.pathname === it.href ||
+          (it.href !== "/" && location.pathname.startsWith(`${it.href}/`)) ||
+          it.matchPaths?.some(
+            (p) =>
+              location.pathname === p || location.pathname.startsWith(`${p}/`),
+          ),
+      ),
+    );
+    if (activeSection?.label && sectionCollapsed[activeSection.label]) {
+      setSectionCollapsed((prev) => ({ ...prev, [activeSection.label]: false }));
+    }
+    const activeEl = navRef.current?.querySelector<HTMLElement>(
+      '[data-active="true"]',
+    );
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [location.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const UserFooter = () => {
     const { user, logout } = useAuthStore();
@@ -280,6 +322,7 @@ export function Sidebar() {
 
         {/* Navigation */}
         <nav
+          ref={navRef}
           className="flex-1 overflow-y-auto px-3 py-4 space-y-6"
           aria-label="Main navigation"
         >
@@ -493,6 +536,7 @@ const SidebarNavItem = React.forwardRef<HTMLAnchorElement, SidebarNavItemProps>(
         to={item.href}
         end={item.href === "/"}
         className={linkClassName}
+        data-active={isActive ? "true" : undefined}
         ref={ref}
         {...rest}
       >

@@ -2,6 +2,7 @@ import { createBrowserRouter, Navigate } from "react-router-dom";
 import { lazy, Suspense } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { AuthGuard, AdminGuard } from "@/components/layout/AuthGuard";
+import { CapabilityGuard } from "@/components/layout/CapabilityGuard";
 import { RoleGuard } from "@/components/layout/RoleGuard";
 import { ErrorBoundary, NotFound } from "@/components/ErrorBoundary";
 import { Loader2 } from "lucide-react";
@@ -55,6 +56,11 @@ const BenchmarkBlueprintsRoute = lazy(() =>
 const BenchmarkAgentsRoute = lazy(() =>
   import("@/pages/Benchmarks").then((m) => ({
     default: m.BenchmarkAgentsRoute,
+  })),
+);
+const BenchmarkLaunchRoute = lazy(() =>
+  import("@/pages/Benchmarks").then((m) => ({
+    default: m.BenchmarkLaunchRoute,
   })),
 );
 const Infrastructure = lazy(() => import("@/pages/Infrastructure"));
@@ -223,6 +229,10 @@ export const ROUTE_HANDLES: Record<string, RouteHandle> = {
     title: "Load Agents",
     breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
   },
+  "/benchmarks/run": {
+    title: "Launch Benchmark",
+    breadcrumbs: [{ label: "Benchmarks", href: "/benchmarks/overview" }],
+  },
   "/users": {
     title: "Users",
     breadcrumbs: [{ label: "Settings & Access" }],
@@ -286,100 +296,184 @@ export const router = createBrowserRouter(
         },
         {
           path: "projects",
-          element: <Projects />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Projects />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/projects"],
         },
         {
           path: "projects/:id",
-          element: <ProjectDetailV2 />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <ProjectDetailV2 />
+            </CapabilityGuard>
+          ),
           handle: PROJECT_DETAIL_HANDLE,
         },
         {
           path: "projects/:id/:section",
-          element: <ProjectDetailV2 />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <ProjectDetailV2 />
+            </CapabilityGuard>
+          ),
           handle: PROJECT_DETAIL_HANDLE,
         },
         {
           // Old /modules URL now lives under the tabbed Catalog page.
           path: "modules",
-          element: <Navigate to="/catalog?tab=modules" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog?tab=modules" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "catalog",
-          element: <Catalog />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Catalog />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/catalog"],
         },
         {
           path: "catalog/modules",
-          element: <Navigate to="/catalog?tab=modules" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog?tab=modules" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "catalog/module-library",
-          element: <Navigate to="/catalog?tab=modules" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog?tab=modules" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "catalog/blueprint-catalog",
-          element: <Navigate to="/catalog?tab=blueprints" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog?tab=blueprints" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "catalog/blueprints",
-          element: <Navigate to="/catalog?tab=blueprints" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog?tab=blueprints" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "catalog/bfb-images",
-          element: <Navigate to="/catalog?tab=bfb-images" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog?tab=bfb-images" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "catalog/bf-conf-templates",
-          element: <Navigate to="/catalog?tab=bf-conf-templates" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog?tab=bf-conf-templates" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "tasks",
-          element: <TaskHistory />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <TaskHistory />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/tasks"],
         },
         {
           path: "kubernetes",
-          element: <KubernetesV2 />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <KubernetesV2 />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/kubernetes"],
         },
         {
           path: "crds",
-          element: <CRExplorer />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <CRExplorer />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/crds"],
         },
         {
           path: "custom-resources",
-          element: <Navigate to="/kubernetes?view=crds" replace />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <Navigate to="/kubernetes?view=crds" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "kubernetes/crds",
-          element: <Navigate to="/kubernetes?view=crds" replace />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <Navigate to="/kubernetes?view=crds" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           // K8S-UX-004: /helm redirects to /kubernetes — Helm is now integrated into K8s page
           path: "helm",
-          element: <Navigate to="/kubernetes" replace />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <Navigate to="/kubernetes" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "bnk",
-          element: <F5BNK />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <F5BNK />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/bnk"],
         },
         {
           path: "cnf",
-          element: <CNF />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <CNF />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/cnf"],
         },
         {
           // Blueprints (/stacks and /blueprints) collated into Catalog & Blueprints (/catalog)
           path: "stacks",
-          element: <Navigate to="/catalog" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog" replace />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/stacks"],
         },
         {
           path: "blueprints",
-          element: <Navigate to="/catalog" replace />,
+          element: (
+            <CapabilityGuard capability="build_iac">
+              <Navigate to="/catalog" replace />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/stacks"],
         },
         {
@@ -411,24 +505,54 @@ export const router = createBrowserRouter(
         {
           // K8S-UX-005: Operators merged into Fleet page
           path: "operators",
-          element: <Navigate to="/fleet?tab=overview" replace />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <Navigate to="/fleet?tab=overview" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "fleet",
-          element: <Fleet />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <Fleet />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/fleet"],
         },
         {
           // D-022 P6 IA: new top-level Infrastructure section (DPU/BlueField + bare-metal hosts).
           path: "infrastructure",
-          element: <Infrastructure />,
+          element: (
+            <CapabilityGuard capability="core_fleet">
+              <Infrastructure />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/infrastructure"],
         },
-        { path: "clusters/benchmarks", element: <BenchmarkLegacyRedirect /> },
-        { path: "clusters/benchmarks/*", element: <BenchmarkLegacyRedirect /> },
+        {
+          path: "clusters/benchmarks",
+          element: (
+            <CapabilityGuard capability="benchmarks">
+              <BenchmarkLegacyRedirect />
+            </CapabilityGuard>
+          ),
+        },
+        {
+          path: "clusters/benchmarks/*",
+          element: (
+            <CapabilityGuard capability="benchmarks">
+              <BenchmarkLegacyRedirect />
+            </CapabilityGuard>
+          ),
+        },
         {
           path: "benchmarks",
-          element: <Benchmarks />,
+          element: (
+            <CapabilityGuard capability="benchmarks">
+              <Benchmarks />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/benchmarks"],
           children: [
             {
@@ -476,77 +600,138 @@ export const router = createBrowserRouter(
               element: <BenchmarkAgentsRoute />,
               handle: ROUTE_HANDLES["/benchmarks/agents"],
             },
+            {
+              path: "run",
+              element: <BenchmarkLaunchRoute />,
+              handle: ROUTE_HANDLES["/benchmarks/run"],
+            },
             { path: "setup", element: <BenchmarkLegacyRedirect /> },
             { path: "setup/*", element: <BenchmarkLegacyRedirect /> },
           ],
         },
         {
           path: "security",
-          element: <Navigate to="/security/agents" replace />,
+          element: (
+            <CapabilityGuard capability="security">
+              <Navigate to="/security/agents" replace />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/security"],
         },
         {
           path: "security/agents",
-          element: <SecurityPlane view="agents" />,
+          element: (
+            <CapabilityGuard capability="security">
+              <SecurityPlane view="agents" />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/security/agents"],
         },
         {
           path: "security/network",
-          element: <SecurityPlane view="network" />,
+          element: (
+            <CapabilityGuard capability="security">
+              <SecurityPlane view="network" />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/security/network"],
         },
         {
           path: "security/runtime",
-          element: <SecurityPlane view="runtime" />,
+          element: (
+            <CapabilityGuard capability="security">
+              <SecurityPlane view="runtime" />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/security/runtime"],
         },
         {
           path: "security/audit",
-          element: <SecurityPlane view="audit" />,
+          element: (
+            <CapabilityGuard capability="security">
+              <SecurityPlane view="audit" />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/security/audit"],
         },
         {
           path: "ai/agents",
-          element: <AgentFleetPage />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <AgentFleetPage />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/ai/agents"],
         },
         {
           path: "ai/token-governance",
-          element: <LlmDashboard />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <LlmDashboard />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/ai/token-governance"],
         },
         {
           path: "ai/mcp-gateway",
-          element: <Navigate to="/ai/token-governance" replace />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <Navigate to="/ai/token-governance" replace />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/ai/mcp-gateway"],
         },
         {
           path: "ai/governance",
-          element: <Navigate to="/ai/token-governance" replace />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <Navigate to="/ai/token-governance" replace />
+            </CapabilityGuard>
+          ),
         },
         {
           path: "ai/llm-router",
-          element: <SmartLlmRouterPage />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <SmartLlmRouterPage />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/ai/llm-router"],
         },
         {
           path: "ai/routing",
-          element: <SmartLlmRouterPage />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <SmartLlmRouterPage />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/ai/routing"],
         },
         {
           path: "ai/logs",
-          element: <LlmLogs />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <LlmLogs />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/ai/logs"],
         },
         {
           path: "observability/ai-gateway",
-          element: <LlmDashboard />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <LlmDashboard />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/observability/ai-gateway"],
         },
         {
           path: "observability/ai-gateway/logs",
-          element: <LlmLogs />,
+          element: (
+            <CapabilityGuard capability="ai_gateway">
+              <LlmLogs />
+            </CapabilityGuard>
+          ),
           handle: ROUTE_HANDLES["/observability/ai-gateway/logs"],
         },
         {
