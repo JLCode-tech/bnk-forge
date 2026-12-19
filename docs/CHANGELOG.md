@@ -4,6 +4,13 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.13.0 (2026-12-19) — minor bump
+
+- Merge pull request #88 from JLCode-tech/staging
+- feat: deduplicate 4-worker background loops, add /api/capabilities, and add compose profiles (#86)
+- feat(benchmarks): replace modal wizard with full-page /benchmarks/run and self-host Inter font (#87)
+- feat(benchmarks): harden fresh-install turnkey backend, dist compose & simulator lifecycle (#85)
+
 ## v4.12.2 (2026-12-18) — patch bump
 
 - Merge pull request #84 from JLCode-tech/staging
