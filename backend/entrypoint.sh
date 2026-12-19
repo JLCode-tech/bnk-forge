@@ -102,15 +102,45 @@ else
 fi
 echo "Database ready"
 
-# Run one-shot DB/token/catalog initialization once before forking uvicorn workers
-if [ "$1" = "uvicorn" ]; then
+# Run one-shot DB/token/catalog initialization once before forking Gunicorn/Uvicorn workers
+if [ "$1" = "gunicorn" ] || [ "$1" = "uvicorn" ]; then
     echo "Running one-shot startup initialization..."
     python -c "from startup_steps import run_one_shot_init; run_one_shot_init()"
     export BNK_ONE_SHOT_INIT_DONE=1
-    case " $* " in
-        *" --workers "*|*" --reload "*) ;;
-        *) set -- "$@" --workers "${UVICORN_WORKERS:-4}" ;;
-    esac
+    if [ "$1" = "uvicorn" ]; then
+        case " $* " in
+            *" --reload "*|*" --workers 1 "*) ;;
+            *)
+                app_target="main:app"
+                bind_host="127.0.0.1"
+                bind_port="8000"
+                fwd_ips="127.0.0.1"
+                workers_cnt="${UVICORN_WORKERS:-4}"
+                shift
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --host) bind_host="$2"; shift 2 ;;
+                        --host=*) bind_host="${1#--host=}"; shift ;;
+                        --port) bind_port="$2"; shift 2 ;;
+                        --port=*) bind_port="${1#--port=}"; shift ;;
+                        --forwarded-allow-ips) fwd_ips="$2"; shift 2 ;;
+                        --forwarded-allow-ips=*) fwd_ips="${1#--forwarded-allow-ips=}"; shift ;;
+                        --workers) workers_cnt="$2"; shift 2 ;;
+                        --workers=*) workers_cnt="${1#--workers=}"; shift ;;
+                        --proxy-headers|--no-proxy-headers) shift ;;
+                        -*) shift ;;
+                        *) app_target="$1"; shift ;;
+                    esac
+                done
+                set -- gunicorn -c gunicorn_conf.py --bind "${bind_host}:${bind_port}" --forwarded-allow-ips="${fwd_ips}" --workers "${workers_cnt}" "${app_target}"
+                ;;
+        esac
+    else
+        case " $* " in
+            *" --workers "*|*" -w "*) ;;
+            *) set -- "$@" --workers "${UVICORN_WORKERS:-4}" ;;
+        esac
+    fi
 fi
 
 # Execute CMD from Dockerfile

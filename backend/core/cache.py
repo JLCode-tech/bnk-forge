@@ -39,13 +39,28 @@ class CacheService:
     _RECONNECT_COOLDOWN_SECONDS = 5.0
 
     def __init__(self, redis_url: str | None = None):
-        """Initialize Redis connection"""
+        """Initialize lazy fork-safe Redis cache wrapper (connects on first use)."""
         self._redis_url: str = redis_url or DEFAULT_REDIS_URL
         self._redis: Any = None
         self._pid: int | None = None
         self._last_attempt_ts: float = 0.0
         self._manual_override: bool = False
-        self._connect()
+
+    def reset_for_fork(self) -> None:
+        """Close and clear any non-overridden Redis client across os.fork() boundaries."""
+        if self._manual_override:
+            return
+        old = self._redis
+        self._redis = None
+        self._pid = None
+        self._last_attempt_ts = 0.0
+        if old is not None:
+            try:
+                close_fn = getattr(old, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            except Exception:
+                pass
 
     def _connect(self) -> Any:
         self._last_attempt_ts = time.monotonic()

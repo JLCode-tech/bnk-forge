@@ -110,6 +110,11 @@ class ReachabilityRegistry:
         self._target_names.clear()
         self._last_success_wall.clear()
 
+    def reset_for_fork(self) -> None:
+        """Drop cached parent Redis client across os.fork() boundaries."""
+        if self._redis is not False:
+            self._redis = None
+
     def register(self, probe: Probe) -> None:
         if not probe.target_type:
             raise ValueError("Probe.target_type must be set")
@@ -240,6 +245,22 @@ class ReachabilityRegistry:
     def is_open(self, target_type: str, target_id: int) -> bool:
         """Peek: True while the breaker is open (does not take a half-open trial)."""
         return self._breaker_for(target_type, target_id).is_open()
+
+    def is_target_unreachable(self, target_type: str, target_id: int) -> bool:
+        """True when the breaker is open OR the latest probe snapshot marks target unreachable."""
+        if self.is_open(target_type, target_id):
+            return True
+        snap = self.get_state(target_type, target_id)
+        if snap is None:
+            try:
+                from core.cache import cache
+
+                cached_snap = cache.get(_state_key(target_type, target_id))
+                if isinstance(cached_snap, dict):
+                    snap = cached_snap
+            except Exception:
+                snap = None
+        return bool(isinstance(snap, dict) and snap.get("state") == ReachabilityState.UNREACHABLE.value)
 
     def clear_half_open_inflight(self, target_type: str, target_id: int) -> None:
         """Close/release half-open trial when target answered with a non-reachability 4xx."""
