@@ -247,7 +247,7 @@ services:
     profiles: *core-profiles
     network_mode: host
     logging: *default-logging
-    command: ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=127.0.0.1"]
+    command: ["gunicorn", "-c", "gunicorn_conf.py", "--bind", "127.0.0.1:8000", "--forwarded-allow-ips=127.0.0.1", "main:app"]
     environment:
       <<: *backend-env
       BNK_FORGE_DEPLOY_MODE: ${BNK_FORGE_DEPLOY_MODE:-server}

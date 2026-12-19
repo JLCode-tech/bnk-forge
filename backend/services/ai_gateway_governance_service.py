@@ -224,7 +224,7 @@ def _build_profile_providers_spec(route: dict[str, Any]) -> list[dict[str, Any]]
 
 _CLUSTER_STATE: dict[int, dict[str, Any]] = {}
 _REDIS_STATE_TTL = 86400
-_OVERVIEW_CACHE_TTL_SEC = 120
+_OVERVIEW_CACHE_TTL_SEC = 240
 _OVERVIEW_SWR_HARD_TTL_SEC = 600
 _OVERVIEW_CLUSTER_TIMEOUT_SEC = 6.0
 _DB_STATE_KEY_PREFIX = "aigw.governance.state.v4."
@@ -916,6 +916,11 @@ class AiGatewayGovernanceService:
         now_ts = time.time()
         if now_ts - float(state.get("_last_live_sync_ts") or 0.0) < 60.0:
             return
+        from services.reachability import registry as reachability_registry
+
+        if reachability_registry.is_target_unreachable("cluster", cid):
+            state["_last_live_sync_ts"] = now_ts
+            return
         try:
             if self.db is _SHORT_LIVED_DB:
                 with _db_scope(self.db) as session:
@@ -963,6 +968,7 @@ class AiGatewayGovernanceService:
                 or isinstance(exc, (TimeoutError, ConnectionError, OSError))
                 or exc_status in (0, 502, 503, 504)
             ):
+                state["_last_live_sync_ts"] = time.time()
                 logger.debug("Cluster %s unreachable during AI Gateway live sync: %s", cid, exc)
                 return
 
@@ -1678,10 +1684,15 @@ class AiGatewayGovernanceService:
 
         now_ts = time.time()
         if self.db is _SHORT_LIVED_DB and targets:
+            from services.reachability import registry as reachability_registry
+
             stale_targets = [
                 (cid, cname)
                 for cid, cname in targets
-                if now_ts - float(states_by_cid[cid].get("_last_live_sync_ts") or 0.0) >= 60.0
+                if (
+                    now_ts - float(states_by_cid[cid].get("_last_live_sync_ts") or 0.0) >= 60.0
+                    and not reachability_registry.is_target_unreachable("cluster", cid)
+                )
             ]
             if stale_targets:
                 def _sync_worker(c_id: int, c_name: str, working_state: dict[str, Any]) -> dict[str, Any]:
@@ -1715,9 +1726,9 @@ class AiGatewayGovernanceService:
                                 cname,
                                 cid,
                             )
-                        # Fall back to persisted state loaded from DB / cache and apply brief retry cooldown
+                        # Fall back to persisted state loaded from DB / cache and apply full retry cooldown
                         fallback_state = states_by_cid[cid]
-                        fallback_state["_last_live_sync_ts"] = time.time() - 45.0
+                        fallback_state["_last_live_sync_ts"] = time.time()
                         _CLUSTER_STATE[cid] = fallback_state
                 finally:
                     ex.shutdown(wait=False, cancel_futures=True)

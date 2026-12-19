@@ -152,6 +152,8 @@ async def lifespan(app: FastAPI):
 
     # Startup
     install_uvicorn_token_scrub_filter()
+    if getattr(app.state, "limiter", None) is None:
+        app.state.limiter = _create_rate_limiter()
     logger.info("=" * 60)
     logger.info("BNK-Forge Startup")
     logger.info("=" * 60)
@@ -326,21 +328,34 @@ async def lifespan(app: FastAPI):
     if scheduler.running:
         scheduler.shutdown(wait=False)
 
+    _lim = getattr(app.state, "limiter", None)
+    if _lim is not None:
+        _fb = getattr(_lim, "_fallback_storage", None)
+        _tmr = getattr(_fb, "timer", None)
+        if _tmr is not None:
+            try:
+                _tmr.cancel()
+            except Exception:
+                pass
+        app.state.limiter = None
+
 
 # Create FastAPI app with lifespan
 app = FastAPI(title="BNK-Forge API", version=settings.VERSION, lifespan=lifespan)
 
-# Initialize rate limiter (shared across all 4 uvicorn workers via Redis, with in-memory fallback in tests)
-# Limits: 100 requests per minute per IP for general endpoints
-# Health checks and static content are not rate limited
-limiter = Limiter(
-    key_func=get_remote_address,
-    default_limits=["100/minute"],
-    storage_uri=settings.REDIS_URL,
-    in_memory_fallback_enabled=True,
-    swallow_errors=True,
-)
-app.state.limiter = limiter
+# Rate limiter factory — instantiated per worker inside lifespan() after fork()
+# so Gunicorn --preload + gc.freeze() runs with zero background timer threads or sockets.
+def _create_rate_limiter() -> Limiter:
+    return Limiter(
+        key_func=get_remote_address,
+        default_limits=["100/minute"],
+        storage_uri=settings.REDIS_URL,
+        in_memory_fallback_enabled=True,
+        swallow_errors=True,
+    )
+
+
+app.state.limiter = None
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 

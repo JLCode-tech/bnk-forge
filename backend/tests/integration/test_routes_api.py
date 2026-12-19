@@ -166,4 +166,67 @@ class TestCapabilitiesAndLeaderDeduplication:
 
         asyncio.run(_exercise())
 
+    def test_gunicorn_cow_fork_hooks_and_breaker_aware_prewarm_skip(self, client, db, sample_project, monkeypatch):
+        import gc
+        from contextlib import contextmanager
+
+        import gunicorn_conf
+        from core.cache import CacheService
+        from models import KubernetesCluster
+        from services.ai_gateway_governance_service import AiGatewayGovernanceService
+        from services.reachability import ErrorCategory
+        from services.reachability import registry as reach_registry
+        from startup_steps import _run_ui_cache_prewarm
+
+        assert gunicorn_conf.preload_app is True
+        assert gunicorn_conf.worker_class == "gunicorn_conf.ForgeUvicornWorker"
+        assert gunicorn_conf.ForgeUvicornWorker.CONFIG_KWARGS["proxy_headers"] is True
+        dispose_calls: list[dict] = []
+        monkeypatch.setattr("database.engine.dispose", lambda **kw: dispose_calls.append(kw))
+        try:
+            frozen = gunicorn_conf.prepare_master_for_fork()
+            assert frozen["frozen_objects"] > 10_000
+            gunicorn_conf.reset_worker_after_fork()
+        finally:
+            gc.unfreeze()
+            gc.set_threshold(700, 10, 10)
+        assert dispose_calls == [{}, {"close": False}]
+        assert client.get("/api/capabilities").status_code == 200
+
+        c_down = KubernetesCluster(name="aks-down", context="aks", project_id=sample_project.id, api_server="https://192.0.2.1:443", status="active")
+        c_up = KubernetesCluster(name="eks-up", context="eks", project_id=sample_project.id, api_server="https://192.0.2.2:443", status="active")
+        db.add_all([c_down, c_up])
+        db.flush()
+
+        @contextmanager
+        def _test_db_ctx():
+            yield db
+
+        monkeypatch.setattr("database.get_db_context", _test_db_ctx)
+        store: dict[str, str] = {}
+        live_cache = CacheService()
+        live_cache.redis = type("_R", (), {
+            "get": staticmethod(lambda k: store.get(k)),
+            "setex": staticmethod(lambda k, _t, v: store.__setitem__(k, v)),
+            "delete": staticmethod(lambda *ks: sum(1 for k in ks if store.pop(k, None) is not None)),
+        })()
+        monkeypatch.setattr("core.cache.cache", live_cache)
+        reach_registry.reset_breaker_state()
+        for _ in range(6):
+            reach_registry.record_real_call("cluster", int(c_down.id), success=False, error_category=ErrorCategory.NETWORK)
+        assert reach_registry.is_target_unreachable("cluster", int(c_down.id)) is True
+
+        probed_cids: list[int] = []
+        monkeypatch.setattr("services.crd_discovery_service.CrdDiscoveryService.get_cluster", lambda _s, cid: probed_cids.append(int(cid)) or (_ for _ in ()).throw(RuntimeError("stop")))
+        monkeypatch.setattr("services.kubernetes_service.KubernetesService.get_resources", lambda _s, cid, *_a, **_k: probed_cids.append(int(cid)) or [])
+        monkeypatch.setenv("CAPABILITY_CORE_FLEET", "true")
+        monkeypatch.setenv("CAPABILITY_AI_GATEWAY", "true")
+        monkeypatch.setenv("CAPABILITY_BUILD_IAC", "false")
+        _run_ui_cache_prewarm()
+        AiGatewayGovernanceService().overview(force_refresh=True)
+        assert int(c_down.id) not in probed_cids
+        assert int(c_up.id) in probed_cids
+        reach_registry.reset_breaker_state()
+
+
 

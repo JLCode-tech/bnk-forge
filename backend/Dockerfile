@@ -271,9 +271,9 @@ RUN mkdir -p /home/bnkforge/.cache/helm /home/bnkforge/.config/helm && \
 EXPOSE 8000
 USER bnkforge
 ENV UVICORN_WORKERS=4
-# --proxy-headers: Trust X-Forwarded-* headers from local reverse proxy only
-# Multi-worker count (${UVICORN_WORKERS:-4}) is appended by /entrypoint.sh after one-shot init.
-CMD ["uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=127.0.0.1"]
+# Gunicorn --preload + gc.freeze() shares ~200MiB of FastAPI/K8s imports CoW across all 4 workers.
+# --forwarded-allow-ips=127.0.0.1 trusts X-Forwarded-* headers from local reverse proxy only.
+CMD ["gunicorn", "-c", "gunicorn_conf.py", "--bind", "127.0.0.1:8000", "--forwarded-allow-ips=127.0.0.1", "main:app"]
 
 
 # =============================================================================
