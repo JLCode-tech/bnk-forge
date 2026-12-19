@@ -48,8 +48,60 @@ errorlog = "-"
 loglevel = os.getenv("LOG_LEVEL", "info").lower()
 
 
+def _preload_worker_runtime_graph() -> None:
+    """Eagerly import deferred lifespan/health modules and compile ORM mappers before fork().
+
+    Without pre-fork ``configure_mappers()`` and middleware compilation, the first
+    SQLAlchemy query and HTTP request inside each forked worker mutate ~60 ORM
+    model classes and Starlette middleware stacks, triggering ~70 MiB of private
+    Copy-on-Write page faults per worker (~280 MiB total across 4 workers).
+    """
+    import importlib
+
+    import sqlalchemy.orm as sa_orm
+
+    for mod_name in (
+        "startup_steps",
+        "routes.operators.fleet",
+        "services.ai_gateway_governance_service",
+        "services.bnk.fetch",
+        "services.crd_discovery_service",
+        "services.kubernetes_service",
+        "services.llm_observability_service",
+        "services.operator_registry",
+        "services.reachability.probes.cluster",
+        "services.reachability.probes.ssh",
+        "services.ssh_tunnel_manager",
+        "services.system_service",
+        "services.websocket_service",
+        "services.ws_worker_relay",
+    ):
+        try:
+            importlib.import_module(mod_name)
+        except Exception as exc:
+            logger.debug("Pre-fork optional import skipped (%s): %s", mod_name, exc)
+
+    try:
+        import models  # noqa: F401
+
+        sa_orm.configure_mappers()
+    except Exception as exc:
+        logger.warning("Pre-fork configure_mappers() skipped: %s", exc)
+
+    main_mod = sys.modules.get("main")
+    if main_mod is not None and hasattr(main_mod, "app"):
+        app_obj = main_mod.app
+        if getattr(app_obj, "middleware_stack", None) is None:
+            try:
+                app_obj.middleware_stack = app_obj.build_middleware_stack()
+            except Exception as exc:
+                logger.debug("Pre-fork build_middleware_stack() skipped: %s", exc)
+
+
 def prepare_master_for_fork() -> dict[str, int]:
     """Dispose pre-fork handles and freeze preloaded objects for Copy-on-Write sharing."""
+    _preload_worker_runtime_graph()
+
     try:
         from database import engine
 
