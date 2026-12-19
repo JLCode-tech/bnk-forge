@@ -4,6 +4,11 @@ All notable changes to BNK-Forge.
 
 ---
 
+## v4.13.2 (2026-12-19) — patch bump
+
+- Merge pull request #92 from JLCode-tech/staging
+- fix(backend): preload ORM mappers, middleware stack, and worker graph before gc.freeze (#91)
+
 ## v4.13.1 (2026-12-19) — patch bump
 
 - Merge pull request #90 from JLCode-tech/staging
