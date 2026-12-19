@@ -270,4 +270,52 @@ describe("Navigation Integration", () => {
       });
     });
   });
+
+  // -------------------------------------------------------------------------
+  // 6. Capability flags gate Sidebar sections and skip disabled API pollers
+  // -------------------------------------------------------------------------
+  describe("Capability gating", () => {
+    it("hides disabled sections and fires zero disabled module pollers", async () => {
+      let buildIacPolls = 0;
+      server.use(
+        http.get("*/api/capabilities", () =>
+          HttpResponse.json({
+            core_fleet: true,
+            build_iac: false,
+            security: false,
+            ai_gateway: true,
+            benchmarks: false,
+            eob: false,
+            agent_forge: false,
+          }),
+        ),
+        http.get("*/api/projects", () => {
+          buildIacPolls += 1;
+          return HttpResponse.json([]);
+        }),
+        http.get("*/api/tasks*", () => {
+          buildIacPolls += 1;
+          return HttpResponse.json({ tasks: [], total: 0 });
+        }),
+        http.get("*/api/drift/summary", () => {
+          buildIacPolls += 1;
+          return HttpResponse.json({ modules_with_drift: 0 });
+        }),
+      );
+
+      act(() => {
+        useAuthStore.getState().login("mock-jwt-token", mockUser);
+      });
+      render(<Sidebar />);
+
+      await waitFor(() => {
+        expect(screen.queryByText("Build")).not.toBeInTheDocument();
+      });
+      expect(screen.queryByText("Benchmarks")).not.toBeInTheDocument();
+      expect(screen.queryByText("Security")).not.toBeInTheDocument();
+      expect(screen.getByText("Overview")).toBeInTheDocument();
+      expect(screen.getByText("Clusters")).toBeInTheDocument();
+      expect(buildIacPolls).toBe(0);
+    });
+  });
 });

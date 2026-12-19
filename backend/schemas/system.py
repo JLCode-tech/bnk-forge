@@ -59,6 +59,18 @@ class VersionResponse(BaseModel):
     error: str | None = None
 
 
+class CapabilitiesResponse(BaseModel):
+    """Response for GET /api/capabilities — module feature-flag gates for SPA bootstrap."""
+
+    core_fleet: bool = True
+    build_iac: bool = True
+    security: bool = True
+    ai_gateway: bool = True
+    benchmarks: bool = True
+    eob: bool = False
+    agent_forge: bool = False
+
+
 class UpgradeReadinessResponse(BaseModel):
     """GUI upgrade readiness + deployment-mode hints."""
 

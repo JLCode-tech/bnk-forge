@@ -25,6 +25,28 @@
         }
       }
     },
+    "/api/capabilities": {
+      "get": {
+        "tags": [
+          "api"
+        ],
+        "summary": "Get Capabilities",
+        "description": "Return enabled platform module capabilities for SPA bootstrap.",
+        "operationId": "get_capabilities_api_capabilities_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilitiesResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/health": {
       "get": {
         "tags": [
@@ -48213,6 +48235,48 @@
         ],
         "title": "CWCStatusResponse",
         "description": "Response for GET /api/licensing/{cluster_id}/cwc-status."
+      },
+      "CapabilitiesResponse": {
+        "properties": {
+          "core_fleet": {
+            "type": "boolean",
+            "title": "Core Fleet",
+            "default": true
+          },
+          "build_iac": {
+            "type": "boolean",
+            "title": "Build Iac",
+            "default": true
+          },
+          "security": {
+            "type": "boolean",
+            "title": "Security",
+            "default": true
+          },
+          "ai_gateway": {
+            "type": "boolean",
+            "title": "Ai Gateway",
+            "default": true
+          },
+          "benchmarks": {
+            "type": "boolean",
+            "title": "Benchmarks",
+            "default": true
+          },
+          "eob": {
+            "type": "boolean",
+            "title": "Eob",
+            "default": false
+          },
+          "agent_forge": {
+            "type": "boolean",
+            "title": "Agent Forge",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "CapabilitiesResponse",
+        "description": "Response for GET /api/capabilities \u2014 module feature-flag gates for SPA bootstrap."
       },
       "CatalogCurationResponse": {
         "properties": {

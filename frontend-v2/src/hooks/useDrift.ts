@@ -49,20 +49,25 @@ export const useProjectDriftSummary = (projectId: number | undefined) => {
 };
 
 // Query: Get global drift summary
-export const useGlobalDriftSummary = () => {
+export const useGlobalDriftSummary = (options?: { enabled?: boolean }) => {
   return useQuery({
     queryKey: queryKeys.driftExtended.globalSummary(),
     queryFn: () => api.getGlobalDriftSummary(),
+    enabled: options?.enabled,
     refetchInterval: POLL_INTERVALS.BACKGROUND,
   });
 };
 
 // Query: Get recent drifted modules (global, for dashboard attention section)
-export const useRecentDrifted = (limit: number = 10) => {
+export const useRecentDrifted = (
+  limit: number = 10,
+  options?: { enabled?: boolean },
+) => {
   const fetchLimit = Math.max(limit, 20);
   return useQuery({
     queryKey: queryKeys.driftExtended.recentDrifted(fetchLimit),
     queryFn: () => api.getRecentDrifted({ limit: fetchLimit }),
+    enabled: options?.enabled,
     select: (items) => items.slice(0, limit),
     refetchInterval: POLL_INTERVALS.BACKGROUND,
   });
@@ -145,8 +150,11 @@ export const useTriggerDriftCheck = () => {
 };
 
 // Derived: Per-project drift count map (shared by Dashboard, Projects, Sidebar)
-export const useProjectDriftCounts = (limit: number = 20) => {
-  const { data: recentDrifted } = useRecentDrifted(limit);
+export const useProjectDriftCounts = (
+  limit: number = 20,
+  options?: { enabled?: boolean },
+) => {
+  const { data: recentDrifted } = useRecentDrifted(limit, options);
   return useMemo(() => {
     const counts: Record<number, number> = {};
     if (recentDrifted) {
@@ -159,8 +167,8 @@ export const useProjectDriftCounts = (limit: number = 20) => {
 };
 
 // Derived: Global drift count (shared by Dashboard, Sidebar)
-export const useGlobalDriftCount = () => {
-  const { data: driftSummary } = useGlobalDriftSummary();
+export const useGlobalDriftCount = (options?: { enabled?: boolean }) => {
+  const { data: driftSummary } = useGlobalDriftSummary(options);
   return driftSummary?.modules_with_drift ?? 0;
 };
 

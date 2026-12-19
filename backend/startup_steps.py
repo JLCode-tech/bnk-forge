@@ -670,13 +670,16 @@ def start_scheduler_step(scheduler):
         replace_existing=True,
     )
 
-    scheduler.add_job(
-        func=_benchmark_reaper_job,
-        trigger=IntervalTrigger(minutes=1),
-        id='benchmark_reaper',
-        name='Mark dead benchmark agents disconnected and fail stuck runs',
-        replace_existing=True,
-    )
+    caps = settings.get_capabilities()
+
+    if caps.get("benchmarks", True):
+        scheduler.add_job(
+            func=_benchmark_reaper_job,
+            trigger=IntervalTrigger(minutes=1),
+            id='benchmark_reaper',
+            name='Mark dead benchmark agents disconnected and fail stuck runs',
+            replace_existing=True,
+        )
 
     from datetime import UTC, datetime, timedelta
 
@@ -956,9 +959,10 @@ def _run_ui_cache_prewarm() -> None:
             except Exception as exc:
                 logger.debug("Pre-warm llm_obs skipped for scope %s range %s: %s", scope_cid, rng, exc)
 
-    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ui-prewarm-")
+    caps = settings.get_capabilities()
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ui-prewarm-")
     try:
-        cluster_futs = [pool.submit(_warm_cluster, cid) for cid in reachable_cids]
+        cluster_futs = [pool.submit(_warm_cluster, cid) for cid in reachable_cids] if caps.get("core_fleet", True) else []
         for fut in cluster_futs:
             try:
                 fut.result(timeout=20)
@@ -966,41 +970,43 @@ def _run_ui_cache_prewarm() -> None:
                 logger.debug("Pre-warm cluster worker error: %s", exc)
 
         agg_futs = []
-        agg_futs.append(
-            pool.submit(
-                lambda: _prewarm_db_call(
-                    lambda db: __import__(
-                        "routes.operators.fleet", fromlist=["_compute_fleet_health"]
-                    )._compute_fleet_health(db, force_refresh=True)
-                )
-            )
-        )
-        agg_futs.append(
-            pool.submit(
-                lambda: _prewarm_db_call(
-                    lambda db: __import__(
-                        "services.system_service", fromlist=["SystemService"]
-                    ).SystemService(db).get_bnk_consumption(force_refresh=True)
-                )
-            )
-        )
-        agg_futs.append(
-            pool.submit(
-                lambda: __import__(
-                    "services.ai_gateway_governance_service", fromlist=["AiGatewayGovernanceService"]
-                ).AiGatewayGovernanceService().overview(force_refresh=True)
-            )
-        )
-        for cid in reachable_cids:
+        if caps.get("core_fleet", True):
             agg_futs.append(
                 pool.submit(
-                    lambda c=cid: __import__(
-                        "services.ai_gateway_governance_service", fromlist=["AiGatewayGovernanceService"]
-                    ).AiGatewayGovernanceService().overview(cluster_id=c, force_refresh=True)
+                    lambda: _prewarm_db_call(
+                        lambda db: __import__(
+                            "routes.operators.fleet", fromlist=["_compute_fleet_health"]
+                        )._compute_fleet_health(db, force_refresh=True)
+                    )
                 )
             )
-        for scope_cid in [None, *reachable_cids]:
-            agg_futs.append(pool.submit(_warm_llm_scope, scope_cid))
+            agg_futs.append(
+                pool.submit(
+                    lambda: _prewarm_db_call(
+                        lambda db: __import__(
+                            "services.system_service", fromlist=["SystemService"]
+                        ).SystemService(db).get_bnk_consumption(force_refresh=True)
+                    )
+                )
+            )
+        if caps.get("ai_gateway", True):
+            agg_futs.append(
+                pool.submit(
+                    lambda: __import__(
+                        "services.ai_gateway_governance_service", fromlist=["AiGatewayGovernanceService"]
+                    ).AiGatewayGovernanceService().overview(force_refresh=True)
+                )
+            )
+            for cid in reachable_cids:
+                agg_futs.append(
+                    pool.submit(
+                        lambda c=cid: __import__(
+                            "services.ai_gateway_governance_service", fromlist=["AiGatewayGovernanceService"]
+                        ).AiGatewayGovernanceService().overview(cluster_id=c, force_refresh=True)
+                    )
+                )
+            for scope_cid in [None, *reachable_cids]:
+                agg_futs.append(pool.submit(_warm_llm_scope, scope_cid))
 
         for fut in agg_futs:
             try:
@@ -1011,36 +1017,37 @@ def _run_ui_cache_prewarm() -> None:
         pool.shutdown(wait=False, cancel_futures=True)
 
     # Refresh DB-backed blueprint_catalog and module_library caches when SWR-stale or cold
-    try:
-        _, bp_stale = cache.get_swr("blueprint_catalog:releases:None:None:None:None:None:True")
-        if bp_stale:
-            from services.blueprint_catalog_service import BlueprintCatalogService
+    if caps.get("build_iac", True):
+        try:
+            _, bp_stale = cache.get_swr("blueprint_catalog:releases:None:None:None:None:None:True")
+            if bp_stale:
+                from services.blueprint_catalog_service import BlueprintCatalogService
 
-            with get_db_context() as db:
-                bp_svc = BlueprintCatalogService(db)
-                bp_svc.list_sources(force_refresh=True)
-                bp_svc.list_releases(force_refresh=True)
-                bp_svc.list_releases(is_active=True, include_uncurated=False, force_refresh=True)
-    except Exception as exc:
-        logger.debug("Pre-warm blueprint_catalog skipped: %s", exc)
+                with get_db_context() as db:
+                    bp_svc = BlueprintCatalogService(db)
+                    bp_svc.list_sources(force_refresh=True)
+                    bp_svc.list_releases(force_refresh=True)
+                    bp_svc.list_releases(is_active=True, include_uncurated=False, force_refresh=True)
+        except Exception as exc:
+            logger.debug("Pre-warm blueprint_catalog skipped: %s", exc)
 
-    try:
-        if cache.get("module_library:v2:list:all:all:False:False:False") is None:
-            from routes.module_library import get_categories, get_providers, list_modules
+        try:
+            if cache.get("module_library:v2:list:all:all:False:False:False") is None:
+                from routes.module_library import get_categories, get_providers, list_modules
 
-            with get_db_context() as db:
-                list_modules(
-                    category=None,
-                    provider=None,
-                    official_only=False,
-                    tested_only=False,
-                    include_details=False,
-                    db=db,
-                )
-                get_categories(db=db)
-                get_providers(db=db)
-    except Exception as exc:
-        logger.debug("Pre-warm module_library skipped: %s", exc)
+                with get_db_context() as db:
+                    list_modules(
+                        category=None,
+                        provider=None,
+                        official_only=False,
+                        tested_only=False,
+                        include_details=False,
+                        db=db,
+                    )
+                    get_categories(db=db)
+                    get_providers(db=db)
+        except Exception as exc:
+            logger.debug("Pre-warm module_library skipped: %s", exc)
 
 
 def _prewarm_db_call(fn) -> None:

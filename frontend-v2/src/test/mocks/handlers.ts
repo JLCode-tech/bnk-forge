@@ -86,6 +86,18 @@ export {
 // ============================================================================
 
 export const handlers = [
+  http.get("*/api/capabilities", () => {
+    return HttpResponse.json({
+      core_fleet: true,
+      build_iac: true,
+      security: true,
+      ai_gateway: true,
+      benchmarks: true,
+      eob: false,
+      agent_forge: false,
+    });
+  }),
+
   // ========================================================================
   // Auth
   // ========================================================================

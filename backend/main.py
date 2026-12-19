@@ -9,6 +9,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
+from apscheduler.executors.pool import ThreadPoolExecutor as APSchedulerThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, Request
 from fastapi import HTTPException as FastAPIHTTPException
@@ -123,8 +124,8 @@ from routes.usecase_artifacts import router as usecase_artifacts_router
 # Get logger (logging already configured via configure_logging above)
 logger = logging.getLogger(__name__)
 
-# Initialize background scheduler
-scheduler = BackgroundScheduler()
+# Initialize background scheduler (bounded pool; started ONLY on the elected leader worker)
+scheduler = BackgroundScheduler(executors={"default": APSchedulerThreadPoolExecutor(4)})
 
 
 @asynccontextmanager
@@ -159,7 +160,6 @@ async def lifespan(app: FastAPI):
     if one_shot_done:
         FATAL_STEPS = [("Database", init_database_step)]
         BEST_EFFORT_STEPS = [
-            ("Scheduler", lambda: start_scheduler_step(scheduler)),
             ("SSH tunnel manager", init_ssh_tunnel_manager_step),
             ("Service registry", populate_service_registry_step),
         ]
@@ -186,7 +186,6 @@ async def lifespan(app: FastAPI):
             ("Auth", seed_auth_step),
             ("Built-in agent token", mint_builtin_agent_token_step),
             ("Stale state cleanup", cleanup_stale_state_step),
-            ("Scheduler", lambda: start_scheduler_step(scheduler)),
             ("SSH tunnel manager", init_ssh_tunnel_manager_step),
             ("Service registry", populate_service_registry_step),
         ]
@@ -229,10 +228,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"✗ WebSocket service: {e}")
 
-    # Start reachability subsystem (async scheduler, one task per probe class).
-    # Failure here must NOT block startup — connectivity is observability, not
-    # the request path.
+    # Start reachability pub/sub listener on all workers, while deduplicating
+    # BackgroundScheduler + active ClusterProbe/SSHProbe polling onto a single
+    # Redis-leased leader worker across the 4 uvicorn workers.
+    leader_elector = None
     try:
+        from core.leader_election import WorkerLeaderElector
         from database import SessionLocal as _SessionLocal
         from services.reachability import registry as _reach_registry
         from services.reachability.probes.cluster import ClusterProbe
@@ -241,10 +242,34 @@ async def lifespan(app: FastAPI):
         _reach_registry.configure(db_session_factory=_SessionLocal)
         _reach_registry.register(ClusterProbe(db_session_factory=_SessionLocal))
         _reach_registry.register(SSHProbe(db_session_factory=_SessionLocal))
-        await _reach_registry.start()
-        logger.info("✓ Reachability scheduler")
+        await _reach_registry.start(run_probes=False)
+        logger.info("✓ Reachability event relay")
+
+        async def _on_leader_elected() -> None:
+            if not scheduler.running:
+                await asyncio.to_thread(start_scheduler_step, scheduler)
+            else:
+                scheduler.resume()
+            await _reach_registry.start_probes()
+
+        async def _on_leader_demoted() -> None:
+            await _reach_registry.stop_probes()
+            if scheduler.running:
+                scheduler.pause()
+
+        leader_elector = WorkerLeaderElector()
+        app.state.leader_elector = leader_elector
+        await leader_elector.start(
+            on_elected=_on_leader_elected,
+            on_demoted=_on_leader_demoted,
+        )
+        logger.info(
+            "✓ Leader election ready (worker=%s, is_leader=%s)",
+            leader_elector.worker_id,
+            leader_elector.is_leader,
+        )
     except Exception as e:
-        logger.error(f"✗ Reachability scheduler: {e}")
+        logger.error(f"✗ Background leader / reachability startup: {e}")
 
     logger.info("=" * 60)
     logger.info("BNK-Forge API Ready")
@@ -254,6 +279,12 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     logger.info("Shutting down BNK-Forge...")
+
+    if leader_elector is not None:
+        try:
+            await leader_elector.stop()
+        except Exception as e:
+            logger.warning(f"Leader election shutdown error: {e}")
 
     # Close all SSH tunnels
     try:
@@ -293,7 +324,7 @@ async def lifespan(app: FastAPI):
             pass
 
     if scheduler.running:
-        scheduler.shutdown()
+        scheduler.shutdown(wait=False)
 
 
 # Create FastAPI app with lifespan
