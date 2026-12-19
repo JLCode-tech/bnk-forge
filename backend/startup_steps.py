@@ -685,8 +685,8 @@ def start_scheduler_step(scheduler):
 
     scheduler.add_job(
         func=_ui_cache_prewarm_job,
-        trigger=IntervalTrigger(seconds=45),
-        next_run_time=datetime.now(UTC) + timedelta(seconds=5),
+        trigger=IntervalTrigger(seconds=120),
+        next_run_time=datetime.now(UTC) + timedelta(seconds=12),
         id='ui_cache_prewarm',
         name='Pre-warm Redis SWR caches for sub-500ms UI views',
         max_instances=1,
@@ -699,7 +699,7 @@ def start_scheduler_step(scheduler):
     logger.info("  Project stats recompute every 5m")
     logger.info("  Stale-execution janitor every 2m")
     logger.info("  Stale entity lock sweep every 2m")
-    logger.info("  UI SWR cache pre-warmer every 45s")
+    logger.info("  UI SWR cache pre-warmer every 120s")
 
 
 def _try_advisory_xact_lock(db, lock_key: int) -> bool:
@@ -858,34 +858,42 @@ def run_one_shot_init() -> None:
 
 
 def _run_ui_cache_prewarm() -> None:
-    """Populate Redis SWR caches for reachable clusters and catalog views."""
+    """Populate Redis SWR caches for reachable clusters and landing views without pod-exec bursts."""
+    import gc
     from concurrent.futures import ThreadPoolExecutor
 
     from core.cache import cache
     from database import get_db_context
     from models import KubernetesCluster
+    from services.reachability import registry as reach_registry
 
     if not cache.is_available():
         return
 
     with get_db_context() as db:
-        clusters = [(int(c.id), str(c.name)) for c in db.query(KubernetesCluster).all()]
+        clusters = [
+            (int(c.id), str(c.name), getattr(c, "connectivity_status", None))
+            for c in db.query(KubernetesCluster).all()
+        ]
 
     reachable_cids: list[int] = []
-    for cid, _cname in clusters:
-        snap = cache.get(f"reachability:state:cluster:{cid}")
-        if isinstance(snap, dict) and snap.get("state") == "unreachable":
+    for cid, _cname, conn_status in clusters:
+        if conn_status == "unreachable" or reach_registry.is_target_unreachable("cluster", cid):
             continue
         reachable_cids.append(cid)
+
+    prewarm_ttl = 240
+    prewarm_hard_ttl = 600
 
     def _warm_cluster(cid: int) -> None:
         from types import SimpleNamespace
 
         from services.bnk.fetch import fetch_all_bnk_data
-        from services.bnk.traffic_stats import fetch_tmm_traffic_stats
         from services.crd_discovery_service import CRD_CACHE_TTL_SECONDS, CrdDiscoveryService
         from services.kubernetes_service import KubernetesService
-        from services.qkview_service import check_cwc_available, list_qkviews
+
+        if reach_registry.is_target_unreachable("cluster", cid):
+            return
 
         try:
             with get_db_context() as db:
@@ -893,71 +901,89 @@ def _run_ui_cache_prewarm() -> None:
                 cluster_snap = SimpleNamespace(id=int(cluster_obj.id), name=str(cluster_obj.name))
                 api_client = KubernetesService(db).load_kubeconfig(cluster_obj)
             raw_crds = CrdDiscoveryService(None)._discover(cluster_snap, api_client=api_client)
-            cache.set(f"crd_discovery:{cid}", raw_crds, CRD_CACHE_TTL_SECONDS)
+            cache.set(f"crd_discovery:{cid}", raw_crds, max(CRD_CACHE_TTL_SECONDS, prewarm_ttl))
         except Exception as exc:
             logger.debug("Pre-warm crd_discovery skipped for cluster %d: %s", cid, exc)
             return
 
         k8s_svc = KubernetesService(None)
-        bnk_data: dict | None = None
         try:
             bnk_data = fetch_all_bnk_data(k8s_svc, cid, include_nodes=True, force=True)
+            if isinstance(bnk_data, dict) and not bnk_data.get("partial"):
+                cache.set(f"bnk:data:{cid}:all:True", bnk_data, ttl_seconds=prewarm_ttl)
         except Exception as exc:
             logger.debug("Pre-warm bnk:data skipped for cluster %d: %s", cid, exc)
 
-        if isinstance(bnk_data, dict):
-            classified = bnk_data.get("classified_pods") or {}
-            if isinstance(classified, dict) and classified.get("tmm"):
-                try:
-                    fetch_tmm_traffic_stats(api_client, classified, cluster_id=cid, force=True)
-                except Exception as exc:
-                    logger.debug("Pre-warm bnk:tmm_stats skipped for cluster %d: %s", cid, exc)
-
-            if isinstance(classified, dict) and (classified.get("cwc") or classified.get("f5ingress")):
-                try:
-                    cwc_status = check_cwc_available(k8s_svc, cid)
-                    if isinstance(cwc_status, dict) and cwc_status.get("available"):
-                        list_qkviews(k8s_svc, cid, allow_create_pod=False)
-                except Exception as exc:
-                    logger.debug("Pre-warm passive cwc/qkview skipped for cluster %d: %s", cid, exc)
-
-    def _warm_llm_scope(scope_cid: int | None) -> None:
+    def _warm_llm_landing() -> None:
+        import services.llm_observability_service as llm_obs_mod
         from services.llm_observability_service import LlmObservabilityService
 
-        obs = LlmObservabilityService(force_refresh=True)
-        for rng in ("1h", "24h", "7d"):
-            try:
-                st = obs.stats(scope_cid, rng)
-                if not (isinstance(st, dict) and st.get("available") and not st.get("errors")):
-                    break
-                cache.set_swr(f"llm_obs:stats:{scope_cid}:None:{rng}:None:None", st, soft_ttl=60, hard_ttl=300)
-                for h_metric in ("requests", "tokens", "cost", "latency"):
-                    hg = obs.histogram(scope_cid, rng, h_metric)
-                    if isinstance(hg, dict) and hg.get("available") and not hg.get("errors"):
-                        cache.set_swr(
-                            f"llm_obs:histogram:{scope_cid}:None:{h_metric}:{rng}:None:None",
-                            hg,
-                            soft_ttl=60,
-                            hard_ttl=300,
-                        )
-                rk = obs.rankings(scope_cid, rng)
-                if isinstance(rk, dict) and rk.get("available") and not rk.get("errors"):
-                    cache.set_swr(f"llm_obs:rankings:{scope_cid}:None:{rng}:None:None", rk, soft_ttl=60, hard_ttl=300)
-                for p_metric in ("cost", "tokens", "latency"):
-                    pu = obs.provider_usage(scope_cid, rng, p_metric)
-                    if isinstance(pu, dict) and pu.get("available") and not pu.get("errors"):
-                        cache.set_swr(
-                            f"llm_obs:provider_usage:{scope_cid}:None:{p_metric}:{rng}:None:None",
-                            pu,
-                            soft_ttl=60,
-                            hard_ttl=300,
-                        )
-                fd = obs.filterdata(scope_cid, rng)
-                if isinstance(fd, dict) and fd.get("available") and not fd.get("errors"):
-                    cache.set_swr(f"llm_obs:filterdata:{scope_cid}:None:{rng}", fd, soft_ttl=60, hard_ttl=300)
-                obs.logs(scope_cid, rng, limit=50)
-            except Exception as exc:
-                logger.debug("Pre-warm llm_obs skipped for scope %s range %s: %s", scope_cid, rng, exc)
+        prev_serial = getattr(llm_obs_mod._serial, "active", False)
+        llm_obs_mod._serial.active = True
+        try:
+            obs = LlmObservabilityService(force_refresh=True)
+            rng = "1h"
+            st = obs.stats(None, rng)
+            if not (isinstance(st, dict) and st.get("available")):
+                return
+            cache.set_swr(f"llm_obs:stats:None:None:{rng}:None:None", st, soft_ttl=prewarm_ttl, hard_ttl=prewarm_hard_ttl)
+            hg = obs.histogram(None, rng, "requests")
+            if isinstance(hg, dict) and hg.get("available"):
+                cache.set_swr(
+                    f"llm_obs:histogram:None:None:requests:{rng}:None:None",
+                    hg,
+                    soft_ttl=prewarm_ttl,
+                    hard_ttl=prewarm_hard_ttl,
+                )
+            rk = obs.rankings(None, rng)
+            if isinstance(rk, dict) and rk.get("available"):
+                cache.set_swr(
+                    f"llm_obs:rankings:None:None:{rng}:None:None",
+                    rk,
+                    soft_ttl=prewarm_ttl,
+                    hard_ttl=prewarm_hard_ttl,
+                )
+            pu = obs.provider_usage(None, rng, "cost")
+            if isinstance(pu, dict) and pu.get("available"):
+                cache.set_swr(
+                    f"llm_obs:provider_usage:None:None:cost:{rng}:None:None",
+                    pu,
+                    soft_ttl=prewarm_ttl,
+                    hard_ttl=prewarm_hard_ttl,
+                )
+            fd = obs.filterdata(None, rng)
+            if isinstance(fd, dict) and fd.get("available"):
+                cache.set_swr(f"llm_obs:filterdata:None:None:{rng}", fd, soft_ttl=prewarm_ttl, hard_ttl=prewarm_hard_ttl)
+        except Exception as exc:
+            logger.debug("Pre-warm llm_obs landing skipped: %s", exc)
+        finally:
+            llm_obs_mod._serial.active = prev_serial
+
+    def _warm_fleet_health() -> None:
+        from routes.operators.fleet import _compute_fleet_health
+
+        with get_db_context() as db:
+            res = _compute_fleet_health(db, force_refresh=True)
+        if isinstance(res, dict):
+            ids_scope = ",".join(str(cid) for cid, _, _ in sorted(clusters, key=lambda x: x[0])) or "empty"
+            cache.set_swr(f"fleet:health:{ids_scope}", res, soft_ttl=prewarm_ttl, hard_ttl=prewarm_hard_ttl)
+
+    def _warm_bnk_consumption() -> None:
+        from services.system_service import SystemService
+
+        with get_db_context() as db:
+            res = SystemService(db).get_bnk_consumption(force_refresh=True)
+        if isinstance(res, dict):
+            cache.set_swr("system:bnk_consumption", res, soft_ttl=prewarm_ttl, hard_ttl=prewarm_hard_ttl)
+
+    def _warm_ai_governance() -> None:
+        from services.ai_gateway_governance_service import AiGatewayGovernanceService
+
+        svc = AiGatewayGovernanceService()
+        svc.overview(force_refresh=True)
+        for cid in reachable_cids:
+            if not reach_registry.is_target_unreachable("cluster", cid):
+                svc.overview(cluster_id=cid, force_refresh=True)
 
     caps = settings.get_capabilities()
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ui-prewarm-")
@@ -971,50 +997,19 @@ def _run_ui_cache_prewarm() -> None:
 
         agg_futs = []
         if caps.get("core_fleet", True):
-            agg_futs.append(
-                pool.submit(
-                    lambda: _prewarm_db_call(
-                        lambda db: __import__(
-                            "routes.operators.fleet", fromlist=["_compute_fleet_health"]
-                        )._compute_fleet_health(db, force_refresh=True)
-                    )
-                )
-            )
-            agg_futs.append(
-                pool.submit(
-                    lambda: _prewarm_db_call(
-                        lambda db: __import__(
-                            "services.system_service", fromlist=["SystemService"]
-                        ).SystemService(db).get_bnk_consumption(force_refresh=True)
-                    )
-                )
-            )
-        if caps.get("ai_gateway", True):
-            agg_futs.append(
-                pool.submit(
-                    lambda: __import__(
-                        "services.ai_gateway_governance_service", fromlist=["AiGatewayGovernanceService"]
-                    ).AiGatewayGovernanceService().overview(force_refresh=True)
-                )
-            )
-            for cid in reachable_cids:
-                agg_futs.append(
-                    pool.submit(
-                        lambda c=cid: __import__(
-                            "services.ai_gateway_governance_service", fromlist=["AiGatewayGovernanceService"]
-                        ).AiGatewayGovernanceService().overview(cluster_id=c, force_refresh=True)
-                    )
-                )
-            for scope_cid in [None, *reachable_cids]:
-                agg_futs.append(pool.submit(_warm_llm_scope, scope_cid))
+            agg_futs.append(pool.submit(_warm_fleet_health))
+            agg_futs.append(pool.submit(_warm_bnk_consumption))
+        if caps.get("ai_gateway", True) and reachable_cids:
+            agg_futs.append(pool.submit(_warm_ai_governance))
+            agg_futs.append(pool.submit(_warm_llm_landing))
 
         for fut in agg_futs:
             try:
-                fut.result(timeout=25)
+                fut.result(timeout=20)
             except Exception as exc:
                 logger.debug("Pre-warm aggregate worker error: %s", exc)
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(wait=True, cancel_futures=True)
 
     # Refresh DB-backed blueprint_catalog and module_library caches when SWR-stale or cold
     if caps.get("build_iac", True):
@@ -1049,12 +1044,8 @@ def _run_ui_cache_prewarm() -> None:
         except Exception as exc:
             logger.debug("Pre-warm module_library skipped: %s", exc)
 
-
-def _prewarm_db_call(fn) -> None:
-    from database import get_db_context
-
-    with get_db_context() as db:
-        fn(db)
+    # Reclaim short-lived prewarm dicts in gen0 without touching frozen CoW objects
+    gc.collect(0)
 
 
 def _ui_cache_prewarm_job() -> None:

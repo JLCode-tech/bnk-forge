@@ -6,6 +6,7 @@
 #   PYSEC-2026-248, PYSEC-2026-249), paramiko (CVE-2026-44405) — closes #308
 # Core framework
 fastapi==0.138.1
+gunicorn==27.0.1
 uvicorn==0.34.0
 websockets==14.1
 pyyaml==6.0.2
