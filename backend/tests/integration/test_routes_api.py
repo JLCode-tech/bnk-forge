@@ -185,7 +185,10 @@ class TestCapabilitiesAndLeaderDeduplication:
         monkeypatch.setattr("database.engine.dispose", lambda **kw: dispose_calls.append(kw))
         try:
             frozen = gunicorn_conf.prepare_master_for_fork()
-            assert frozen["frozen_objects"] > 10_000
+            assert frozen["frozen_objects"] > 100_000
+            import sys as _sys
+
+            assert "services.system_service" in _sys.modules
             gunicorn_conf.reset_worker_after_fork()
         finally:
             gc.unfreeze()
